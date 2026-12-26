@@ -11,6 +11,7 @@ import { setupCommonTools } from '@mzzsfy/dsh-common-tools/host'
 
 import { AI_RUN_NOTIFY_TYPE } from './shared/run-events.js'
 import { createService, logPathIn, subprocessUnavailable } from './lib/service.mjs'
+import { createOnceFiles } from './lib/once-files.mjs'
 import { createDeepSearch } from './lib/deep-search.mjs'
 import { createWorkspaceResolver } from './lib/workspace-resolver.mjs'
 import { createWorkspaceStore } from './lib/workspace.mjs'
@@ -65,6 +66,9 @@ export async function apply(ctx, options = {}) {
   }
 
   const dataDir = options.dataDir ?? resolveDataDir()
+  // 文件回收不依赖首次展开看板或执行工具；服务初始化时等待同一次清扫。
+  const onceFiles = createOnceFiles({ dataDir })
+  void onceFiles.init()
   const capabilities = () => probeCapabilities(ctx)
   const canSpawn = () => capabilities().spawnProcess
   if (!canSpawn()) {
@@ -87,8 +91,6 @@ export async function apply(ctx, options = {}) {
   let disposed = false
   let initializing = null
   let closing = null
-  // 记录消失的原因:清理(用户主动清掉)与因取消、准备中断被删除在发起深搜时要分开报
-  const removedReasonOf = new Map()
 
   // 全局设置只有这一份写入器:目标、SDK、日志内存上限与迁移补建共用同一把锁
   const settingsStore = createSettingsStore({ dataDir, credentials: () => ctx.get('credentials') })
@@ -118,9 +120,9 @@ export async function apply(ctx, options = {}) {
   if (canSpawn()) void readMemoryLimit()
 
   // 深搜:快照只存行偏移表,内存上限与保留窗口取同一条设置,发起时按「文件长度不超过上限」保守拒绝。
-  // 它的 lookup 走 service.store,所以 store 还没建好时这几个调用一律按记录不存在处理。
+  // 常驻和临时命令共用日志查询；服务未就绪时视为记录不存在。
   const deepSearch = createDeepSearch({
-    lookup: (runId) => service?.store?.byRunId(runId) ?? null,
+    lookup: (runId) => service?.recordOf(runId) ?? null,
     corrupted: () => service?.store?.isCorrupted() === true,
     // 深搜读路径与面板同源:容器类目标按服务里的冻结标志给持有机固定目录;
     // 服务还没建好时记录也取不到,这里只是形状兜底
@@ -132,7 +134,7 @@ export async function apply(ctx, options = {}) {
     // 同句柄形态:consume 必须原样往下传,否则深搜拿不到回调、只能退回自己 open
     windowOfResolved: async (record, consume = null) =>
       service?.windowOfResolved?.(record, consume) ?? { startByte: 0, writtenPos: 0 },
-    deletedOf: (runId) => removedReasonOf.get(runId) === 'cleared',
+    deletedOf: (runId) => service?.removedAsCleared(runId) === true,
   })
 
   // 执行通道:直接转给宿主的 subprocess 服务。
@@ -161,6 +163,7 @@ export async function apply(ctx, options = {}) {
   async function initializeService() {
     service = createService({
       dataDir,
+      onceFiles,
       spawnProcess,
       canSpawn,
       resolveExecutable,
@@ -184,10 +187,7 @@ export async function apply(ctx, options = {}) {
       console.warn(`${LOG_TAG}运行记录存储损坏, 执行面停用: ${result.reason}`)
     }
     // 记录一消失(清理、取消、准备中断),它的全部深搜快照同时失效
-    service.store.on('removed', (runId, reason) => {
-      removedReasonOf.set(runId, reason)
-      deepSearch.invalidateRun(runId)
-    })
+    service.store.on('removed', runId => deepSearch.invalidateRun(runId))
     return service
   }
 
@@ -244,7 +244,7 @@ export async function apply(ctx, options = {}) {
       try { disposeTool?.() } finally { disposeApi?.() }
     } finally {
       // 只允许已开始的初始化完成，不可在清理后重建服务或启动定时器。
-      try { await initializing } finally { await service?.shutdown() }
+      try { await initializing } finally { await (service ? service.shutdown() : onceFiles.close()) }
     }
   }
 

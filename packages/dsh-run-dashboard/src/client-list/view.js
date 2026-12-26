@@ -141,6 +141,12 @@ export function createListView({ React }) {
               },
               row.logOpen?.label ?? (row.logOpen?.copyOnly ? '复制远程日志路径' : row.logOpen?.armed ? '再次点击打开日志' : row.logOpen?.pending ? '正在打开' : '打开原始日志文件'),
             ),
+            row.config?.ephemeral && row.record?.logPath && !row.logOpen?.failureTitle
+              ? h('button', {
+                  type: 'button', className: 'rd-menu__item', role: 'menuitem', 'data-role': 'copy-log-path',
+                  onClick: () => onLogCopy(row),
+                }, '复制原始日志文件路径')
+              : null,
             row.logOpen?.failureTitle === null || row.logOpen?.failureTitle === undefined
               ? null
               : h(

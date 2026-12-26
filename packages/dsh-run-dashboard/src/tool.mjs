@@ -9,7 +9,11 @@
 
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
-import { ACTIONS, SPEC, argErrorCodeOf, helpPayload, validateArgs } from './lib/toolface.mjs'
+import { AI_ONCE_GROUP } from './lib/agent-tasks.mjs'
+import {
+  ACTIONS, CONFIG_GROUP_RULE, DEFAULT_GROUP_RULE, EXEC_SINGLE_RULE, EXEC_TASK_RULE, REJECTION_RULE, SPEC, UPDATE_GROUP_RULE,
+  argErrorCodeOf, helpPayload, validateArgs,
+} from './lib/toolface.mjs'
 import { isKnownState } from './lib/state.mjs'
 
 export const TOOL_NAME = 'runner_run'
@@ -32,19 +36,21 @@ export const CONFIG_TOOL_ACTIONS = Object.freeze([
 const DESCRIPTION = [
   '运行看板:在 DSH 宿主里启停工作区中的长驻服务,读它们的原始日志;exec 可在当前工作区本机一次性执行命令并直接取回输出。',
   `动作:${ACTIONS.join(' / ')}。`,
-  '要反复运行的服务:先 config.save（configuration 是配置内容，至少含 label 与 command，参数放 args；新建未提供 group 时默认归 byAi，复制默认归 byAi），再用 start（configId 填保存后返回的配置 id）启动，之后用 log（runId 填 start 返回的运行记录 id）读日志；只想执行一次且不保存配置用 exec（configuration 填一次性命令对象；当前进程内会在 byAiOnce 分组显示只读临时任务，重启不恢复）。',
+  '要反复运行的服务:先 config.save（configuration 至少含 label 与 command，参数放 args），再用 start（configId 填保存后返回的配置 id）启动，之后用 log（runId 填 start 返回的运行记录 id）读日志。',
+  CONFIG_GROUP_RULE,
+  EXEC_SINGLE_RULE,
   '长期或常驻任务优先使用 runner_run:保存配置后用 start 管理并读日志,不要用 shell 工具的 run_in_background 后台运行参数代替。',
   '工作区由工具从当前会话自动获取,不需要也不接受 workspace 参数。',
-  '被拒绝的请求不产生 runId、不改变徽章、不触碰日志文件。',
+  REJECTION_RULE,
 ].join('')
 
 // 参数说明:字段名 → 含义。哪些动作用它、必填与否一律由 SPEC 决定,这里不重复书写。
 // 放宽成任意 JSON 的字段不带类型约束,所以每一条都写明取值与下限。
 const PARAM_DOCS = Object.freeze({
   action: `要执行的动作名(字符串),取值见 description 的动作清单;不认识的动作名与参数名一律按 internal 拒绝。用 help 看每个动作的参数与示例。`,
-  runId: '运行记录 id(非空字符串)。stop/restart/log/run.clear/run.abandon 用它定位。',
+  runId: '运行记录 id(非空字符串)。stop/restart/log/run.clear/run.abandon 用它定位；exec 返回的临时 runId 仅用于 log 和 run.clear。',
   configId: '配置 id(非空字符串)。start/config.delete/config.duplicate 用它定位。',
-  configuration: '配置或一次性命令的对象:config.save 时是配置内容(至少含 label 与 command，参数放 args；新建未提供 group 时默认归 byAi)；exec 时是一次性命令(command 必填，args/options/timeoutMs 可选；当前进程内看板会在 byAiOnce 归类显示，重启不恢复)。',
+  configuration: '配置或一次性命令的对象:config.save 时是配置内容(至少含 label 与 command，参数放 args)；exec 时是一次性命令(command 必填，args/options/timeoutMs 可选)。',
   confirm: 'run.clear 与 run.abandon 只认布尔 true;没传或传了别的值按 run/clear-rejected、run/abandon-rejected 拒绝。',
   force: 'stop 传布尔 true 直接强制停止。',
   expectedRevision: 'config.save/config.delete/config.duplicate 的乐观锁版本号(非负整数)。',
@@ -476,19 +482,19 @@ const LOG_CURSOR_RULE = 'afterByte 与 beforeLine 互斥，使用任一游标必
 const QUERY_DESCRIPTION_RUN = `URL 查询串：key=value&key2=value2（URLSearchParams 解析）。每个动作只接受白名单字段；start/restart/exec 不接受任何字段（exec 的命令对象放 data）；help 只接受 target；list 支持 state/configId/lang/limit/offset；log 支持 limitLines，${LOG_CURSOR_RULE}；stop 支持 force；run.clear/run.abandon 支持 confirm；scan 支持 part/group/lang/limit/offset；sdks 支持 type/source/available/limit/offset；environments 支持 section/limit/offset。未声明的字段、重复字段与非法值会被拒绝；详情以 action=help 为准。`
 const QUERY_DESCRIPTION_CONFIG = 'URL 查询串：key=value&key2=value2（URLSearchParams 解析）。每个动作只接受白名单字段；help 只接受 target；scan 支持 part/group/lang/limit/offset；sdks 支持 type/source/available/limit/offset；environments 支持 section/limit/offset；config.save/config.delete/config.duplicate 支持 expectedRevision。配置文件内容与命令字段必须放 data，不放 query；未声明的字段、重复字段与非法值会被拒绝；详情以 action=help 为准。'
 
+const EXEC_RULE = `${EXEC_TASK_RULE}exec 成功返回临时 runId，仅用于 runner_run 的 log（id=runId）读日志，或在命令结束后用 run.clear（id=runId，query=confirm=true）删除临时任务和日志文件。`
 const RUN_TOOL_DESCRIPTION = [
   '运行看板：在 DSH 宿主里启动、停止、重启当前会话工作区的长驻服务，读取原始日志，查看工作区运行状态；exec 在本机以当前会话工作区为默认目录一次性执行命令并直接返回输出。',
   `动作: ${RUN_TOOL_ACTIONS.join(' / ')}。`,
   '长期或常驻任务优先使用 runner_run 管理，不要用 shell 工具的 run_in_background 后台运行参数代替。',
   '添加并运行常驻配置：先用 runner_config 的 config.save（data 至少 { label, command }，参数放 args），再用本工具 start（id=返回的 config.configId），最后用 start 返回的 runId 作为 log 的 id 读日志。',
-  'exec 一次性命令：data={ command(必填，非空字符串), args?(字符串数组), options?({ cwd?, env? }), timeoutMs?(正整数) }；默认工作目录为工作区根，options.cwd 可覆盖（不构成文件系统沙箱），省略 timeoutMs 使用默认超时。只在本机发起，不保存配置、不产生运行记录，不改变持久配置与任务文件；当前进程内看板会在 byAiOnce 分组显示只读临时任务，重启不恢复。超时后请求宿主终止托管范围并等待确认，确认失败返回 internal。仅用于一次性命令；长期或常驻任务改用 runner_config 的 config.save 保存后由本工具 start 管理，不要用 shell 工具的 run_in_background 后台运行参数代替。',
-  '顶层只保留 action、id、query、data：data 只用于 exec；id 是主目标（start 填配置 id；stop/restart/log/run.clear/run.abandon 填运行记录 id），query 是动作筛选/游标/控制参数，不接受 params、configId、runId 等旧字段。',
-  '工作区由当前会话自动获取，不接受 workspace 参数；只能操作当前工作区。被拒绝的请求不产生 runId、不改变徽章、不触碰日志文件。',
+  `一次性命令：data 至少含 command，args/options/timeoutMs 可选。${EXEC_RULE}`,
+  '顶层只保留 action、id、query、data：data 只用于 exec；id 是主目标，query 是动作筛选/游标/控制参数，不接受 params、configId、runId 等旧字段。',
+  '工作区由当前会话自动获取，不接受 workspace 参数；只能操作当前工作区。',
+  REJECTION_RULE,
 ].join('')
 
-const DEFAULT_GROUP_RULE = '默认归 byAi：忽略大小写查找同名分组，存在则复用其实际拼写，否则补建。scan 精确筛选时用返回的 config.group。'
-const UPDATE_GROUP_RULE = '更新时只有省略 group 才保留原分组。'
-const CONFIG_GROUP_RULE = `新建省略 group 时及 config.duplicate 的副本${DEFAULT_GROUP_RULE}${UPDATE_GROUP_RULE}`
+const GROUP_FILTER_RULE = 'scan 精确筛选时用返回的 config.group。'
 const DELETE_CLEANUP_RULE = 'ok:true 仅表示配置已删除；如有 cleanupFailures，须复核各项的 runId 和失败原因，确认后仅用 runner_run 的 run.clear（id=runId，query=confirm=true）重试清理，不重复删除配置。'
 
 const CONFIG_TOOL_DESCRIPTION = [
@@ -496,9 +502,10 @@ const CONFIG_TOOL_DESCRIPTION = [
   `动作: ${CONFIG_TOOL_ACTIONS.join(' / ')}。`,
   '用 config.save 保存配置：data 至少含 { label, command }（均为非空字符串），参数放 args（字符串数组）；options 可带 cwd、env；省略 configId 自动生成。',
   CONFIG_GROUP_RULE,
+  GROUP_FILTER_RULE,
   '保存成功后把返回的 config.configId 作为 id，调用 runner_run 的 start 启动，再用 start 返回的 runId 作为 id 调 runner_run 的 log 读日志。',
   `config.delete 返回 ${DELETE_CLEANUP_RULE}`,
-  '只要一次性执行、不保存配置时，改用 runner_run 的 exec；它只在当前进程的 byAiOnce 分组留下只读临时任务，重启不恢复。',
+  `一次性执行改用 runner_run：${EXEC_RULE}`,
   '顶层只保留 action、id、query、data：id 是配置目标（config.delete/config.duplicate），query 是动作控制/筛选参数，data 只承载写负载（config.save 的配置内容对象、config.duplicate 的 {label}）。不接受 params、configId、runId 等旧字段。',
   '工作区由当前会话自动获取，不接受 workspace 参数；只能操作当前工作区。',
 ].join('')
@@ -511,12 +518,12 @@ function runParameterSpec() {
       enum: [...RUN_TOOL_ACTIONS],
       description: `操作: ${RUN_TOOL_ACTIONS.join(' / ')}`,
     },
-    id: { type: 'string', description: '主目标 id（非空字符串）：start 填配置 id（来自 runner_config 的 config.save 返回的 config.configId）；stop/restart/log/run.clear/run.abandon 填运行记录 id；其他动作不接受 id。' },
+    id: { type: 'string', description: '主目标 id（非空字符串）：start 填 runner_config 的 config.save 返回的 config.configId；stop/restart/log/run.clear/run.abandon 填运行记录 id；仅 log 和 run.clear 也接受 exec 返回的临时 runId。其他动作不接受 id。' },
     [QUERY_PARAM]: { type: 'string', description: QUERY_DESCRIPTION_RUN },
     [DATA_PARAM]: {
       type: 'object',
       additionalProperties: true,
-      description: '一次性命令负载（exec 必填，其他动作不接受 data）：{ command(非空字符串，必填), args?(字符串数组), options?({ cwd?, env? }), timeoutMs?(正整数) }。只在本机发起，以当前工作区为默认目录（options.cwd 可覆盖，不构成文件系统沙箱），不保存配置、不产生运行记录；当前进程内看板会在 byAiOnce 分组显示只读临时任务，重启不恢复；超时终止确认失败返回 internal。',
+      description: '一次性命令负载（exec 必填，其他动作不接受 data）：{ command(非空字符串，必填), args?(字符串数组), options?({ cwd?, env? }), timeoutMs?(正整数) }。本机执行，不保存配置；默认工作区根目录，options.cwd 可覆盖（不构成文件系统沙箱）。省略 timeoutMs 使用默认超时；超时后请求宿主终止托管范围并等待确认，确认失败返回 internal。',
     },
   }
 }
@@ -552,6 +559,16 @@ function queryFieldDocs(fields) {
   })
 }
 
+const SCAN_DOC = {
+  description: '读取当前工作区的分段快照。part=summary（默认）只给计数与整体状态；configs/groups/unowned/suggestions 分段返回分页列表。part=configs 可按 group/lang 筛选；exec 临时任务行返回临时 runId 和 state，可用该 runId 调 runner_run 的 log 或 run.clear。',
+  examples: [
+    { action: 'scan', query: 'part=summary' },
+    { action: 'scan', query: `part=configs&group=${AI_ONCE_GROUP}` },
+    { action: 'scan', query: 'part=configs&lang=go&limit=20' },
+    { action: 'scan', query: 'part=suggestions&lang=go&limit=20' },
+  ],
+}
+
 const ACTION_DOCS = Object.freeze({
   tool: {
     help: {
@@ -576,7 +593,7 @@ const ACTION_DOCS = Object.freeze({
     exec: {
       data: {
         required: true,
-        description: '一次性命令对象（必填）：command 必填非空字符串；args 可选字符串数组；options 可选 { cwd, env }；timeoutMs 可选正整数。在本机以当前工作区为默认目录执行（options.cwd 可覆盖，不构成文件系统沙箱），不保存配置、不产生运行记录；当前进程内看板会在 byAiOnce 分组显示只读临时任务，重启不恢复。',
+        description: '一次性命令对象（必填）：command 必填非空字符串；args 可选字符串数组；options 可选 { cwd, env }；timeoutMs 可选正整数。',
         fields: [
           { name: 'command', type: 'string', required: true, description: '必填，非空命令行或可执行文件；可直接写 shell 语法。' },
           { name: 'args', type: 'string-array', required: false, description: '可选，命令参数字符串数组。' },
@@ -584,7 +601,7 @@ const ACTION_DOCS = Object.freeze({
           { name: 'timeoutMs', type: 'positive-integer', required: false, description: '可选，超时毫秒数；省略使用默认超时；超时后请求宿主终止托管进程范围并等待确认，确认成功返回 timedOut=true，确认失败返回 internal。' },
         ],
       },
-      description: '在当前会话工作区（默认工作目录为工作区根；options.cwd 可覆盖，不构成文件系统沙箱）本机一次性执行命令，阻塞到结束并返回退出码、stdout、stderr、耗时与截断标记；不保存配置、不产生运行记录，不改变持久配置与任务文件；当前进程内看板在 byAiOnce 分组显示只读临时任务，重启不恢复。非零退出仍成功返回并给 exitCode；超时后请求宿主终止托管进程范围并等待确认，确认成功返回 timedOut=true，确认失败返回 ok:false + code=internal（reason=stop-unconfirmed 或 exit-unconfirmed）并保留已收集输出。仅用于一次性命令；长期或常驻任务改用 runner_config 的 config.save 保存后由本工具的 start 管理，不要用 shell 工具的 run_in_background 后台运行参数代替。',
+      description: `在当前会话工作区（默认工作目录为工作区根；options.cwd 可覆盖，不构成文件系统沙箱）本机一次性执行命令，阻塞到结束并返回退出码、stdout、stderr、耗时与截断标记。${EXEC_RULE}非零退出仍成功返回并给 exitCode；超时后请求宿主终止托管进程范围并等待确认，确认成功返回 timedOut=true，确认失败返回 ok:false + code=internal（reason=stop-unconfirmed 或 exit-unconfirmed）并保留已收集输出。仅用于一次性命令；长期或常驻任务改用 runner_config 的 config.save 保存配置后由 runner_run 管理，不要用 shell 工具的 run_in_background 后台运行参数代替。`,
       examples: [
         { action: 'exec', data: { command: 'npm', args: ['test'] } },
         { action: 'exec', data: { command: 'node', args: ['-e', 'console.log(process.cwd())'], options: { cwd: 'packages/app', env: { NODE_ENV: 'test' } }, timeoutMs: 120000 } },
@@ -602,7 +619,7 @@ const ACTION_DOCS = Object.freeze({
       examples: [{ action: 'restart', id: '<runId>' }],
     },
     log: {
-      id: { required: true, description: '要读取日志的运行记录 id（非空字符串）。' },
+      id: { required: true, description: '运行记录 id 或 exec 返回的临时 runId（非空字符串）。' },
       description: `首次读取不带游标。续读时在 query 中用 nextByte 作为 afterByte，向上翻页用 firstLine 作为 beforeLine；${LOG_CURSOR_RULE}。遇到 log/invalid-cursor 时重新无游标读取。`,
       examples: [
         { action: 'log', id: '<runId>', query: 'limitLines=100' },
@@ -611,8 +628,8 @@ const ACTION_DOCS = Object.freeze({
       ],
     },
     'run.clear': {
-      id: { required: true, description: '要清理的运行记录 id（非空字符串）。' },
-      description: '清理已结束的运行记录；只有 query=confirm=true 时才执行。',
+      id: { required: true, description: '运行记录 id 或 exec 返回的临时 runId（非空字符串）。' },
+      description: '仅在运行结束后且 query=confirm=true 时清理。删除运行记录或 exec 临时任务，并删除对应的日志文件。',
       examples: [{ action: 'run.clear', id: '<runId>', query: 'confirm=true' }],
     },
     'run.abandon': {
@@ -620,10 +637,7 @@ const ACTION_DOCS = Object.freeze({
       description: '放弃未确认的运行记录；只有 query=confirm=true 时才执行。',
       examples: [{ action: 'run.abandon', id: '<runId>', query: 'confirm=true' }],
     },
-    scan: {
-      description: '读取当前工作区的分段快照。part=summary（默认）只给计数与整体状态；configs/groups/unowned/suggestions 分段返回分页列表，可按 group/lang 筛选；不一次返回全部。',
-      examples: [{ action: 'scan', query: 'part=summary' }, { action: 'scan', query: 'part=configs&lang=go&limit=20' }, { action: 'scan', query: 'part=suggestions&lang=go&limit=20' }],
-    },
+    scan: SCAN_DOC,
     sdks: {
       description: '列出可用 SDK 条目，支持按类型、来源、可用性筛选和分页；默认只返回一页。',
       examples: [{ action: 'sdks', query: 'type=node&available=true&limit=20' }],
@@ -638,10 +652,7 @@ const ACTION_DOCS = Object.freeze({
       description: '查看 runner_config 动作的完整用法：指定 target 查看一个动作，target=all 或省略时查看全部动作。',
       examples: [{ action: 'help' }, { action: 'help', query: 'target=config.save' }],
     },
-    scan: {
-      description: '读取当前工作区的分段快照。part=summary（默认）只给计数与整体状态；configs/groups/unowned/suggestions 分段返回分页列表，可按 group/lang 筛选；不一次返回全部。',
-      examples: [{ action: 'scan', query: 'part=summary' }, { action: 'scan', query: 'part=configs&lang=go&limit=20' }, { action: 'scan', query: 'part=suggestions&lang=go&limit=20' }],
-    },
+    scan: SCAN_DOC,
     sdks: {
       description: '列出可用 SDK 条目，支持按类型、来源、可用性筛选和分页；默认只返回一页。',
       examples: [{ action: 'sdks', query: 'type=node&available=true&limit=20' }],
@@ -661,7 +672,7 @@ const ACTION_DOCS = Object.freeze({
           { name: 'args', type: 'string-array', required: false, description: '可选，命令参数字符串数组；不要把参数并进 command，也不要另造字段。' },
           { name: 'options', type: 'object', required: false, description: '可选：{ cwd?: 工作目录, env?: { 名称: 字符串值 } }。' },
           { name: 'targetId', type: 'string', required: false, description: '可选，运行目标 id；省略为本机。' },
-          { name: 'group', type: 'string', required: false, description: `可选，看板分组。新建省略时${DEFAULT_GROUP_RULE}${UPDATE_GROUP_RULE}` },
+          { name: 'group', type: 'string', required: false, description: `可选，看板分组。新建省略时${DEFAULT_GROUP_RULE}${UPDATE_GROUP_RULE}${GROUP_FILTER_RULE}` },
           { name: 'hidden', type: 'boolean', required: false, description: '可选，是否在看板隐藏。' },
           { name: 'order', type: 'integer', required: false, description: '可选，排序值。' },
           { name: 'build', type: 'object', required: false, description: '可选，构建步骤。' },
@@ -673,7 +684,7 @@ const ACTION_DOCS = Object.freeze({
           { name: 'hooks', type: 'array', required: false, description: '可选，启动前钩子数组；元素为对象，kind 取 build、reference 或 script，字段随 kind 不同。' },
         ],
       },
-      description: `新增或更新一个可反复运行的配置。配置内容对象放 data，不用 params 或 configuration；expectedRevision 放 query。新建省略 group 时${DEFAULT_GROUP_RULE}${UPDATE_GROUP_RULE}成功后从返回的 config.configId 取 id，调用 runner_run 的 start 启动，之后把 start 返回的 runId 作为 id 调 runner_run 的 log 读日志。`,
+      description: `新增或更新一个可反复运行的配置。配置内容对象放 data，不用 params 或 configuration；expectedRevision 放 query。新建省略 group 时${DEFAULT_GROUP_RULE}${UPDATE_GROUP_RULE}${GROUP_FILTER_RULE}成功后从返回的 config.configId 取 id，调用 runner_run 的 start 启动，之后把 start 返回的 runId 作为 id 调 runner_run 的 log 读日志。`,
       examples: [
         { action: 'config.save', data: { label: 'web-dev', command: 'npm', args: ['run', 'dev'] } },
         { action: 'config.save', data: { configId: 'demo', label: 'demo-service', command: 'node', args: ['server.js'], options: { cwd: 'packages/app' } }, query: 'expectedRevision=0' },
@@ -691,7 +702,7 @@ const ACTION_DOCS = Object.freeze({
         description: '可选负载对象，只允许 label 字段（新名称）；其他字段会被拒绝。',
         fields: [{ name: 'label', type: 'string', required: false, description: '可选，复制后的新名称。' }],
       },
-      description: `复制配置；新名称放 data.label，expectedRevision 放 query。副本${DEFAULT_GROUP_RULE}`,
+      description: `复制配置；新名称放 data.label，expectedRevision 放 query。副本${DEFAULT_GROUP_RULE}${GROUP_FILTER_RULE}`,
       examples: [{ action: 'config.duplicate', id: '<configId>', data: { label: 'copy' }, query: 'expectedRevision=2' }],
     },
   },
@@ -746,13 +757,12 @@ function helpResult(tool, target) {
       '顶层字段只有 action、id、query、data；data 用于 runner_run 的 exec（一次性命令对象）与 runner_config 的 config.save/config.duplicate。旧字段 params、configId、runId、force、confirm、expectedRevision、label、options、configuration 一律拒绝。',
       tool === 'config'
         ? '新增并运行常驻配置：config.save 的 data 至少 { label: 非空字符串, command: 非空字符串 }，参数放 args 字符串数组；成功后取返回的 config.configId 作为 id，调用 runner_run 的 start，之后把 start 返回的 runId 作为 log 的 id 读日志。只想一次性执行用 runner_run 的 exec。'
-        : `添加并运行常驻配置：先用 runner_config 的 config.save（data 至少 { label, command }，参数放 args），再把返回的 config.configId 作为 id 调用 start，之后把 start 返回的 runId 作为 log 的 id 读日志。${CONFIG_GROUP_RULE}一次性执行用 exec，不保存配置、不产生运行记录；当前进程内看板在 byAiOnce 分组显示只读临时任务，重启不恢复。`,
-      tool === 'config'
-        ? CONFIG_GROUP_RULE
-        : 'exec 成功只在当前进程的 byAiOnce 分组留下只读临时任务，不写配置文件、任务文件或运行记录，重启不恢复。',
+        : '添加并运行常驻配置：先用 runner_config 的 config.save（data 至少 { label, command }，参数放 args），再把返回的 config.configId 作为 id 调用 start，之后把 start 返回的 runId 作为 log 的 id 读日志。',
+      `${CONFIG_GROUP_RULE}${GROUP_FILTER_RULE}`,
+      EXEC_RULE,
       'query 用 URL 参数格式；每个动作的白名单以本帮助的 query.fields 为准，未声明的字段、重复字段、格式错误与非法值会被拒绝。',
       '工作区由工具从当前会话自动获取，不接受 workspace 参数；只能操作当前工作区。',
-      '被拒绝的请求不产生 runId、不改变徽章、不触碰日志文件；通用业务错误: store/corrupted、workspace/unavailable、internal。',
+      `${REJECTION_RULE}通用业务错误: store/corrupted、workspace/unavailable、internal。`,
     ],
   }
 }

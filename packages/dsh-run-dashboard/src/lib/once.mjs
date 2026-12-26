@@ -1,4 +1,4 @@
-// 一次性命令:在当前会话工作区本机执行,不保存配置、不产生运行记录。
+// 一次性命令:在当前会话工作区本机执行，不保存配置、不产生持久运行记录。
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 
@@ -141,11 +141,19 @@ export function createOutputCollector(limitBytes) {
   }
 }
 
-function collectStream(stream, collector) {
+function collectStream(stream, collector, log) {
   if (stream === null || stream === undefined || typeof stream.on !== 'function') {
     return { done: Promise.resolve(), detach() {} }
   }
-  const onData = (chunk) => collector.add(chunk)
+  const onData = (chunk) => {
+    collector.add(chunk)
+    if (!log) return
+    // 两条管道共用串行写入器，按收到的顺序写；慢盘不能让输出在内存里无限排队。
+    stream.pause?.()
+    void log.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+      .finally(() => stream.resume?.())
+      .catch(error => console.warn(`[run-dashboard] 临时日志处理失败: ${error.message}`))
+  }
   stream.on('data', onData)
   let removeEnd = () => {}
   const done = new Promise((resolve) => {
@@ -206,6 +214,7 @@ export function createOnceRunner({
   checkSpawn,
   materializeInvocation,
   dropScriptFile,
+  tasks,
   platform = process.platform,
   hostEnv = process.env,
   timing = monotonicNow,
@@ -220,7 +229,22 @@ export function createOnceRunner({
   async function run({ workspace, configuration, onStarted }) {
     const validated = validateOnceConfiguration(configuration)
     if (validated.error !== undefined) return validated.error
-    const config = validated.value
+    let log
+    try {
+      log = await tasks?.prepare(workspace, validated.value)
+    } catch (error) {
+      return internalFailure('log-create-failed', error)
+    }
+    let result
+    try {
+      result = await execute(workspace, validated.value, onStarted, log)
+      return result.ok && log ? { ...result, runId: log.runId } : result
+    } finally {
+      await log?.finish(result)
+    }
+  }
+
+  async function execute(workspace, config, onStarted, log) {
     const expanded = expandVarsDeep(
       { command: config.command, args: config.args, options: config.options },
       { workspace },
@@ -263,10 +287,11 @@ export function createOnceRunner({
         return internalFailure('spawn-failed', error)
       }
       active.add(child)
+      log?.start()
       const stdoutCollector = createOutputCollector(ONCE_OUTPUT_LIMIT_BYTES)
       const stderrCollector = createOutputCollector(ONCE_OUTPUT_LIMIT_BYTES)
-      const stdout = collectStream(child.stdout, stdoutCollector)
-      const stderr = collectStream(child.stderr, stderrCollector)
+      const stdout = collectStream(child.stdout, stdoutCollector, log)
+      const stderr = collectStream(child.stderr, stderrCollector, log)
       const exitInfo = Promise.resolve(child.done).then(
         (info) => ({
           exitCode: Number.isInteger(info?.exitCode) ? info.exitCode : null,

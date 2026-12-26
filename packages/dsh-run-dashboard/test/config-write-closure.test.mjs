@@ -46,27 +46,48 @@ async function fixture(t) {
   }
 }
 
+test('更新旧配置保留 byAi，复制和新建默认归 by-ai，不迁移原组', async t => {
+  const fx = await fixture(t)
+  const { group } = success(await fx.service.createGroup({ workspace: fx.workspace, name: 'byAi' }))
+  success(await fx.service.saveConfig({ workspace: fx.workspace, configuration: { ...config, group: 'byAi' } }))
+
+  const updated = success(await fx.invoke({ action: 'config.save', data: { ...config, label: 'Web v2' } }))
+  assert.equal(updated.config.group, 'byAi')
+  assert.deepEqual((await fx.ledger()).groups, [group])
+
+  const copy = success(await fx.invoke({ action: 'config.duplicate', id: config.configId }))
+  const created = success(await fx.invoke({ action: 'config.save', data: { label: 'API', command: 'node' } }))
+  assert.equal(copy.config.group, 'by-ai')
+  assert.equal(created.config.group, 'by-ai')
+  const disk = await fx.ledger()
+  assert.deepEqual(disk.groups.map(item => item.name).sort(), ['by-ai', 'byAi'])
+  assert.deepEqual(disk.groups.find(item => item.name === 'byAi'), group)
+  assert.deepEqual(Object.fromEntries(disk.configs.map(item => [item.configId, item.group])), {
+    [config.configId]: 'byAi', [copy.config.configId]: 'by-ai', [created.config.configId]: 'by-ai',
+  })
+})
+
 for (const action of ['config.save', 'config.duplicate']) {
-  test(`P1-04 ${action} 默认分组复用已有 ByAI，重读仍是同一个组`, async t => {
+  test(`P1-04 ${action} 默认分组复用已有 By-AI，重读仍是同一个组`, async t => {
     const fx = await fixture(t)
-    const { group } = success(await fx.service.createGroup({ workspace: fx.workspace, name: 'ByAI' }))
+    const { group } = success(await fx.service.createGroup({ workspace: fx.workspace, name: 'By-AI' }))
     if (action === 'config.duplicate') await fx.seed()
 
     const saved = success(await fx.invoke(action === 'config.save' ? { action, data: config } : { action, id: 'svc' }))
 
     const opened = await fx.open()
     assert.deepEqual(opened.groups, [group])
-    assert.equal(saved.config.group, 'ByAI')
-    assert.equal(opened.configs.find(item => item.configId === saved.config.configId).group, 'ByAI')
+    assert.equal(saved.config.group, 'By-AI')
+    assert.equal(opened.configs.find(item => item.configId === saved.config.configId).group, 'By-AI')
     const disk = await fx.ledger()
     assert.deepEqual(disk.groups, [group])
-    assert.equal(disk.configs.find(item => item.configId === saved.config.configId).group, 'ByAI')
+    assert.equal(disk.configs.find(item => item.configId === saved.config.configId).group, 'By-AI')
   })
 }
 
 test('P1-04 已有重复分组只报损坏，不替用户改写文件', async t => {
   const fx = await fixture(t)
-  const broken = JSON.stringify({ configs: [], groups: [{ name: 'ByAI' }, { name: 'byAi' }] })
+  const broken = JSON.stringify({ configs: [], groups: [{ name: 'By-AI' }, { name: 'by-ai' }] })
   await writeFile(fx.ledgerPath, broken)
   const result = await fx.invoke({ action: 'config.save', data: config })
   assert.equal(result.code, 'config/corrupted')
@@ -82,7 +103,7 @@ test('P1-04 事务在写盘前拒绝重复分组候选，原有任务和账本�
   const before = await fx.tasks()
   const ledger = await fx.ledger()
   const result = await fx.store.write(fx.workspace, snapshot => ({
-    ledger: { ...snapshot.ledger, groups: [{ name: 'ByAI' }, { name: 'byAi' }] },
+    ledger: { ...snapshot.ledger, groups: [{ name: 'By-AI' }, { name: 'by-ai' }] },
     tasksText: JSON.stringify({ tasks: [...snapshot.tasks.tasks, { label: 'other' }] }),
   }))
   assert.equal(result.ok, false)

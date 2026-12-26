@@ -321,15 +321,15 @@ test('P1-04 新建与复制的帮助以返回的分组拼写指导精确筛选�
   const runNotes = (await run.execute({ action: 'help' }, {})).notes.join('')
   const row = action => help.actions.find(item => item.action === action)
   for (const text of [runNotes, config.description, row('config.save').description, row('config.duplicate').description]) {
-    assert.match(text, /byAi.*大小写.*复用/)
+    assert.match(text, /by-ai.*大小写.*复用/)
     assert.match(text, /精确筛选.*config\.group/)
   }
   for (const text of [runNotes, config.description, row('config.save').description, config.parameters.properties.data.description, help.notes.join('')]) {
     assert.match(text, /更新.*省略.*group.*保留/)
   }
   assert.match(row('config.save').parameters.data.fields.find(field => field.name === 'group').description, /更新.*省略.*保留/)
-  const filtered = await config.execute({ action: 'scan', query: 'part=configs&group=ByAI' }, {})
-  assert.equal(filtered.group, 'ByAI')
+  const filtered = await config.execute({ action: 'scan', query: 'part=configs&group=By-AI' }, {})
+  assert.equal(filtered.group, 'By-AI')
 })
 
 test('P2-04 删除帮助将配置删除与日志清理区分开，失败条目可按 runId 确认清理', async () => {

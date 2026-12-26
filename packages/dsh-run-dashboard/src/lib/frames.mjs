@@ -127,6 +127,17 @@ export function createFrameHub({ logger = console, heartbeatMs = HEARTBEAT_INTER
     }
   }
 
+  // 慢连接有待补发的前缀时仍需要共享字节。排空或断开后只留位置，重连按块读盘。
+  function releaseIdle(runId) {
+    if (!runId) return
+    const record = recordOf(runId)
+    if (!record?.ephemeral || record.state === 'running') return
+    for (const connection of connections) {
+      if (connection.runId === runId && connection.pending.length) return
+    }
+    frames.cursorOf(runId).releaseBuffer()
+  }
+
   function flush(connection) {
     while (!connection.closed && !connection.drain && connection.pending.length > 0) {
       const item = connection.pending[0]
@@ -161,6 +172,7 @@ export function createFrameHub({ logger = console, heartbeatMs = HEARTBEAT_INTER
       connection.pending.shift()
       connection.pendingBytes -= RANGE_BYTES
     }
+    releaseIdle(connection.runId)
   }
 
   // 投递:先按记录筛,再按位置筛。状态帧与恢复帧不带位置
@@ -200,6 +212,7 @@ export function createFrameHub({ logger = console, heartbeatMs = HEARTBEAT_INTER
     if (connection.closed) return
     connection.closed = true
     connections.delete(connection)
+    releaseIdle(connection.runId)
     connection.pending.length = 0
     connection.pendingBytes = 0
     connection.tailBytes = 0
@@ -252,7 +265,7 @@ export function createFrameHub({ logger = console, heartbeatMs = HEARTBEAT_INTER
   async function replayChunk(connection, runSeq, from, to) {
     const window = currentWindow(connection, runSeq)
     if (!window) return null
-    const bytes = await readWindowBytes(window, from, to)
+    const bytes = await readWindowBytes(window, from, to, recordOf(connection.runId)?.openReader)
     return currentWindow(connection, runSeq) === window ? bytes : null
   }
 
@@ -264,9 +277,21 @@ export function createFrameHub({ logger = console, heartbeatMs = HEARTBEAT_INTER
     const upper = currentWindow(connection, record.runSeq)?.range().endByte
     if (upper === undefined) return
     const seqMatches = connection.seq === null || connection.seq === record.runSeq
-    let from = replayStart(frames.cursorOf(connection.runId), seqMatches ? connection.at : null, upper)
+    const at = seqMatches ? connection.at : null
+    const window = frames.cursorOf(connection.runId)
+    let from = replayStart(window, at, upper)
     connection.seq = record.runSeq
     connection.cursor = upper
+    if (record.ephemeral && window.bufferStart() === upper && !window.isEmpty()) {
+      const lower = window.range().startByte
+      from = at !== null && at <= upper ? Math.max(lower, at) : lower
+      if (from > lower && from < upper) {
+        const base = Math.max(lower, from - MAX_CODE_POINT_BYTES + 1)
+        const probe = await replayChunk(connection, record.runSeq, base, Math.min(upper, from + MAX_CODE_POINT_BYTES))
+        if (!probe?.length) return
+        from = base + alignToCodePoint(probe, from - base)
+      }
+    }
     if (connection.drain) await connection.drain.promise
     if (!currentWindow(connection, record.runSeq)) return
     // 先给状态帧:面板要先知道这条记录此刻的代次与 cleared,输出帧才有地方放
@@ -298,12 +323,14 @@ export function createFrameHub({ logger = console, heartbeatMs = HEARTBEAT_INTER
         wantsOutput: (runId) => [...connections].some((connection) => connection.runId === runId),
         deliver: (frame) => {
           for (const connection of [...connections]) deliver(connection, frame)
+          if (frame.kind === FRAME_KINDS.STATE) releaseIdle(frame.runId)
         },
       })
       return hub
     },
 
     frames: () => frames,
+    releaseIdle,
 
     closeConnection,
 

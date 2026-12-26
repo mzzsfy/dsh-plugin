@@ -61,6 +61,7 @@ import { draggableOf } from './client-list/drop.js'
 import { beginListDrag } from './client-list/drag.js'
 import { applyOrderBatch } from './lib/order.mjs'
 import { applyRunFrame, readRunsResponse, readScanResponse, storeCorruptedOf } from './model/readout.js'
+import { applyOnceFrame, createOnceReads, findOnce, isOnceRunId } from './model/once.js'
 import { configSearchTextOf, createListSearch, recordSearchTextOf } from './model/list-search.js'
 import {
   applyReadResult,
@@ -192,6 +193,7 @@ window.__ModuleLoader__.load({
     // 由帧触发的自动恢复连续失败到这个次数就停手,等用户重新打开日志;连接事件触发的恢复不计数
     const LOG_RECOVER_MAX_FAILURES = 3
     const SELECTED_RETRY_MIN_MS = 1000
+    const ONCE_REFRESH_MIN_MS = 1000
     const SELECTED_RETRY_MAX_MS = 30 * SELECTED_RETRY_MIN_MS
     // 一跳时补读定位某一行行首的扫描块大小
     const LINE_SCAN_CHUNK = 64 * 1024
@@ -1835,9 +1837,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
     //   面板靠它维护列表、徽章与按钮;日志正文一概不进这条连接
     //   runId 非空:选中记录的日志订阅,带订阅位置(代次与已显示内容末尾字节)与面板标识
     // EventSource 重连时按地址重发,所以每次断开后重建它,位置才是这一刻的
-    function frameStreamUrl({ runId = null, runSeq = null, atByte = null }) {
+    function frameStreamUrl({ runId = null, runSeq = null, atByte = null, workspaceId = null }) {
       const params = new URLSearchParams({ clientId: PANEL_ID_VALUE })
       if (typeof runId === 'string' && runId !== '') params.set('runId', runId)
+      if (workspaceId !== null) params.set('workspaceId', workspaceId)
       if (typeof runSeq === 'number') params.set('seq', String(runSeq))
       if (typeof atByte === 'number') params.set('at', String(atByte))
       return `${API_PREFIX}/events?${params.toString()}`
@@ -2564,6 +2567,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 
     const LogView = ({
       runId,
+      workspaceId,
       generation = null,
       record,
       searchState,
@@ -2704,7 +2708,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         setInFlight((count) => count + 1)
         let result
         try {
-          result = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`, { signal: opening.signal })
+          result = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`, { signal: opening.signal }, workspaceId)
         } catch (error) {
           if (opening.signal.aborted) return
           throw error
@@ -2765,7 +2769,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (frame.runSeq !== seqRef.current) continue
           takeOutput(frame)
         }
-      }, [runId, noRecord, clearGaps, takeOutput, cancelOpening])
+      }, [runId, workspaceId, noRecord, clearGaps, takeOutput, cancelOpening])
 
       // 向上加载一页:只有在途没有别的向上加载、且没到开头时才发
       const loadEarlier = useCallback(async () => {
@@ -2778,6 +2782,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const want = stepRef.current
           const result = await fetchJson(
             `/runs/${encodeURIComponent(runId)}/log?beforeLine=${first.line}&limitLines=${want}${seqQuery(runSeqRef.current)}`,
+            null, workspaceId,
           )
           if (!aliveRef.current || seqOrderOf(result.runSeq, seqRef.current) === 'stale') return
           if (result.ok === false) {
@@ -2808,7 +2813,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           upInFlight.current = false
           setInFlight((count) => Math.max(0, count - 1))
         }
-      }, [runId])
+      }, [runId, workspaceId])
 
       // 行列表同步到 ref:向上加载读第一条行号,但不该因此重建回调
       useEffect(() => {
@@ -2820,9 +2825,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         async (fromByte) => {
           return fetchJson(
             `/runs/${encodeURIComponent(runId)}/log?afterByte=${fromByte}&limitLines=${LOG_RECOVER_PAGE_LINES}${seqQuery(runSeqRef.current)}`,
+            null, workspaceId,
           )
         },
-        [runId],
+        [runId, workspaceId],
       )
 
       // 断线恢复:重拉、补读到末尾,第 7 步的三件事在同一个同步流程里做完。
@@ -2849,7 +2855,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             const partial = linesRef.current.at(-1)?.ended === false
             let page
             try {
-              page = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`)
+              page = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`, null, workspaceId)
             } catch (caught) {
               failed(String(caught?.message ?? caught))
               return
@@ -2958,7 +2964,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (flowRef.current === token) flowRef.current = null
           }
         },
-        [runId, catchupPage, reload, takeOutput, loaded],
+        [runId, workspaceId, catchupPage, reload, takeOutput, loaded],
       )
 
       const [viewBottom, setViewBottom] = useState(true)
@@ -3320,7 +3326,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const connect = reconnecting => {
           timer = null
           if (disposed || pageSession.replayPending || gate !== pageSession.replayGate || goneRef.current) return
-          const url = frameStreamUrl({ runId, runSeq: seqForStream, atByte: cursor.current })
+          const url = frameStreamUrl({ runId, runSeq: seqForStream, atByte: cursor.current, workspaceId })
           const current = () => !disposed && close === disconnect
           const disconnect = openFrameStream(url, {
             frame: frame => {
@@ -3349,7 +3355,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           drop()
           if (pageSession.dropSelected === drop) pageSession.dropSelected = null
         }
-      }, [runId, noRecord, seqForStream, gate])
+      }, [runId, noRecord, seqForStream, gate, workspaceId])
 
       // 打开日志:进入面板、切换记录、代次切换都走这一条,它也是矩阵事件
       useEffect(() => {
@@ -3596,6 +3602,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         // 右键菜单、删除/清理的二次确认:同一时刻最多一个
         menu: null,
         confirm: null,
+        clearingOnce: new Set(),
+        onceReads: createOnceReads(),
         // 首次读取成功前不把连上当作重连
         runsReady: false,
         // 重放进行中:到达的状态帧只记残留,重放完成后再按序并入
@@ -3658,7 +3666,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const logActionsRef = useRef(null)
       const [busy, setBusy] = useState(false)
       const state = pageSession.state
-      const openLogRun = pageSession.openLogRunId === null ? null : (state.runs.find((run) => run.runId === pageSession.openLogRunId) ?? null)
+      const openLogRun = pageSession.openLogRunId === null ? null : isOnceRunId(pageSession.openLogRunId)
+        ? findOnce(state, pageSession.openLogRunId) : state.runs.find(run => run.runId === pageSession.openLogRunId) ?? null
+      const logWorkspaceId = isOnceRunId(openLogRun?.runId) ? state.loaded.id : null
       const openLogGeneration = pageSession.openLogRunId === null ? null : `${pageSession.openLogRunId}:${openLogRun?.runSeq ?? 'idle'}`
       const invokeLogAction = useCallback((id) => {
         const actions = logActionsRef.current
@@ -3687,9 +3697,95 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       }, [bump, openLogGeneration])
       useEffect(() => () => pageSession.rowDrag?.cancel(), [])
       const readFramesRef = useRef(null)
+      const { onceReads } = pageSession
+      const onceRefresh = useMemo(() => ({ pending: null, timer: null, earliest: 0, missing: new Set(), reconcile: false }), [])
+      function cancelOnceRefresh() {
+        onceRefresh.pending?.abort()
+        onceRefresh.pending = null
+        clearTimeout(onceRefresh.timer)
+        onceRefresh.timer = null
+        onceRefresh.earliest = 0
+        onceRefresh.reconcile = false
+        onceRefresh.missing.clear()
+      }
+      useEffect(() => {
+        onceRefresh.active = true
+        return () => {
+          onceRefresh.active = false
+          cancelOnceRefresh()
+        }
+      }, [])
+      function mergeOnce(read, next, body, scan) {
+        const snapshot = body?.ok && body.once?.workspace === next.loaded?.path ? body.once : scan?.ok ? scan : null
+        pageSession.state = onceReads.merge(read, pageSession.state, next, snapshot)
+        const loaded = pageSession.state.loaded
+        if (read.workspaceId !== loaded?.id) return
+        for (const frame of read.frames.values()) {
+          if (frame.kind === 'state' && frame.workspace === loaded.path && !findOnce(pageSession.state, frame.runId)) {
+            onceRefresh.missing.add(frame.runId)
+          }
+        }
+        refreshMissingOnce()
+      }
+      // 状态帧没有命令与日志路径。首次补读失败后，后续终态帧也能触发补读。
+      async function refreshMissingOnce() {
+        const refresh = onceRefresh
+        const { loaded } = pageSession.state
+        if (!refresh.active || !loaded || refresh.pending || refresh.timer !== null) return
+        for (const id of refresh.missing) if (findOnce(pageSession.state, id)) refresh.missing.delete(id)
+        if (!refresh.reconcile && !refresh.missing.size) return
+        const wait = refresh.earliest - Date.now()
+        if (wait > 0) {
+          refresh.timer = setTimeout(() => {
+            refresh.timer = null
+            void refreshMissingOnce()
+          }, wait)
+          return
+        }
+        refresh.missing.clear()
+        refresh.reconcile = false
+        const request = new AbortController()
+        refresh.pending = request
+        refresh.earliest = Date.now() + ONCE_REFRESH_MIN_MS
+        const read = onceReads.begin(loaded.id)
+        try {
+          const body = await fetchJson('/scan?once=1', { signal: request.signal }, loaded.id).catch(() => null)
+          if (request.signal.aborted || !sameLoaded(loaded) || !body?.ok) return
+          mergeOnce(read, pageSession.state, null, body)
+          if (isOnceRunId(pageSession.selectedRunId)) correctSelection()
+          bump()
+        } finally {
+          onceReads.cancel(read)
+          if (refresh.pending === request) {
+            refresh.pending = null
+            void refreshMissingOnce()
+          }
+        }
+      }
+      function receiveOnce(frame) {
+        if (frame.runSeq !== 1 || (frame.kind !== 'state' && frame.kind !== 'end')) return
+        onceReads.note(frame)
+        const { loaded } = pageSession.state
+        if (frame.kind === 'end') onceRefresh.missing.delete(frame.runId)
+        if (frame.kind === 'state' && (!loaded || frame.workspace !== loaded.path)) return
+        if (frame.kind === 'state' && !findOnce(pageSession.state, frame.runId)) {
+          onceRefresh.missing.add(frame.runId)
+          void refreshMissingOnce()
+          return
+        }
+        const next = applyOnceFrame(pageSession.state, frame)
+        if (next === pageSession.state) return
+        pageSession.state = next
+        if (frame.kind === 'end') {
+          pageSession.notices = pageSession.notices.filter(item => item.configId !== frame.runId)
+          if (pageSession.selectedRunId === frame.runId) correctSelection()
+        }
+        bump()
+      }
       const reportGeneration = useCallback((runSeq, kind, frame) => {
         const id = pageSession.openLogRunId
         if (id === null || frame.runId !== id || !Number.isInteger(runSeq)) return
+        if (isOnceRunId(id)) return receiveOnce(frame)
         const before = pageSession.state.runs
         const current = before.find(run => run.runId === id)
         if (!current || current.runSeq > runSeq) return
@@ -3716,6 +3812,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const generation = pageGeneration
         const token = ++pageSession.readToken
         const readFrames = []
+        let onceRead
         readFramesRef.current = readFrames
         const current = () => generation === pageGeneration && token === pageSession.readToken
         setBusy(true)
@@ -3743,6 +3840,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             return
           }
           const readId = probed.hint.workspaceId ?? target?.id ?? null
+          onceRead = onceReads.begin(readId)
+          onceRefresh.loading = onceRead
           // 仅展开与手动重载要求探测；先等当前工作区的探测结束，再读取运行快照。
           const scanBody = await fetchJson(probe === true ? '/scan?probe=1' : '/scan', null, readId).catch((error) => ({ ok: false, code: 'network', reason: String(error?.message ?? error) }))
           if (current() === false || channelUnavailable(scanBody)) return
@@ -3756,14 +3855,17 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             ? settingsBody.path
             : null
           const readSettings = settingsBody?.ok === true || settingsCorrupted
-          pageSession.state = applyReadResult(pageSession.state, {
+          const next = applyReadResult(pageSession.state, {
             target,
             scan: { ...readScanResponse(scanBody, { workspaceId: readId, title: target?.title ?? null }), ...(readSettings ? { settingsCorrupted, settingsPath } : {}) },
             runs: readRunsResponse(runsBody, { workspaceId: readId, title: target?.title ?? null })
           })
+          if (pageSession.state.loaded?.id !== next.loaded?.id || pageSession.state.loaded?.path !== next.loaded?.path) cancelOnceRefresh()
+          if (onceRead.reconcile && next.loaded?.id === readId) onceRefresh.reconcile = true
+          mergeOnce(onceRead, next, runsBody, scanBody)
           if (pageSession.state.loadFailure === null && pageSession.state.targetUnreachable === false) pageSession.displayRows = new Map()
           pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) }
-          if (pageSession.state.loadState === 'ok' && !pageSession.state.targetUnreachable) correctSelection()
+          if (isOnceRunId(pageSession.selectedRunId) || (pageSession.state.loadState === 'ok' && !pageSession.state.targetUnreachable)) correctSelection()
           // 重新读取只丢弃已经不成立的结束提示,不补发(需求第 2 节)
           pageSession.endNotices = pruneEndNotices(pageSession.endNotices, {
             runs: pageSession.state.runs,
@@ -3777,6 +3879,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           pageSession.logOpen = openLogClearFailure(openLogReset(pageSession.logOpen))
           bump()
         } finally {
+          if (onceRefresh.loading === onceRead) onceRefresh.loading = null
+          onceReads.cancel(onceRead)
           if (readFramesRef.current === readFrames) readFramesRef.current = null
           if (current()) setBusy(false)
         }
@@ -3784,6 +3888,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       useEffect(() => {
         // 事件流属于这一次挂载:cleanup 之后仍在队列里的回调一律不动会话
         let connected = false
+        let disconnected = false
         let live = true
         // 帧处理时维护结束提示:需要当前异常态、开关与配置,所以从页面会话现值取
         const noteEndNotice = (frame, before, next) => {
@@ -3815,6 +3920,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           frame: (frame) => {
             if (live === false) return
             if (acceptsOnGlobal(frame) === false) return
+            if (isOnceRunId(frame.runId)) return receiveOnce(frame)
             readFramesRef.current?.push(frame)
             if (pageSession.replayPending === true) {
               pageSession.replayResidue.push(frame)
@@ -3850,6 +3956,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           error: () => {
             if (live === false) return
             connected = false
+            disconnected = true
             pageSession.replayPending = pageSession.runsReady === true
             pageSession.replayToken += 1
             pageSession.cancelSelectedRecovery?.()
@@ -3859,6 +3966,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           open: () => {
             if (live === false) return
             const reconnecting = connected === false && pageSession.runsReady === true
+            // 首次读取未结束时没有重放；切区期间重放的也仍是旧区。新列表落地时补齐这段断线窗口。
+            const loading = onceRefresh.loading
+            if (disconnected && loading && (!reconnecting || loading.workspaceId !== pageSession.state.loaded?.id)) {
+              loading.reconcile = true
+            }
+            disconnected = false
             connected = true
             if (reconnecting === false) return
             const token = ++pageSession.replayToken
@@ -3883,17 +3996,19 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const current = () => generation === pageGeneration && token === pageSession.replayToken
         if (current() === false) return
         pageSession.replayPending = true
+        const onceRead = onceReads.begin(loaded.id)
         let body
         try {
           body = await fetchJson('/runs', null, loaded.id)
         } catch (error) {
           body = { ok: false, code: 'network', reason: String(error?.message ?? error) }
         }
-        if (current() === false) return
+        if (current() === false) return onceReads.cancel(onceRead)
         const read = readRunsResponse(body, { workspaceId: loaded.id, title: loaded.title })
         pageSession.replayPending = false
         pageSession.replayGate = {}
         const residue = pageSession.replayResidue.splice(0)
+        mergeOnce(onceRead, pageSession.state, body)
         if (read.ok === true) {
           const older = new Map(pageSession.state.runs.map(run => [run.runId, run]))
           pageSession.state = { ...pageSession.state, runs: read.runs.map(record => {
@@ -4578,14 +4693,36 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       }
       const sameLoaded = (before) =>
         pageSession.state.loaded?.id === before.id && pageSession.state.loaded?.path === before.path
+      const deleteRun = (runId, workspaceId) => fetchJson(`/runs/${encodeURIComponent(runId)}`, {
+        method: 'DELETE', body: JSON.stringify({ confirm: true }),
+      }, workspaceId)
+      const clearOnce = async ({ runId, workspace }) => {
+        const record = findOnce(pageSession.state, runId)
+        const pending = pageSession.clearingOnce
+        if (!sameLoaded(workspace) || !CONFIRMED_TERMINAL.has(record?.state) || pending.has(runId)) return bump()
+        pending.add(runId)
+        bump()
+        const result = await deleteRun(runId, workspace.id).catch(error => error.status
+          ? { code: 'http', status: error.status } : { code: 'network' })
+        pending.delete(runId)
+        if (pending !== pageSession.clearingOnce || !sameLoaded(workspace)) return
+        if (result?.ok === true) {
+          receiveOnce({ kind: 'end', reason: 'cleared', runId, runSeq: record.runSeq })
+        } else if (findOnce(pageSession.state, runId)) {
+          pageSession.notices = pageSession.notices.filter(item => item.configId !== runId)
+          pushNotice(`清理日志失败：${cleanupFailureReason(result)}，请重试。`, { configId: runId })
+          bump()
+        }
+      }
       const fetchBoth = async (before) => Promise.all([
         fetchJson('/runs', null, before.id).catch((error) => ({ ok: false, reason: String(error?.message ?? error) })),
         fetchJson('/scan', null, before.id).catch((error) => ({ ok: false, reason: String(error?.message ?? error) })),
       ])
       // 记录级操作之后只重拉运行记录与配置:选择与日志内容都不动
       const settleRows = async (before, { reread = false, rejectToken = pageSession.rejectToken } = {}) => {
+        const onceRead = onceReads.begin(before.id)
         const [runsBody, scanBody] = await fetchBoth(before)
-        if (sameLoaded(before) === false) return
+        if (sameLoaded(before) === false) return onceReads.cancel(onceRead)
         const runs = readRunsResponse(runsBody, { workspaceId: before.id, title: before.title })
         const scan = readScanResponse(scanBody, { workspaceId: before.id, title: before.title })
         const next = { ...pageSession.state }
@@ -4616,7 +4753,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         } else if (scan.ok === false && scan.workspace === null) {
           next.targetUnreachable = true
         }
-        pageSession.state = next
+        mergeOnce(onceRead, next, runsBody, scanBody)
         if (reread === true) {
           pageSession.notices = pageSession.notices.filter(item => item.kind === 'reject' && item.rejectId !== rejectToken)
           if (pageSession.rejectToken === rejectToken) pageSession.rejected = null
@@ -4647,7 +4784,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           } else if (action === 'abandon') {
             result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}/abandon`, { method: 'POST', body: '{}' }, before?.id)
           } else if (action === 'clear') {
-            result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}`, { method: 'DELETE', body: JSON.stringify({ confirm: true }) }, before?.id)
+            result = await deleteRun(args.runId, before?.id)
           } else if (action === 'setMeta') {
             result = await fetchJson('/configs/meta', {
               method: 'PATCH',
@@ -4831,7 +4968,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               }
             }
             try {
-              const result = await fetchJson(`/runs/${encodeURIComponent(runId)}`, { method: 'DELETE', body: JSON.stringify({ confirm: true }) }, before.id)
+              const result = await deleteRun(runId, before.id)
               if (generation !== pageGeneration) return
               if (result?.ok === true || result?.code === 'run/not-found') {
                 cleared += 1
@@ -4862,6 +4999,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       function correctSelection() {
         const { workspacePath, runId, configId } = selectionOf(pageSession)
         const { runs, configs, loaded, storeCorrupted, loadState } = pageSession.state
+        if (isOnceRunId(runId)) {
+          if (!findOnce(pageSession.state, runId)) {
+            pageSession.deepOpen = false
+            pageSession.deepFrozen = null
+            clearSelection()
+          }
+          return
+        }
         if (storeCorrupted || (runId === null && configId === null)) return
         if (workspacePath === loaded?.path && loadState === 'ok') {
           rememberDisplay(workspacePath, configs.find(item => item.configId === configId))
@@ -4872,17 +5017,17 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           runs: runs.filter(run => run.workspace === workspacePath),
           configIds: new Set(display ? [configId] : []),
         })
-        if (next === null) {
-          pageSession.selectedWorkspacePath = null
-          pageSession.selectedRunId = null
-          pageSession.selectedConfigId = null
-          pageSession.selectedDisplay = null
-          pageSession.openLogRunId = null
-          return
-        }
+        if (next === null) return clearSelection()
         pageSession.selectedRunId = next.runId
         pageSession.selectedConfigId = next.configId
         pageSession.openLogRunId = next.runId === null ? `${IDLE_PREFIX}${next.configId}` : next.runId
+      }
+      function clearSelection() {
+        pageSession.selectedWorkspacePath = null
+        pageSession.selectedRunId = null
+        pageSession.selectedConfigId = null
+        pageSession.selectedDisplay = null
+        pageSession.openLogRunId = null
       }
       function rememberDisplay(workspace, config) {
         pageSession.selectedDisplay = config ? { workspace, configId: config.configId, label: config.label ?? config.name ?? config.configId } : null
@@ -4922,8 +5067,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       }
       // 原始日志入口状态:单击日志图标不改选择,所以只由选择变化来清;
       // 选中实例变了(切换实例、记录没了)就把倒计时与失败原因一起作废
+      const onceMenuId = pageSession.menu?.target?.config?.onceRun?.runId
       if (pageSession.logOpenKey !== null && pageSession.selectedRunId !== null
-        && pageSession.selectedRunId !== pageSession.logOpenKey) {
+        && pageSession.selectedRunId !== pageSession.logOpenKey && onceMenuId !== pageSession.logOpenKey) {
         keepLogOpen(pageSession, pageSession.selectedRunId)
       }
       // 倒计时:armed 状态 3 秒内没有第二次点击就自动复位
@@ -4968,10 +5114,18 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         bump()
       }
       const menuRecord = pageSession.menu?.target?.record
-      if (menuRecord && !pageSession.state.runs.some(run => run.runId === menuRecord.runId && run.runSeq === menuRecord.runSeq)) {
+      const menuRun = menuRecord && (isOnceRunId(menuRecord.runId) ? findOnce(state, menuRecord.runId)
+        : state.runs.find(run => run.runId === menuRecord.runId))
+      if (menuRecord && (!menuRun || menuRun.runSeq !== menuRecord.runSeq)) {
         pageSession.menu = null
         keepLogOpen(pageSession, null)
+      } else if (menuRun && isOnceRunId(menuRun.runId)) {
+        const menu = pageSession.menu
+        menu.target.record = menuRun
+        menu.items = rowMenuOf({ ephemeral: true, state: menuRun.state, clearing: pageSession.clearingOnce.has(menuRun.runId) })
       }
+      if (isOnceRunId(pageSession.menu?.target?.runId) && !findOnce(state, pageSession.menu.target.runId)) pageSession.menu = null
+      if (pageSession.confirm?.kind === 'clearOnce' && !findOnce(state, pageSession.confirm.runId)) pageSession.confirm = null
       const onLogFile = (row) => {
         const record = row.record ?? null
         const runId = record?.runId ?? null
@@ -4991,7 +5145,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           return
         }
         // 第二次点击一经发出,这次打开不受之后的失焦、移出影响:结果按成败回写,不属于当前记录就丢掉
-        const path = String(record.logPath)
+        const path = isOnceRunId(runId)
+          ? `${API_PREFIX}/runs/${encodeURIComponent(runId)}/raw?${new URLSearchParams({ workspaceId: pageSession.state.loaded.id })}`
+          : record.logPath
         const settle = (outcome) => {
           if (pageSession.logOpenKey === runId) pageSession.logOpen = openLogSettle(pageSession.logOpen, outcome)
           if (outcome.ok === false) pushNotice('宿主没有打开文件的能力，请复制完整路径')
@@ -5462,7 +5618,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }
         if (item.id === 'abandon') return void commitConfig('abandon', { runId: record?.runId, label })
         if (item.id === 'clear') {
-          pageSession.confirm = {
+          pageSession.confirm = row.config?.ephemeral ? {
+            kind: 'clearOnce', runId: record.runId, workspace: pageSession.state.loaded,
+            text: listText.clearOnceConfirm(label ?? configId),
+            notes: [listText.clearOnceWarning], okText: listText.menu.clearOnce,
+          } : {
             kind: 'clear',
             runId: record?.runId,
             text: listText.clearConfirm(label ?? configId),
@@ -5506,6 +5666,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         pageSession.confirm = null
         if (confirm.kind === 'rebuildTasks') pageSession.tasksRebuild = confirm
         if (confirm.kind === 'clear') return void commitConfig('clear', { runId: confirm.runId })
+        if (confirm.kind === 'clearOnce') return void clearOnce(confirm)
         if (confirm.kind === 'clearDeleted') return void clearDeletedConfigs(confirm)
         if (confirm.kind === 'moveToNewGroup') {
           const name = String(confirm.value ?? '').trim()
@@ -6197,6 +6358,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             : h(LogView, {
               key: openLogGeneration,
               runId: pageSession.openLogRunId,
+              workspaceId: logWorkspaceId,
               generation: openLogGeneration,
               searchState: logSearch,
               record: openLogRun,
@@ -6255,7 +6417,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               runId: pageSession.openLogRunId,
               pattern: pageSession.deepFrozen?.pattern ?? '',
               options: pageSession.deepFrozen?.options ?? {},
-              fetchJson,
+              fetchJson: (path, init) => fetchJson(path, init, logWorkspaceId),
               onClose: () => {
                 deepOpenRef.current = false
                 pageSession.deepOpen = false

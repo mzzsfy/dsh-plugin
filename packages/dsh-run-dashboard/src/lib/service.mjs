@@ -12,7 +12,8 @@
 
 import { createQueue } from './queue.mjs'
 import { createProcessManager, timingsFor } from './process.mjs'
-import { createOnceRunner, validateOnceConfiguration } from './once.mjs'
+import { createOnceRunner } from './once.mjs'
+import { createOnceFiles } from './once-files.mjs'
 import { rangeCleared } from './process-output.mjs'
 import { createRunStore } from './run-store.mjs'
 import { runsPathOf } from './runs-store.mjs'
@@ -49,7 +50,7 @@ import { TASKS_FILE, VSCODE_DIR, detectFormat, parseTasksText } from './jsonc.mj
 import { appendTask, generateTasksFile, removeTaskByLabel, taskTextOf } from './tasks-writer.mjs'
 import { helpPayload, okResult, errorResult, validateArgs } from './toolface.mjs'
 import { createConfigEditor } from './config-editor.mjs'
-import { AI_GROUP, AI_ONCE_GROUP, createOnceTaskStore, onceTaskLabelOf } from './agent-tasks.mjs'
+import { AI_GROUP, createOnceTaskStore } from './agent-tasks.mjs'
 import { reconcile } from './reconcile.mjs'
 import { expandVars, expandVarsDeep } from './vars.mjs'
 import { createLogWriter } from './log-writer.mjs'
@@ -299,7 +300,7 @@ function scanPartResultOf({ full, snapshot, args }) {
  *   timings          每种目标类型的停止时长
  *   stopBlockBoundMs Agent stop 阻塞上界,省略时使用 STOP_BLOCK_BOUND_MS
  */
-export function createService({ dataDir, spawnProcess, canSpawn = () => typeof spawnProcess === 'function', resolveExecutable, loadWorkspace, settingsStore: providedSettings, logger = console, timings, stopBlockBoundMs = STOP_BLOCK_BOUND_MS, deepSearch, windowBytes = WINDOW_BYTES, inspectWorkspace: providedInspect, scanWorkspace: providedScan, onSettingsSaved = null, workspaceStore = null, containerLogHostDir = CONTAINER_LOG_HOST_DIR, inspectCarrier = run }) {
+export function createService({ dataDir, spawnProcess, canSpawn = () => typeof spawnProcess === 'function', resolveExecutable, loadWorkspace, settingsStore: providedSettings, logger = console, timings, stopBlockBoundMs = STOP_BLOCK_BOUND_MS, deepSearch, windowBytes = WINDOW_BYTES, inspectWorkspace: providedInspect, scanWorkspace: providedScan, onSettingsSaved = null, workspaceStore = null, containerLogHostDir = CONTAINER_LOG_HOST_DIR, inspectCarrier = run, onceFiles = createOnceFiles({ dataDir, logger }) }) {
   const events = new EventEmitter()
   const queue = createQueue()
   const admittedDestinations = new Map()
@@ -358,6 +359,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
   const isContainerRun = (runId) => containerRunOfRunId.get(runId) === true
   // 按记录求这一代的日志路径:冻结标志为真才走持有机固定目录,其余目标留在数据目录
   const logPathForRecord = (record) => {
+    if (record.ephemeral) return record.logPath
     const container = isContainerRun(record.runId)
     return logPathIn(dataDir, record.workspace, record.configId, container ? { container: true, hostDir: containerLogHostDir } : {})
   }
@@ -376,6 +378,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
   const logWindows = createLogWindows({
     capacityOf,
     pathOf: logPathForRecord,
+    onSettledRead: runId => frameHub.releaseIdle(runId),
     // 写失败进行中被外部截短:写入位置已重置到新文件末尾,把这件事落进记录并发一帧
     onShrink: (runId, { fileSize }) => {
       const current = store.byRunId(runId)
@@ -403,16 +406,17 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     },
   })
 
-  // 帧通道:三种帧的广播、保留窗口与订阅连接。记录摘要只从 store 读,窗口只服务续发
+  // 只有日志通道同时查询两类记录；常驻任务列表、名额、回灌只认持久库。
+  const logRecords = { byRunId: runId => store.byRunId(runId) ?? onceTasks.byRunId(runId) }
   const frames = createFrameSource({
-    records: () => store,
+    records: () => logRecords,
     capacityOf,
     windows: logWindows,
     logger,
   })
   const frameHub = createFrameHub({
     logger,
-    recordOf: (runId) => store.byRunId(runId),
+    recordOf: logRecords.byRunId,
     // 面板连接断开时回收它名下的深搜快照:页面刷新、插件重载之后是另一条连接
     onConnectionClosed: (clientId) => deepSearch?.releasePanel(clientId),
   }).attach(frames)
@@ -464,7 +468,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     // resolve 期间可能换代(清空点、外部替换):必须按**当下**的记录取窗口,
     // 拿调用方手里那份旧记录去查会落到死窗口上,给出上一代的位置。
     // 调用方可能刚用旧句柄量过内容,所以这里如实把「换代了」也交出去,让它把旧快照作废
-    const latest = store.byRunId(record.runId)
+    const latest = logRecords.byRunId(record.runId)
     if (latest === null) return { startByte: 0, writtenPos: 0 }
     const window = windowOfRecord(latest)
     return resolved.replaced === true ? { ...window, replaced: true, runSeq: latest.runSeq } : window
@@ -694,7 +698,15 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     },
   })
 
+  const onceTasks = createOnceTaskStore({
+    files: onceFiles, frames, logger,
+    onRemove(runId, reason) {
+      deepSearch?.invalidateRun?.(runId)
+      gone(runId, reason)
+    },
+  })
   const onceRunner = createOnceRunner({
+    tasks: onceTasks,
     checkSpawn: () => canSpawn() ? null : subprocessUnavailable(),
     spawnProcess: spec => {
       if (shuttingDown) throw new Error('服务正在卸载')
@@ -703,29 +715,6 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     materializeInvocation: processes.materializeInvocation,
     dropScriptFile: processes.dropScriptFile,
   })
-  const onceTasks = createOnceTaskStore()
-
-  function rememberOnceTask({ workspace, configuration }) {
-    const validated = validateOnceConfiguration(configuration)
-    if (validated.error !== undefined) return null
-    const value = validated.value
-    const label = onceTaskLabelOf(value)
-    return onceTasks.add(workspace, {
-      label,
-      taskLabel: label,
-      command: value.command,
-      args: [...value.args],
-      options: { cwd: value.options.cwd ?? null, env: { ...value.options.env } },
-      targetId: null,
-      group: AI_ONCE_GROUP,
-      hidden: false,
-      build: null,
-      beforeRun: [],
-      runnable: false,
-      reason: 'once-only',
-      ephemeral: true,
-    })
-  }
 
   // 准备阶段占位原因:runId → { phase, startedAt(单调), occupier }
   const preparing = new Map()
@@ -2233,6 +2222,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
   const service = {
     events,
     store,
+    removedAsCleared,
     queue,
     processes,
     frames,
@@ -2321,6 +2311,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     // 初始化:读盘 → 两步回灌(落盘态改成 live / 准备中的删除 → 一次 5 秒探测)→ 落盘。
     // 两步在同一流程里完成,中间态不发状态帧
     async init() {
+      await onceFiles.init()
       const loaded = await store.load()
       if (loaded.ok === false) return { ok: false, reason: ERR.STORE_CORRUPTED }
       await this.recover()
@@ -2434,9 +2425,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       return this.listEntries()
     },
 
-    recordOf(runId) {
-      return store.byRunId(runId)
-    },
+    recordOf: logRecords.byRunId,
 
     // start:准入 → 前探测 → 新建/复用记录 → 排队
     async start({ configId, workspace, onAccepted }) {
@@ -2692,6 +2681,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
 
     // 清理记录(已确认终态):只发终结帧,不发状态帧
     async clear(runId) {
+      if (onceTasks.byRunId(runId)) return onceTasks.clear(runId)
       return clearRecord(runId)
     },
 
@@ -2895,10 +2885,10 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       if (invalid !== null) return { ok: false, code: invalid.code, parameter: invalid.parameter }
       const hasBefore = 'beforeLine' in args && args.beforeLine !== undefined
       const hasAfter = 'afterByte' in args && args.afterByte !== undefined
-      // 1. 全局运行记录损坏排在记录不存在之前:记录本身查不了
-      if (store.isCorrupted()) return { ok: false, code: ERR.STORE_CORRUPTED, store: 'runs', path: runsPathOf(dataDir) }
+      // 一次性命令不依赖持久运行库，损坏期间仍能读日志和清理。
+      if (store.isCorrupted() && !onceTasks.byRunId(runId)) return { ok: false, code: ERR.STORE_CORRUPTED, store: 'runs', path: runsPathOf(dataDir) }
       // 2. 记录不存在:被清理返回 log/deleted,因取消或中断被删除返回 run/not-found
-      const record = store.byRunId(runId)
+      const record = logRecords.byRunId(runId)
       if (record === null) {
         return { ok: false, code: removedAsCleared(runId) ? 'log/deleted' : ERR.RUN_NOT_FOUND }
       }
@@ -2995,7 +2985,6 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     // 卸载先落中断态并尽力强停。等待期间允许保存本地退出回执，终态只在回灌时判定。
     async shutdown() {
       shuttingDown = true
-      onceTasks.clear()
       onceRunner.interruptAll()
       probeLifetime.abort()
       sleepDetector.stop()
@@ -3018,7 +3007,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       queue.clear()
       for (const runId of admittedDestinations.keys()) discardAdmission(runId)
       // 冻结中断态即开始落盘，不让慢进程拖住它。停机结果不能改判这批记录。
-      await Promise.all([processes.stopAll(), ...pending, this.closeFrames(), store.persist()])
+      await Promise.all([processes.stopAll(), ...pending, this.closeFrames(), onceTasks.close(), store.persist()])
       await Promise.allSettled(pendingDrops)
     },
 
@@ -3031,6 +3020,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     },
 
     // ---- 深度搜索(第 7 节):面板前端与服务端之间的四个调用,不是 Agent 动作 ----
+    searchRunId: snapshotId => deepSearch?.runIdOf?.(snapshotId),
     startDeepSearch(args) {
       if (deepSearch === undefined) return errorResult(ERR.INTERNAL, { reason: 'deep-search-unavailable' })
       return deepSearch.start(args)
@@ -3066,7 +3056,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
         if (!workspaceScoped) return null
         const workspace = workspaceOf()
         if (workspace === null) return workspaceError()
-        const record = store.byRunId(runId)
+        const record = logRecords.byRunId(runId)
         if (record !== null && record.workspace !== workspace) {
           return errorResult(ERR.WORKSPACE_UNAVAILABLE, { reason: 'workspace-mismatch' })
         }
@@ -3202,6 +3192,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
                 hidden: config.hidden === true,
                 runnable: available,
                 reason: reason ?? null,
+                ...(config.ephemeral ? { runId: config.onceRun.runId, state: config.onceRun.state } : {}),
                 // run-active 时附上挡住 start 的那条记录:面板据此指到具体一次运行
                 ...(reason === 'run-active' ? { runId: blocked.runId, state: blocked.state } : {}),
               }
@@ -3239,16 +3230,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
           if (workspace === null) return workspaceError()
           if (shuttingDown) return errorResult(ERR.INTERNAL, { reason: 'shutting-down' })
           if (!canSpawn()) return subprocessUnavailable()
-          const task = rememberOnceTask({ workspace, configuration: args.configuration })
-          let result
-          try {
-            result = await onceRunner.run({ workspace, configuration: args.configuration, onStarted: context.onAccepted })
-          } catch (error) {
-            if (task !== null) onceTasks.remove(workspace, task.configId)
-            throw error
-          }
-          if (result.ok !== true && task !== null) onceTasks.remove(workspace, task.configId)
-          return result
+          return onceRunner.run({ workspace, configuration: args.configuration, onStarted: context.onAccepted })
         }
         case 'stop': {
           if (store.isCorrupted()) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
@@ -3289,7 +3271,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
         }
         case 'log': {
           if (workspaceScoped) {
-            if (store.isCorrupted()) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
+            if (store.isCorrupted() && !onceTasks.byRunId(args.runId)) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
             const scopedError = scopedRunIdError(args.runId)
             if (scopedError !== null) return scopedError
           }
@@ -3302,7 +3284,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
           })
         }
         case 'run.clear': {
-          if (store.isCorrupted()) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
+          if (store.isCorrupted() && !onceTasks.byRunId(args.runId)) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
           const scopedError = scopedRunIdError(args.runId)
           if (scopedError !== null) return scopedError
           if (args.confirm !== true) {

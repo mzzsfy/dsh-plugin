@@ -58,11 +58,45 @@ test('描述与帮助:长期或常驻任务优先 runner_run,避开 shell 的 ru
   assert.doesNotMatch(saveHelp.actions[0].description, /run_in_background|长期或常驻/)
 })
 
-test('legacy 单工具说明使用它自己的参数名', () => {
+test('legacy 单工具说明使用它自己的参数名，不引导用户用 scan 精确筛选', async () => {
   const tool = createTool({ call: async () => ({ ok: true }) })
   assert.match(tool.description, /configuration/)
   assert.match(tool.description, /configId/)
   assert.match(tool.description, /runId/)
+  const help = await tool.execute({ action: 'help' }, {})
+  for (const text of [tool.description, help.notes.join('')]) {
+    assert.match(text, /by-ai.*大小写.*复用/)
+    assert.doesNotMatch(text, /scan 精确筛选|query=confirm/)
+  }
+})
+
+test('exec 帮助区分临时 runId 和持久记录，两种入口的日志和清理示例传递正确参数', async () => {
+  const call = async (action, { runId, confirm }) => ({ action, runId, confirm })
+  const [run, config] = createActionTools({ call })
+  const legacy = createTool({ call })
+  const help = await run.execute({ action: 'help' }, {})
+  const configHelp = await config.execute({ action: 'help' }, {})
+  const single = await legacy.execute({ action: 'help' }, {})
+  const row = action => help.actions.find(item => item.action === action)
+  const splitDocs = [run.description, config.description, row('exec').description, help.notes.join(''), configHelp.notes.join('')]
+  for (const text of [...splitDocs, legacy.description, single.notes.join('')]) {
+    assert.match(text, /by-ai-once/)
+    assert.match(text, /不保存配置.*不产生持久运行记录/)
+    assert.match(text, /exec 成功返回临时 runId.*log.*结束.*run\.clear.*confirm=true/)
+    assert.match(text, /宿主重启.*临时任务.*日志文件/)
+  }
+  for (const text of splitDocs) assert.match(text, /临时 runId.*log.*id=runId.*run\.clear.*id=runId.*query=confirm=true/)
+  assert.match(single.actions.find(item => item.name === 'exec').success, /\brunId\b/)
+  assert.match(row('log').parameters.id.description, /exec.*临时 runId/)
+  assert.match(row('run.clear').description, /结束.*confirm=true.*删除.*临时任务.*日志文件/)
+  const runId = 'temporary-run'
+  for (const action of ['log', 'run.clear']) {
+    const example = row(action).examples[0]
+    const { args } = single.examples.find(item => item.action === action)
+    const expected = { action, runId, confirm: action === 'run.clear' ? true : undefined }
+    assert.deepEqual(await run.execute({ ...example, id: runId }, {}), expected)
+    assert.deepEqual(await legacy.execute({ action, ...args, runId }, {}), expected)
+  }
 })
 
 test('动作分工:exec 属于运行工具,配置工具不混入', () => {

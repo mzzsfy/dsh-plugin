@@ -39,7 +39,7 @@ const isSettled = (record) => isConfirmedTerminal(record.state) === true
  *   onReplace  (runId, { oldSeq, newSeq, fileSize, identity, reason }) => void
  *              文件换代(身份变化 / 同身份截短后重建)的内部通知,供诊断与深搜失效使用
  */
-export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, onShrink = () => {}, onReplace = () => {} } = {}) {
+export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, onShrink = () => {}, onReplace = () => {}, onSettledRead } = {}) {
   /** @type {Map<string, object>} runId → 活窗口 */
   const live = new Map()
   /** @type {Map<string, object[]>} runId → 死窗口,顺序旧 → 新 */
@@ -132,8 +132,10 @@ export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, onSh
     {
       const file = pathOf(record)
       const runSeq = record.runSeq
-      const window = windows.of(record)
-      const opened = await openLogFile(file)
+      // 临时窗口只在命令拉起时创建；排队期间可能已经手动清理。
+      const window = record.ephemeral ? windows.peek(record.runId) : windows.of(record)
+      if (!window) return { clean: false, reason: 'log/unreadable', detail: 'file-missing', file, cleared: true, runSeq }
+      const opened = record.ephemeral ? await record.openReader() : await openLogFile(file)
       // 句柄还在的时候把读取交给调用方:它拿到的字节与这里算出的边界来自同一个文件。
       // 只在打开成功时才会走到这里(打不开/未过清空点都在下面直接返回),所以 handle 恒为真实句柄
       const handOff = async (resolved) => (typeof consume === 'function' ? consume({ handle: opened.handle, resolved }) : resolved)
@@ -243,6 +245,7 @@ export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, onSh
           writtenPos: window.writtenPosition(),
         })
       } finally {
+        if (record.ephemeral && isSettled(record)) onSettledRead?.(record.runId)
         await closeQuietly(opened.handle)
       }
     }

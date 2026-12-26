@@ -55,6 +55,7 @@ export const listText = Object.freeze({
     interruptPrepare: '中断准备',
     cancelRestart: '取消重启',
     clear: '彻底清空日志',
+    clearOnce: '清理日志',
     clearDeleted: '清理已删除配置',
     abandon: '放弃确认',
     retryCleanup: '重试清理',
@@ -74,6 +75,8 @@ export const listText = Object.freeze({
   removeGroupConfirm: (name) => `移除空分组「${name}」？`,
   removeGroupUnavailable: '这个分组里还有配置，不能移除',
   clearConfirm: (label) => `彻底清空「${label}」的日志？`,
+  clearOnceConfirm: (label) => `清理「${label}」的日志？`,
+  clearOnceWarning: '临时任务和原始日志文件将同时删除，不可恢复。',
   // 第 3 节:清理同时删日志文件,二次确认要写明不可恢复;没通过过清空点的那一档多一句
   clearConfirmLogFile: '运行记录和原始日志文件将被删除，不可恢复。',
   clearConfirmPrevious: '该文件是上一轮运行留下的内容',

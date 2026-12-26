@@ -91,7 +91,7 @@ test('ACC-WS-79 按运行记录读取单项显示字段，不返回命令及环�
     const reply = await service.readRunDisplay(runId)
     assert.equal(reply.ok, true)
     assert.ok(Number.isInteger(reply.config.order))
-    assert.deepEqual(reply.config, { configId, label: '显示名称', group: 'byAi', order: reply.config.order, hidden: false })
+    assert.deepEqual(reply.config, { configId, label: '显示名称', group: 'by-ai', order: reply.config.order, hidden: false })
     assert.deepEqual(await service.readRunDisplay('missing'), { ok: false, code: 'run/not-found' })
   })
 })

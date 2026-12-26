@@ -396,25 +396,27 @@ test('整组拖动:拖分组头把整组平移到落点区间,组内间隔保持
 })
 
 test('临时任务行与临时分组不参与拖动，也不作为排序落点', async (t) => {
+  const id = 'ai-once:95d115f9-e8a0-4623-a61b-f7bc7423d37a'
   const { routes } = makeDragRoutes({
     configs: [
       config('c1', 1000),
-      config('once', 2000, { group: 'byAiOnce', ephemeral: true }),
+      config(id, 2000, { group: 'by-ai-once', ephemeral: true,
+        onceRun: record(id, id, 'exited', WS_A.path, { cleared: true, exitCode: 0, logPath: '/logs/task.log' }) }),
     ],
-    groups: [{ name: 'byAiOnce', collapsed: false, lastOrder: null, createdSeq: 1, ephemeral: true }],
+    groups: [{ name: 'by-ai-once', collapsed: false, lastOrder: null, createdSeq: 1, ephemeral: true }],
   })
   const plugin = await loadPlugin({ sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A, WS_B), routes })
   t.after(() => plugin.dispose())
   await plugin.refresh()
   await plugin.click(plugin.document.querySelector('.rd-ball'))
-  const once = rowOf(plugin, 'once')
-  const head = plugin.document.querySelector('.rd-group[data-group-name="byAiOnce"]')
+  const once = rowOf(plugin, id)
+  const head = plugin.document.querySelector('.rd-group[data-group-name="by-ai-once"]')
   assert.ok(once !== null, '临时任务行在')
   assert.ok(head !== null, '临时分组头在')
   withRects(plugin, new Map([
     ['c1', { top: 0, bottom: 20 }],
-    ['group:byAiOnce', { top: 20, bottom: 40 }],
-    ['once', { top: 40, bottom: 60 }],
+    ['group:by-ai-once', { top: 20, bottom: 40 }],
+    [id, { top: 40, bottom: 60 }],
     ['rd-list', { top: 0, bottom: 1000 }],
   ]), t)
 
@@ -427,6 +429,7 @@ test('临时任务行与临时分组不参与拖动，也不作为排序落点',
   assert.equal(plugin.document.querySelector('.rd-row--dragging'), null)
 
   await dragRow(plugin, rowOf(plugin, 'c1'), { from: 10, moves: [16, 30], to: 30, target: head })
+  await dragRow(plugin, rowOf(plugin, 'c1'), { from: 10, moves: [16, 50], to: 50, target: once })
   assert.equal(writes(plugin).length, 0, '临时分组不作为其他配置的落点')
   assert.equal(plugin.document.querySelector('.rd-row--drop-before'), null)
   assert.equal(plugin.document.querySelector('.rd-row--drop-after'), null)

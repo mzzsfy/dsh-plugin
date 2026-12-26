@@ -7,6 +7,7 @@ import { idleRowOf, otherWorkspaceCounts } from './format.js'
 import { dockerServerFailureText } from '../client-docker-servers.js'
 import { ANOMALY, blocksRow, configRowVisibility, otherWorkspaceRowVisibility } from './visibility.js'
 import { isConfirmedTerminal } from '../lib/state.mjs'
+import { onceRecord } from '../model/once.js'
 
 export function createListState() {
   return {
@@ -205,7 +206,7 @@ export function listPlanOf({ loaded, configs = [], runs = [], anomaly = ANOMALY.
   const selectedHit = (runId) => selectedRunId !== null && selectedRunId === runId
 
   const configRows = (configs ?? []).map((config) => {
-    const record = recordOfConfig.get(config.configId) ?? null
+    const record = config.ephemeral === true ? onceRecord(config, workspacePath) : recordOfConfig.get(config.configId) ?? null
     const plan = configRowVisibility({ record, config, showHidden: list?.showHidden === true, anomaly })
     const blocked = blocksRow({ record, anomaly })
     const visible = plan.show === true && blocked === false

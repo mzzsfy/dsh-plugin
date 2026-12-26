@@ -1,6 +1,7 @@
 // REST 路由:面板与 Agent 工具的共同后端。
 // 每个处理器首行必须回问宿主闸门(由 withRouteGate 统一保证,见 index.js)。
 
+import { pipeline } from 'node:stream/promises'
 import { SCAN_IMPORT_MAX_KEYS } from './lib/config-editor.mjs'
 import { SCAN_PROGRESS_INTERVAL_MS } from './lib/project-scan.mjs'
 import { subprocessUnavailable } from './lib/service.mjs'
@@ -15,6 +16,7 @@ export const ROUTES = Object.freeze({
   runRestart: '/runs/:runId/restart',
   runAbandon: '/runs/:runId/abandon',
   runLog: '/runs/:runId/log',
+  onceRaw: '/runs/:runId/raw',
   runDisplay: '/runs/:runId/display',
   events: '/events',
   runSearch: '/runs/:runId/search',
@@ -145,13 +147,27 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
   }
 
   // 请求身份 → 工作区
-  async function workspaceOf(req) {
+  async function workspaceOf(req, workspaceId = header(req, WORKSPACE_HEADER)) {
     const resolved = await resolver.resolve({
       sessionId: header(req, SESSION_HEADER),
-      workspaceId: header(req, WORKSPACE_HEADER),
+      workspaceId,
     })
     requireSubprocess()
     return resolved
+  }
+
+  function onceSnapshot(service, workspace) {
+    return { workspace, ...service.withAgentTasks(workspace, [], []) }
+  }
+
+  // 临时日志只供所属工作区使用。EventSource 无法设置自定义请求头，改从查询参数传递工作区标识。
+  async function checkOnceAccess(service, runId, req, res, url = null) {
+    const record = service.recordOf?.(runId)
+    if (record?.ephemeral !== true) return true
+    const resolved = await workspaceOf(req, url?.searchParams.get('workspaceId') ?? header(req, WORKSPACE_HEADER))
+    if (resolved.ok && resolved.workspace === record.workspace) return true
+    sendJson(res, 200, { ok: false, code: 'workspace/unavailable', reason: 'workspace-mismatch' })
+    return false
   }
 
   const routes = [
@@ -193,9 +209,11 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
         const preparing = typeof service.preparingSnapshot === 'function'
           ? (await service.preparingSnapshot()).preparing ?? null
           : null
+        const resolved = header(req, WORKSPACE_HEADER) && service.withAgentTasks ? await workspaceOf(req) : null
         sendJson(res, 200, {
           ok: true,
           runs: snapshot.runs,
+          ...(resolved?.ok ? { once: onceSnapshot(service, resolved.workspace) } : {}),
           droppedCount: snapshot.droppedCount ?? 0,
           preparing,
           remoteLogRunIds: snapshot.remoteLogRunIds ?? [],
@@ -397,6 +415,10 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
           })
           return
         }
+        if (url.searchParams.get('once') === '1') {
+          sendJson(res, 200, { ok: true, ...onceSnapshot(await getService(), resolved.workspace) })
+          return
+        }
         const loaded = await store.read(resolved.workspace)
         if (loaded.ok === false) {
           // 读取失败提示要给出错位置与原因,恢复入口要打开两个文件:路径与详情一起带出
@@ -417,8 +439,6 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
           return
         }
         const service = await getService()
-        const agentTasks = service.withAgentTasks?.(resolved.workspace, loaded.configs, loaded.groups)
-          ?? { configs: loaded.configs, groups: loaded.groups }
         // 只有面板显式要求时才探测。目标不可达不能阻断工作区读取。
         if (url.searchParams.get('probe') === '1') {
           await service.probeWorkspace(resolved.workspace).catch(() => {})
@@ -426,6 +446,8 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
         const runs = service.list().filter((run) => run.workspace === resolved.workspace)
         // `.vscode` 可读但不可写是置灰态不是损坏:读取照常返回,同时告诉面板写操作要不要置灰
         const writable = typeof store?.writable === 'function' ? await store.writable(resolved.workspace) : true
+        const agentTasks = service.withAgentTasks?.(resolved.workspace, loaded.configs, loaded.groups)
+          ?? { configs: loaded.configs, groups: loaded.groups }
         sendJson(res, 200, {
           ok: true,
           workspace: resolved.workspace,
@@ -1001,9 +1023,33 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
     },
     {
       method: 'GET',
+      path: ROUTES.onceRaw,
+      handle: async (req, res, { runId, url }) => {
+        const service = await getService()
+        if (!await checkOnceAccess(service, runId, req, res, url)) return
+        const record = service.recordOf(runId)
+        if (!record?.ephemeral) return sendJson(res, 404, { ok: false, code: 'run/not-found' })
+        const opened = await record.openReader()
+        if (!opened.ok) return sendJson(res, 404, { ok: false, code: 'log/unreadable', reason: opened.detail })
+        try {
+          const { size } = await opened.handle.stat()
+          res.writeHead(200, {
+            'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff',
+            'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; sandbox",
+          })
+          if (size === 0) return res.end()
+          await pipeline(opened.handle.createReadStream({ end: size - 1 }), res)
+        } finally {
+          await opened.handle.close()
+        }
+      },
+    },
+    {
+      method: 'GET',
       path: ROUTES.runLog,
       handle: async (req, res, { runId, url }) => {
         const service = await getService()
+        if (!await checkOnceAccess(service, runId, req, res)) return
         // 缺参数时必须是 undefined:Number(null) 是 0,会把默认值顶掉;
         // 空串同缺省;不是整数的查串原样交给服务层按 log/invalid-argument 拒绝
         const numberParam = (name) => {
@@ -1037,6 +1083,7 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
       handle: async (req, res, { runId }) => {
         const body = await readBody(req)
         const service = await getService()
+        if (!await checkOnceAccess(service, runId, req, res)) return
         // 参数名不在表里的一律回 internal(与 Agent 面「不认识的参数名」同一口径),
         // 类型不对归 log/invalid-argument,由 deep-search 的第 0 步判。
         if (rejectUnknownArgument(res, body, SEARCH_START_PARAMS)) return
@@ -1058,6 +1105,7 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
         const body = await readBody(req)
         const service = await getService()
         if (rejectUnknownArgument(res, body, SEARCH_PAGE_PARAMS)) return
+        if (!await checkOnceAccess(service, service.searchRunId?.(body?.snapshotId), req, res)) return
         sendJson(res, 200, await service.pageDeepSearch({
           snapshotId: body?.snapshotId,
           page: body?.page,
@@ -1072,6 +1120,7 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
         const body = await readBody(req)
         const service = await getService()
         if (rejectUnknownArgument(res, body, SEARCH_CONTEXT_PARAMS)) return
+        if (!await checkOnceAccess(service, service.searchRunId?.(body?.snapshotId), req, res)) return
         sendJson(res, 200, await service.contextDeepSearch({
           snapshotId: body?.snapshotId,
           matchIndex: body?.matchIndex,
@@ -1086,6 +1135,7 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
         const body = await readBody(req)
         const service = await getService()
         if (rejectUnknownArgument(res, body, SEARCH_RELEASE_PARAMS)) return
+        if (!await checkOnceAccess(service, service.searchRunId?.(body?.snapshotId), req, res)) return
         // 释放按面板归属:缺 panelId 时与发起/翻页/上下文同归默认桶,不跨面板释放别人的快照
         sendJson(res, 200, await service.releaseDeepSearch({ snapshotId: body?.snapshotId, panelId: panelIdOf(req) }))
       },
@@ -1096,6 +1146,8 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
       // 帧通道订阅(SSE)。GET 只过宿主闸门,由 index.js 的 withRouteGate 保证
       handle: async (req, res, { url }) => {
         const service = await getService()
+        const runId = url.searchParams.get('runId')?.trim()
+        if (runId && !await checkOnceAccess(service, runId, req, res, url)) return
         // 前端标识:优先用面板自带的连接标识,缺省由订阅请求的 clientId 决定
         await service.subscribeFrames({ req, res, url, fallbackClientId: panelIdOf(req) })
       },
@@ -1140,6 +1192,7 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
           return
         }
         const service = await getService()
+        if (!await checkOnceAccess(service, runId, req, res)) return
         const result = await service.clear(runId)
         sendJson(res, 200, { ...result, runId })
       },

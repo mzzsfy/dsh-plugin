@@ -1068,6 +1068,7 @@ export function createDeepSearch({
     noteRunSeq,
     invalidateRun,
     releasePanel,
+    runIdOf: snapshotId => (entries.get(snapshotId) ?? evicted.get(snapshotId))?.runId,
     // 诊断与测试:活快照数
     liveCount: () => [...entries.values()].filter((entry) => entry.state === 'live').length,
     liveCountOf: (panelId) => liveOf(panelKeyOf(panelId)).length,

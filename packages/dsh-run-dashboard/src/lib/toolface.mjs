@@ -10,7 +10,15 @@
 //   本文件的 SPEC(校验与 helpPayload)、tool.mjs 的 PARAMETERS(宿主下发的参数 schema)、
 //   测试里对第 12 节表格的逐字对表。所以 SPEC、ACTIONS、参数类型都从这里导出。
 
+import { AI_GROUP, AI_ONCE_GROUP } from './agent-tasks.mjs'
 import { badgeOf, hasFailureMark, isTerminal } from './state.mjs'
+
+export const DEFAULT_GROUP_RULE = `默认归 ${AI_GROUP}：忽略大小写查找同名分组，存在则复用其实际拼写，否则补建。`
+export const UPDATE_GROUP_RULE = '更新时只有省略 group 才保留原分组。'
+export const CONFIG_GROUP_RULE = `新建省略 group 时及 config.duplicate 的副本${DEFAULT_GROUP_RULE}${UPDATE_GROUP_RULE}`
+export const EXEC_TASK_RULE = `exec 不保存配置、不产生持久运行记录。当前宿主仅生成 ${AI_ONCE_GROUP} 分组的只读临时任务和日志文件；宿主重启时自动移除临时任务和日志文件。`
+export const EXEC_SINGLE_RULE = `${EXEC_TASK_RULE}exec 成功返回临时 runId，仅用于 log 读日志，或在命令结束后用 run.clear（布尔 confirm=true）删除临时任务和日志文件。`
+export const REJECTION_RULE = '参数或工作区校验未通过时，不创建新 runId、不改变徽章、不创建日志文件。'
 
 // 动作名封闭清单(第 12 节动作表,书写顺序即表格顺序)。
 // 表外动作一律不提供:接口面比表格宽,调用方就会依赖规格里没有的东西
@@ -169,7 +177,7 @@ export const TABLE = Object.freeze({
     category: 'workspace',
     required: ['configuration'],
     optional: [],
-    success: 'command、args、exitCode、signal、timedOut、elapsedMs、stdout、stderr、stdoutBytes、stderrBytes、stdoutTruncated、stderrTruncated',
+    success: 'runId、command、args、exitCode、signal、timedOut、elapsedMs、stdout、stderr、stdoutBytes、stderrBytes、stdoutTruncated、stderrTruncated',
     errors: ['run/invalid'],
   },
   stop: {
@@ -198,7 +206,7 @@ export const TABLE = Object.freeze({
     category: 'workspace',
     required: [],
     optional: [],
-    success: '当前工作区的整体状态和每条配置的可用性,附 revision',
+    success: '当前工作区的整体状态和每条配置的可用性，附 revision；configs 中的 exec 临时任务含临时 runId 和 state',
     errors: ['workspace/unavailable'],
   },
   sdks: { category: 'global', required: [], optional: [], success: 'SDK 条目列表 items', errors: [] },
@@ -228,7 +236,7 @@ export const TABLE = Object.freeze({
     category: 'global',
     required: ['runId'],
     optional: ['confirm'],
-    success: '被清理的 runId,同时删除记录和原始日志文件',
+    success: '被清理的 runId，同时删除运行记录或 exec 临时任务及对应的日志文件',
     errors: ['run/not-found', 'run/clear-rejected'],
   },
   'run.abandon': {
@@ -392,16 +400,18 @@ export function helpPayload() {
       { action: 'exec', args: { configuration: { command: 'npm', args: ['test'] } } },
       { action: 'stop', args: { runId: '<runId>' } },
       { action: 'log', args: { runId: '<runId>', limitLines: 100 } },
+      { action: 'run.clear', args: { runId: '<runId>', confirm: true } },
     ],
     notes: [
       '工作区由工具从当前会话自动获取,不接受显式 workspace 参数',
       '全局动作只凭 runId 寻址;工作区动作只看当前会话工作区',
       '长期或常驻任务优先使用 runner_run(保存配置后 start 管理并读日志),不要用 shell 工具的 run_in_background 后台运行参数代替;一次性命令用 exec',
-      'exec 的 configuration 是一次性命令对象:command 必填,args/options/timeoutMs 可选;仅在本机发起并以当前会话工作区为默认目录(options.cwd 可覆盖,不构成文件系统沙箱),不保存配置、不产生运行记录;当前进程内看板在 byAiOnce 分组显示只读临时任务,重启不恢复;超时后等待宿主确认托管范围清空,确认失败返回 internal',
-      'config.save 新建且未提供 group 时默认归 byAi 并补建分组,更新已有配置时不改 group;config.duplicate 的副本默认归 byAi;config.save 成功后把返回的 config.configId 作为 start 的 configId;start 成功后把返回的 runId 作为 log 的 runId',
+      'exec 的 configuration 是一次性命令对象:command 必填,args/options/timeoutMs 可选;仅在本机发起并以当前会话工作区为默认目录(options.cwd 可覆盖,不构成文件系统沙箱);超时后等待宿主确认托管范围清空,确认失败返回 internal',
+      EXEC_SINGLE_RULE,
+      `config.save ${CONFIG_GROUP_RULE}config.save 成功后把返回的 config.configId 作为 start 的 configId;start 成功后把返回的 runId 作为 log 的 runId`,
       'list 会探测所有工作区的未确认记录，探测预算为 5 秒；建议至少间隔 10 秒轮询，不要并发重复调用',
       '通用业务错误:store/corrupted、workspace/unavailable(工作区动作)、internal',
-      '被拒绝的请求不产生 runId、不改变徽章、不触碰日志文件',
+      REJECTION_RULE,
     ],
   }
 }

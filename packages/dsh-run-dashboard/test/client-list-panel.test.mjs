@@ -1431,14 +1431,16 @@ test('列表区:右键「新建分组并移入」先建分组再移入,名称取
   assert.equal(JSON.parse(writes[1].body).expectedRevision, 10, '用创建分组时提交的版本，不用陈旧的扫描值')
 })
 
-test('列表区:进程内一次性任务只读展示，临时分组仅本地折叠，不提供运行或写盘操作', async (t) => {
+test('列表区:一次性任务只读，临时分组仅本地折叠，已有 byAi 分组不改名', async (t) => {
   const normal = config('normal', 1000, { label: '常驻任务', group: 'byAi' })
-  const ephemeral = config('ai-once', 2000, {
-    label: '一次性任务', group: 'byAiOnce', ephemeral: true, command: process.execPath,
+  const id = 'ai-once:95d115f9-e8a0-4623-a61b-f7bc7423d37a'
+  const ephemeral = config(id, 2000, {
+    label: '一次性任务', group: 'by-ai-once', ephemeral: true, command: process.execPath,
+    onceRun: record(id, id, 'running', WS_A.path, { cleared: true, logPath: '/logs/task.log' }),
   })
   const groups = [
     { name: 'byAi', collapsed: false, lastOrder: null, createdSeq: 1 },
-    { name: 'byAiOnce', collapsed: false, lastOrder: null, createdSeq: 2, ephemeral: true },
+    { name: 'by-ai-once', collapsed: false, lastOrder: null, createdSeq: 2, ephemeral: true },
   ]
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
@@ -1453,8 +1455,9 @@ test('列表区:进程内一次性任务只读展示，临时分组仅本地折�
   await plugin.refresh()
   await plugin.click(plugin.document.querySelector('.rd-ball'))
   const row = () => [...plugin.document.querySelectorAll('.rd-row')]
-    .find((node) => node.getAttribute('data-config-id') === 'ai-once')
-  const head = () => plugin.document.querySelector('.rd-group[data-group-name="byAiOnce"]')
+    .find((node) => node.getAttribute('data-config-id') === id)
+  const head = () => plugin.document.querySelector('.rd-group[data-group-name="by-ai-once"]')
+  assert.ok(plugin.document.querySelector('.rd-group[data-group-name="byAi"]'))
   const writes = () => plugin.calls.filter((call) => call.method !== undefined && call.method !== 'GET'
     && (call.path.startsWith('/configs') || call.path.startsWith('/groups')))
   assert.ok(head() !== null, '临时分组头在')
@@ -1465,6 +1468,7 @@ test('列表区:进程内一次性任务只读展示，临时分组仅本地折�
 
   await plugin.click(row())
   assert.equal(row().getAttribute('aria-selected'), 'true')
+  assert.equal(row().dataset.state, 'running')
   assert.ok(row().querySelector('.rd-detail__actions') !== null)
   assert.equal(row().querySelector('.rd-detail__actions .rd-button'), null, '临时任务不显示运行/停止按钮')
 
@@ -1478,10 +1482,9 @@ test('列表区:进程内一次性任务只读展示，临时分组仅本地折�
 
   await plugin.contextMenu(row())
   const menu = plugin.document.querySelector('[data-role="row-menu"]')
-  assert.deepEqual(
-    [...menu.querySelectorAll('[data-menu-item]')].map((node) => node.getAttribute('data-menu-item')),
-    ['copyConfigId'],
-  )
+  assert.ok(menu.querySelector('[data-menu-item="copyConfigId"]'))
+  assert.ok(menu.querySelector('[data-role="open-log-file"]'))
+  assert.doesNotMatch(menu.textContent, /运行|停止|重启|编辑|删除|分组|隐藏|清理日志/)
 })
 
 test('列表区:窄屏移到分组 Esc 和返回只退一层，点已有分组只改右键目标，不创建也不改顺序', async (t) => {

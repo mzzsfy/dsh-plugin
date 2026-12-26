@@ -148,16 +148,19 @@ export function buttonTableOf({ state, gray, stopForce = false, cancelRestart = 
  * 返回 [{ id, text, enabled, title, confirm, level, group }];group 是分组键,
  * 视图按它画分隔线(IDEA 菜单按操作类别分组)
  */
-export function rowMenuOf({ kind, state, hidden = false, anomaly = ANOMALY.NONE, belongsOther = false, temp = false, cancelRestart = false, ephemeral = false }) {
-  if (ephemeral === true) {
-    return [{ id: 'copyConfigId', text: listText.menu.copyConfigId, enabled: true, title: null, level: 'record', confirm: null, group: 'ids' }]
-  }
+export function rowMenuOf({ kind, state, hidden = false, anomaly = ANOMALY.NONE, belongsOther = false, temp = false, cancelRestart = false, ephemeral = false, clearing = false }) {
   const gray = grayReasonsOf({ anomaly, belongsOther })
   const owned = state !== 'idle'
   const terminal = TERMINAL.has(state) === true
   const items = []
   const push = (id, text, enabled, title = null, level = 'record', confirm = null, group = 'start') =>
     items.push({ id, text, enabled, title: enabled === true ? null : title, level, confirm, group })
+
+  if (ephemeral) {
+    if (terminal) push('clear', listText.menu.clearOnce, !clearing, listText.clearDeletedBusy, 'record', 'clear', 'run')
+    push('copyConfigId', listText.menu.copyConfigId, true, null, 'record', null, 'ids')
+    return items
+  }
 
   // 选中行即显示日志，原始文件入口由视图根据本轮日志归属渲染。
   for (const entry of buttonTableOf({ state, gray, cancelRestart })) {

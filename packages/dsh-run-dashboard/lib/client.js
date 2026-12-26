@@ -7953,6 +7953,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       interruptPrepare: "中断准备",
       cancelRestart: "取消重启",
       clear: "彻底清空日志",
+      clearOnce: "清理日志",
       clearDeleted: "清理已删除配置",
       abandon: "放弃确认",
       retryCleanup: "重试清理",
@@ -7972,6 +7973,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     removeGroupConfirm: (name) => `移除空分组「${name}」？`,
     removeGroupUnavailable: "这个分组里还有配置，不能移除",
     clearConfirm: (label) => `彻底清空「${label}」的日志？`,
+    clearOnceConfirm: (label) => `清理「${label}」的日志？`,
+    clearOnceWarning: "临时任务和原始日志文件将同时删除，不可恢复。",
     // 第 3 节:清理同时删日志文件,二次确认要写明不可恢复;没通过过清空点的那一档多一句
     clearConfirmLogFile: "运行记录和原始日志文件将被删除，不可恢复。",
     clearConfirmPrevious: "该文件是上一轮运行留下的内容",
@@ -8169,6 +8172,210 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     };
   }
 
+  // src/model/readout.js
+  var isObject3 = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+  var text = (value) => typeof value === "string" && value.trim() !== "" ? value.trim() : null;
+  var list = (value) => Array.isArray(value) ? value : [];
+  function storeCorruptedOf(body) {
+    if (isObject3(body) === false) return null;
+    if (body.ok !== false) return null;
+    if (body.code !== "store/corrupted") return null;
+    const store = text(body.store) ?? "runs";
+    if (store !== "runs") return null;
+    return text(body.path) ?? text(body.detail) ?? "";
+  }
+  function readRunsResponse(body, hint = {}) {
+    const storePath = storeCorruptedOf(body);
+    if (storePath !== null) {
+      return { ok: false, corrupted: true, storePath, reason: "store/corrupted", runs: null };
+    }
+    if (isObject3(body) === false) return { ok: false, corrupted: false, reason: "shape", storePath: null, runs: null };
+    if (body.ok !== true) return { ok: false, corrupted: false, reason: text(body.reason) ?? text(body.code) ?? "unknown", storePath: null, runs: null };
+    const rows = body.runs ?? body.records;
+    if (Array.isArray(rows) === false) return { ok: false, corrupted: false, reason: "shape", storePath: null, runs: null };
+    const remote = new Set(Array.isArray(body.remoteLogRunIds) ? body.remoteLogRunIds : []);
+    return {
+      ok: true,
+      corrupted: false,
+      storePath: null,
+      workspaceId: text(hint.workspaceId),
+      runs: rows.filter((row) => isObject3(row) && text(row.runId) !== null).map((row) => remote.has(row.runId) ? { ...row, remoteLog: true } : row),
+      preparing: preparingOf(body.preparing)
+    };
+  }
+  function preparingOf(raw) {
+    if (isObject3(raw) === false) return null;
+    const runId = text(raw.runId);
+    const configId = text(raw.configId);
+    const phase = text(raw.phase);
+    if (runId === null || configId === null || phase === null) return null;
+    const elapsedMs = Number.isFinite(raw.elapsedMs) && raw.elapsedMs >= 0 ? raw.elapsedMs : 0;
+    return {
+      runId,
+      configId,
+      workspace: text(raw.workspace),
+      label: text(raw.label) ?? configId,
+      phase,
+      elapsedMs
+    };
+  }
+  function workspaceIdentityOf(raw) {
+    if (isObject3(raw) === false) return null;
+    const id = text(raw.workspaceId) ?? text(raw.id);
+    if (id === null) return null;
+    const path = text(raw.path) ?? text(raw.root) ?? text(raw.title);
+    if (path === null) return null;
+    return { id, path, title: text(raw.title) ?? path };
+  }
+  function readScanResponse(body, hint = {}) {
+    const storePath = storeCorruptedOf(body);
+    const empty = { workspace: null, identityMissing: true, configs: [], groups: [], runs: [], notes: [], unownedTasks: [] };
+    if (storePath !== null) return { ok: false, corrupted: true, storePath, reason: "store/corrupted", ...empty };
+    if (isObject3(body) === false) return { ok: false, corrupted: false, reason: "shape", ...empty };
+    if (body.ok !== true) {
+      const code = text(body.code);
+      const corrupted = code === "config/corrupted";
+      return {
+        ok: false,
+        corrupted,
+        reason: text(body.reason) ?? code ?? "unknown",
+        detail: text(body.detail) ?? null,
+        settingsCorrupted: body.settingsCorrupted === true,
+        // 恢复入口要打开两个文件/所在目录:路径由后端按工作区算好一起带出
+        paths: corrupted ? {
+          workspace: text(body.workspace) ?? null,
+          tasks: text(body.tasksPath) ?? null,
+          supplement: text(body.supplementPath) ?? null,
+          legacy: text(body.legacyPath) ?? null
+        } : null,
+        ...empty
+      };
+    }
+    const identity = identityFromScan(body, hint);
+    return {
+      ok: true,
+      corrupted: false,
+      reason: null,
+      workspace: identity,
+      identityMissing: identity === null,
+      configs: list(body.configs).filter((config) => isObject3(config) && text(config.configId) !== null),
+      groups: list(body.groups).filter((group) => isObject3(group) && text(group.name) !== null),
+      runs: list(body.runs).filter((row) => isObject3(row) && text(row.runId) !== null),
+      // 对账提示与未归属任务:详情区第 5 项用(面板 /scan 带出,Agent scan 不带)
+      notes: list(body.notes).filter((note) => isObject3(note)),
+      unownedTasks: list(body.unownedTasks).filter((item) => typeof item === "string"),
+      revision: body.revision ?? null,
+      // `.vscode` 可读不可写:置灰态(不是损坏);缺省按可写
+      writable: body.writable !== false,
+      settingsCorrupted: body.settingsCorrupted === true
+    };
+  }
+  function identityFromScan(body, hint) {
+    const raw = body.workspace;
+    if (isObject3(raw) === true) return workspaceIdentityOf(raw);
+    const path = text(raw);
+    const id = text(hint.workspaceId);
+    if (path === null || id === null) return null;
+    return { id, path, title: text(hint.title) ?? path };
+  }
+  function recordWorkspaceOf(record) {
+    if (isObject3(record) === false) return null;
+    return text(record.workspace);
+  }
+  var recordsInWorkspace = (runs, workspacePath) => workspacePath === null ? [] : (runs ?? []).filter((record) => recordWorkspaceOf(record) === workspacePath);
+  function applyRunFrame(runs, frame) {
+    if (isObject3(frame) === false) return runs;
+    const runId = text(frame.runId);
+    if (runId === null) return runs;
+    const runSeq = Number.isInteger(frame.runSeq) && frame.runSeq > 0 ? frame.runSeq : null;
+    if (runSeq === null) return runs;
+    if (frame.kind === "state") {
+      const record = { ...frame, runId, runSeq };
+      delete record.kind;
+      const index = runs.findIndex((row) => row.runId === runId);
+      if (index === -1) return [...runs, { ...record, logOriginUnknown: true }];
+      const next = [...runs];
+      if (Number.isInteger(runs[index].runSeq) && runs[index].runSeq > runSeq) return runs;
+      const prior = runs[index];
+      const changed = prior.runSeq !== runSeq || record.state !== void 0 && prior.state !== record.state;
+      const details = changed ? { failureStage: null, failureDetail: null, exitCode: null } : null;
+      next[index] = prior.runSeq === runSeq ? { ...prior, ...details, ...record } : { ...prior, ...details, ...record, remoteLog: false, logPath: null, logOriginUnknown: true };
+      return next;
+    }
+    if (frame.kind === "end") {
+      const index = runs.findIndex((row) => row.runId === runId);
+      if (index === -1) return runs;
+      if (Number.isInteger(runs[index].runSeq) && runs[index].runSeq !== runSeq) return runs;
+      const reason = text(frame.reason) ?? "";
+      const recordGone = reason === "cleared" || reason === "cancelled" || reason === "interrupted";
+      if (recordGone === false) return runs;
+      return runs.filter((row) => row.runId !== runId);
+    }
+    return runs;
+  }
+
+  // src/model/once.js
+  var isOnceRunId = (id) => typeof id === "string" && id.startsWith("ai-once:");
+  function onceRecord(config, workspace) {
+    const record = config?.onceRun;
+    return config?.ephemeral === true && isOnceRunId(config.configId) && record && record.workspace === workspace && record.runId === config.configId && record.configId === config.configId ? record : null;
+  }
+  function findOnce(state, id) {
+    return onceRecord(state.configs.find((config) => config.configId === id), state.loaded?.path);
+  }
+  function applyOnceFrame(state, frame) {
+    const record = findOnce(state, frame.runId);
+    if (!record || record.runSeq !== frame.runSeq || frame.workspace && frame.workspace !== record.workspace) return state;
+    if (frame.kind === "state" && frame.state === "running" && record.state !== "running") return state;
+    const [next] = applyRunFrame([record], frame);
+    if (next === record) return state;
+    if (next) return {
+      ...state,
+      configs: state.configs.map((item) => item.onceRun === record ? { ...item, onceRun: next } : item)
+    };
+    const configs = state.configs.filter((item) => item.onceRun !== record);
+    const groups = configs.some((item) => item.ephemeral) ? state.groups : state.groups.filter((group) => !group.ephemeral);
+    return { ...state, configs, groups };
+  }
+  function replaceOnce(state, snapshot) {
+    const configs = state.configs.filter((item) => !item.ephemeral);
+    const groups = state.groups.filter((group) => !group.ephemeral);
+    const tasks = snapshot.configs.filter((item) => onceRecord(item, state.loaded.path));
+    const names = new Set(groups.map((group) => group.name));
+    const extra = snapshot.groups.filter((group) => group.ephemeral && !names.has(group.name) && tasks.some((item) => item.group === group.name));
+    return { ...state, configs: configs.concat(tasks), groups: groups.concat(extra) };
+  }
+  function createOnceReads() {
+    const pending = /* @__PURE__ */ new Set();
+    let sequence = 0;
+    let applied = 0;
+    return {
+      begin(workspaceId) {
+        const read = { workspaceId, seq: ++sequence, frames: /* @__PURE__ */ new Map() };
+        pending.add(read);
+        return read;
+      },
+      cancel(read) {
+        pending.delete(read);
+      },
+      note(frame) {
+        for (const read of pending) read.frames.set(frame.runId, frame);
+      },
+      merge(read, current, next, snapshot) {
+        pending.delete(read);
+        if (!next.loaded || next.loaded.id !== read.workspaceId) return next;
+        if (read.seq < applied && current.loaded?.id === next.loaded.id && current.loaded.path === next.loaded.path) {
+          return current === next ? current : replaceOnce(next, current);
+        }
+        if (snapshot?.workspace !== next.loaded.path || !Array.isArray(snapshot.configs) || !Array.isArray(snapshot.groups)) return next;
+        applied = read.seq;
+        let result = replaceOnce(next, snapshot);
+        for (const frame of read.frames.values()) result = applyOnceFrame(result, frame);
+        return result;
+      }
+    };
+  }
+
   // src/client-list/state.js
   function createListState() {
     return {
@@ -8305,7 +8512,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     const selectedConfigId = selected?.configId ?? null;
     const selectedHit = (runId) => selectedRunId !== null && selectedRunId === runId;
     const configRows = (configs ?? []).map((config) => {
-      const record = recordOfConfig.get(config.configId) ?? null;
+      const record = config.ephemeral === true ? onceRecord(config, workspacePath) : recordOfConfig.get(config.configId) ?? null;
       const plan = configRowVisibility({ record, config, showHidden: list2?.showHidden === true, anomaly });
       const blocked = blocksRow({ record, anomaly });
       const visible = plan.show === true && blocked === false;
@@ -8428,15 +8635,17 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       }
     ];
   }
-  function rowMenuOf({ kind, state, hidden = false, anomaly = ANOMALY.NONE, belongsOther = false, temp = false, cancelRestart = false, ephemeral = false }) {
-    if (ephemeral === true) {
-      return [{ id: "copyConfigId", text: listText.menu.copyConfigId, enabled: true, title: null, level: "record", confirm: null, group: "ids" }];
-    }
+  function rowMenuOf({ kind, state, hidden = false, anomaly = ANOMALY.NONE, belongsOther = false, temp = false, cancelRestart = false, ephemeral = false, clearing = false }) {
     const gray = grayReasonsOf({ anomaly, belongsOther });
     const owned = state !== "idle";
     const terminal = TERMINAL.has(state) === true;
     const items = [];
     const push = (id, text3, enabled, title = null, level = "record", confirm = null, group = "start") => items.push({ id, text: text3, enabled, title: enabled === true ? null : title, level, confirm, group });
+    if (ephemeral) {
+      if (terminal) push("clear", listText.menu.clearOnce, !clearing, listText.clearDeletedBusy, "record", "clear", "run");
+      push("copyConfigId", listText.menu.copyConfigId, true, null, "record", null, "ids");
+      return items;
+    }
     for (const entry of buttonTableOf({ state, gray, cancelRestart })) {
       push(entry.id, entry.text, entry.enabled, entry.title, "record", null, "run");
     }
@@ -8600,6 +8809,13 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           },
           row.logOpen?.label ?? (row.logOpen?.copyOnly ? "复制远程日志路径" : row.logOpen?.armed ? "再次点击打开日志" : row.logOpen?.pending ? "正在打开" : "打开原始日志文件")
         ),
+        row.config?.ephemeral && row.record?.logPath && !row.logOpen?.failureTitle ? h("button", {
+          type: "button",
+          className: "rd-menu__item",
+          role: "menuitem",
+          "data-role": "copy-log-path",
+          onClick: () => onLogCopy(row)
+        }, "复制原始日志文件路径") : null,
         row.logOpen?.failureTitle === null || row.logOpen?.failureTitle === void 0 ? null : h(
           "div",
           {
@@ -9520,7 +9736,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   }
 
   // src/model/list.js
-  var text = (value) => typeof value === "string" && value.trim() !== "" ? value.trim() : null;
+  var text2 = (value) => typeof value === "string" && value.trim() !== "" ? value.trim() : null;
   var integer = (value) => Number.isInteger(value) ? value : null;
   function compareKey(a, b) {
     if (a === b) return 0;
@@ -9534,14 +9750,14 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   function reduceSequence({ configs, groups }) {
     const members = /* @__PURE__ */ new Map();
     for (const config of configs) {
-      const name = text(config.group);
+      const name = text2(config.group);
       if (name === null) continue;
       if (members.has(name) === false) members.set(name, []);
       members.get(name).push(config);
     }
     const units = [];
     for (const config of configs) {
-      if (text(config.group) !== null) continue;
+      if (text2(config.group) !== null) continue;
       units.push({
         kind: "config",
         key: integer(config.order),
@@ -9551,7 +9767,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       });
     }
     for (const group of groups) {
-      const name = text(group.name);
+      const name = text2(group.name);
       if (name === null) continue;
       const own = members.get(name) ?? [];
       const orders = own.map((config) => integer(config.order)).filter((order) => order !== null);
@@ -9561,7 +9777,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         // 有成员时取成员最小 order;没有成员才用 lastOrder;从未有过成员是 null
         key: memberKey ?? integer(group.lastOrder),
         group: name,
-        title: text(group.title) ?? name,
+        title: text2(group.title) ?? name,
         meta: group,
         // 组内顺序:按 order,键相同按 configId 字典序
         members: [...own].sort((a, b) => compareKey(integer(a.order), integer(b.order)) || compareText(a.configId, b.configId))
@@ -9673,148 +9889,6 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     view.addEventListener("pointercancel", end);
     view.addEventListener("blur", end);
     return { cancel: () => end() };
-  }
-
-  // src/model/readout.js
-  var isObject3 = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-  var text2 = (value) => typeof value === "string" && value.trim() !== "" ? value.trim() : null;
-  var list = (value) => Array.isArray(value) ? value : [];
-  function storeCorruptedOf(body) {
-    if (isObject3(body) === false) return null;
-    if (body.ok !== false) return null;
-    if (body.code !== "store/corrupted") return null;
-    const store = text2(body.store) ?? "runs";
-    if (store !== "runs") return null;
-    return text2(body.path) ?? text2(body.detail) ?? "";
-  }
-  function readRunsResponse(body, hint = {}) {
-    const storePath = storeCorruptedOf(body);
-    if (storePath !== null) {
-      return { ok: false, corrupted: true, storePath, reason: "store/corrupted", runs: null };
-    }
-    if (isObject3(body) === false) return { ok: false, corrupted: false, reason: "shape", storePath: null, runs: null };
-    if (body.ok !== true) return { ok: false, corrupted: false, reason: text2(body.reason) ?? text2(body.code) ?? "unknown", storePath: null, runs: null };
-    const rows = body.runs ?? body.records;
-    if (Array.isArray(rows) === false) return { ok: false, corrupted: false, reason: "shape", storePath: null, runs: null };
-    const remote = new Set(Array.isArray(body.remoteLogRunIds) ? body.remoteLogRunIds : []);
-    return {
-      ok: true,
-      corrupted: false,
-      storePath: null,
-      workspaceId: text2(hint.workspaceId),
-      runs: rows.filter((row) => isObject3(row) && text2(row.runId) !== null).map((row) => remote.has(row.runId) ? { ...row, remoteLog: true } : row),
-      preparing: preparingOf(body.preparing)
-    };
-  }
-  function preparingOf(raw) {
-    if (isObject3(raw) === false) return null;
-    const runId = text2(raw.runId);
-    const configId = text2(raw.configId);
-    const phase = text2(raw.phase);
-    if (runId === null || configId === null || phase === null) return null;
-    const elapsedMs = Number.isFinite(raw.elapsedMs) && raw.elapsedMs >= 0 ? raw.elapsedMs : 0;
-    return {
-      runId,
-      configId,
-      workspace: text2(raw.workspace),
-      label: text2(raw.label) ?? configId,
-      phase,
-      elapsedMs
-    };
-  }
-  function workspaceIdentityOf(raw) {
-    if (isObject3(raw) === false) return null;
-    const id = text2(raw.workspaceId) ?? text2(raw.id);
-    if (id === null) return null;
-    const path = text2(raw.path) ?? text2(raw.root) ?? text2(raw.title);
-    if (path === null) return null;
-    return { id, path, title: text2(raw.title) ?? path };
-  }
-  function readScanResponse(body, hint = {}) {
-    const storePath = storeCorruptedOf(body);
-    const empty = { workspace: null, identityMissing: true, configs: [], groups: [], runs: [], notes: [], unownedTasks: [] };
-    if (storePath !== null) return { ok: false, corrupted: true, storePath, reason: "store/corrupted", ...empty };
-    if (isObject3(body) === false) return { ok: false, corrupted: false, reason: "shape", ...empty };
-    if (body.ok !== true) {
-      const code = text2(body.code);
-      const corrupted = code === "config/corrupted";
-      return {
-        ok: false,
-        corrupted,
-        reason: text2(body.reason) ?? code ?? "unknown",
-        detail: text2(body.detail) ?? null,
-        settingsCorrupted: body.settingsCorrupted === true,
-        // 恢复入口要打开两个文件/所在目录:路径由后端按工作区算好一起带出
-        paths: corrupted ? {
-          workspace: text2(body.workspace) ?? null,
-          tasks: text2(body.tasksPath) ?? null,
-          supplement: text2(body.supplementPath) ?? null,
-          legacy: text2(body.legacyPath) ?? null
-        } : null,
-        ...empty
-      };
-    }
-    const identity = identityFromScan(body, hint);
-    return {
-      ok: true,
-      corrupted: false,
-      reason: null,
-      workspace: identity,
-      identityMissing: identity === null,
-      configs: list(body.configs).filter((config) => isObject3(config) && text2(config.configId) !== null),
-      groups: list(body.groups).filter((group) => isObject3(group) && text2(group.name) !== null),
-      runs: list(body.runs).filter((row) => isObject3(row) && text2(row.runId) !== null),
-      // 对账提示与未归属任务:详情区第 5 项用(面板 /scan 带出,Agent scan 不带)
-      notes: list(body.notes).filter((note) => isObject3(note)),
-      unownedTasks: list(body.unownedTasks).filter((item) => typeof item === "string"),
-      revision: body.revision ?? null,
-      // `.vscode` 可读不可写:置灰态(不是损坏);缺省按可写
-      writable: body.writable !== false,
-      settingsCorrupted: body.settingsCorrupted === true
-    };
-  }
-  function identityFromScan(body, hint) {
-    const raw = body.workspace;
-    if (isObject3(raw) === true) return workspaceIdentityOf(raw);
-    const path = text2(raw);
-    const id = text2(hint.workspaceId);
-    if (path === null || id === null) return null;
-    return { id, path, title: text2(hint.title) ?? path };
-  }
-  function recordWorkspaceOf(record) {
-    if (isObject3(record) === false) return null;
-    return text2(record.workspace);
-  }
-  var recordsInWorkspace = (runs, workspacePath) => workspacePath === null ? [] : (runs ?? []).filter((record) => recordWorkspaceOf(record) === workspacePath);
-  function applyRunFrame(runs, frame) {
-    if (isObject3(frame) === false) return runs;
-    const runId = text2(frame.runId);
-    if (runId === null) return runs;
-    const runSeq = Number.isInteger(frame.runSeq) && frame.runSeq > 0 ? frame.runSeq : null;
-    if (runSeq === null) return runs;
-    if (frame.kind === "state") {
-      const record = { ...frame, runId, runSeq };
-      delete record.kind;
-      const index = runs.findIndex((row) => row.runId === runId);
-      if (index === -1) return [...runs, { ...record, logOriginUnknown: true }];
-      const next = [...runs];
-      if (Number.isInteger(runs[index].runSeq) && runs[index].runSeq > runSeq) return runs;
-      const prior = runs[index];
-      const changed = prior.runSeq !== runSeq || record.state !== void 0 && prior.state !== record.state;
-      const details = changed ? { failureStage: null, failureDetail: null, exitCode: null } : null;
-      next[index] = prior.runSeq === runSeq ? { ...prior, ...details, ...record } : { ...prior, ...details, ...record, remoteLog: false, logPath: null, logOriginUnknown: true };
-      return next;
-    }
-    if (frame.kind === "end") {
-      const index = runs.findIndex((row) => row.runId === runId);
-      if (index === -1) return runs;
-      if (Number.isInteger(runs[index].runSeq) && runs[index].runSeq !== runSeq) return runs;
-      const reason = text2(frame.reason) ?? "";
-      const recordGone = reason === "cleared" || reason === "cancelled" || reason === "interrupted";
-      if (recordGone === false) return runs;
-      return runs.filter((row) => row.runId !== runId);
-    }
-    return runs;
   }
 
   // src/model/session.js
@@ -10054,6 +10128,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const LOG_RECOVER_MAX_PAGES = 64;
       const LOG_RECOVER_MAX_FAILURES = 3;
       const SELECTED_RETRY_MIN_MS = 1e3;
+      const ONCE_REFRESH_MIN_MS = 1e3;
       const SELECTED_RETRY_MAX_MS = 30 * SELECTED_RETRY_MIN_MS;
       const LINE_SCAN_CHUNK = 64 * 1024;
       const STATE_LABEL = {
@@ -11652,9 +11727,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           reader.releaseLock();
         }
       };
-      function frameStreamUrl({ runId = null, runSeq = null, atByte = null }) {
+      function frameStreamUrl({ runId = null, runSeq = null, atByte = null, workspaceId = null }) {
         const params = new URLSearchParams({ clientId: PANEL_ID_VALUE });
         if (typeof runId === "string" && runId !== "") params.set("runId", runId);
+        if (workspaceId !== null) params.set("workspaceId", workspaceId);
         if (typeof runSeq === "number") params.set("seq", String(runSeq));
         if (typeof atByte === "number") params.set("at", String(atByte));
         return `${API_PREFIX}/events?${params.toString()}`;
@@ -12184,6 +12260,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const EditorView = createEditorView(h, { useState, useEffect, useRef, toolIcon });
       const LogView = ({
         runId,
+        workspaceId,
         generation = null,
         record,
         searchState,
@@ -12296,7 +12373,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           setInFlight((count) => count + 1);
           let result;
           try {
-            result = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`, { signal: opening.signal });
+            result = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`, { signal: opening.signal }, workspaceId);
           } catch (error2) {
             if (opening.signal.aborted) return;
             throw error2;
@@ -12353,7 +12430,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (frame.runSeq !== seqRef.current) continue;
             takeOutput(frame);
           }
-        }, [runId, noRecord, clearGaps, takeOutput, cancelOpening]);
+        }, [runId, workspaceId, noRecord, clearGaps, takeOutput, cancelOpening]);
         const loadEarlier = useCallback(async () => {
           if (upInFlight.current || atStartRef.current) return;
           const first = linesRef.current[0];
@@ -12363,7 +12440,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           try {
             const want = stepRef.current;
             const result = await fetchJson(
-              `/runs/${encodeURIComponent(runId)}/log?beforeLine=${first.line}&limitLines=${want}${seqQuery(runSeqRef.current)}`
+              `/runs/${encodeURIComponent(runId)}/log?beforeLine=${first.line}&limitLines=${want}${seqQuery(runSeqRef.current)}`,
+              null,
+              workspaceId
             );
             if (!aliveRef.current || seqOrderOf(result.runSeq, seqRef.current) === "stale") return;
             if (result.ok === false) {
@@ -12391,17 +12470,19 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             upInFlight.current = false;
             setInFlight((count) => Math.max(0, count - 1));
           }
-        }, [runId]);
+        }, [runId, workspaceId]);
         useEffect(() => {
           linesRef.current = lines;
         }, [lines]);
         const catchupPage = useCallback(
           async (fromByte) => {
             return fetchJson(
-              `/runs/${encodeURIComponent(runId)}/log?afterByte=${fromByte}&limitLines=${LOG_RECOVER_PAGE_LINES}${seqQuery(runSeqRef.current)}`
+              `/runs/${encodeURIComponent(runId)}/log?afterByte=${fromByte}&limitLines=${LOG_RECOVER_PAGE_LINES}${seqQuery(runSeqRef.current)}`,
+              null,
+              workspaceId
             );
           },
-          [runId]
+          [runId, workspaceId]
         );
         const runRecovery = useCallback(
           async (token, triggeredBy, fromConnection) => {
@@ -12423,7 +12504,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               const partial = linesRef.current.at(-1)?.ended === false;
               let page;
               try {
-                page = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`);
+                page = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`, null, workspaceId);
               } catch (caught) {
                 failed(String(caught?.message ?? caught));
                 return;
@@ -12525,7 +12606,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               if (flowRef.current === token) flowRef.current = null;
             }
           },
-          [runId, catchupPage, reload, takeOutput, loaded]
+          [runId, workspaceId, catchupPage, reload, takeOutput, loaded]
         );
         const [viewBottom, setViewBottom] = useState(true);
         const [clearedView, setClearedView] = useState(false);
@@ -12832,7 +12913,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const connect = (reconnecting) => {
             timer = null;
             if (disposed || pageSession.replayPending || gate !== pageSession.replayGate || goneRef.current) return;
-            const url = frameStreamUrl({ runId, runSeq: seqForStream, atByte: cursor.current });
+            const url = frameStreamUrl({ runId, runSeq: seqForStream, atByte: cursor.current, workspaceId });
             const current = () => !disposed && close === disconnect;
             const disconnect = openFrameStream(url, {
               frame: (frame) => {
@@ -12861,7 +12942,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             drop();
             if (pageSession.dropSelected === drop) pageSession.dropSelected = null;
           };
-        }, [runId, noRecord, seqForStream, gate]);
+        }, [runId, noRecord, seqForStream, gate, workspaceId]);
         useEffect(() => {
           aliveRef.current = true;
           goneRef.current = false;
@@ -13073,6 +13154,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           // 右键菜单、删除/清理的二次确认:同一时刻最多一个
           menu: null,
           confirm: null,
+          clearingOnce: /* @__PURE__ */ new Set(),
+          onceReads: createOnceReads(),
           // 首次读取成功前不把连上当作重连
           runsReady: false,
           // 重放进行中:到达的状态帧只记残留,重放完成后再按序并入
@@ -13130,7 +13213,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const logActionsRef = useRef(null);
         const [busy, setBusy] = useState(false);
         const state = pageSession.state;
-        const openLogRun = pageSession.openLogRunId === null ? null : state.runs.find((run) => run.runId === pageSession.openLogRunId) ?? null;
+        const openLogRun = pageSession.openLogRunId === null ? null : isOnceRunId(pageSession.openLogRunId) ? findOnce(state, pageSession.openLogRunId) : state.runs.find((run) => run.runId === pageSession.openLogRunId) ?? null;
+        const logWorkspaceId = isOnceRunId(openLogRun?.runId) ? state.loaded.id : null;
         const openLogGeneration = pageSession.openLogRunId === null ? null : `${pageSession.openLogRunId}:${openLogRun?.runSeq ?? "idle"}`;
         const invokeLogAction = useCallback((id) => {
           const actions = logActionsRef.current;
@@ -13159,9 +13243,94 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }, [bump, openLogGeneration]);
         useEffect(() => () => pageSession.rowDrag?.cancel(), []);
         const readFramesRef = useRef(null);
+        const { onceReads } = pageSession;
+        const onceRefresh = useMemo(() => ({ pending: null, timer: null, earliest: 0, missing: /* @__PURE__ */ new Set(), reconcile: false }), []);
+        function cancelOnceRefresh() {
+          onceRefresh.pending?.abort();
+          onceRefresh.pending = null;
+          clearTimeout(onceRefresh.timer);
+          onceRefresh.timer = null;
+          onceRefresh.earliest = 0;
+          onceRefresh.reconcile = false;
+          onceRefresh.missing.clear();
+        }
+        useEffect(() => {
+          onceRefresh.active = true;
+          return () => {
+            onceRefresh.active = false;
+            cancelOnceRefresh();
+          };
+        }, []);
+        function mergeOnce(read, next, body, scan) {
+          const snapshot = body?.ok && body.once?.workspace === next.loaded?.path ? body.once : scan?.ok ? scan : null;
+          pageSession.state = onceReads.merge(read, pageSession.state, next, snapshot);
+          const loaded = pageSession.state.loaded;
+          if (read.workspaceId !== loaded?.id) return;
+          for (const frame of read.frames.values()) {
+            if (frame.kind === "state" && frame.workspace === loaded.path && !findOnce(pageSession.state, frame.runId)) {
+              onceRefresh.missing.add(frame.runId);
+            }
+          }
+          refreshMissingOnce();
+        }
+        async function refreshMissingOnce() {
+          const refresh = onceRefresh;
+          const { loaded } = pageSession.state;
+          if (!refresh.active || !loaded || refresh.pending || refresh.timer !== null) return;
+          for (const id of refresh.missing) if (findOnce(pageSession.state, id)) refresh.missing.delete(id);
+          if (!refresh.reconcile && !refresh.missing.size) return;
+          const wait = refresh.earliest - Date.now();
+          if (wait > 0) {
+            refresh.timer = setTimeout(() => {
+              refresh.timer = null;
+              void refreshMissingOnce();
+            }, wait);
+            return;
+          }
+          refresh.missing.clear();
+          refresh.reconcile = false;
+          const request = new AbortController();
+          refresh.pending = request;
+          refresh.earliest = Date.now() + ONCE_REFRESH_MIN_MS;
+          const read = onceReads.begin(loaded.id);
+          try {
+            const body = await fetchJson("/scan?once=1", { signal: request.signal }, loaded.id).catch(() => null);
+            if (request.signal.aborted || !sameLoaded(loaded) || !body?.ok) return;
+            mergeOnce(read, pageSession.state, null, body);
+            if (isOnceRunId(pageSession.selectedRunId)) correctSelection();
+            bump();
+          } finally {
+            onceReads.cancel(read);
+            if (refresh.pending === request) {
+              refresh.pending = null;
+              void refreshMissingOnce();
+            }
+          }
+        }
+        function receiveOnce(frame) {
+          if (frame.runSeq !== 1 || frame.kind !== "state" && frame.kind !== "end") return;
+          onceReads.note(frame);
+          const { loaded } = pageSession.state;
+          if (frame.kind === "end") onceRefresh.missing.delete(frame.runId);
+          if (frame.kind === "state" && (!loaded || frame.workspace !== loaded.path)) return;
+          if (frame.kind === "state" && !findOnce(pageSession.state, frame.runId)) {
+            onceRefresh.missing.add(frame.runId);
+            void refreshMissingOnce();
+            return;
+          }
+          const next = applyOnceFrame(pageSession.state, frame);
+          if (next === pageSession.state) return;
+          pageSession.state = next;
+          if (frame.kind === "end") {
+            pageSession.notices = pageSession.notices.filter((item) => item.configId !== frame.runId);
+            if (pageSession.selectedRunId === frame.runId) correctSelection();
+          }
+          bump();
+        }
         const reportGeneration = useCallback((runSeq, kind, frame) => {
           const id = pageSession.openLogRunId;
           if (id === null || frame.runId !== id || !Number.isInteger(runSeq)) return;
+          if (isOnceRunId(id)) return receiveOnce(frame);
           const before = pageSession.state.runs;
           const current = before.find((run) => run.runId === id);
           if (!current || current.runSeq > runSeq) return;
@@ -13186,6 +13355,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const generation = pageGeneration;
           const token = ++pageSession.readToken;
           const readFrames = [];
+          let onceRead;
           readFramesRef.current = readFrames;
           const current = () => generation === pageGeneration && token === pageSession.readToken;
           setBusy(true);
@@ -13212,6 +13382,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               return;
             }
             const readId = probed.hint.workspaceId ?? target?.id ?? null;
+            onceRead = onceReads.begin(readId);
+            onceRefresh.loading = onceRead;
             const scanBody = await fetchJson(probe === true ? "/scan?probe=1" : "/scan", null, readId).catch((error) => ({ ok: false, code: "network", reason: String(error?.message ?? error) }));
             if (current() === false || channelUnavailable(scanBody)) return;
             const [runsBody, settingsBody] = await Promise.all([
@@ -13222,14 +13394,17 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             const settingsCorrupted = settingsBody?.code === "store/corrupted" && settingsBody.store === "settings";
             const settingsPath = settingsCorrupted && typeof settingsBody.path === "string" && settingsBody.path !== "" ? settingsBody.path : null;
             const readSettings = settingsBody?.ok === true || settingsCorrupted;
-            pageSession.state = applyReadResult(pageSession.state, {
+            const next = applyReadResult(pageSession.state, {
               target,
               scan: { ...readScanResponse(scanBody, { workspaceId: readId, title: target?.title ?? null }), ...readSettings ? { settingsCorrupted, settingsPath } : {} },
               runs: readRunsResponse(runsBody, { workspaceId: readId, title: target?.title ?? null })
             });
+            if (pageSession.state.loaded?.id !== next.loaded?.id || pageSession.state.loaded?.path !== next.loaded?.path) cancelOnceRefresh();
+            if (onceRead.reconcile && next.loaded?.id === readId) onceRefresh.reconcile = true;
+            mergeOnce(onceRead, next, runsBody, scanBody);
             if (pageSession.state.loadFailure === null && pageSession.state.targetUnreachable === false) pageSession.displayRows = /* @__PURE__ */ new Map();
             pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) };
-            if (pageSession.state.loadState === "ok" && !pageSession.state.targetUnreachable) correctSelection();
+            if (isOnceRunId(pageSession.selectedRunId) || pageSession.state.loadState === "ok" && !pageSession.state.targetUnreachable) correctSelection();
             pageSession.endNotices = pruneEndNotices(pageSession.endNotices, {
               runs: pageSession.state.runs,
               loadedPath: pageSession.state.loaded?.path ?? null
@@ -13241,12 +13416,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             pageSession.logOpen = openLogClearFailure(openLogReset(pageSession.logOpen));
             bump();
           } finally {
+            if (onceRefresh.loading === onceRead) onceRefresh.loading = null;
+            onceReads.cancel(onceRead);
             if (readFramesRef.current === readFrames) readFramesRef.current = null;
             if (current()) setBusy(false);
           }
         }, []);
         useEffect(() => {
           let connected = false;
+          let disconnected = false;
           let live = true;
           const noteEndNotice = (frame, before, next) => {
             const state2 = pageSession.state;
@@ -13275,6 +13453,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             frame: (frame) => {
               if (live === false) return;
               if (acceptsOnGlobal(frame) === false) return;
+              if (isOnceRunId(frame.runId)) return receiveOnce(frame);
               readFramesRef.current?.push(frame);
               if (pageSession.replayPending === true) {
                 pageSession.replayResidue.push(frame);
@@ -13310,6 +13489,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             error: () => {
               if (live === false) return;
               connected = false;
+              disconnected = true;
               pageSession.replayPending = pageSession.runsReady === true;
               pageSession.replayToken += 1;
               pageSession.cancelSelectedRecovery?.();
@@ -13319,6 +13499,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             open: () => {
               if (live === false) return;
               const reconnecting = connected === false && pageSession.runsReady === true;
+              const loading = onceRefresh.loading;
+              if (disconnected && loading && (!reconnecting || loading.workspaceId !== pageSession.state.loaded?.id)) {
+                loading.reconcile = true;
+              }
+              disconnected = false;
               connected = true;
               if (reconnecting === false) return;
               const token = ++pageSession.replayToken;
@@ -13344,17 +13529,19 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const current = () => generation === pageGeneration && token === pageSession.replayToken;
           if (current() === false) return;
           pageSession.replayPending = true;
+          const onceRead = onceReads.begin(loaded.id);
           let body;
           try {
             body = await fetchJson("/runs", null, loaded.id);
           } catch (error) {
             body = { ok: false, code: "network", reason: String(error?.message ?? error) };
           }
-          if (current() === false) return;
+          if (current() === false) return onceReads.cancel(onceRead);
           const read = readRunsResponse(body, { workspaceId: loaded.id, title: loaded.title });
           pageSession.replayPending = false;
           pageSession.replayGate = {};
           const residue = pageSession.replayResidue.splice(0);
+          mergeOnce(onceRead, pageSession.state, body);
           if (read.ok === true) {
             const older = new Map(pageSession.state.runs.map((run) => [run.runId, run]));
             pageSession.state = { ...pageSession.state, runs: read.runs.map((record) => {
@@ -14024,13 +14211,35 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           );
         };
         const sameLoaded = (before) => pageSession.state.loaded?.id === before.id && pageSession.state.loaded?.path === before.path;
+        const deleteRun = (runId, workspaceId) => fetchJson(`/runs/${encodeURIComponent(runId)}`, {
+          method: "DELETE",
+          body: JSON.stringify({ confirm: true })
+        }, workspaceId);
+        const clearOnce = async ({ runId, workspace }) => {
+          const record = findOnce(pageSession.state, runId);
+          const pending = pageSession.clearingOnce;
+          if (!sameLoaded(workspace) || !CONFIRMED_TERMINAL.has(record?.state) || pending.has(runId)) return bump();
+          pending.add(runId);
+          bump();
+          const result = await deleteRun(runId, workspace.id).catch((error) => error.status ? { code: "http", status: error.status } : { code: "network" });
+          pending.delete(runId);
+          if (pending !== pageSession.clearingOnce || !sameLoaded(workspace)) return;
+          if (result?.ok === true) {
+            receiveOnce({ kind: "end", reason: "cleared", runId, runSeq: record.runSeq });
+          } else if (findOnce(pageSession.state, runId)) {
+            pageSession.notices = pageSession.notices.filter((item) => item.configId !== runId);
+            pushNotice(`清理日志失败：${cleanupFailureReason(result)}，请重试。`, { configId: runId });
+            bump();
+          }
+        };
         const fetchBoth = async (before) => Promise.all([
           fetchJson("/runs", null, before.id).catch((error) => ({ ok: false, reason: String(error?.message ?? error) })),
           fetchJson("/scan", null, before.id).catch((error) => ({ ok: false, reason: String(error?.message ?? error) }))
         ]);
         const settleRows = async (before, { reread = false, rejectToken = pageSession.rejectToken } = {}) => {
+          const onceRead = onceReads.begin(before.id);
           const [runsBody, scanBody] = await fetchBoth(before);
-          if (sameLoaded(before) === false) return;
+          if (sameLoaded(before) === false) return onceReads.cancel(onceRead);
           const runs = readRunsResponse(runsBody, { workspaceId: before.id, title: before.title });
           const scan = readScanResponse(scanBody, { workspaceId: before.id, title: before.title });
           const next = { ...pageSession.state };
@@ -14060,7 +14269,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           } else if (scan.ok === false && scan.workspace === null) {
             next.targetUnreachable = true;
           }
-          pageSession.state = next;
+          mergeOnce(onceRead, next, runsBody, scanBody);
           if (reread === true) {
             pageSession.notices = pageSession.notices.filter((item) => item.kind === "reject" && item.rejectId !== rejectToken);
             if (pageSession.rejectToken === rejectToken) pageSession.rejected = null;
@@ -14091,7 +14300,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             } else if (action === "abandon") {
               result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}/abandon`, { method: "POST", body: "{}" }, before?.id);
             } else if (action === "clear") {
-              result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}`, { method: "DELETE", body: JSON.stringify({ confirm: true }) }, before?.id);
+              result = await deleteRun(args.runId, before?.id);
             } else if (action === "setMeta") {
               result = await fetchJson("/configs/meta", {
                 method: "PATCH",
@@ -14267,7 +14476,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 }
               }
               try {
-                const result = await fetchJson(`/runs/${encodeURIComponent(runId)}`, { method: "DELETE", body: JSON.stringify({ confirm: true }) }, before.id);
+                const result = await deleteRun(runId, before.id);
                 if (generation !== pageGeneration) return;
                 if (result?.ok === true || result?.code === "run/not-found") {
                   cleared += 1;
@@ -14295,6 +14504,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         function correctSelection() {
           const { workspacePath, runId, configId } = selectionOf(pageSession);
           const { runs, configs, loaded, storeCorrupted: storeCorrupted2, loadState } = pageSession.state;
+          if (isOnceRunId(runId)) {
+            if (!findOnce(pageSession.state, runId)) {
+              pageSession.deepOpen = false;
+              pageSession.deepFrozen = null;
+              clearSelection();
+            }
+            return;
+          }
           if (storeCorrupted2 || runId === null && configId === null) return;
           if (workspacePath === loaded?.path && loadState === "ok") {
             rememberDisplay(workspacePath, configs.find((item) => item.configId === configId));
@@ -14307,17 +14524,17 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             runs: runs.filter((run) => run.workspace === workspacePath),
             configIds: new Set(display ? [configId] : [])
           });
-          if (next === null) {
-            pageSession.selectedWorkspacePath = null;
-            pageSession.selectedRunId = null;
-            pageSession.selectedConfigId = null;
-            pageSession.selectedDisplay = null;
-            pageSession.openLogRunId = null;
-            return;
-          }
+          if (next === null) return clearSelection();
           pageSession.selectedRunId = next.runId;
           pageSession.selectedConfigId = next.configId;
           pageSession.openLogRunId = next.runId === null ? `${IDLE_PREFIX}${next.configId}` : next.runId;
+        }
+        function clearSelection() {
+          pageSession.selectedWorkspacePath = null;
+          pageSession.selectedRunId = null;
+          pageSession.selectedConfigId = null;
+          pageSession.selectedDisplay = null;
+          pageSession.openLogRunId = null;
         }
         function rememberDisplay(workspace, config) {
           pageSession.selectedDisplay = config ? { workspace, configId: config.configId, label: config.label ?? config.name ?? config.configId } : null;
@@ -14349,7 +14566,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           pageSession.rejected = null;
           bump();
         };
-        if (pageSession.logOpenKey !== null && pageSession.selectedRunId !== null && pageSession.selectedRunId !== pageSession.logOpenKey) {
+        const onceMenuId = pageSession.menu?.target?.config?.onceRun?.runId;
+        if (pageSession.logOpenKey !== null && pageSession.selectedRunId !== null && pageSession.selectedRunId !== pageSession.logOpenKey && onceMenuId !== pageSession.logOpenKey) {
           keepLogOpen(pageSession, pageSession.selectedRunId);
         }
         let logOpenDue = null;
@@ -14391,10 +14609,17 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           bump();
         };
         const menuRecord = pageSession.menu?.target?.record;
-        if (menuRecord && !pageSession.state.runs.some((run) => run.runId === menuRecord.runId && run.runSeq === menuRecord.runSeq)) {
+        const menuRun = menuRecord && (isOnceRunId(menuRecord.runId) ? findOnce(state, menuRecord.runId) : state.runs.find((run) => run.runId === menuRecord.runId));
+        if (menuRecord && (!menuRun || menuRun.runSeq !== menuRecord.runSeq)) {
           pageSession.menu = null;
           keepLogOpen(pageSession, null);
+        } else if (menuRun && isOnceRunId(menuRun.runId)) {
+          const menu = pageSession.menu;
+          menu.target.record = menuRun;
+          menu.items = rowMenuOf({ ephemeral: true, state: menuRun.state, clearing: pageSession.clearingOnce.has(menuRun.runId) });
         }
+        if (isOnceRunId(pageSession.menu?.target?.runId) && !findOnce(state, pageSession.menu.target.runId)) pageSession.menu = null;
+        if (pageSession.confirm?.kind === "clearOnce" && !findOnce(state, pageSession.confirm.runId)) pageSession.confirm = null;
         const onLogFile = (row) => {
           const record = row.record ?? null;
           const runId = record?.runId ?? null;
@@ -14412,7 +14637,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             bump();
             return;
           }
-          const path = String(record.logPath);
+          const path = isOnceRunId(runId) ? `${API_PREFIX}/runs/${encodeURIComponent(runId)}/raw?${new URLSearchParams({ workspaceId: pageSession.state.loaded.id })}` : record.logPath;
           const settle = (outcome) => {
             if (pageSession.logOpenKey === runId) pageSession.logOpen = openLogSettle(pageSession.logOpen, outcome);
             if (outcome.ok === false) pushNotice("宿主没有打开文件的能力，请复制完整路径");
@@ -14839,7 +15064,14 @@ ${state.loaded.path ?? ""}`;
           }
           if (item.id === "abandon") return void commitConfig("abandon", { runId: record?.runId, label });
           if (item.id === "clear") {
-            pageSession.confirm = {
+            pageSession.confirm = row.config?.ephemeral ? {
+              kind: "clearOnce",
+              runId: record.runId,
+              workspace: pageSession.state.loaded,
+              text: listText.clearOnceConfirm(label ?? configId),
+              notes: [listText.clearOnceWarning],
+              okText: listText.menu.clearOnce
+            } : {
               kind: "clear",
               runId: record?.runId,
               text: listText.clearConfirm(label ?? configId),
@@ -14883,6 +15115,7 @@ ${state.loaded.path ?? ""}`;
           pageSession.confirm = null;
           if (confirm.kind === "rebuildTasks") pageSession.tasksRebuild = confirm;
           if (confirm.kind === "clear") return void commitConfig("clear", { runId: confirm.runId });
+          if (confirm.kind === "clearOnce") return void clearOnce(confirm);
           if (confirm.kind === "clearDeleted") return void clearDeletedConfigs(confirm);
           if (confirm.kind === "moveToNewGroup") {
             const name = String(confirm.value ?? "").trim();
@@ -15535,6 +15768,7 @@ ${state.loaded.path ?? ""}`;
               ) : h(LogView, {
                 key: openLogGeneration,
                 runId: pageSession.openLogRunId,
+                workspaceId: logWorkspaceId,
                 generation: openLogGeneration,
                 searchState: logSearch,
                 record: openLogRun,
@@ -15588,7 +15822,7 @@ ${state.loaded.path ?? ""}`;
             runId: pageSession.openLogRunId,
             pattern: pageSession.deepFrozen?.pattern ?? "",
             options: pageSession.deepFrozen?.options ?? {},
-            fetchJson,
+            fetchJson: (path, init) => fetchJson(path, init, logWorkspaceId),
             onClose: () => {
               deepOpenRef.current = false;
               pageSession.deepOpen = false;
