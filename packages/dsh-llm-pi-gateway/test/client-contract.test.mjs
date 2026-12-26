@@ -15,23 +15,12 @@ test('颜色只引用宿主语义别名,无 var() 字面 fallback', () => {
   assert.doesNotMatch(source, /var\(--dsw-[a-z0-9-]+,\s*(#|rgb)/)
 })
 
-test('编辑卡操作行注入检测按钮,幂等标记 + MutationObserver 补插与卸载清理', () => {
-  assert.match(source, /BUTTON_ATTR = 'data-dsh-llm-pi-gateway-fingerprint'/)
-  assert.match(source, /new MutationObserver\(/)
-  assert.match(source, /querySelectorAll\(`\[\$\{BUTTON_ATTR\}\]`\)/)
-  assert.match(source, /\.remove\(\)/)
-})
-
-test('检测按钮只挂在「取消」「保存」共同容器内', () => {
-  assert.match(source, /ACTION_BUTTON_LABELS = \['取消', '保存'\]/)
-  assert.match(source, /insertBefore\(button, container\.firstElementChild\)/)
-})
-
-test('浮层仍由 provider-card slot 承载,按钮不再渲染在槽位里', () => {
+test('供应商卡片直接承载入口和浮层，不依赖编辑表单和全局 DOM 监听', () => {
   assert.match(source, /SLOT_KEY = 'llm-pi-ai'/)
   assert.match(source, /slots\.inject\('settings\.models\.provider-card'/)
   assert.match(source, /name: 'settings\.models\.provider-card'/)
-  assert.doesNotMatch(source, /h\('button', \{ type: 'button', style: UI\.btn, onClick: \(\) => setOpen\(true\) \}/)
+  assert.doesNotMatch(source, /new MutationObserver|ACTION_BUTTON_LABELS|providerIdOf/)
+  assert.match(source, /data-dsh-llm-pi-gateway-fingerprint/)
 })
 
 test('已移除检测探针,只保留识别', () => {

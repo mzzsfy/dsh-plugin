@@ -212,11 +212,14 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
           } catch (error) {
             result = { error: errorMessageOf(error instanceof Error ? error.message : String(error)) }
           }
-          const verified = !signal.aborted && !res.destroyed && monitor && isVerifiedIdentification(result)
-            ? await monitor.verify(item, true, signal) : false
+          const eligible = !signal.aborted && !res.destroyed && monitor && isVerifiedIdentification(result)
+          const verified = eligible ? await monitor.verify(item, true, signal) : false
           if (controller.signal.aborted || res.destroyed) return
           if (signal.aborted) return res.end()
           const outcome = { ...item, ...result, verified }
+          if (eligible && !verified) outcome.verificationError = '巡检资格未保存，请检查宿主存储'
+          else if (!verified && result.decision === 'scored') outcome.verificationError = monitor
+            ? '本轮样本或排名不完整，未取得巡检资格' : '巡检服务未连接'
           if (stream) return stream.finish(outcome)
           return sendJson(res, 200, { results: [outcome] })
         } finally {
