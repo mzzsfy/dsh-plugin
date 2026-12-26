@@ -3215,6 +3215,164 @@ test('删除父会话:子会话回收失败时如实返回 partial 与失败清�
 
 const IDLE_PC = new Map([['p', { status: 'idle' }], ['c', { status: 'idle' }]])
 
+const CASCADE_HEADERS = [
+  { ...HEADER, id: 'p' },
+  { ...HEADER, id: 'c', origin: 'subagent', parentSession: 'p', delegationDepth: 1 },
+]
+
+for (const [name, missing, restored] of [
+  ['扫描后代期间父会话恢复运行', false, false],
+  ['幽灵清理扫描期间父会话恢复运行', true, false],
+  ['幽灵清理扫描期间父会话被取消归档', true, true],
+]) {
+  test(`删除:${name},拒绝回收与 detach`, skipMissingDeps, async (t) => {
+    const artifacts = await makeCascadeArtifacts(missing ? ['c'] : ['p', 'c'])
+    t.after(artifacts.cleanup)
+    const agents = new Map(IDLE_PC)
+    const workspace = makeWorkspace(HEADER.cwd, ['p', 'c'])
+    let probed = false
+    const { handlers, registry, ledger } = makeCtx({
+      archivedIds: ['p'],
+      headers: async () => {
+        if (probed) {
+          await Promise.resolve()
+          if (restored) await registry.unarchiveSession('p')
+          else agents.set('p', { status: 'running' })
+        }
+        return CASCADE_HEADERS
+      },
+      agents,
+      workspaces: [workspace],
+      sessionPersistence: statPersistence(({ id }) => {
+        probed = true
+        return artifacts.paths[id] && { path: path.join(artifacts.paths[id], 'session.jsonl.zstd') }
+      }),
+    })
+    const trashed = []
+    const res = response()
+    await withTrashStub(async (target) => { trashed.push(target) }, async () => {
+      await handlers.get('/api/session-manager/delete')(request('p'), res)
+    })
+    assert.deepEqual({ trashed, attached: workspace.sessionIds }, { trashed: [], attached: ['p', 'c'] })
+    assert.equal(res.status, restored ? 409 : 400)
+    assert.deepEqual(res.body, { error: restored ? MESSAGES.archiveRevoked : MESSAGES.running })
+    assert.deepEqual(registry.archivedSessionIds, restored ? [] : ['p'])
+    assert.equal(ledger.writes, 0)
+  })
+}
+
+for (const [step, change] of [
+  ['list', '父会话取消归档'],
+  ['stat', '父会话恢复运行'],
+  ['stat', '父子同时恢复运行'],
+]) {
+  test(`幽灵级联:${step} 期间${change},不回收或 detach 父子会话`, skipMissingDeps, async (t) => {
+    const artifacts = await makeCascadeArtifacts(['c'])
+    t.after(artifacts.cleanup)
+    const agents = new Map(IDLE_PC)
+    const workspace = makeWorkspace(HEADER.cwd, ['p', 'c'])
+    const child = { header: CASCADE_HEADERS[1], location: { kind: 'jsonl', path: path.join(artifacts.paths.c, 'session.jsonl.zstd') } }
+    const { handlers, registry, ledger, emitted } = makeCtx({
+      archivedIds: ['p', 'c'],
+      headers: CASCADE_HEADERS,
+      agents,
+      workspaces: [workspace],
+      sessionPersistence: {
+        list: step === 'list' ? async () => {
+          await registry.unarchiveSession('p')
+          return [child]
+        } : undefined,
+        async stat(id) {
+          if (id === 'p') return undefined
+          await Promise.resolve()
+          agents.set('p', { status: 'running' })
+          if (change === '父子同时恢复运行') agents.set('c', { status: 'running' })
+          return child
+        },
+      },
+    })
+    const trashed = []
+    const res = response()
+    await withTrashStub(async (target) => { trashed.push(target) }, async () => {
+      await handlers.get('/api/session-manager/delete')(request('p'), res)
+    })
+    assert.deepEqual({ trashed, attached: workspace.sessionIds }, { trashed: [], attached: ['p', 'c'] })
+    assert.equal(res.status, step === 'list' ? 409 : 400)
+    assert.deepEqual(res.body, { error: step === 'list' ? MESSAGES.archiveRevoked : MESSAGES.running })
+    assert.deepEqual(registry.archivedSessionIds, step === 'list' ? ['c'] : ['p', 'c'])
+    assert.equal(ledger.writes, 0)
+    assert.deepEqual(emitted, [])
+  })
+}
+
+for (const [hasSibling, detachFailed] of [[false, false], [true, false], [false, true]]) {
+  test(`幽灵级联:首个子目录回收中父会话恢复运行,保留${hasSibling ? '其余子会话和' : ''}父会话并报告${detachFailed ? '子会话 detach 失败' : '已清理项'}`, skipMissingDeps, async (t) => {
+    const children = hasSibling ? ['c', 'd'] : ['c']
+    const artifacts = await makeCascadeArtifacts(children)
+    t.after(artifacts.cleanup)
+    const agents = new Map(IDLE_PC)
+    const workspace = makeWorkspace(HEADER.cwd, ['p', ...children], { detachError: detachFailed && new Error('child detach') })
+    const { handlers, registry, emitted } = makeCtx({
+      archivedIds: ['p', ...children],
+      headers: hasSibling ? [...CASCADE_HEADERS, { ...CASCADE_HEADERS[1], id: 'd' }] : CASCADE_HEADERS,
+      agents,
+      workspaces: [workspace],
+      sessionPersistence: statPersistence(({ id }) => artifacts.paths[id] && { path: path.join(artifacts.paths[id], 'session.jsonl.zstd') }),
+    })
+    const trashed = []
+    const res = response()
+    await withTrashStub(async (target) => {
+      trashed.push(target)
+      agents.set('p', { status: 'running' })
+    }, async () => {
+      await handlers.get('/api/session-manager/delete')(request('p'), res)
+    })
+    const retained = detachFailed ? ['p', 'c'] : hasSibling ? ['p', 'd'] : ['p']
+    assert.deepEqual({ trashed, attached: workspace.sessionIds }, { trashed: [artifacts.paths.c], attached: retained })
+    assert.deepEqual(registry.archivedSessionIds, retained)
+    assert.deepEqual(emitted.filter((item) => item.event === 'api-session/removed').map((item) => item.args), detachFailed ? [] : [['c']])
+    assert.equal(res.status, 400)
+    assert.equal(res.body.partial, true)
+    assert.ok(res.body.error.includes(MESSAGES.running) && res.body.error.includes('子会话'))
+    assert.deepEqual(res.body.cascade, detachFailed
+      ? { deleted: [], failed: [{ sessionId: 'c', error: MESSAGES.cascadeDetach, partial: true }] }
+      : { deleted: ['c'], failed: [] })
+  })
+}
+
+for (const missing of [false, true]) {
+  test(`删除:子会话 stat 期间恢复运行,${missing ? '无产物' : '有产物'}均不回收或 detach`, skipMissingDeps, async (t) => {
+    const artifacts = await makeCascadeArtifacts(missing ? ['p'] : ['p', 'c'])
+    t.after(artifacts.cleanup)
+    const agents = new Map(IDLE_PC)
+    const workspace = makeWorkspace(HEADER.cwd, ['p', 'c'])
+    const { handlers, registry } = makeCtx({
+      archivedIds: ['p', 'c'],
+      headers: CASCADE_HEADERS,
+      agents,
+      workspaces: [workspace],
+      sessionPersistence: {
+        async stat(id) {
+          await Promise.resolve()
+          if (id === 'c') agents.set('c', { status: 'running' })
+          if (!artifacts.paths[id]) return undefined
+          return { location: { kind: 'jsonl', path: path.join(artifacts.paths[id], 'session.jsonl.zstd') } }
+        },
+      },
+    })
+    const trashed = []
+    const res = response()
+    await withTrashStub(async (target) => { trashed.push(target) }, async () => {
+      await handlers.get('/api/session-manager/delete')(request('p'), res)
+    })
+    assert.deepEqual({ trashed, attached: workspace.sessionIds }, { trashed: [artifacts.paths.p], attached: ['c'] })
+    assert.equal(res.status, 200)
+    assert.equal(res.body.partial, true)
+    assert.deepEqual(res.body.cascade, { deleted: [], failed: [{ sessionId: 'c', error: MESSAGES.descendantRunning }] })
+    assert.deepEqual(registry.archivedSessionIds, ['c'])
+  })
+}
+
 // Given 资格判定通过、子会话扫描期间用户在另一窗口恢复该会话,
 // When 删除走到执行前, Then 归档资格复核失败 → 409 中止,产物与台账零副作用
 test('删除:资格判定到执行之间会话被恢复 → 409 中止且无副作用', skipMissingDeps, async () => {

@@ -845,7 +845,7 @@ export function apply(ctx, config) {
   // 级联清理:父会话删除后,子会话仍被父 catalog 引用且无独立 UI 入口;
   // 逐个走同一回收/归档清理链,失败项如实返回,不静默留产物。
   // 子会话不写已删除台账:重挂载拒绝派生子会话,台账行只会指向不可执行动作。
-  async function cascadeDeleteDescendants(records, rootId) {
+  async function cascadeDeleteDescendants(records, rootId, checkParent) {
     const persistence = ctx.get('sessionPersistence')
     const artifactMap = await listArtifactMap(persistence)
     const deleted = []
@@ -880,6 +880,14 @@ export function apply(ctx, config) {
           }
         }
       }
+      // 幽灵父尚未解绑。定位期间它若已恢复,本项及后续项都不能再处置。
+      const interrupted = checkParent?.()
+      if (interrupted) return { deleted, failed, interrupted }
+      // 定位期间可能恢复运行,即使没有目录也不能解除工作区关联。
+      if (isSessionRunning({ agents: ctx.get('agents'), sessionId })) {
+        failed.push({ sessionId, error: MESSAGES.descendantRunning })
+        continue
+      }
       if (artifactDir !== undefined) {
         const disposal = await disposeArtifact(sessionId, artifactDir)
         if (disposal.error !== undefined) {
@@ -913,15 +921,25 @@ export function apply(ctx, config) {
 
   // 产物缺失统一收尾:与幽灵分支同语义——只解除列表可见性(detach + 归档清理),
   // 不写台账(无产物可还原),级联子会话照常清理。
-  async function finishMissingSession(sessionId, records, descendants) {
-    const cascade = descendants.length > 0 ? await cascadeDeleteDescendants(records, sessionId) : undefined
+  async function finishMissingSession(sessionId, records, descendants, checkParent) {
+    const cascade = descendants.length > 0 ? await cascadeDeleteDescendants(records, sessionId, checkParent) : undefined
+    const interrupted = cascade?.interrupted ?? checkParent()
+    if (interrupted) return { interrupted, cascade }
     const cleanupError = await cleanupDeletedSession(sessionId)
     headerCache.delete(sessionId)
     return { cascade, cleanupError }
   }
 
   // 缺失收尾响应:基础文案与幽灵分支一致,级联/清理失败按既有聚合口径并入
-  function respondMissingCleanup(res, { cascade, cleanupError }) {
+  function respondMissingCleanup(res, { cascade, cleanupError, interrupted }) {
+    if (interrupted) {
+      const { deleted = [], failed = [] } = cascade ?? {}
+      const partial = deleted.length > 0 || failed.some(item => item.partial)
+      sendJson(res, interrupted.status, partial
+        ? { error: interrupted.error + ',部分子会话已处置', partial: true, cascade: { deleted, failed } }
+        : { error: interrupted.error })
+      return
+    }
     const cascadeMessage = cascade !== undefined && cascade.failed.length > 0
       ? `父会话已清理,${cascade.failed.length} 个子会话未完全清理`
       : ''
@@ -1077,40 +1095,12 @@ export function apply(ctx, config) {
               artifactMissing = true
             }
           }
-          if (artifactMissing) {
-            // 幽灵资格:已归档或台账有记录(同 id 重删的残留清理)才放行;
-            // 两者皆无的 ENOENT 可能是新建会话尚未落盘,剥离活会话属于破坏性误删
-            const archivedNow = ctx.workspaceRegistry.archivedSessionIds.map(String).includes(sessionId)
-            if (!archivedNow && !(await ledgerHasEntry(sessionId))) {
-              sendJson(res, 400, { error: MESSAGES.notArchived })
-              return
-            }
-            // 父产物已缺失不代表子产物不存在:幽灵清理同样要级联,否则遗留子会话目录
-            let ghostRecords
-            try {
-              ghostRecords = await ctx.sessionQuery.listSessions()
-            } catch (error) {
-              ctx.logger && ctx.logger.warn('session-manager 幽灵清理前列会话失败(' + sessionId + '): ' + String(error))
-              sendJson(res, 400, { error: MESSAGES.cascadeScanFailed })
-              return
-            }
-            const ghostDescendants = derivedDescendants(ghostRecords, sessionId)
-            for (const recordItem of ghostDescendants) {
-              if (isSessionRunning({ agents: ctx.get('agents'), sessionId: String(recordItem.header.id) })) {
-                sendJson(res, 400, { error: MESSAGES.descendantRunning })
-                return
-              }
-            }
-            // 幽灵收尾后持久层不再产出该会话:缓存由统一收尾失效,否则重挂载守卫被旧 header 击穿
-            respondMissingCleanup(res, await finishMissingSession(sessionId, ghostRecords, ghostDescendants))
-            return
-          }
-          // host 端到端权威:归档资格在执行前校验
-          const eligibility = deleteEligibility({
+          // 仅无产物的残留清理允许凭台账重试,避免剥离尚未落盘的新建会话。
+          const archivedBeforeScan = deleteEligibility({
             archivedIds: ctx.workspaceRegistry.archivedSessionIds.map(String),
             sessionId,
-          })
-          if (!eligibility.ok) {
+          }).ok
+          if (!archivedBeforeScan && (!artifactMissing || !(await ledgerHasEntry(sessionId)))) {
             sendJson(res, 400, { error: MESSAGES.notArchived })
             return
           }
@@ -1119,13 +1109,13 @@ export function apply(ctx, config) {
             sendJson(res, 400, { error: MESSAGES.running })
             return
           }
-          // 删除父会话前收集派生子会话并复核运行态:级联把产物移入回收站后
-          // 子会话无法继续写入,运行中的子会话必须挡住整次删除
+          // 父产物缺失时仍可能回收子目录,幽灵清理与普通删除共用执行前复核。
           let records
           try {
             records = await ctx.sessionQuery.listSessions()
           } catch (error) {
-            ctx.logger && ctx.logger.warn('session-manager 删除前列会话失败(' + sessionId + '): ' + String(error))
+            const action = artifactMissing ? '幽灵清理' : '删除'
+            ctx.logger && ctx.logger.warn('session-manager ' + action + '前列会话失败(' + sessionId + '): ' + String(error))
             sendJson(res, 400, { error: MESSAGES.cascadeScanFailed })
             return
           }
@@ -1136,16 +1126,21 @@ export function apply(ctx, config) {
               return
             }
           }
-          // 归档资格 TOCTOU 复核:资格判定到执行间隔了全量扫描(数百 ms),期间用户
-          // 可能已在另一窗口「恢复」该会话;已恢复的会话不得再移走产物(显式意图优先),
-          // 409 中止,产物与台账零副作用
-          const stillArchived = deleteEligibility({
-            archivedIds: ctx.workspaceRegistry.archivedSessionIds.map(String),
-            sessionId,
-          })
-          if (!stillArchived.ok) {
-            ctx.logger && ctx.logger.warn('session-manager 删除执行前资格复核失败(会话已恢复): ' + sessionId)
-            sendJson(res, 409, { error: MESSAGES.archiveRevoked })
+          // 归档授权可在等待中被撤回;仅凭台账清理的残留原本就不在归档中。
+          function checkParent() {
+            if (archivedBeforeScan && !deleteEligibility({ archivedIds: ctx.workspaceRegistry.archivedSessionIds.map(String), sessionId }).ok) {
+              ctx.logger && ctx.logger.warn('session-manager 删除执行前资格复核失败(会话已恢复): ' + sessionId)
+              return { status: 409, error: MESSAGES.archiveRevoked }
+            }
+            if (isSessionRunning({ agents: ctx.get('agents'), sessionId })) return { status: 400, error: MESSAGES.running }
+          }
+          const interrupted = checkParent()
+          if (interrupted) {
+            sendJson(res, interrupted.status, { error: interrupted.error })
+            return
+          }
+          if (artifactMissing) {
+            respondMissingCleanup(res, await finishMissingSession(sessionId, records, descendants, checkParent))
             return
           }
           // 处置:优先系统回收站;不可用(容器无 gio/dbus 等)降级插件回收区
@@ -1173,7 +1168,7 @@ export function apply(ctx, config) {
           }
           // 产物在探测与处置之间消失:与幽灵分支同语义,不写台账、不谎报已移入回收站
           if (disposal.missing === true) {
-            respondMissingCleanup(res, await finishMissingSession(sessionId, records, descendants))
+            respondMissingCleanup(res, await finishMissingSession(sessionId, records, descendants, checkParent))
             return
           }
           // 产物已离开原位置:该 id 的 header 缓存从此不得再被重挂载当作「仍可查到」
