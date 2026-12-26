@@ -8,6 +8,7 @@ const MAX_PENDING_WINDOWS = 64
 export const DIRECTORY_TIMEOUT_MS = 10 * 1000
 const keyOf = row => `${row.provider}/${row.model}`
 export const VERIFY_FIRST = '请先手动识别该渠道的此模型，完整验证通过后再开启巡检'
+export const INTERVAL_UNAVAILABLE = '仅可修改已开启且验证通过的巡检间隔，请刷新后重试'
 
 // 只串行化状态提交，不让上游阻塞停用操作。计时器、样本与请求均归本次启用所有。
 export function createMonitor({ history, resolveCall, active, refresh, notify, sample = sampleFingerprint }) {
@@ -37,18 +38,19 @@ export function createMonitor({ history, resolveCall, active, refresh, notify, s
     }
     jobs.set(key, job)
     if (!row.enabled) return
-    const interval = row.intervalMinutes * MINUTE_MS
-    const schedule = delay => {
+    function schedule(delay = job.row.intervalMinutes * MINUTE_MS) {
+      if (controller.signal.aborted) return
       clearTimeout(job.timer)
       job.timer = setTimeout(() => {
         if (controller.signal.aborted) return
-        schedule(interval)
+        schedule()
         // 冷加载参考库可能很慢；计费间隔以实际发问为准，而不是加载开始时间。
-        if (!active.has(key)) void run(job, key, controller.signal, () => schedule(interval))
+        if (!active.has(key)) void run(job, key, controller.signal, schedule)
       }, delay)
       job.timer.unref?.()
     }
-    schedule(immediate && !seed ? 0 : interval)
+    job.schedule = schedule
+    schedule(immediate && !seed ? 0 : undefined)
   }
 
   function scoredRow(row, result, at) {
@@ -120,6 +122,7 @@ export function createMonitor({ history, resolveCall, active, refresh, notify, s
       }
     },
     verified: () => [...verified],
+    refresh() { if (!closed) refresh() },
     canEnable,
     verify({ provider, model }, passed, signal, seed) {
       const key = `${provider}/${model}`
@@ -168,10 +171,25 @@ export function createMonitor({ history, resolveCall, active, refresh, notify, s
     async configure(config) {
       const key = keyOf(config)
       if (config.enabled && !canEnable(key)) throw new Error(VERIFY_FIRST)
+      const editing = config.action === 'interval'
+      const original = jobs.get(key)
+      if (editing && (!original?.row.enabled || !verified.has(key))) throw new Error(INTERVAL_UNAVAILABLE)
       return commit(async () => {
         if (closed) throw new Error('巡检服务已关闭')
         if (config.enabled && !canEnable(key)) throw new Error(VERIFY_FIRST)
-        const current = jobs.get(key)?.row
+        const job = jobs.get(key)
+        const current = job?.row
+        if (editing) {
+          if (job !== original || !verified.has(key)) throw new Error(INTERVAL_UNAVAILABLE)
+          if (current.intervalMinutes === config.intervalMinutes) return
+          const next = { ...current, intervalMinutes: config.intervalMinutes }
+          await save(next)
+          if (closed) return
+          job.row = next
+          job.schedule()
+          refresh()
+          return
+        }
         if (current?.enabled === config.enabled || (!current && !config.enabled)) return
         const next = config.enabled
           ? { ...config, match: null, matchedAt: null, ttftMs: null, speed: null, changes: current?.changes ?? [] }

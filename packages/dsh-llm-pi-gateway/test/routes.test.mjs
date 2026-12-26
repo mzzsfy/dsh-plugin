@@ -249,9 +249,87 @@ function verificationRoutes(t, { identify = async () => scored, monitorRoute = a
     await server.handler(url)(makeReq({ url, body, method: body ? 'POST' : 'GET', headers: { 'content-type': 'application/json' } }), res)
     return { status: res.status, body: body?.stream ? JSON.parse(/event: result\ndata: (.*)/.exec(res.body)[1]) : JSON.parse(res.body) }
   }
-  return { server, notifications, check: body => request(IDENTIFY_PATH, body), config: body => request(MONITOR_PATH, body),
+  return { server, notifications, active, dispose, check: body => request(IDENTIFY_PATH, body), config: body => request(MONITOR_PATH, body),
     summary: body => request(HISTORY_PATH, body) }
 }
+
+test('跨页快照只标记在途手测，区分同名渠道，进入和异常退出均通知刷新', async t => {
+  const first = Promise.withResolvers(), second = Promise.withResolvers()
+  const f = verificationRoutes(t, { identify: item => item.provider === 'echo' ? first.promise : second.promise })
+  f.active.add('background/m/x')
+  const checking = f.check(model)
+  const other = f.check({ ...model, provider: 'other' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual((await f.config()).body.identifying, ['echo/m/x', 'other/m/x'])
+  assert.equal(f.notifications.length, 2)
+  first.reject(new Error('offline'))
+  await checking
+  assert.deepEqual((await f.config({ ...enable, enabled: false })).body.identifying, ['other/m/x'])
+  assert.equal(f.notifications.length, 3)
+  second.resolve({ decision: 'partial' })
+  await other
+  assert.deepEqual((await f.config()).body, { monitors: [], verified: [] })
+  assert.equal(f.notifications.length, 4)
+})
+
+test('路由注销后在途手测退出释放互斥，不再通知刷新', async t => {
+  const started = Promise.withResolvers(), result = Promise.withResolvers()
+  const f = verificationRoutes(t, { identify: () => { started.resolve(); return result.promise } })
+  const res = makeRes()
+  const checking = f.server.handler(IDENTIFY_PATH)(makeReq({ url: IDENTIFY_PATH, method: 'POST',
+    headers: { 'content-type': 'application/json' }, body: model }), res)
+  await started.promise
+  f.dispose()
+  result.resolve(scored)
+  await checking
+  assert.equal(f.active.size, 0)
+  assert.deepEqual(f.notifications, [[]])
+})
+
+test('原位改间隔只接受独立的合法命令，仅对已验证的运行项生效，不重复查目录', async t => {
+  const command = { ...model, action: 'interval', intervalMinutes: 24 * 60 }
+  const rows = new Map()
+  let lookups = 0, writable = true
+  const f = verificationRoutes(t, { rows, monitorRoute: () => { lookups++; return {} },
+    putMonitor: async row => { if (!writable) throw Error('disk'); rows.set('echo/m/x', row) } })
+  await f.check(model)
+  assert.equal((await f.config(command)).status, 409)
+  const opened = await f.config({ ...enable, reasoningEffort: 'low' })
+  for (const patch of [{ intervalMinutes: undefined }, { intervalMinutes: 0 }, { intervalMinutes: 1.5 },
+    { intervalMinutes: 24 * 60 + 1 }, { intervalMinutes: '2' }, { action: 'other' }, { enabled: true },
+    { enabled: false }, { reasoningEffort: 'off' }, { stop: [model] }, { provider: 'other/path' }]) {
+    assert.equal((await f.config({ ...command, ...patch })).status, 400)
+  }
+  writable = false
+  assert.equal((await f.config(command)).status, 503)
+  assert.deepEqual(await f.config(), opened)
+  writable = true
+  const changed = await f.config(command)
+  assert.equal(changed.status, 200)
+  assert.deepEqual(changed.body, { verified: ['echo/m/x'], monitors: [{ ...opened.body.monitors[0], intervalMinutes: 24 * 60 }] })
+  assert.deepEqual((await verificationRoutes(t, { rows }).config()).body, changed.body)
+  assert.equal(lookups, 1)
+  assert.equal((await f.config({ ...enable, enabled: false })).status, 200)
+  assert.equal((await f.config({ ...command, intervalMinutes: 1 })).status, 409)
+  assert.equal(rows.get('echo/m/x').enabled, false)
+})
+
+test('原位改间隔拒绝复测中及复测失败后仍在运行的巡检，不替用户停用', async t => {
+  const started = Promise.withResolvers(), result = Promise.withResolvers()
+  const command = { ...model, action: 'interval', intervalMinutes: 2 }
+  const rows = new Map([['echo/m/x', { ...enable, verified: true, intervalMinutes: 1, reasoningEffort: 'off', match: null, changes: [] }]])
+  const f = verificationRoutes(t, { rows, identify: () => { started.resolve(); return result.promise } })
+  const checking = f.check(model)
+  await started.promise
+  assert.equal((await f.config(command)).status, 409)
+  result.resolve({ decision: 'partial' })
+  await checking
+  assert.equal((await f.config(command)).status, 409)
+  const row = rows.get('echo/m/x')
+  assert.equal(row.enabled, true)
+  assert.equal(row.verified, false)
+  assert.equal(row.intervalMinutes, 1)
+})
 
 test('页面提交成功历史不能解锁；手动识别落盘后 SSE 与巡检快照只解锁同一路由', async t => {
   const lookups = []
@@ -261,6 +339,7 @@ test('页面提交成功历史不能解锁；手动识别落盘后 SSE 与巡检
   assert.equal(denied.status, 409)
   assert.match(denied.body.error, /先.*识别/)
   assert.deepEqual((await f.check({ ...model, stream: true })).body.verified, true)
+  assert.deepEqual(f.notifications, [[], ['echo/m/x'], ['echo/m/x']])
   assert.deepEqual((await f.config()).body, { monitors: [], verified: ['echo/m/x'] })
   assert.equal((await f.config({ ...enable, provider: 'other' })).status, 409)
   assert.equal((await f.config({ ...enable, model: 'other' })).status, 409)
@@ -269,7 +348,6 @@ test('页面提交成功历史不能解锁；手动识别落盘后 SSE 与巡检
   assert.equal(opened.status, 200)
   assert.equal(opened.body.monitors[0].enabled, true)
   assert.deepEqual(opened.body.verified, ['echo/m/x'])
-  assert.deepEqual(f.notifications[0], ['echo/m/x'])
   assert.equal((await f.config({ ...enable, enabled: false })).status, 200)
 })
 
@@ -285,6 +363,7 @@ test('复测撤销旧资格：在途重启、并发开启和之前已在查目�
   await started.promise
   const retest = f.check(model)
   await checking.promise
+  assert.deepEqual((await f.config()).body, { monitors: [], verified: [], identifying: ['echo/m/x'] })
   lookup.resolve({})
   assert.equal((await opening).status, 409)
   assert.equal((await f.config(enable)).status, 409)
@@ -295,7 +374,7 @@ test('复测撤销旧资格：在途重启、并发开启和之前已在查目�
   assert.equal(repeated.verified, false)
   assert.match(repeated.verificationError, /样本或排名不完整/)
   assert.equal((await f.config(enable)).status, 409)
-  assert.deepEqual(f.notifications, [['echo/m/x'], []])
+  assert.deepEqual(f.notifications, [[], ['echo/m/x'], ['echo/m/x'], ['echo/m/x'], [], []])
 })
 
 test('开启落盘时拒绝并发复测，避免新失败和旧启动交错', async t => {
@@ -341,13 +420,15 @@ test('SSE 授予资格落盘期间断开，不发布资格且不留可恢复的�
   const pending = f.server.handler(IDENTIFY_PATH)(makeReq({ url: IDENTIFY_PATH, method: 'POST',
     headers: { 'content-type': 'application/json' }, body: { ...model, stream: true } }), res)
   await writing.promise
+  const during = await f.config()
   res.destroyed = true
   res.emit('close')
   resume.resolve()
   await pending
+  assert.deepEqual(during.body.identifying, ['echo/m/x'])
   assert.doesNotMatch(res.body, /event: result/)
-  assert.deepEqual((await f.config()).body.verified, [])
-  assert.ok(f.notifications.every(keys => !keys.length))
+  assert.deepEqual((await f.config()).body, { monitors: [], verified: [] })
+  assert.deepEqual(f.notifications, [[], [], []], '进入手测、清除未完成的授权和退出手测均通知其他页面')
   assert.equal((await verificationRoutes(t, { rows }).config(enable)).status, 409)
 })
 

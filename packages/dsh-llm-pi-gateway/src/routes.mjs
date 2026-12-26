@@ -4,7 +4,7 @@
 import { errorMessageOf, isVerifiedIdentification } from './dubias.mjs'
 import { z } from 'zod'
 import { interruptible } from './identify-run.mjs'
-import { DIRECTORY_TIMEOUT_MS, VERIFY_FIRST } from './monitor.mjs'
+import { DIRECTORY_TIMEOUT_MS, INTERVAL_UNAVAILABLE, VERIFY_FIRST } from './monitor.mjs'
 import { monitorConfig } from './history.mjs'
 import { withRouteGate } from './route-gate.mjs'
 
@@ -15,7 +15,11 @@ const HISTORY_ROUTE = `${ROUTE_PREFIX}/history`
 const MONITOR_ROUTE = `${ROUTE_PREFIX}/monitor`
 const MAX_STOPS = 200
 const stopTarget = monitorConfig.pick({ provider: true, model: true }).strict()
-const monitorRequest = z.union([monitorConfig.strict(), z.object({ stop: z.array(stopTarget).min(1).max(MAX_STOPS) }).strict()])
+const monitorRequest = z.union([
+  monitorConfig.strict(),
+  z.object({ stop: z.array(stopTarget).min(1).max(MAX_STOPS) }).strict(),
+  stopTarget.extend({ action: z.literal('interval'), intervalMinutes: monitorConfig.shape.intervalMinutes.removeDefault() }),
+])
 const JSON_CONTENT_TYPE = 'application/json; charset=utf-8'
 const SSE_CONTENT_TYPE = 'text/event-stream; charset=utf-8'
 const MAX_BODY_BYTES = 16 * 1024
@@ -89,12 +93,22 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
   const lifetime = new AbortController()
   const opening = new Map()
   const enabling = new Set()
-  const snapshot = () => ({ monitors: monitor.snapshot(), verified: monitor.verified() })
+  // active 还包含后台采样；只有手测会暂时撤销资格。
+  const identifying = new Set()
+  const snapshot = () => ({
+    monitors: monitor.snapshot(), verified: monitor.verified(),
+    ...(identifying.size && { identifying: [...identifying] }),
+  })
   async function configure(command, res) {
     const { provider, model, enabled } = command
     const key = `${provider}/${model}`
     if (lifetime.signal.aborted) return sendJson(res, 503, { error: '巡检服务已关闭' })
-    if (!enabled) {
+    if (command.action === 'interval') {
+      try { await monitor.configure(command) } catch (error) {
+        if (error?.message === INTERVAL_UNAVAILABLE) return sendJson(res, 409, { error: INTERVAL_UNAVAILABLE })
+        return sendJson(res, 503, { error: '无法保存巡检间隔，请检查宿主存储后重试' })
+      }
+    } else if (!enabled) {
       const targets = command.stop ?? [{ provider, model }]
       // 先使查目录中的旧开启失效，再一次性入队，不能在批量停用中途穿插旧命令。
       const results = await Promise.allSettled(targets.map(target => {
@@ -201,6 +215,8 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
         opening.get(key)?.abort()
         res.once?.('close', abort)
         try {
+          identifying.add(key)
+          monitor?.refresh()
           // 先撤销旧资格，避免复测期间重启后凭旧结果恢复计费。
           try { if (monitor) await monitor.verify(item, false) }
           catch { return sendJson(res, 503, { error: '无法更新上次验证，请检查宿主存储后重新识别，本次未发送请求' }) }
@@ -224,7 +240,9 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
           return sendJson(res, 200, { results: [outcome] })
         } finally {
           active.delete(key)
+          identifying.delete(key)
           res.removeListener?.('close', abort)
+          if (!lifetime.signal.aborted) monitor?.refresh()
         }
       } catch (error) {
         if (res.destroyed) return

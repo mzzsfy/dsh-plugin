@@ -7,6 +7,7 @@ import { sampleFingerprint, setDetectorForTest } from '../src/dubias.mjs'
 
 const minute = 60 * 1000
 const target = { provider: 'echo', model: 'm/x', enabled: true }
+const interval = intervalMinutes => ({ provider: target.provider, model: target.model, action: 'interval', intervalMinutes })
 const key = 'echo/m/x'
 const match = (id, probability = null) => ({ id, name: id.toUpperCase(), probability })
 
@@ -147,6 +148,126 @@ test('按路由显式启动，重复启用不额外计费；每分钟一次，�
   await f.tick()
   assert.equal(f.requests.length, 6)
   assert.deepEqual(f.monitor.snapshot()[0].changes, row.changes)
+})
+
+test('原位改间隔只替换待触发计时，保留样本、变更和错误；同值与重复开启不推迟下轮', async t => {
+  const requests = []
+  const f = await setup(t, { sample(req, route, outputs, signal, onSend) {
+    onSend()
+    requests.push({ effort: req.reasoningEffort, outputs: outputs.map(o => o.text) })
+    return requests.length === 1
+      ? { outputs: [...outputs.slice(1), { text: 'd' }], match: match('b'), ttftMs: 80, speed: 32 }
+      : { outputs, error: '上游失败' }
+  } })
+  await f.monitor.verify(target, true, undefined, { outputs: ['a', 'b', 'c'].map(text => ({ text })), match: match('a') })
+  await f.configure({ ...target, reasoningEffort: 'low' })
+  await f.tick(); await f.tick(); await f.tick(minute / 2)
+  const [before] = structuredClone(f.monitor.snapshot())
+  assert.equal(before.error, '上游失败')
+  assert.equal(before.changes.length, 1)
+  const saved = f.writes.at(-1)
+
+  await f.monitor.configure(interval(2))
+  assert.deepEqual(f.monitor.snapshot(), [{ ...before, intervalMinutes: 2 }])
+  assert.deepEqual(f.writes.at(-1), { ...saved, intervalMinutes: 2 })
+  const writes = f.writes.length
+  await f.tick(minute / 2)
+  await f.monitor.configure(interval(2))
+  await f.configure(target)
+  await f.tick(1.5 * minute - 1)
+  assert.equal(f.writes.length, writes)
+  assert.equal(f.changes.length, 1)
+  assert.equal(requests.length, 2)
+  await f.tick(1)
+  assert.equal(requests.length, 3)
+  assert.deepEqual(requests[2], { effort: 'low', outputs: ['b', 'c', 'd'] })
+  await f.tick()
+  assert.equal(requests.length, 3)
+  await f.tick()
+  assert.equal(requests.length, 4)
+})
+
+test('在途巡检改短间隔仍完成本轮，从迟到的实际发问按新间隔计时', async t => {
+  const lookup = Promise.withResolvers(), sent = []
+  const f = await setup(t, { resolveCall: () => lookup.promise, sample(req, route, outputs, signal, onSend) {
+    onSend()
+    sent.push(Date.now())
+    return { outputs: [{}], match: match('a') }
+  } })
+  await f.configure({ ...target, intervalMinutes: 3 })
+  await f.tick(0)
+  assert.ok(f.active.has(key))
+  await f.monitor.configure(interval(1))
+  await f.tick(1000)
+  lookup.resolve({})
+  await f.tick(0)
+  assert.equal(f.writes.at(-1).match.id, 'a')
+  assert.equal(f.writes.at(-1).intervalMinutes, 1)
+  await f.tick(minute - 1)
+  assert.equal(sent.length, 1)
+  await f.tick(1)
+  assert.equal(sent[1] - sent[0], minute)
+})
+
+test('本轮已发问再改间隔：迟到的评分沿用新间隔，不把计时推迟到回包', async t => {
+  const response = Promise.withResolvers(), sent = []
+  const f = await setup(t, { sample(req, route, outputs, signal, onSend) {
+    onSend()
+    sent.push(Date.now())
+    return response.promise
+  } })
+  await f.configure(target)
+  await f.tick(0)
+  assert.equal(sent.length, 1)
+  await f.tick(minute / 2)
+  await f.monitor.configure(interval(2))
+  const savedAt = Date.now()
+  await f.tick(minute / 2)
+  response.resolve({ outputs: [{}], match: match('b') })
+  await f.tick(0)
+  assert.equal(f.writes.at(-1).match.id, 'b')
+  assert.equal(f.writes.at(-1).intervalMinutes, 2)
+  await f.tick(1.5 * minute - 1)
+  assert.equal(sent.length, 1)
+  await f.tick(1)
+  assert.equal(sent[1] - savedAt, 2 * minute)
+})
+
+test('间隔写入失败不推迟原定时，重试从保存成功时起算', async t => {
+  const f = await setup(t)
+  await f.configure(target)
+  await f.tick(0); await f.tick(minute / 2)
+  f.history.putMonitor = async () => { throw Error('disk') }
+  await assert.rejects(f.monitor.configure(interval(2)), /disk/)
+  await f.tick(minute / 2)
+  assert.equal(f.requests.length, 2)
+
+  const resume = Promise.withResolvers()
+  f.history.putMonitor = () => resume.promise
+  const edit = f.monitor.configure(interval(2))
+  await f.tick(minute / 2)
+  const [during] = f.monitor.snapshot()
+  resume.resolve()
+  await edit
+  assert.equal(during.intervalMinutes, 1)
+  await f.tick(2 * minute - 1)
+  assert.equal(f.requests.length, 2)
+  await f.tick(1)
+  assert.equal(f.requests.length, 3)
+})
+
+test('并发停用已先入队，改间隔提交时复核任务，不复活或改写停用项', async t => {
+  const f = await setup(t)
+  await f.configure(target)
+  await f.tick(0)
+  const stop = f.configure({ ...target, enabled: false })
+  const edit = f.monitor.configure(interval(2))
+  await Promise.all([stop, assert.rejects(edit, /已开启/)])
+  await f.tick(2 * minute)
+  assert.equal(f.requests.length, 1)
+  assert.equal(f.writes.length, 2)
+  assert.equal(f.writes.at(-1).enabled, false)
+  assert.equal(f.writes.at(-1).intervalMinutes, 1)
 })
 
 test('查询目录耗时不挤占计费间隔；对比指标与上次有效匹配同步，不以错误轮次时间冒充', async t => {

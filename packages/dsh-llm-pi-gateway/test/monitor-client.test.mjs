@@ -68,7 +68,7 @@ async function mount(t, monitors = [], permission = 'default', connect = true) {
   const fetch = async (url, options) => {
     if (url === PATH) return fixture.directory ?? Response.json({ providers: fixture.providers, history: fixture.history })
     calls.push({ url, method: options?.method ?? 'GET', body: options?.body && JSON.parse(options.body), signal: options?.signal })
-    return fixture.respond?.(calls.at(-1)) ?? Response.json({ monitors: fixture.monitors, verified: fixture.verified })
+    return fixture.respond?.(calls.at(-1)) ?? Response.json({ monitors: fixture.monitors, verified: fixture.verified, identifying: fixture.identifying })
   }
   let definition
   window.__ModuleLoader__ = { load(entry) { definition = entry } }
@@ -172,7 +172,8 @@ test('首次使用只需识别，失败给重试，完整验证后先看费用�
   assert.equal([...document.querySelectorAll('button')].filter(n => n.textContent === '指纹检测').length, 1)
   await f.open()
   assert.ok(document.activeElement === button(f.dialog(), /^关闭$/))
-  assert.match(f.dialog().textContent, /先.*识别/)
+  assert.deepEqual([...f.dialog().querySelectorAll('nav button')].map(n => n.textContent), ['模型检测', '巡检管理'])
+  assert.doesNotMatch(f.dialog().textContent, /先点模型右侧/)
   assert.ok(!button(f.dialog(), /识别所选|对比所选/))
   assert.match(f.dialog().textContent, /3 个测试问题.*计费/)
   assert.deepEqual(f.posts(), [])
@@ -181,8 +182,9 @@ test('首次使用只需识别，失败给重试，完整验证后先看费用�
   const settings = f.dialog().querySelector('[aria-label="检测设置"]')
   assert.ok(settings?.querySelector('select[aria-label="思考等级"]'))
   assert.match(settings.textContent, /刷新路由.*参考库.*更新参考库/)
-  assert.equal(settings.closest('details'), null)
-  assert.doesNotMatch(f.dialog().textContent, /高级设置/)
+  assert.equal(settings.closest('details').open, false)
+  await click(settings.closest('details').querySelector('summary'))
+  assert.equal(settings.closest('details').open, true)
   let pass = false
   f.respond = ({ url }) => {
     if (url.endsWith('/identify')) {
@@ -259,7 +261,8 @@ test('本轮评分与巡检联动：详情可直接设置，启停后模型行�
   assert.match(card.textContent, /巡检中/)
   f.monitors = [{ ...enabled, enabled: false }]
   await click(button(f.row(), /停止巡检/))
-  assert.ok(button(card, /设置巡检/))
+  await click(button(f.row(), /确认停止/))
+  assert.ok(button(card, /恢复巡检/))
   assert.equal(f.calls.filter(c => c.url.endsWith('/identify')).length, 1)
   assert.deepEqual(f.posts().filter(c => 'enabled' in c).map(c => c.enabled), [true, false])
 })
@@ -288,7 +291,7 @@ test('宿主未提供验证字段时保留评分和已运行任务；刷新路�
   await f.tick(1000)
   for (const area of [f.row(), card]) {
     assert.match(area.textContent, /已评分/)
-    assert.match(area.textContent, /重启.*宿主/)
+    assert.match(area.textContent, /检测设置.*刷新路由/)
     assert.doesNotMatch(area.textContent, /未通过|需重新识别/)
     assert.ok(!button(area, /设置巡检/))
   }
@@ -349,6 +352,7 @@ test('另一行启停的迟到响应不能重新解锁刚复测失败的模型',
   await f.open()
   assert.ok(button(f.row(), /设置巡检/))
   await click(button(f.row('beta'), /停止巡检/))
+  await click(button(f.row('beta'), /确认停止/))
   await click(button(f.row(), /^识别$/))
   await act(() => pending.resolve(Response.json({ monitors: [], verified: ['echo/org/alpha'] })))
   assert.equal(button(f.row(), /设置巡检/), undefined)
@@ -359,7 +363,7 @@ test('另一窗口刚验证成功时，把过往失败与当前的巡检资格�
   const f = await mount(t)
   f.history.echo = { 'echo/org/alpha': { key: 'echo/org/alpha', at: stamp, failed: true, verdict: '失败：旧记录' } }
   await f.open()
-  assert.match(f.row().textContent, /已通过验证/)
+  assert.doesNotMatch(f.row().textContent, /已通过验证/)
   assert.doesNotMatch(f.row().textContent, /识别未通过/)
   assert.ok(button(f.row(), /设置巡检/))
 })
@@ -447,8 +451,13 @@ test('搜索直接展开命中渠道，筛选外已选数量可见；检测完�
   await click(f.row('gamma').querySelector('input'))
   assert.match(f.dialog().textContent, /6 条挑战.*1 项不在当前搜索结果/)
   await click(button(f.dialog(), /识别所选/))
-  await click(button(f.dialog(), /查看本批对比/))
+  assert.ok(!button(f.dialog(), /识别所选/))
+  await click(button(f.dialog(), /查看对比/))
   assert.deepEqual([...f.dialog().querySelectorAll('article')].map(n => n.getAttribute('aria-label')), ['echo/beta', 'other/gamma'])
+  await click(button(f.dialog(), /^返回列表$/))
+  assert.equal(f.dialog().querySelector('input[type=search]').value, 'gamma')
+  assert.ok(f.row('gamma').querySelector('input').checked)
+  assert.match(f.dialog().textContent, /1 项不在当前搜索结果/)
   assert.equal(f.calls.filter(c => c.url.endsWith('/identify')).length, 2)
 })
 
@@ -473,10 +482,11 @@ test('手动启停：仅所选行发送命令，默认为每分钟一次，旧�
   f.respond = null
   f.monitors = [{ ...enabled, enabled: false }]
   await click(button(f.row(), /停止巡检/))
+  await click(button(f.row(), /确认停止/))
   assert.deepEqual(f.posts()[1], { ...target, enabled: false })
   await act(() => stale.resolve(Response.json({ monitors: [enabled] })))
   assert.equal(f.float(), null)
-  assert.ok(button(f.row(), /设置巡检/))
+  assert.ok(button(f.row(), /恢复巡检/))
 })
 
 test('间隔必须是范围内的整分钟，开启采用指定间隔和思考等级；保存失败可重试', async t => {
@@ -543,7 +553,7 @@ test('重新打开后停用项保留变更日志，显示年月日、前后候�
     { ...enabled, provider: 'other', changes: [{ ...older, from: { id: 'd', name: 'Delta', probability: 1 } }] },
   ])
   await f.open()
-  assert.ok(button(f.row(), /设置巡检/))
+  assert.ok(button(f.row(), /恢复巡检/))
   await click(button(f.row(), /变更日志/))
   const log = f.row().querySelector('ol')
   assert.equal(log.children.length, 2)
@@ -736,6 +746,7 @@ test('浮窗立即识别失败就地显示原因并可再试，不停巡检，�
   }
   await click(dock(f))
   await click(button(f.float(), /^立即识别$/))
+  assert.doesNotMatch(f.float().textContent, /重启后|停止或重启/)
   await f.tick(1000); await f.send({ type: 'refresh' })
   assert.match(f.float().textContent, /1\/3.*该模型正在识别/)
   assert.ok(!button(f.float(), /^立即识别$/).disabled)
@@ -894,9 +905,10 @@ test('写结果丢失：超时解锁后按启停意图对账，实际已成功�
   assert.doesNotMatch(f.dialog().textContent, /超时|失败|未知状态/)
   f.monitors = [{ ...enabled, enabled: false }]
   await click(button(f.row(), /停止巡检/))
+  await click(button(f.row(), /确认停止/))
   await f.tick(60 * 1000)
   assert.equal(f.float(), null)
-  assert.ok(button(f.row(), /设置巡检/))
+  assert.ok(button(f.row(), /恢复巡检/))
   assert.doesNotMatch(f.dialog().textContent, /超时|失败|未知状态/)
   assert.equal(f.posts().length, 2)
 })
@@ -932,6 +944,115 @@ test('目录响应迟到时不把正在计费的路由误报为已移除', async
   assert.doesNotMatch(f.dialog().textContent, /已移除|未列出/)
   await act(() => pending.resolve(Response.json({ providers: [] })))
   assert.match(f.dialog().textContent, /当前目录未列出/)
+})
+
+test('另一窗口正在手测，不能把临时撤销当异常或重复请求；终态才按资格表判断', async t => {
+  const f = await mount(t, [enabled])
+  f.verified = []
+  f.identifying = ['echo/org/alpha']
+  await f.tick(1000); await f.reset()
+  await click(dock(f))
+  assert.doesNotMatch(f.float().textContent, /异常|仍在计费/)
+  assert.ok(button(f.float(), /识别中/).disabled)
+  await click(button(f.float(), /巡检管理/))
+  assert.match(f.dialog().textContent, /异常 0/)
+  await click(button(f.dialog(), /^模型检测$/))
+  assert.ok(button(f.row(), /识别中/).disabled)
+  assert.doesNotMatch(f.row().textContent, /已完成 0|仍在计费/)
+  f.identifying = []
+  await f.tick(1000); await f.reset()
+  assert.match(f.row().textContent, /仍在计费/)
+  assert.deepEqual(f.posts(), [])
+})
+
+test('仅本次手测结果不能为其他模型伪造完整资格表', async t => {
+  const f = await mount(t, [{ ...enabled, model: 'beta' }])
+  f.verified = undefined
+  await f.tick(1000); await f.reset()
+  await identifyOnce(f, { ...score, verified: true })
+  assert.doesNotMatch(f.row('beta').textContent, /仍在计费|停止或重启/)
+})
+
+test('按异常筛选时，重测进度与成功结果不随异常解除消失', async t => {
+  const f = await mount(t, [enabled])
+  f.verified = []
+  await f.tick(1000); await f.reset()
+  const pending = Promise.withResolvers()
+  f.respond = ({ url }) => {
+    if (url.endsWith('/identify')) return pending.promise
+    if (url.endsWith('/history')) return Response.json({ history: {} })
+  }
+  await f.open()
+  await click(button(f.dialog(), /^巡检管理$/))
+  await change(f.dialog().querySelector('select[aria-label="巡检状态"]'), 'error')
+  await click(button(f.dialog(), /立即识别/))
+  assert.match(f.dialog().textContent, /org\/alpha.*识别中/)
+  f.verified = ['echo/org/alpha']
+  await act(() => pending.resolve(new Response(`event: result\ndata: ${JSON.stringify({ ...score, verified: true })}\n\n`)))
+  assert.match(f.dialog().textContent, /org\/alpha.*Beta/)
+  assert.ok(button(f.dialog(), /停止筛选结果（0）/).disabled)
+})
+
+test('管理行原位改间隔、确认停用、按原思考等级恢复，全程不另行识别', async t => {
+  const item = { ...enabled, reasoningEffort: 'low' }
+  const f = await mount(t, [item])
+  await f.open()
+  await click(button(f.dialog(), /^巡检管理$/))
+  const row = () => f.dialog().querySelector('section[aria-label="echo"]')
+  await click(button(row(), /修改间隔/))
+  await change(row().querySelector('input[type=number]'), '0')
+  assert.ok(button(row(), /保存间隔/).disabled)
+  await change(row().querySelector('input[type=number]'), '30')
+  assert.match(row().textContent, /预计每天 48 条/)
+  f.monitors = [{ ...item, intervalMinutes: 30 }]
+  await click(button(row(), /保存间隔/))
+  assert.deepEqual(f.posts(), [{ ...target, action: 'interval', intervalMinutes: 30 }])
+  assert.equal(f.prompts, 0)
+  assert.match(row().textContent, /每 30 分钟.*3\/3.*Beta/)
+  await click(button(row(), /停止巡检/))
+  await click(button(row(), /取消/))
+  assert.equal(f.posts().length, 1)
+  await click(button(row(), /停止巡检/))
+  f.monitors = [{ ...f.monitors[0], enabled: false }]
+  await click(button(row(), /确认停止/))
+  await click(button(row(), /恢复巡检/))
+  assert.equal(row().querySelector('input[type=number]').value, '30')
+  assert.match(row().textContent, /思考等级：低/)
+  assert.match(row().textContent, /持续计费/)
+  assert.equal(f.posts().length, 2)
+  f.monitors = [{ ...item, intervalMinutes: 30 }]
+  await click(button(row(), /确认恢复/))
+  assert.deepEqual(f.posts().slice(1), [{ ...target, enabled: false }, { ...target, enabled: true, intervalMinutes: 30, reasoningEffort: 'low' }])
+})
+
+test('复测失去资格后，运行项各入口持续提示计费与重启后果，停用后可直接重新识别', async t => {
+  const f = await mount(t, [enabled])
+  f.respond = ({ url }) => {
+    if (url.endsWith('/identify')) {
+      f.verified = []
+      return new Response('event: result\ndata: {"verified":false,"error":"数字不足"}\n\n')
+    }
+    if (url.endsWith('/history')) return Response.json({ history: {} })
+  }
+  await click(dock(f))
+  await click(button(f.float(), /立即识别/))
+  const warning = /仍在计费.*停止或重启.*重新识别/
+  assert.match(f.float().textContent, warning)
+  assert.match(dock(f).textContent, /1 异常/)
+  await click(button(f.float(), /巡检管理/))
+  assert.match(f.dialog().textContent, /异常 1/)
+  await change(f.dialog().querySelector('select[aria-label="巡检状态"]'), 'error')
+  assert.match(f.dialog().textContent, warning)
+  assert.ok(!button(f.dialog(), /修改间隔/))
+  await click(button(f.dialog(), /^模型检测$/))
+  assert.match(f.row().textContent, warning)
+  await click(button(f.dialog(), /^巡检管理$/))
+  await click(button(f.dialog(), /停止巡检/))
+  f.monitors = [{ ...enabled, enabled: false }]
+  await click(button(f.dialog(), /确认停止/))
+  assert.ok(!button(f.dialog(), /恢复巡检/))
+  await click(button(f.dialog(), /重新识别.*3/))
+  assert.equal(f.calls.filter(c => c.url.endsWith('/identify')).length, 2)
 })
 
 test('巡检管理：按站和状态看计费量，确认跨折叠组的筛选结果，排除停用项，保留移除路由日志', async t => {
@@ -991,6 +1112,7 @@ test('全站变更日志包含已移除、已停用记录，按时间倒序，�
   const history = { ...enabled, provider: 'removed', enabled: false, changes: [{ at: stamp, from: second, to: first }] }
   const f = await mount(t, [enabled, history])
   await f.open()
+  await click(button(f.dialog(), /^巡检管理$/))
   await click(button(f.dialog(), /^变更日志$/))
   const log = () => f.dialog().querySelector('ol')
   assert.equal(log().children.length, 2)
@@ -1031,8 +1153,9 @@ test('模型对比允许同渠道不同模型和跨渠道不同名，只复测�
   await click(f.dialog().querySelector('[aria-label="移除 echo/beta"]'))
   assert.deepEqual(cards(), ['echo/org/alpha', 'other/gamma'])
   await click(button(f.dialog(), /^模型检测$/))
-  assert.ok(f.row('beta').querySelector('input').checked)
-  await click(button(f.dialog(), /^模型对比$/))
+  assert.equal(f.row('beta').querySelector('input').checked, false)
+  assert.match(f.dialog().textContent, /已选 2 项/)
+  await click(button(f.dialog(), /对比所选/))
   assert.deepEqual(cards(), ['echo/org/alpha', 'other/gamma'])
   assert.deepEqual(f.posts(), [])
   await click(button(f.dialog(), /识别全部.*2 项.*6 个问题/))
@@ -1045,6 +1168,66 @@ test('模型对比允许同渠道不同模型和跨渠道不同名，只复测�
   assert.deepEqual(cards(), ['echo/beta', 'other/gamma'])
 })
 
+async function compareSameName(f) {
+  await click(f.row().querySelector('input'))
+  await click(button(f.dialog(), /对比所选|查看对比/))
+  assert.equal(f.dialog().querySelectorAll('article').length, 1)
+  await change(f.dialog().querySelector('[aria-label="同名快捷对比"]'), target.model)
+}
+
+test('对比中手测在途时返回，仍能直接看到已选的跨站模型', async t => {
+  const f = await mount(t)
+  const pending = Promise.withResolvers()
+  f.respond = ({ url }) => url.endsWith('/identify') ? pending.promise : undefined
+  await f.open()
+  await compareSameName(f)
+  await click(button(f.dialog(), /识别全部/))
+  await click(button(f.dialog(), /^返回列表$/))
+  const selection = f.dialog().querySelector('section[aria-label="other"] tbody input')
+  assert.ok(selection?.checked && selection.disabled)
+  await act(() => pending.resolve(new Response(null, { status: 409 })))
+})
+
+test('最新巡检与本轮手动不同时，卡片不把旧手测当成当前详情，原始回答可用键盘展开', async t => {
+  const f = await mount(t)
+  const detail = await identifyOnce(f, { ...score, verified: true, finishedAt: stamp })
+  await click(f.row().querySelector('input'))
+  await click(button(f.dialog(), /对比所选|查看对比/))
+  const card = f.dialog().querySelector('article')
+  assert.ok(button(card, /查看详情/))
+  await click(button(card, /查看详情/))
+  await click(button(detail, /返回对比/))
+  assert.ok(card.contains(document.activeElement))
+  f.monitors = [{ ...enabled, match: first, matchedAt: stamp + 1000 }]
+  await f.tick(1000); await f.reset()
+  assert.match(card.textContent, /巡检.*Alpha/)
+  assert.ok(!button(card, /查看详情/))
+  assert.match(detail.textContent, /手动识别.*12:34:56/)
+  const step = button(detail, /挑战 #1/)
+  assert.equal(step?.getAttribute('aria-expanded'), 'false')
+  await click(step)
+  assert.equal(step.getAttribute('aria-expanded'), 'true')
+})
+
+test('列表改选后只补测当前所选中无结果的模型', async t => {
+  const f = await mount(t, [enabled])
+  f.respond = ({ url }) => {
+    if (url.endsWith('/identify')) return new Response(`event: result\ndata: ${JSON.stringify(score)}\n\n`)
+    if (url.endsWith('/history')) return Response.json({ history: {} })
+  }
+  await f.open()
+  await compareSameName(f)
+  await click(button(f.dialog(), /返回列表/))
+  const other = f.dialog().querySelector('section[aria-label="other"]')
+  assert.ok(other.querySelector('tbody input')?.checked, '返回后直接可见对比中选中的其他供应商')
+  await click(other.querySelector('tbody input'))
+  await click(f.row('beta').querySelector('input'))
+  await click(button(f.dialog(), /补测.*1.*3/))
+  assert.deepEqual(f.calls.filter(c => c.url.endsWith('/identify')).map(c => c.body.model), ['beta'])
+  await click(button(f.dialog(), /查看对比/))
+  assert.deepEqual([...f.dialog().querySelectorAll('article')].map(e => e.getAttribute('aria-label')), ['echo/org/alpha','echo/beta'])
+})
+
 test('巡检匹配未读完或读取失败，不把未知当成缺少结果引导付费', async t => {
   const f = await mount(t, [], 'default', false)
   f.history.echo = { 'echo/org/alpha': { key: 'echo/org/alpha', at: stamp, match: first, verdict: 'Alpha', failed: false } }
@@ -1052,7 +1235,7 @@ test('巡检匹配未读完或读取失败，不把未知当成缺少结果引�
   f.respond = () => pending.promise
   await f.reset()
   await f.open()
-  await click(button(f.dialog(), /^模型对比$/))
+  await compareSameName(f)
   assert.ok(!button(f.dialog(), /只识别缺少/))
   assert.match(f.dialog().textContent, /正在读取巡检结果/)
   await act(() => pending.resolve(Response.json({ error: '暂时断开' }, { status: 503 })))
@@ -1073,7 +1256,7 @@ test('对比可只检测缺少结果的项，已有匹配不重复计费', async
     if (url.endsWith('/history')) return Response.json({ history: {} })
   }
   await f.open()
-  await click(button(f.dialog(), /^模型对比$/))
+  await compareSameName(f)
   assert.deepEqual(f.posts(), [])
   await click(button(f.dialog(), /只识别缺少结果的 1 项.*3 个问题/))
   assert.deepEqual(f.calls.filter(c => c.url.endsWith('/identify')).map(c => c.body.provider), ['other'])
@@ -1090,7 +1273,7 @@ test('模型对比保留同名快捷选择，按完整路由隔离，优先较�
     [`${provider}/org/alpha`]: { key: `${provider}/org/alpha`, at: stamp - 2000, match: first, ttftMs: 0, speed: null, verdict: 'Alpha', failed: false },
   }]))
   await f.open()
-  await click(button(f.dialog(), /^模型对比$/))
+  await compareSameName(f)
   const select = f.dialog().querySelector('select[aria-label="同名快捷对比"]')
   assert.equal(select.value, 'org/alpha')
   await click(button(f.dialog(), /清空对比/))
@@ -1116,14 +1299,14 @@ test('手动复测失败不覆盖上次有效时间与指标，重开后仍能�
     }
   }
   await f.open()
-  await click(button(f.dialog(), /^模型对比$/))
+  await compareSameName(f)
   await click(button(f.dialog().querySelector('article'), /复测/))
   assert.match(f.dialog().textContent, /冲突/)
   assert.equal(f.history.echo[key].failed, true)
   assert.match(f.dialog().querySelector('article').textContent, /12:34:54.*Alpha.*40ms.*42 tok/)
   await click(button(f.dialog(), /^关闭$/))
   await f.open()
-  await click(button(f.dialog(), /^模型对比$/))
+  await compareSameName(f)
   assert.match(f.dialog().querySelector('article').textContent, /12:34:54.*Alpha.*40ms.*42 tok/)
 })
 
@@ -1139,13 +1322,13 @@ test('同一次失败的回写与刷新有另一页更新的匹配时，以新�
     }
   }
   await f.open()
-  await click(button(f.dialog(), /^模型对比$/))
+  await compareSameName(f)
   await click(button(f.dialog().querySelector('article'), /复测/))
   assert.match(f.dialog().querySelector('article').textContent, /12:34:54.*Beta/)
   f.history.echo[key] = { ...f.history.echo[key], match: first, matchedAt: stamp - 1000 }
   await click(button(f.dialog(), /^模型检测$/))
   await click(button(f.dialog(), /^刷新路由$/))
-  await click(button(f.dialog(), /^模型对比$/))
+  await click(button(f.dialog(), /对比所选|查看对比/))
   assert.match(f.dialog().querySelector('article').textContent, /12:34:55.*Alpha/)
 })
 
@@ -1173,7 +1356,7 @@ test('单站及同名多站按需复测：显示挑战数和潜在重试，回�
     }
   }
   await f.open()
-  await click(button(f.dialog(), /^模型对比$/))
+  await compareSameName(f)
   assert.match(f.dialog().textContent, /重试/)
   await click(button(f.dialog().querySelector('article'), /识别.*3 个问题/))
   assert.equal(writes.length, 1)
@@ -1188,6 +1371,6 @@ test('单站及同名多站按需复测：显示挑战数和潜在重试，回�
   assert.ok(button(f.row(), /设置巡检/))
   await click(button(f.dialog(), /^关闭$/))
   await f.open()
-  await click(button(f.dialog(), /^模型对比$/))
+  await compareSameName(f)
   assert.match(f.dialog().querySelectorAll('article')[1].textContent, /Alpha.*100ms.*12.34 tok\/s/)
 })
