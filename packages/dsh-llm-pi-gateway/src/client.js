@@ -671,7 +671,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           [...groups].map(([provider, items]) => h(ProviderGroup, {
             key: provider, provider, providerId, count: `${items.length} 项 · 异常 ${items.filter(item => item.enabled && item.error).length}`,
           }, items.map(item => h('div', { key: routeKey(item), style: {
-            ...UI.controls, alignItems: 'baseline', padding: '8px 12px', borderTop: `0.5px solid ${CARD_BORDER}`,
+            ...UI.controls, padding: '8px 12px', borderTop: `0.5px solid ${CARD_BORDER}`,
           } },
           h('div', { style: { flex: '1 1 200px', overflowWrap: 'anywhere' } },
             h('strong', { style: UI.code }, item.model),
@@ -679,8 +679,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               !item.enabled ? '已停用' : item.error ? '异常' : '运行中',
               item.changes.length > 0 && ` · 最近变更 ${formatTime(item.changes[0].at)}`)),
           h('div', { style: { flex: '2 1 320px', minWidth: 0 } }, item.enabled
-            ? h(MonitorControls, { state: monitor, item, provider, model: item.model })
-            : h(ChangeLog, { item })))))))
+            ? h(MonitorControls, { state: monitor, item, provider, model: item.model, separateStop: true })
+            : h(ChangeLog, { item })),
+          item.enabled && h('div', { role: 'group', 'aria-label': `巡检操作 ${routeKey(item)}`, style: { marginLeft: 'auto' } },
+            h(StopMonitor, { state: monitor, item })))))))
       }
 
       function ReadyMonitor({ ready, monitor, byRoute, reasoningEffort }) {
@@ -1083,7 +1085,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           h('span', { style: { color: TEXT, flex: '2 1 260px' } }, `${matchLabel(from, true)} → ${matchLabel(to, true)}`))
       }
 
-      function ChangeLog({ item }) {
+      function ChangeLog({ item, showTime }) {
         const h = React.createElement
         const [open, setOpen] = React.useState(false)
         return h('div', null,
@@ -1091,7 +1093,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
             style: { ...UI.btnSmall, border: 0, padding: '0 4px', color: TEXT_SUB },
             'aria-label': `${open ? '收起' : '查看'}变更日志 ${routeKey(item)}`,
             'aria-expanded': open, onClick: () => setOpen(!open),
-          }, `${open ? '收起' : ''}变更日志（${item.changes.length}）`),
+          }, `${open ? '收起' : ''}变更日志（${item.changes.length}）`,
+          showTime && !open && ` · ${formatTime(item.changes[0].at)}`),
           open && (item.changes.length === 0 ? '暂无变更' : h('ol', {
             'aria-label': `${routeKey(item)} 变更日志`,
             style: { margin: 0, padding: '0 8px', listStyle: 'none', maxHeight: '28dvh', overflow: 'auto', background: MODAL_BG, borderRadius: RADIUS_SM },
@@ -1116,7 +1119,14 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         return h('div', { style: UI.detail }, hint, !compact && item?.changes.length > 0 && h(ChangeLog, { item }))
       }
 
-      function MonitorControls({ state, item, provider, model, reasoningEffort, verified, compact = false }) {
+      function StopMonitor({ state, item }) {
+        const key = routeKey(item)
+        return React.createElement(Button, { style: UI.btnSmall, disabled: Boolean(state.pending), 'aria-label': `停止巡检 ${key}`,
+          onClick: () => void monitorStore.save({ provider: item.provider, model: item.model, enabled: false }) },
+        state.pending === key ? '保存中…' : '停止巡检')
+      }
+
+      function MonitorControls({ state, item, provider, model, reasoningEffort, verified, compact = false, separateStop }) {
         const h = React.createElement
         const key = routeKey({ provider, model })
         const draft = state.draft?.key === key ? state.draft.value : null
@@ -1131,8 +1141,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         return h('div', { style: UI.detail },
           running ? h('div', { style: UI.controls },
             h('span', { style: { color: OK } }, `巡检中 · 每 ${item.intervalMinutes} 分钟`),
-            !compact && h(Button, { style: UI.btnSmall, disabled: Boolean(state.pending), 'aria-label': `停止巡检 ${key}`,
-              onClick: () => void monitorStore.save({ provider, model, enabled: false }) }, saving ? '保存中…' : '停止巡检'))
+            !compact && !separateStop && h(StopMonitor, { state, item }))
             : verified && (draft === null || state.draft.compact !== compact ? h(Button, {
               style: UI.btnSmall, disabled: locked, 'aria-label': `设置巡检 ${key}`,
               onClick: () => setDraft(String(minutes)),
@@ -1144,7 +1153,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               }), '分钟检测一次'),
               valid ? h('strong', { style: { color: TEXT } }, `预计每天 ${Math.round(MAX_MINUTES / intervalMinutes).toLocaleString('zh-CN')} 条请求`)
                 : h('div', { id: errorId, role: 'alert' }, `请输入 ${DEFAULT_MINUTES}–${MAX_MINUTES} 的整数`),
-              h('span', null, '开启后立即检测。关闭页面仍持续计费，匹配变化时通知。'),
+              h('span', null, '优先沿用识别样本，无样本时立即检测。关闭页面仍持续计费。'),
               h('div', { style: UI.controls },
                 h(Button, { style: UI.btnSmall, disabled: locked || !valid, 'aria-label': `确认开启巡检 ${key}`,
                   onClick: () => void monitorStore.save({ provider, model, enabled: true, intervalMinutes, reasoningEffort }) },
@@ -1234,6 +1243,9 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       function MonitorPanel({ state, active, returning, onManage }) {
         const h = React.createElement
         const [open, setOpen] = React.useState(false)
+        const session = React.useMemo(sessionFor, [])
+        // 收起期间保留本轮结果，不订阅逐字输出。
+        React.useSyncExternalStore(session.subscribe, () => session.read().running)
         const rail = React.useRef(null), trigger = React.useRef(null)
         const { left, y, dx, events } = useMonitorDock(rail, () => setOpen(value => !value))
         React.useEffect(() => {
@@ -1275,51 +1287,65 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           [above ? 'bottom' : 'top']: `calc(${100 - available}% + ${inset}px)`,
           width: `min(336px, calc(100vw - ${2 * DOCK_GAP}px - env(safe-area-inset-left) - env(safe-area-inset-right)))`,
           maxHeight: `min(460px, calc(${available}% - ${DOCK_GAP}px))`, overflowY: 'auto', overscrollBehavior: 'contain',
-          overflowWrap: 'anywhere', fontSize: 12, lineHeight: '18px', borderRadius: RADIUS_MD, padding: 12 } },
-        h(MonitorOverview, { state, active, onManage, trigger })))
+          overflowWrap: 'anywhere', fontSize: 12, lineHeight: '18px', borderRadius: RADIUS_MD, padding: '0 12px' } },
+        h(MonitorOverview, { state, active, onManage, trigger, session })))
       }
 
-      const MonitorOverview = React.memo(function MonitorOverview({ state, active, onManage, trigger }) {
+      const MonitorOverview = React.memo(function MonitorOverview({ state, active, onManage, trigger, session }) {
         const h = React.createElement
+        const live = React.useSyncExternalStore(session.subscribe, session.read)
+        const identify = useIdentify(session)
         const [confirm, setConfirm] = React.useState(null)
         const finishConfirm = () => { setConfirm(null); trigger.current?.focus() }
-        const latest = Math.max(0, ...active.map(item => item.lastAt ?? 0))
-        const changed = Math.max(0, ...active.map(item => item.changes[0]?.at ?? 0))
+        const line = { ...UI.controls, gap: 4, justifyContent: 'space-between' }
+        const link = { ...UI.btnSmall, border: 0, color: TEXT_SUB, padding: '0 4px' }
         const hide = () => {
           monitorStore.hideFloat(true)
           tools.toast.show('已在本页隐藏。巡检仍在运行，可从「巡检管理」恢复显示。')
         }
         return h(React.Fragment, null,
-          h('div', { style: { ...UI.controls, justifyContent: 'space-between' } },
-            h('strong', { style: { fontSize: 14 } }, '指纹巡检'),
-            active.length > 0 && h(Button, { style: UI.btnSmall, onClick: onManage }, '巡检管理')),
-          h(MonitorFeedback, { state }),
-          active.length > 0 && h('div', { style: { ...UI.detail, margin: '6px 0 10px' } },
-            h('div', null, `最近检测 ${latest ? formatTime(latest) : '等待首轮'}`),
-            h('div', null, `最近变更 ${changed ? formatTime(changed) : '暂无'}`)),
+          (state.error || state.saveError) && h('div', { style: { padding: '8px 0' } }, h(MonitorFeedback, { state })),
+          live.saveError && h('div', { role: 'alert', style: UI.warn }, live.saveError),
           active.map(item => {
             const key = routeKey(item)
+            const run = live.runs.find(run => run.key === key)
+            const busy = live.running.includes(key)
+            const result = run?.result
+            const manual = result && summaryOf(run)
+            // 断流或拒绝请求时只有本机时间，不能用宿主采样时间过滤本轮错误。
+            const applied = result?.verified === true && !manual.failed
+            const current = manual && (!applied || !item.lastAt || manual.at >= item.lastAt)
             const stop = () => { finishConfirm(); void monitorStore.save({ provider: item.provider, model: item.model, enabled: false }) }
-            return h('section', { key, style: { padding: '10px 0', borderTop: `1px solid ${CARD_BORDER}` } },
-              h('strong', { style: UI.code }, key),
-              h('div', { style: UI.detail }, `每 ${item.intervalMinutes} 分钟 · `,
-                item.match ? `上次匹配 ${matchLabel(item.match)}` : `积累样本 ${item.count}/${CHALLENGE_COUNT}`),
-              item.error && h('div', { role: 'alert' }, `本轮异常：${item.error}`),
+            return h('section', { key, 'aria-label': key, style: { padding: '10px 0', borderBottom: `1px solid ${CARD_BORDER}` } },
+              h('div', { style: line },
+                h('strong', { style: { ...UI.code, flex: '1 1 140px', fontSize: 13 } }, key),
+                h('span', { style: UI.detail }, `每 ${item.intervalMinutes} 分钟`)),
+              h('div', { style: { ...UI.detail, margin: '2px 0' } },
+                item.lastAt && `${formatTime(item.lastAt)} · `, `样本 ${item.count}/${CHALLENGE_COUNT}`),
+              item.match && !(current && applied) && h('div', null, `巡检：${matchLabel(item.match)}`),
+              item.error && h('div', { role: 'alert', style: UI.warn }, item.error),
+              current && h('div', { role: 'status', style: manual.failed ? UI.warn : null },
+                result.decision === 'partial' ? `仅部分排名：${manual.verdict}` : `手动识别${manual.failed ? '' : '：'}${manual.verdict}`,
+                !applied && !manual.failed && ` · ${result.verificationError || '样本未更新'}`),
+              item.changes.length > 0 && h(ChangeLog, { item, showTime: true }),
               confirm === key ? h('div', { role: 'alertdialog', 'aria-label': `确认停止 ${key}` },
-                h('p', { style: UI.notice }, `停止 ${key} 的巡检？已保存的变更日志会保留。`),
+                h('p', { style: UI.notice }, `停止 ${key} 的巡检？`),
                 h('div', { style: UI.controls },
                   h(Button, { style: UI.btnSmall, autoFocus: true, onClick: finishConfirm }, '取消'),
                   h('button', { type: 'button', disabled: Boolean(state.pending), style: { ...UI.btnSmall, background: WARN, color: 'var(--dsw-alias-bg-base)' }, onClick: stop }, '确认停止')))
-                : h('div', { style: { ...UI.controls, justifyContent: 'space-between' } },
-                  item.changes.length > 0 && h(ChangeLog, { item }),
-                  h(Button, { style: { ...UI.btnSmall, marginLeft: 'auto', border: 0, color: TEXT_SUB },
+                : h('div', { style: { ...line, marginTop: 6 } },
+                  h('span', { style: UI.detail, role: 'status' }, busy
+                    ? `已完成 ${run.slots.filter(s => s.done).length}/${CHALLENGE_COUNT}` : `${CHALLENGE_COUNT} 题 · 按请求计费`),
+                  h(Button, { style: { ...UI.btnSmall, marginLeft: 'auto' }, disabled: busy || Boolean(state.pending) || Boolean(state.error),
+                    'aria-label': `立即识别 ${key}，${CHALLENGE_COUNT} 题，按请求计费`,
+                    onClick: () => void identify([key], item.reasoningEffort) }, busy ? '识别中…' : '立即识别'),
+                  h(Button, { style: link,
                     disabled: Boolean(state.pending), 'aria-label': `停止巡检 ${key}`, onClick: () => setConfirm(key) },
                   state.pending === key ? '停止中…' : '停止巡检')))
           }),
-          active.length > 0 && !state.error && !state.saveError && h('div', {
-            style: { ...UI.controls, paddingTop: 8, borderTop: `1px solid ${CARD_BORDER}`, justifyContent: 'space-between' },
-          }, h('span', { style: UI.detail }, '拖动入口可换位置'),
-          h(Button, { style: { ...UI.btnSmall, color: TEXT_SUB }, onClick: hide, disabled: Boolean(state.pending) }, '本页隐藏')))
+          active.length > 0 && h('div', { style: { ...line, padding: '4px 0' } },
+            h(Button, { style: link, onClick: onManage }, '巡检管理'),
+            !state.error && !state.saveError && h(Button, { style: link, onClick: hide, disabled: Boolean(state.pending) }, '本页隐藏')))
       })
 
       // 上次识别摘要由宿主存储域持久化(经 history 路由读写),不落浏览器本地存储
@@ -1386,37 +1412,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         return session
       }
 
-      function FingerprintModal({ provider, onClose, initialView }) {
-        const h = React.createElement
-        React.useEffect(() => {
-          monitorStore.setDialogOpen(true)
-          return () => monitorStore.setDialogOpen(false)
-        }, [])
-        const session = React.useMemo(sessionFor, [])
-        const live = React.useSyncExternalStore(session.subscribe, session.read)
-        const [state, setState] = React.useState({
-          busy: false, loading: true, providers: [], builtAt: null, updating: false, reasoningEffort: 'off',
-          history: {},
-          selected: new Set(), error: null, notice: null,
-        })
-        const load = React.useCallback(async () => {
-          setState(prev => ({ ...prev, loading: true }))
-          try {
-            const body = await requestJson(SNAPSHOT_PATH, { signal: AbortSignal.timeout(MONITOR_TIMEOUT_MS) })
-            setState((prev) => ({
-              ...prev,
-              loading: false, catalogReady: true,
-              providers: body.providers ?? [],
-              builtAt: body.builtAt ?? null,
-              history: flattenHistory(body.history),
-              error: null,
-            }))
-          } catch (error) {
-            setState((prev) => ({ ...prev, loading: false, catalogReady: false, error: error instanceof Error ? error.message : String(error) }))
-          }
-        }, [])
-        React.useEffect(() => { void load() }, [load])
-        const identify = React.useCallback(async (keys, reasoningEffort) => {
+      function useIdentify(session, history, setState) {
+        return React.useCallback(async (keys, reasoningEffort) => {
           const prev = session.read()
           // 互斥:检查中的模型不再登记;一次点击同步登记全部有效 run
           const starting = [...keys]
@@ -1458,9 +1455,9 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
                     ? payload?.error ?? '识别流已断开'
                     : '识别流提前结束',
                 }
-              const last = newer(state.history[run.key], current.history[run.key])
+              const last = newer(history?.[run.key], current.history[run.key])
               const { state: next, summary } = finalizeRun(current, run, result, last)
-              if (result.builtAt) setState(prev => prev.builtAt === result.builtAt ? prev : { ...prev, builtAt: result.builtAt })
+              if (result.builtAt) setState?.(prev => prev.builtAt === result.builtAt ? prev : { ...prev, builtAt: result.builtAt })
               session.publish(next)
               monitorStore.verification(run.key, result.verified === true)
               session.save(summary)
@@ -1491,7 +1488,40 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               accept(run.runId, 'stream-error', { error: error?.message ?? String(error) })
             }
           }))
-        }, [session, state.history])
+        }, [session, history, setState])
+      }
+
+      function FingerprintModal({ provider, onClose, initialView }) {
+        const h = React.createElement
+        React.useEffect(() => {
+          monitorStore.setDialogOpen(true)
+          return () => monitorStore.setDialogOpen(false)
+        }, [])
+        const session = React.useMemo(sessionFor, [])
+        const live = React.useSyncExternalStore(session.subscribe, session.read)
+        const [state, setState] = React.useState({
+          busy: false, loading: true, providers: [], builtAt: null, updating: false, reasoningEffort: 'off',
+          history: {},
+          selected: new Set(), error: null, notice: null,
+        })
+        const load = React.useCallback(async () => {
+          setState(prev => ({ ...prev, loading: true }))
+          try {
+            const body = await requestJson(SNAPSHOT_PATH, { signal: AbortSignal.timeout(MONITOR_TIMEOUT_MS) })
+            setState((prev) => ({
+              ...prev,
+              loading: false, catalogReady: true,
+              providers: body.providers ?? [],
+              builtAt: body.builtAt ?? null,
+              history: flattenHistory(body.history),
+              error: null,
+            }))
+          } catch (error) {
+            setState((prev) => ({ ...prev, loading: false, catalogReady: false, error: error instanceof Error ? error.message : String(error) }))
+          }
+        }, [])
+        React.useEffect(() => { void load() }, [load])
+        const identify = useIdentify(session, state.history, setState)
         const updateLibrary = React.useCallback(async () => {
           setState((prev) => ({ ...prev, busy: true, updating: true, error: null }))
           try {
@@ -1552,14 +1582,44 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       function FingerprintSlot({ provider, configured }) {
         const h = React.createElement
         const [open, setOpen] = React.useState(false)
+        const anchor = React.useRef(null)
         const trigger = React.useRef(null)
+        const name = provider?.displayName ?? provider?.provider
+        React.useLayoutEffect(() => {
+          const slot = anchor.current
+          if (!slot) return
+          // 卡片插槽在标题下方，操作组没有独立插槽。仅在本卡内挂载和清理按钮。
+          const actions = slot.closest('li')?.querySelector(':scope > [class*="rowHead"] > [class*="rowActions"]')
+          const button = document.createElement('button')
+          button.type = 'button'
+          button.textContent = '指纹检测'
+          button.title = '识别、对比模型或设置定时巡检'
+          button.setAttribute('data-dsh-llm-pi-gateway-fingerprint', '')
+          button.setAttribute('aria-haspopup', 'dialog')
+          button.setAttribute('aria-label', `指纹检测 ${name}`)
+          const edit = actions?.querySelector('button[class*="secondaryButton"]')
+          if (edit) button.className = edit.className
+          else Object.assign(button.style, { ...UI.btnSmall, height: `${UI.btnSmall.height}px`, fontSize: `${UI.btnSmall.fontSize}px` })
+          const shrink = actions?.style.flexShrink
+          const identity = actions?.previousElementSibling
+          const wrap = identity?.style.overflowWrap
+          if (identity) identity.style.overflowWrap = 'anywhere'
+          if (actions) actions.style.flexShrink = '0'
+          button.style.whiteSpace = 'nowrap'
+          button.onclick = () => setOpen(true)
+          trigger.current = button
+          const target = actions ?? slot
+          target.prepend(button)
+          return () => {
+            if (identity) identity.style.overflowWrap = wrap
+            if (actions) actions.style.flexShrink = shrink
+            button.remove()
+            trigger.current = null
+          }
+        }, [configured, provider?.provider, name])
         if (!configured || !provider?.provider) return null
         return h(React.Fragment, null,
-          h('div', { style: { ...UI.controls, padding: '0 12px 10px' } },
-            h(Button, { style: UI.btnSmall, 'data-dsh-llm-pi-gateway-fingerprint': '', 'aria-haspopup': 'dialog',
-              'aria-label': `指纹检测 ${provider.displayName ?? provider.provider}`,
-              onClick: event => { trigger.current = event.currentTarget; setOpen(true) } }, '指纹检测'),
-            h('span', { style: UI.detail }, '识别、对比模型或设置定时巡检')),
+          h('span', { ref: anchor, style: { display: 'contents' } }),
           open && h(FingerprintModal, { provider, onClose: () => { setOpen(false); trigger.current?.focus() } }))
       }
 

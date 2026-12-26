@@ -3,6 +3,8 @@ import { sampleFingerprint } from './dubias.mjs'
 import { interruptible } from './identify-run.mjs'
 
 const MINUTE_MS = 60 * 1000
+// 限制批量识别后尚未开启巡检的原始回答占用。淘汰窗口不撤销资格。
+const MAX_PENDING_WINDOWS = 64
 export const DIRECTORY_TIMEOUT_MS = 10 * 1000
 const keyOf = row => `${row.provider}/${row.model}`
 export const VERIFY_FIRST = '请先手动识别该渠道的此模型，完整验证通过后再开启巡检'
@@ -10,6 +12,7 @@ export const VERIFY_FIRST = '请先手动识别该渠道的此模型，完整验
 // 只串行化状态提交，不让上游阻塞停用操作。计时器、样本与请求均归本次启用所有。
 export function createMonitor({ history, resolveCall, active, refresh, notify, sample = sampleFingerprint }) {
   const jobs = new Map()
+  const windows = new Map()
   const verified = new Set()
   const revoking = new Set()
   let closed = false
@@ -24,12 +27,12 @@ export function createMonitor({ history, resolveCall, active, refresh, notify, s
   const save = row => history.putMonitor({ ...row, verified: verified.has(keyOf(row)) })
   const canEnable = key => verified.has(key) && !active.has(key)
 
-  function install(row, immediate) {
+  function install(row, immediate, seed) {
     const key = keyOf(row)
     jobs.get(key)?.stop()
     const controller = new AbortController()
     const job = {
-      row, outputs: [], lastAt: null, error: null, timer: null,
+      row, outputs: seed?.outputs ?? [], lastAt: seed?.at ?? null, error: null, timer: null,
       stop() { clearTimeout(job.timer); controller.abort() },
     }
     jobs.set(key, job)
@@ -45,7 +48,26 @@ export function createMonitor({ history, resolveCall, active, refresh, notify, s
       }, delay)
       job.timer.unref?.()
     }
-    schedule(immediate ? 0 : interval)
+    schedule(immediate && !seed ? 0 : interval)
+  }
+
+  function scoredRow(row, result, at) {
+    const from = row.match, to = result.match
+    const change = from && to && from.id !== to.id ? { at, from, to } : null
+    return {
+      ...row, match: to ?? from, reasoningEffort: result.retry || row.reasoningEffort,
+      ...(to && { matchedAt: at, ttftMs: result.ttftMs ?? null, speed: result.speed ?? null }),
+      changes: change ? [change, ...row.changes].slice(0, CHANGE_LIMIT) : row.changes,
+    }
+  }
+
+  function updateRow(job, next) {
+    const changed = job.row.changes !== next.changes
+    job.row = next
+    if (changed) {
+      const { provider, model } = next
+      void Promise.resolve().then(() => notify({ provider, model, ...next.changes[0] })).catch(() => { /* 变更已记录 */ })
+    }
   }
 
   async function run(job, key, signal, onSend) {
@@ -63,25 +85,15 @@ export function createMonitor({ history, resolveCall, active, refresh, notify, s
         job.outputs = result.outputs
         job.lastAt = Date.now()
         job.error = result.error ?? null
-        const from = job.row.match
-        const to = result.match
-        const change = from && to && from.id !== to.id ? { at: job.lastAt, from, to } : null
-        const next = {
-          ...job.row, match: to ?? from, reasoningEffort: result.retry || reasoningEffort,
-          ...(to && { matchedAt: job.lastAt, ttftMs: result.ttftMs ?? null, speed: result.speed ?? null }),
-          changes: change ? [change, ...job.row.changes].slice(0, CHANGE_LIMIT) : job.row.changes,
-        }
-        if (change || (!from && to) || next.reasoningEffort !== reasoningEffort) {
+        const next = scoredRow(job.row, result, job.lastAt)
+        if (next.match?.id !== job.row.match?.id || next.reasoningEffort !== reasoningEffort) {
           try { await save(next) } catch {
             job.error = '巡检结果保存失败，请检查宿主存储'
             return
           }
         }
         if (signal.aborted) return
-        job.row = next
-        if (change) {
-          void Promise.resolve().then(() => notify({ provider, model, ...change })).catch(() => { /* 变更已记录 */ })
-        }
+        updateRow(job, next)
       })
     } catch {
       job.lastAt = Date.now()
@@ -109,17 +121,32 @@ export function createMonitor({ history, resolveCall, active, refresh, notify, s
     },
     verified: () => [...verified],
     canEnable,
-    verify({ provider, model }, passed, signal) {
+    verify({ provider, model }, passed, signal, seed) {
       const key = `${provider}/${model}`
       return commit(async () => {
         if (closed || signal?.aborted) return false
-        if (verified.has(key) === passed && !revoking.has(key)) return passed
-        const row = jobs.get(key)?.row ?? { provider, model }
+        if (verified.has(key) === passed && !revoking.has(key) && !seed) return passed
+        const job = jobs.get(key)
+        const row = job?.row ?? { provider, model }
+        windows.delete(key)
         verified.delete(key)
         if (passed) {
-          try { await history.putMonitor({ ...row, verified: true }) }
+          const at = Date.now()
+          const next = seed && row.enabled ? scoredRow(row, seed, at) : row
+          try { await history.putMonitor({ ...next, verified: true }) }
           catch { return false }
-          if (!closed && !signal?.aborted) verified.add(key)
+          if (!closed && !signal?.aborted) {
+            verified.add(key)
+            if (seed && row.enabled) {
+              job.outputs = seed.outputs
+              job.lastAt = at
+              job.error = null
+              updateRow(job, next)
+            } else if (seed) {
+              if (windows.size >= MAX_PENDING_WINDOWS) windows.delete(windows.keys().next().value)
+              windows.set(key, { ...seed, at })
+            }
+          }
         }
         // 复测或授予写入中断都要清除旧凭据。失败时保留待撤销标记，下次复测先重试。
         if (!verified.has(key)) {
@@ -149,9 +176,12 @@ export function createMonitor({ history, resolveCall, active, refresh, notify, s
         const next = config.enabled
           ? { ...config, match: null, matchedAt: null, ttftMs: null, speed: null, changes: current?.changes ?? [] }
           : { ...current, enabled: false }
-        await save(next)
+        const seed = next.enabled ? windows.get(key) : null
+        const row = seed ? scoredRow(next, seed, seed.at) : next
+        await save(row)
         if (closed) return
-        install(next, next.enabled)
+        windows.delete(key)
+        install(row, row.enabled, seed)
         refresh()
       })
     },
@@ -159,6 +189,7 @@ export function createMonitor({ history, resolveCall, active, refresh, notify, s
       closed = true
       for (const job of jobs.values()) job.stop()
       jobs.clear()
+      windows.clear()
       return pending
     },
   }

@@ -99,10 +99,16 @@ async function mount(t, monitors = [], permission = 'default', connect = true) {
   }
   fixture.reload = () => fixture.apply(create())
   fixture.stop = fixture.apply()
+  const card = (provider, configured) => React.createElement('li', { key: provider },
+    React.createElement('div', { className: 'host_rowHead' },
+      React.createElement('span', null, provider),
+      React.createElement('span', { className: 'host_rowActions' },
+        React.createElement('button', { className: 'host_secondaryButton' }, '编辑'),
+        React.createElement('button', null, '删除'))),
+    React.createElement(slots.get('settings.models.provider-card'), { configured, provider: { provider } }))
   await act(() => {
     root.render(React.createElement(React.Fragment, null,
-      React.createElement(slots.get('settings.models.provider-card'), { configured: true, provider: { provider: 'echo' } }),
-      React.createElement(slots.get('settings.models.provider-card'), { configured: false, provider: { provider: 'draft' } }),
+      React.createElement('ul', null, card('draft', false), card('echo', true)),
       slots.has('shell.overlay') && React.createElement(slots.get('shell.overlay'))))
   })
   if (connect) await fixture.reset()
@@ -110,6 +116,19 @@ async function mount(t, monitors = [], permission = 'default', connect = true) {
 }
 
 const dock = f => f.float()?.querySelector('button[aria-expanded]')
+
+test('检测入口只在已保存供应商的编辑左侧，关闭回到原按钮，不占第二行', async t => {
+  const f = await mount(t)
+  const [draft, saved] = [...document.querySelectorAll('.host_rowActions')]
+  assert.deepEqual([...draft.children].map(b => b.textContent), ['编辑', '删除'])
+  assert.deepEqual([...saved.children].map(b => b.textContent), ['指纹检测', '编辑', '删除'])
+  assert.doesNotMatch(saved.closest('li').textContent, /识别、对比模型或设置定时巡检/)
+  await click(saved.firstElementChild)
+  assert.match(f.dialog().textContent, /模型指纹检测 · echo/)
+  await click(button(f.dialog(), /^关闭$/))
+  assert.ok(document.activeElement === saved.firstElementChild)
+  assert.deepEqual(f.posts(), [])
+})
 
 test('首连仅显示单行巡检入口，展开才显示时间和变更；失效合并，重连后停用即隐藏', async t => {
   const f = await mount(t, [enabled, { ...enabled, model: 'beta', enabled: false }])
@@ -676,6 +695,67 @@ test('浮窗拖动吸边、取消复位、点击区分，越界和同一标签�
   assert.equal(f.calls.length, 1)
 })
 
+test('浮窗紧凑显示任务，立即识别只测该渠道、沿用思考等级，收起重开不会重发', async t => {
+  const route = { ...enabled, provider: 'other', reasoningEffort: 'low', match: null, count: 0, changes: [], error: '上游要求低等级' }
+  const f = await mount(t, [enabled, route])
+  const pending = Promise.withResolvers()
+  f.respond = ({ url }) => {
+    if (url.endsWith('/identify')) return pending.promise
+    if (url.endsWith('/history')) return Response.json({ history: {} })
+  }
+  await click(dock(f))
+  const row = () => f.float().querySelectorAll('section')[1]
+  assert.doesNotMatch(f.float().textContent, /拖动入口|最近变更|最近检测|暂无|指纹巡检/)
+  assert.match(row().textContent, /other\/org\/alpha.*上游要求低等级/)
+  assert.match(row().textContent, /3.*计费/)
+  const identify = button(row(), /^立即识别$/)
+  assert.ok(identify && identify.nextElementSibling === button(row(), /^停止巡检$/))
+  assert.deepEqual(f.posts(), [])
+  await act(() => { identify.click(); identify.click() })
+  assert.ok(button(row(), /识别中/).disabled)
+  assert.ok(!button(f.float().querySelector('section'), /立即识别/).disabled)
+  await click(dock(f)); await click(dock(f))
+  assert.ok(button(row(), /识别中/).disabled)
+  assert.deepEqual(f.posts(), [{ provider: 'other', model: 'org/alpha', stream: true, reasoningEffort: 'low' }])
+  await act(() => pending.resolve(new Response(`event: result\ndata: ${JSON.stringify({ ...score, verified: true })}\n\n`)))
+  assert.match(row().textContent, /手动.*Beta.*86%/)
+  assert.ok(button(row(), /^立即识别$/))
+  assert.equal(f.posts()[1].summaries[0].key, 'other/org/alpha')
+  assert.equal(f.posts().length, 2)
+  assert.equal(f.prompts, 0)
+  assert.equal(f.dialog(), null)
+  await click(dock(f)); await click(dock(f))
+  assert.match(row().textContent, /手动.*Beta/)
+})
+
+test('浮窗立即识别失败就地显示原因并可再试，不停巡检，不改变样本', async t => {
+  const f = await mount(t, [{ ...enabled, match: null, count: 1, changes: [], lastAt: stamp + 60 * 1000 }])
+  f.respond = ({ url }) => {
+    if (url.endsWith('/identify')) return Response.json({ error: '该模型正在识别' }, { status: 409 })
+    if (url.endsWith('/history')) return Response.json({ history: {} })
+  }
+  await click(dock(f))
+  await click(button(f.float(), /^立即识别$/))
+  await f.tick(1000); await f.send({ type: 'refresh' })
+  assert.match(f.float().textContent, /1\/3.*该模型正在识别/)
+  assert.ok(!button(f.float(), /^立即识别$/).disabled)
+  assert.ok(button(f.float(), /^停止巡检$/))
+  assert.equal(f.calls.filter(c => c.url.endsWith('/monitor') && c.method === 'POST').length, 0)
+})
+
+test('浮窗部分排名不冒充已验证结果，保留巡检匹配并标明未更新样本', async t => {
+  const f = await mount(t, [enabled])
+  f.respond = ({ url }) => {
+    if (url.endsWith('/identify')) return new Response(`event: result\ndata: ${JSON.stringify({
+      decision: 'partial', predictionName: 'Alpha', prediction: 'a', verified: false, finishedAt: stamp,
+    })}\n\n`)
+    if (url.endsWith('/history')) return Response.json({ history: {} })
+  }
+  await click(dock(f))
+  await click(button(f.float(), /^立即识别$/))
+  assert.match(f.float().textContent, /Beta.*86%.*部分排名.*Alpha.*样本未更新/)
+})
+
 test('浮窗可直达管理；本页隐藏保留巡检和通知，可从管理重新显示', async t => {
   const f = await mount(t, [enabled])
   await click(dock(f))
@@ -861,6 +941,10 @@ test('巡检管理：按站和状态看计费量，确认跨折叠组的筛选�
   await f.open()
   await click(button(f.dialog(), /^巡检管理$/))
   assert.match(f.dialog().textContent, /运行中 3.*异常 2.*2,?520/)
+  const actions = f.dialog().querySelector('[aria-label="巡检操作 echo/org/alpha"]')
+  assert.ok(actions && button(actions, /^停止巡检$/))
+  assert.doesNotMatch(actions.textContent, /巡检中|分钟|样本/)
+  assert.match(actions.previousElementSibling.textContent, /巡检中.*样本/)
   assert.match(f.dialog().textContent, /当前目录未列出/)
   assert.doesNotMatch(f.dialog().textContent, /开启巡检/)
   assert.equal(f.dialog().querySelector('section[aria-label="other"] button').getAttribute('aria-expanded'), 'false')

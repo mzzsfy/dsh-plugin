@@ -231,16 +231,20 @@ test('宿主装配：零页面时仍调度官方路由，目录移除不再发�
   ctx.effect = ctx.fiber.effect
   const model = 'echo/model'
   let calls = 0, disconnected = false
+  const windows = []
   host.llm.listModels = async () => [{ id: model }]
   host.adapter.stream = async function* () {
     calls++
-    yield { type: 'text-delta', text: '1,2,3' }
+    yield { type: 'text-delta', text: `1,2,${calls}` }
     if (!disconnected) yield { type: 'finish', reason: { kind: 'stop' } }
   }
   setDetectorForTest({
     scheduler: createIdentifyScheduler({ intervalMs: 0 }),
     sdk: { generateChallenges: n => Array.from({ length: n }, () => ({ prompt: 'test', expected_count: 3 })), parseNumbers: text => text.split(',') },
-    loaded: { analyze: outputs => ({ decision: 'scored', used_outputs: outputs.length, prediction: 'x' }) },
+    loaded: { analyze(outputs) {
+      windows.push(outputs.map(o => o.text))
+      return { decision: 'scored', used_outputs: outputs.length, prediction: 'x' }
+    } },
   })
   const snapshot = '/api/dsh-llm-pi-gateway/fingerprint'
   const url = `${snapshot}/monitor`
@@ -270,6 +274,15 @@ test('宿主装配：零页面时仍调度官方路由，目录移除不再发�
   assert.deepEqual(await request(url), { monitors: [], verified: [key] })
   await tick()
   assert.equal(calls, 3)
+  const seeded = (await request(url, start)).monitors[0]
+  assert.equal(seeded.count, 3)
+  assert.equal(seeded.match.id, 'x')
+  assert.doesNotMatch(JSON.stringify([seeded, ...harness.storageDomain.monitors.values()]), /1,2,|outputs/)
+  await tick(0)
+  assert.equal(calls, 3, '接续样本后不立即重复计费')
+  await tick()
+  assert.deepEqual(windows.at(-1), ['1,2,2', '1,2,3', '1,2,4'])
+  await request(url, { ...target, enabled: false })
   disconnected = true
   const failed = (await request(`${snapshot}/identify`, target)).results[0]
   assert.equal(failed.decision, 'scored')
@@ -277,31 +290,31 @@ test('宿主装配：零页面时仍调度官方路由，目录移除不再发�
   await request(url, start, 409)
   disconnected = false
   assert.equal((await request(`${snapshot}/identify`, target)).results[0].verified, true)
-  assert.equal(calls, 9)
+  assert.equal(calls, 10)
   harness.dispose()
   await tick()
   await apply(ctx)
-  assert.deepEqual(await request(url), { monitors: [], verified: [key] })
-  await request(url, start)
+  assert.equal((await request(url)).monitors[0].enabled, false)
+  assert.equal((await request(url, start)).monitors[0].count, 0)
   await tick(0); await tick(); await tick()
-  assert.equal(calls, 12)
+  assert.equal(calls, 13)
   assert.equal((await request(url)).monitors[0].match.id, 'x')
   host.llm.listModels = async () => []
   await tick()
-  assert.equal(calls, 12)
+  assert.equal(calls, 13)
   harness.dispose()
   assert.ok(!routes.has(url))
   await tick()
   host.llm.listModels = async () => [{ id: model }]
   await apply(ctx)
   await tick()
-  assert.equal(calls, 13)
+  assert.equal(calls, 14)
   await request(url, { ...target, enabled: false })
   harness.dispose()
   await tick()
   await apply(ctx)
   await tick()
-  assert.equal(calls, 13)
+  assert.equal(calls, 14)
 })
 
 test('dispose 后停止注入并注销监听,同进程 reapply 以新配置恢复', async () => {

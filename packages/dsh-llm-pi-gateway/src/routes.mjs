@@ -206,14 +206,14 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
           catch { return sendJson(res, 503, { error: '无法更新上次验证，请检查宿主存储后重新识别，本次未发送请求' }) }
           if (signal.aborted || res.destroyed) return res.end()
           const stream = body.stream === true ? openStream(res, key, signal) : null
-          let result
+          let result, seed
           try {
-            result = await identify(item, target, { signal, ...stream?.hooks })
+            result = await identify(item, target, { signal, ...stream?.hooks, onWindow: value => { seed = value } })
           } catch (error) {
             result = { error: errorMessageOf(error instanceof Error ? error.message : String(error)) }
           }
           const eligible = !signal.aborted && !res.destroyed && monitor && isVerifiedIdentification(result)
-          const verified = eligible ? await monitor.verify(item, true, signal) : false
+          const verified = eligible ? await monitor.verify(item, true, signal, seed) : false
           if (controller.signal.aborted || res.destroyed) return
           if (signal.aborted) return res.end()
           const outcome = { ...item, ...result, verified }

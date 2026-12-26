@@ -158,6 +158,15 @@ export async function identifyModel(req, route, hooks = {}) {
       return { ...fields, decision: 'unscorable', error: upstreamError || samples.find(sample => sample.reason)?.reason || '模型没有按挑战格式返回整数序列' }
     }
     const analysis = loaded.analyze(usable)
+    // 只在宿主内部交接最后一次尝试的回答，绝不把正文附在结果摘要上。
+    if (fullRanking(analysis.decision, analysis.prediction, analysis.used_outputs) && completed.every(finishedSample)) {
+      hooks.onWindow?.({
+        outputs: completed.map(({ text, expected_count, ttftMs, speed }) => ({ text, expected_count, ttftMs, speed })),
+        match: { id: analysis.prediction, name: analysis.prediction_name || analysis.prediction,
+          probability: Number.isFinite(analysis.probability) ? analysis.probability : null },
+        ttftMs: fields.ttftMs, speed: fields.speed, retry: effort === 'low' && req.reasoningEffort !== 'low' ? effort : null,
+      })
+    }
     return {
       ...fields,
       decision: analysis.decision,

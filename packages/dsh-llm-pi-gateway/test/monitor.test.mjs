@@ -88,6 +88,34 @@ test('资格提交前不开放启用；存储失效时不发布新资格，也�
   assert.equal(f.requests.length, 0)
 })
 
+test('接续样本不串同名渠道，运行中手动识别更新匹配并保留原巡检节奏，失败保留好样本', async t => {
+  const inputs = []
+  const f = await setup(t, { async sample(req, route, outputs) {
+    inputs.push(outputs.map(o => o.text))
+    return { outputs, error: '失败' }
+  } })
+  const seed = id => ({ match: match(id), outputs: [1, 2, 3].map(n => ({ text: `${id}${n}` })) })
+  const other = { ...target, provider: 'other' }
+  await f.monitor.verify(other, true, undefined, seed('a'))
+  await f.configure(target)
+  await f.tick(0)
+  assert.deepEqual(inputs, [[]])
+  await f.configure({ ...target, enabled: false })
+  await f.configure(other)
+  await f.tick(minute / 2)
+  assert.equal(inputs.length, 1)
+  await f.monitor.verify(other, false)
+  await f.monitor.verify(other, true, undefined, seed('b'))
+  assert.equal(f.monitor.snapshot()[1].count, 3)
+  assert.equal(f.monitor.snapshot()[1].match.id, 'b')
+  assert.deepEqual(f.changes.map(item => [item.from.id, item.to.id]), [['a', 'b']])
+  await f.monitor.verify(other, false)
+  await f.tick(minute / 2)
+  assert.deepEqual(inputs, [[], ['b1', 'b2', 'b3']])
+  assert.equal(f.monitor.snapshot()[1].count, 3)
+  assert.ok(!f.writes.some(row => 'outputs' in row))
+})
+
 test('按路由显式启动，重复启用不额外计费；每分钟一次，概率波动不报，换模及恢复分别记一条', async t => {
   const f = await setup(t)
   await f.tick()
