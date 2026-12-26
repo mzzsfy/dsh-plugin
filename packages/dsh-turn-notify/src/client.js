@@ -2798,9 +2798,10 @@ window.__ModuleLoader__.load({
         // 工作区文件夹运行标记:服务快照投影 + DOM 组容器下标对位,状态变化经
         // 订阅与 DOM 变更(合并窗口)双通道驱动;开关读宿主配置,变更刷新页面生效
         // 所需服务缺席时仅运行标记不激活,不阻塞通知、音效与设置页。
-        ctx.inject(['jobs', 'uiSession'], (activityCtx) => {
+        // sessionStatus 是独立点分服务,uiSession 实例本身不提供该属性。
+        ctx.inject(['jobs', 'uiSession.sessionStatus'], (activityCtx) => {
           const jobs = activityCtx.get('jobs')
-          const sessionStatus = activityCtx.get('uiSession').sessionStatus
+          const sessionStatus = activityCtx.get('uiSession.sessionStatus')
           let foldEnabled = null
           // 行内运行点为独立开关,与总开关同一次配置读取决出;未决前不标行
           let rowEnabled = null

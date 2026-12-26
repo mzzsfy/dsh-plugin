@@ -362,7 +362,8 @@ function loadClient() {
       return () => { watched.delete(id); released.push(id) }
     },
   }
-  const services = { sessions, workspaces, jobs, uiSession: { sessionStatus: statusSource.list } }
+  // 生产形态:sessionStatus 是独立点分服务,uiSession 实例本身没有该属性
+  const services = { sessions, workspaces, jobs, 'uiSession.sessionStatus': statusSource.list, uiSession: {} }
   const ctx = {
     get: (name) => services[name] || {},
     inject: (names, callback) => { if (names.every((name) => services[name])) callback(ctx) },
@@ -942,6 +943,8 @@ test('Given 树模式路径嵌套错序, When 重新扫描, Then 放弃标记并
 // ── 源码契约:CSS 规则、面板开关挂载、选择器与标记属性 ──
 
 test('源码契约:运行点与图标着色规则、官方组容器锚点、面板开关挂载齐备', () => {
+  assert.ok(CLIENT_SRC.includes("ctx.inject(['jobs', 'uiSession.sessionStatus']"), '文件夹运行标记须点分注入 sessionStatus 独立服务')
+  assert.ok(!CLIENT_SRC.includes(".get('uiSession').sessionStatus"), 'uiSession 实例不提供 sessionStatus 属性,不得从实例上取')
   assert.ok(CLIENT_SRC.includes('div[class$="_groupSection"][data-tn-folder-running]'), '缺组容器标记 CSS 锚点')
   assert.ok(CLIENT_SRC.includes('var(--dsw-static-deepseek-450)'), '运行点色源应为官方 ongoing 实际色值(--dsh-state-ongoing 仅存在于官方状态点组件局部,组容器读不到)')
   assert.ok(!CLIENT_SRC.includes('--tn-fold-running-color: var(--dsh-state-ongoing'), '死变量引用:组容器上下文读不到 --dsh-state-ongoing,恒走回退源,不得引入永不生效的引用')

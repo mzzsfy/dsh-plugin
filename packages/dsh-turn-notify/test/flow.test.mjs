@@ -1388,7 +1388,7 @@ test('激活即启动轮询:apply 注册设置分区且 start 已执行', async 
   mod.apply({
     get: (name) => (name === 'sessions' || name === 'workspaces' ? serviceStub : undefined),
     inject: (names, callback) => {
-      assert.ok(JSON.stringify(names) === '["jobs","uiSession"]' || JSON.stringify(names) === '["uiWorkspace"]' || JSON.stringify(names) === '["contextMenus"]')
+      assert.ok(JSON.stringify(names) === '["jobs","uiSession.sessionStatus"]' || JSON.stringify(names) === '["uiWorkspace"]' || JSON.stringify(names) === '["contextMenus"]')
       const services = { contextMenus: { register: (contribution) => { menus.push(contribution); return () => {} } } }
       callback({ get: (name) => services[name] ?? {}, effect: (fn) => { effects.push(fn()) } })
     },
