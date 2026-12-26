@@ -43,6 +43,27 @@ const makeRoutes = ({ configs = [], runs = [], extra = null } = {}) => ({ path, 
   return { ok: true }
 }
 
+const deletedConfigRoutesOf = ({ configs = [config('c1', 1000)], runs: initialRuns = [], fail = {} } = {}) => {
+  const runs = [...initialRuns]
+  const routes = ({ path, method }) => {
+    if (path === '/scan') return scanOf('/work/a', configs, [], [])
+    if (path === '/runs') return { ok: true, runs }
+    if (method === 'DELETE' && path.startsWith('/runs/')) {
+      const runId = decodeURIComponent(path.slice('/runs/'.length))
+      if (fail[runId] !== undefined) return fail[runId]
+      const index = runs.findIndex((run) => run.runId === runId)
+      if (index < 0) return { ok: false, code: 'run/not-found' }
+      runs.splice(index, 1)
+      return { ok: true, runId }
+    }
+    if (path.endsWith('/log')) {
+      return { ok: true, runId: path.split('/')[2], runSeq: 1, lines: [], first: 1, last: 0, nextByte: 0, atStart: true, atEnd: true, lossy: false, cleared: true }
+    }
+    return { ok: true }
+  }
+  return { routes, runs, configs, fail }
+}
+
 test('列表区:隐藏配置的已确认终态记录只有开关打开才出现,活动态始终在', async (t) => {
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
@@ -328,6 +349,540 @@ test('列表区:展开分组内的行缩进并带浅底,与未分组行区分', 
   assert.equal(rowOf('g1').classList.contains('rd-row--selected'), true)
   assert.equal(styleOf(rowOf('g1')).paddingLeft, '24px', '选中后保留分组缩进')
   assert.equal(styleOf(rowOf('g1')).getPropertyValue('background'), 'var(--rd-bg-selected)', '选中背景覆盖分组浅底')
+})
+
+test('列表区:「更多」菜单清理已删除配置先确认,仅清理当前工作区已确认终态的孤儿记录', async (t) => {
+  const { routes } = deletedConfigRoutesOf({
+    runs: [
+      record('orphan-a', 'gone-a', 'stopped'),
+      record('orphan-b', 'gone-b', 'failed-exit'),
+      record('orphan-live', 'gone-live', 'running'),
+      record('other-a', 'gone-other', 'stopped', '/work/b'),
+    ],
+  })
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes,
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  await plugin.click(plugin.document.querySelector('.rd-row[data-run-id="orphan-a"]'))
+  assert.equal(plugin.pageSession.selectedRunId, 'orphan-a', '先选中待清理的孤儿行')
+  const more = () => plugin.document.querySelector('.rd-more')
+  const cleanupItem = () => plugin.document.querySelector('.rd-more [data-menu-item="clearDeleted"]')
+  await plugin.click(more().querySelector('summary'))
+  assert.ok(more().querySelector('[data-role="show-hidden"]') !== null, '隐藏配置开关仍在同一菜单')
+  assert.equal(cleanupItem()?.closest('.rd-listbar'), more().querySelector('.rd-listbar'), '清理项与隐藏配置开关同处“更多”菜单')
+  assert.equal(cleanupItem()?.textContent, '清理已删除配置')
+  assert.equal(cleanupItem().disabled, false, '存在可清理孤儿时可用')
+  await plugin.click(cleanupItem())
+  const confirm = plugin.document.querySelector('[data-role="confirm"]')
+  assert.ok(confirm !== null, '点击先出二次确认')
+  assert.match(confirm.textContent, /清理当前工作区中 2 条已删除配置的运行记录？/, '确认框写明只清当前工作区且给出条数')
+  assert.match(confirm.textContent, /运行记录和原始日志文件将被删除，不可恢复。/, '注明记录与原始日志不可恢复')
+  assert.match(confirm.textContent, /另有 1 条已删除配置的记录尚未确认结束，不会被清理。/, '注明运行中的孤儿不会被清理')
+  assert.equal(confirm.querySelector('[data-role="confirm-ok"]').textContent, '清理已删除配置')
+  assert.equal(plugin.calls.some((call) => call.method === 'DELETE'), false, '确认前不发删除请求')
+  await plugin.click(confirm.querySelector('[data-role="confirm-cancel"]'))
+  assert.equal(plugin.document.querySelector('[data-role="confirm"]'), null, '取消关闭确认框')
+  assert.equal(plugin.calls.some((call) => call.method === 'DELETE'), false, '取消后不清理')
+
+  await plugin.click(more().querySelector('summary'))
+  await plugin.click(cleanupItem())
+  await plugin.click(plugin.document.querySelector('[data-role="confirm-ok"]'))
+  await plugin.refresh()
+  const deletes = plugin.calls.filter((call) => call.method === 'DELETE')
+  assert.deepEqual(deletes.map((call) => call.path), ['/runs/orphan-a', '/runs/orphan-b'], '只删当前工作区两条已确认终态的孤儿')
+  assert.deepEqual(deletes.map((call) => JSON.parse(String(call.body))), [{ confirm: true }, { confirm: true }], '每条都带明确确认体')
+  assert.deepEqual(deletes.map((call) => call.headers['x-dsh-workspace-id']), [WS_A.workspaceId, WS_A.workspaceId], '请求绑定当前工作区')
+  assert.equal(plugin.document.querySelector('.rd-row[data-run-id="orphan-a"]'), null, '已清理孤儿行消失')
+  assert.equal(plugin.document.querySelector('.rd-row[data-run-id="orphan-b"]'), null, '第二条已清理孤儿行消失')
+  assert.ok(plugin.document.querySelector('.rd-row[data-run-id="orphan-live"]') !== null, '运行中的孤儿保留')
+  assert.equal(plugin.pageSession.selectedRunId, null, '被清理的选中行清除选择')
+  await plugin.click(more().querySelector('summary'))
+  assert.equal(cleanupItem().disabled, true, '只剩未结束孤儿时入口置灰')
+  assert.equal(cleanupItem().title, '已删除配置的记录尚未确认结束，暂无可清理记录')
+})
+
+test('列表区:无配置只剩已删除配置记录时「更多」仍提供清理入口,清理后菜单收起', async (t) => {
+  const { routes } = deletedConfigRoutesOf({
+    configs: [],
+    runs: [record('orphan-only', 'gone-only', 'stopped')],
+  })
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes,
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  const more = plugin.document.querySelector('.rd-more')
+  assert.ok(more !== null, '无配置但有已删除配置记录时仍有“更多”菜单')
+  await plugin.click(more.querySelector('summary'))
+  assert.equal(more.querySelector('[data-role="show-hidden"]'), null, '无配置时不出现隐藏配置开关')
+  const cleanupItem = more.querySelector('[data-menu-item="clearDeleted"]')
+  assert.equal(cleanupItem?.textContent, '清理已删除配置')
+  await plugin.click(cleanupItem)
+  assert.match(plugin.document.querySelector('[data-role="confirm"]')?.textContent ?? '', /清理当前工作区中 1 条已删除配置的运行记录？/)
+  await plugin.click(plugin.document.querySelector('[data-role="confirm-ok"]'))
+  await plugin.refresh()
+  assert.equal(plugin.document.querySelector('.rd-row[data-run-id="orphan-only"]'), null, '唯一孤儿记录被清理')
+  assert.equal(plugin.document.querySelector('.rd-more'), null, '没有可显示配置和记录后菜单收起')
+})
+
+test('列表区:已删除配置的记录都未确认结束时清理入口置灰,不出确认也不发请求', async (t) => {
+  const { routes } = deletedConfigRoutesOf({
+    configs: [],
+    runs: [
+      record('orphan-live', 'gone-live', 'running'),
+      record('orphan-cleanup', 'gone-cleanup', 'stop-unconfirmed-cleanup'),
+    ],
+  })
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes,
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  const more = plugin.document.querySelector('.rd-more')
+  await plugin.click(more.querySelector('summary'))
+  const cleanupItem = more.querySelector('[data-menu-item="clearDeleted"]')
+  assert.ok(cleanupItem !== null, '只有未结束的孤儿时入口仍可说明不可用')
+  assert.equal(cleanupItem.disabled, true, '没有可清理记录时置灰')
+  assert.equal(cleanupItem.title, '已删除配置的记录尚未确认结束，暂无可清理记录')
+  await plugin.click(cleanupItem)
+  assert.equal(plugin.document.querySelector('[data-role="confirm"]'), null, '置灰项不出二次确认')
+  assert.equal(plugin.calls.some((call) => call.method === 'DELETE'), false, '置灰项不发删除请求')
+})
+
+test('列表区:配置读取损坏时即使有已删除配置记录也不提供清理入口', async (t) => {
+  const corruptedScan = {
+    ok: false,
+    code: 'config/corrupted',
+    reason: 'syntax-error',
+    detail: 'Unexpected token } in JSON at position 12',
+    workspace: '/work/a',
+    tasksPath: '/work/a/.vscode/tasks.json',
+    supplementPath: '/work/a/.vscode/dsh-tasks.json',
+    legacyPath: null,
+  }
+  let failed = false
+  const { routes } = deletedConfigRoutesOf({
+    runs: [record('orphan-a', 'gone-a', 'stopped')],
+  })
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: (args) => {
+      if (args.path === '/scan' && failed === true) return corruptedScan
+      return routes(args)
+    },
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  assert.ok(plugin.document.querySelector('.rd-more [data-menu-item="clearDeleted"]') !== null, '正常读取时提供入口')
+  failed = true
+  await plugin.click(plugin.document.querySelector('.rd-float-bar [data-role="reload"]'))
+  await plugin.refresh()
+  assert.equal(plugin.pageSession.state.loadState, 'config-corrupted', '进入配置读取损坏态')
+  assert.ok(plugin.document.querySelector('.rd-row[data-run-id="orphan-a"]') !== null, '损坏态下孤儿记录仍在列表')
+  const more = plugin.document.querySelector('.rd-more')
+  assert.ok(more.querySelector('[data-role="show-hidden"]') !== null, '配置行保留时隐藏开关仍在')
+  assert.equal(more.querySelector('[data-menu-item="clearDeleted"]'), null, '配置读取不可信时不提供批量清理')
+})
+
+test('列表区:批量清理部分失败时保留失败行并提示已清理与失败条数', async (t) => {
+  const { routes } = deletedConfigRoutesOf({
+    runs: [
+      record('orphan-fail', 'gone-fail', 'stopped'),
+      record('orphan-ok', 'gone-ok', 'stopped'),
+    ],
+    fail: { 'orphan-fail': { ok: false, code: 'internal', reason: 'log-remove-failed', detail: 'EPERM' } },
+  })
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes,
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  await plugin.click(plugin.document.querySelector('.rd-more summary'))
+  await plugin.click(plugin.document.querySelector('.rd-more [data-menu-item="clearDeleted"]'))
+  await plugin.click(plugin.document.querySelector('[data-role="confirm-ok"]'))
+  await plugin.refresh()
+  assert.deepEqual(plugin.calls.filter((call) => call.method === 'DELETE').map((call) => call.path), ['/runs/orphan-fail', '/runs/orphan-ok'], '单条失败不阻断后续孤儿清理')
+  assert.ok(plugin.document.querySelector('.rd-row[data-run-id="orphan-fail"]') !== null, '失败行保留')
+  assert.equal(plugin.document.querySelector('.rd-row[data-run-id="orphan-ok"]'), null, '成功的孤儿行消失')
+  assert.match(textOf(plugin.document), /已清理 1 条已删除配置的记录，1 条清理失败（原始日志文件删除失败）。/, '提示部分成功和失败原因')
+})
+
+test('列表区:确认后配置恢复时中止清理,不发 DELETE', async (t) => {
+  const { routes, configs } = deletedConfigRoutesOf({
+    runs: [
+      record('orphan-a', 'gone-a', 'stopped'),
+      record('orphan-b', 'gone-b', 'stopped'),
+    ],
+  })
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes,
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  await plugin.click(plugin.document.querySelector('.rd-more summary'))
+  await plugin.click(plugin.document.querySelector('.rd-more [data-menu-item="clearDeleted"]'))
+  assert.ok(plugin.document.querySelector('[data-role="confirm"]') !== null, '确认框已打开')
+  configs.push(config('gone-a', 5000))
+  await plugin.click(plugin.document.querySelector('[data-role="confirm-ok"]'))
+  await plugin.refresh()
+  assert.equal(plugin.calls.filter((call) => call.method === 'DELETE').length, 0, '配置已恢复时不发 DELETE')
+  assert.match(textOf(plugin.document), /已删除配置的状态已变化，未执行清理/, '提示状态已变化')
+  assert.ok(plugin.document.querySelector('.rd-row[data-config-id="gone-a"]') !== null, '恢复的配置重新成为配置行')
+  assert.ok(plugin.document.querySelector('.rd-row[data-run-id="orphan-b"]') !== null, '原孤儿记录仍保留')
+})
+
+test('列表区:逐条复核发现配置恢复时停止后续清理并保留已清理结果', async (t) => {
+  const { routes, configs } = deletedConfigRoutesOf({
+    runs: [
+      record('orphan-a', 'gone-a', 'stopped'),
+      record('orphan-b', 'gone-b', 'stopped'),
+      record('orphan-c', 'gone-c', 'stopped'),
+    ],
+  })
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: (args) => {
+      if (args.method === 'DELETE' && args.path === '/runs/orphan-a') {
+        const answer = routes(args)
+        configs.push(config('gone-b', 5000))
+        return answer
+      }
+      return routes(args)
+    },
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  await plugin.click(plugin.document.querySelector('.rd-more summary'))
+  await plugin.click(plugin.document.querySelector('.rd-more [data-menu-item="clearDeleted"]'))
+  await plugin.click(plugin.document.querySelector('[data-role="confirm-ok"]'))
+  await plugin.refresh()
+  assert.deepEqual(
+    plugin.calls.filter((call) => call.method === 'DELETE').map((call) => call.path),
+    ['/runs/orphan-a'],
+    '第二条复核时配置已恢复,不再发送 DELETE'
+  )
+  assert.equal(plugin.document.querySelector('.rd-row[data-run-id="orphan-a"]'), null, '首条已清理')
+  assert.ok(plugin.document.querySelector('.rd-row[data-config-id="gone-b"]') !== null, '第二条成为恢复配置的配置行')
+  assert.ok(plugin.document.querySelector('.rd-row[data-run-id="orphan-c"]') !== null, '后续条目未清理')
+  assert.match(
+    textOf(plugin.document),
+    /已清理 1 条已删除配置的记录，2 条清理失败（记录状态已变化，不能清理）。/,
+    '汇总已清理与未清理条数'
+  )
+})
+
+test('列表区:确认时读取不可信则整批不清理并提示原因', async (t) => {
+  const { routes } = deletedConfigRoutesOf({
+    runs: [
+      record('orphan-a', 'gone-a', 'stopped'),
+      record('orphan-b', 'gone-b', 'stopped'),
+    ],
+  })
+  let unreadable = false
+  const corruptedScan = {
+    ok: false,
+    code: 'config/corrupted',
+    reason: 'syntax-error',
+    detail: 'Unexpected token } in JSON at position 12',
+    workspace: '/work/a',
+    tasksPath: '/work/a/.vscode/tasks.json',
+    supplementPath: '/work/a/.vscode/dsh-tasks.json',
+    legacyPath: null,
+  }
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: (args) => {
+      if (unreadable && args.path === '/scan') return corruptedScan
+      return routes(args)
+    },
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  await plugin.click(plugin.document.querySelector('.rd-more summary'))
+  await plugin.click(plugin.document.querySelector('.rd-more [data-menu-item="clearDeleted"]'))
+  unreadable = true
+  await plugin.click(plugin.document.querySelector('[data-role="confirm-ok"]'))
+  await plugin.refresh()
+  assert.equal(plugin.calls.filter((call) => call.method === 'DELETE').length, 0, '读取不可信时不发 DELETE')
+  assert.match(textOf(plugin.document), /清理已删除配置失败：2 条未清理（配置读取损坏）。/, '提示未清理条数与原因')
+})
+
+test('列表区:逐条复核读取不可信时停止后续清理', async (t) => {
+  const { routes, runs } = deletedConfigRoutesOf({
+    runs: [
+      record('orphan-a', 'gone-a', 'stopped'),
+      record('orphan-b', 'gone-b', 'stopped'),
+      record('orphan-c', 'gone-c', 'stopped'),
+    ],
+  })
+  let afterFirst = false
+  const corruptedScan = {
+    ok: false,
+    code: 'config/corrupted',
+    reason: 'syntax-error',
+    detail: 'Unexpected token } in JSON at position 12',
+    workspace: '/work/a',
+    tasksPath: '/work/a/.vscode/tasks.json',
+    supplementPath: '/work/a/.vscode/dsh-tasks.json',
+    legacyPath: null,
+  }
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: (args) => {
+      if (args.method === 'DELETE' && args.path === '/runs/orphan-a') {
+        const answer = routes(args)
+        afterFirst = true
+        return answer
+      }
+      if (afterFirst && args.path === '/scan') return corruptedScan
+      return routes(args)
+    },
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  await plugin.click(plugin.document.querySelector('.rd-more summary'))
+  await plugin.click(plugin.document.querySelector('.rd-more [data-menu-item="clearDeleted"]'))
+  await plugin.click(plugin.document.querySelector('[data-role="confirm-ok"]'))
+  await plugin.refresh()
+  assert.deepEqual(
+    plugin.calls.filter((call) => call.method === 'DELETE').map((call) => call.path),
+    ['/runs/orphan-a'],
+    '首条成功后复核读取不可信,停止后续清理'
+  )
+  assert.deepEqual(runs.map((run) => run.runId), ['orphan-b', 'orphan-c'], '剩余孤儿未被删除')
+  assert.match(
+    textOf(plugin.document),
+    /已清理 1 条已删除配置的记录，2 条清理失败（配置读取损坏）。/,
+    '提示已清理条数、未清理条数与原因'
+  )
+})
+
+test('列表区:确认时运行记录损坏则整批不清理并显示损坏错误块', async (t) => {
+  const { routes } = deletedConfigRoutesOf({
+    runs: [
+      record('orphan-a', 'gone-a', 'stopped'),
+      record('orphan-b', 'gone-b', 'stopped'),
+    ],
+  })
+  let unreadable = false
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: (args) => {
+      if (unreadable && args.path === '/runs') {
+        return { ok: false, code: 'store/corrupted', store: 'runs', path: '/work/a/runs.json' }
+      }
+      return routes(args)
+    },
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  await plugin.click(plugin.document.querySelector('.rd-more summary'))
+  await plugin.click(plugin.document.querySelector('.rd-more [data-menu-item="clearDeleted"]'))
+  unreadable = true
+  await plugin.click(plugin.document.querySelector('[data-role="confirm-ok"]'))
+  await plugin.refresh()
+  assert.equal(plugin.calls.filter((call) => call.method === 'DELETE').length, 0, '运行记录损坏时不发 DELETE')
+  assert.match(textOf(plugin.document), /运行记录文件损坏/, '显示运行记录损坏错误块')
+  assert.doesNotMatch(textOf(plugin.document), /清理已删除配置失败/, '汇总提示由损坏错误块取代')
+})
+
+test('列表区:逐条复核运行记录损坏时停止后续清理并显示损坏错误块', async (t) => {
+  const { routes, runs } = deletedConfigRoutesOf({
+    runs: [
+      record('orphan-a', 'gone-a', 'stopped'),
+      record('orphan-b', 'gone-b', 'stopped'),
+      record('orphan-c', 'gone-c', 'stopped'),
+    ],
+  })
+  let afterFirst = false
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: (args) => {
+      if (args.method === 'DELETE' && args.path === '/runs/orphan-a') {
+        const answer = routes(args)
+        afterFirst = true
+        return answer
+      }
+      if (afterFirst && args.path === '/runs') {
+        return { ok: false, code: 'store/corrupted', store: 'runs', path: '/work/a/runs.json' }
+      }
+      return routes(args)
+    },
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  await plugin.click(plugin.document.querySelector('.rd-more summary'))
+  await plugin.click(plugin.document.querySelector('.rd-more [data-menu-item="clearDeleted"]'))
+  await plugin.click(plugin.document.querySelector('[data-role="confirm-ok"]'))
+  await plugin.refresh()
+  assert.deepEqual(
+    plugin.calls.filter((call) => call.method === 'DELETE').map((call) => call.path),
+    ['/runs/orphan-a'],
+    '首条成功后复核发现运行记录损坏,停止后续清理'
+  )
+  assert.deepEqual(runs.map((run) => run.runId), ['orphan-b', 'orphan-c'], '剩余孤儿未被删除')
+  assert.match(textOf(plugin.document), /运行记录文件损坏/, '显示运行记录损坏错误块')
+  assert.doesNotMatch(textOf(plugin.document), /已清理 1 条已删除配置的记录/, '汇总提示由损坏错误块取代')
+})
+
+test('列表区:批量清理遇到非 2xx 与请求异常后仍继续清理其余孤儿并准确汇总', async (t) => {
+  const { routes } = deletedConfigRoutesOf({
+    runs: [
+      record('orphan-500', 'gone-500', 'stopped'),
+      record('orphan-throw', 'gone-throw', 'stopped'),
+      record('orphan-ok', 'gone-ok', 'stopped'),
+    ],
+  })
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: (args) => {
+      if (args.method === 'DELETE' && args.path === '/runs/orphan-500') return new Response('failed', { status: 500 })
+      if (args.method === 'DELETE' && args.path === '/runs/orphan-throw') throw new Error('offline')
+      return routes(args)
+    },
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  await plugin.click(plugin.document.querySelector('.rd-more summary'))
+  await plugin.click(plugin.document.querySelector('.rd-more [data-menu-item="clearDeleted"]'))
+  await plugin.click(plugin.document.querySelector('[data-role="confirm-ok"]'))
+  await plugin.refresh()
+  assert.deepEqual(
+    plugin.calls.filter((call) => call.method === 'DELETE').map((call) => call.path),
+    ['/runs/orphan-500', '/runs/orphan-throw', '/runs/orphan-ok'],
+    '单条异常不阻断后续孤儿清理'
+  )
+  assert.ok(plugin.document.querySelector('.rd-row[data-run-id="orphan-500"]') !== null, '非 2xx 的孤儿保留')
+  assert.ok(plugin.document.querySelector('.rd-row[data-run-id="orphan-throw"]') !== null, '请求抛错的孤儿保留')
+  assert.equal(plugin.document.querySelector('.rd-row[data-run-id="orphan-ok"]'), null, '其余孤儿被清理')
+  assert.match(textOf(plugin.document), /已清理 1 条已删除配置的记录，2 条清理失败（服务端返回 HTTP 500）。/, '汇总全部未清理条数与原因')
+})
+
+test('列表区:清理失败后重试成功会移除旧失败提示', async (t) => {
+  const { routes, fail } = deletedConfigRoutesOf({
+    runs: [
+      record('orphan-fail', 'gone-fail', 'stopped'),
+      record('orphan-ok', 'gone-ok', 'stopped'),
+    ],
+    fail: { 'orphan-fail': { ok: false, code: 'internal', reason: 'log-remove-failed' } },
+  })
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes,
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  await plugin.click(plugin.document.querySelector('.rd-more summary'))
+  await plugin.click(plugin.document.querySelector('.rd-more [data-menu-item="clearDeleted"]'))
+  await plugin.click(plugin.document.querySelector('[data-role="confirm-ok"]'))
+  await plugin.refresh()
+  assert.match(textOf(plugin.document), /已清理 1 条已删除配置的记录，1 条清理失败（原始日志文件删除失败）。/)
+  delete fail['orphan-fail']
+  await plugin.click(plugin.document.querySelector('.rd-more summary'))
+  await plugin.click(plugin.document.querySelector('.rd-more [data-menu-item="clearDeleted"]'))
+  await plugin.click(plugin.document.querySelector('[data-role="confirm-ok"]'))
+  await plugin.refresh()
+  assert.deepEqual(
+    plugin.calls.filter((call) => call.method === 'DELETE' && call.path === '/runs/orphan-fail').length,
+    2,
+    '重试再次清理剩余孤儿'
+  )
+  assert.equal(plugin.document.querySelector('.rd-row[data-run-id="orphan-fail"]'), null, '重试后失败行消失')
+  assert.doesNotMatch(textOf(plugin.document), /清理失败/, '重试成功后旧失败提示被移除')
+})
+
+test('列表区:读取不可信时不提供清理入口,.vscode 不可写仍提供', async (t) => {
+  const orphan = record('orphan-a', 'gone-a', 'stopped')
+  const okScan = () => scanOf('/work/a', [config('c1', 1000)], [], [])
+  const corruptedScan = {
+    ok: false,
+    code: 'config/corrupted',
+    reason: 'syntax-error',
+    detail: 'Unexpected token } in JSON at position 12',
+    workspace: '/work/a',
+    tasksPath: '/work/a/.vscode/tasks.json',
+    supplementPath: '/work/a/.vscode/dsh-tasks.json',
+    legacyPath: null,
+  }
+  const migrationScan = {
+    ...corruptedScan,
+    reason: 'migration-failed',
+    detail: 'legacy configs.json: Unexpected token } in JSON at position 12',
+    legacyPath: '/work/a/.dsh/run/configs.json',
+  }
+  let mode = 'ok'
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: ({ path }) => {
+      if (path === '/scan') {
+        if (mode === 'config-corrupted') return corruptedScan
+        if (mode === 'migration-failed') return migrationScan
+        if (mode === 'migration-collision') return { ...migrationScan, reason: 'migration-collision' }
+        if (mode === 'target-unreachable') return { ok: false, code: 'workspace/unavailable', reason: 'directory-unreadable' }
+        if (mode === 'not-writable') return { ...okScan(), writable: false }
+        return okScan()
+      }
+      if (path === '/runs') {
+        if (mode === 'store-corrupted') return { ok: false, code: 'store/corrupted', store: 'runs', path: '/work/a/runs.json' }
+        return { ok: true, runs: [orphan] }
+      }
+      return { ok: true }
+    },
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  const reload = () => plugin.document.querySelector('.rd-float-bar [data-role="reload"]')
+  const cleanupItem = () => plugin.document.querySelector('.rd-more [data-menu-item="clearDeleted"]')
+  assert.ok(cleanupItem() !== null, '读取正常时提供入口')
+  for (const name of ['config-corrupted', 'migration-failed', 'migration-collision', 'target-unreachable', 'store-corrupted']) {
+    mode = name
+    await plugin.click(reload())
+    await plugin.refresh()
+    assert.equal(cleanupItem(), null, `${name} 下不提供入口`)
+    mode = 'ok'
+    await plugin.click(reload())
+    await plugin.refresh()
+    assert.ok(cleanupItem() !== null, `${name} 恢复后重新提供入口`)
+  }
+  mode = 'not-writable'
+  await plugin.click(reload())
+  await plugin.refresh()
+  assert.equal(cleanupItem()?.disabled, false, '.vscode 不可写但读取可信时入口仍可用')
 })
 
 test('列表区:启动被服务端拒绝时给出原因提示,不改变选择', async (t) => {

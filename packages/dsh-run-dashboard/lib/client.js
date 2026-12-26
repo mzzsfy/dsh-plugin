@@ -7648,6 +7648,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     showHidden: "显示全部隐藏配置",
     showStopped: "显示已停止",
     stoppedGroups: (count) => `还有 ${count} 个工作区已全部停止`,
+    clearDeletedUnavailable: "已删除配置的记录尚未确认结束，暂无可清理记录",
     // 收纳条展开之后它自己变成「收起」
     collapseZeroedGroups: "收起",
     expand: "展开",
@@ -7662,6 +7663,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       interruptPrepare: "中断准备",
       cancelRestart: "取消重启",
       clear: "彻底清空日志",
+      clearDeleted: "清理已删除配置",
       abandon: "放弃确认",
       retryCleanup: "重试清理",
       hide: "隐藏",
@@ -7683,6 +7685,12 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     // 第 3 节:清理同时删日志文件,二次确认要写明不可恢复;没通过过清空点的那一档多一句
     clearConfirmLogFile: "运行记录和原始日志文件将被删除，不可恢复。",
     clearConfirmPrevious: "该文件是上一轮运行留下的内容",
+    clearDeletedConfirm: (count) => `清理当前工作区中 ${count} 条已删除配置的运行记录？`,
+    clearDeletedTitle: (count) => `清理当前工作区中 ${count} 条已删除配置的记录和日志`,
+    clearDeletedRemaining: (count) => `另有 ${count} 条已删除配置的记录尚未确认结束，不会被清理。`,
+    clearDeletedBusy: "正在处理",
+    clearDeletedSwitched: "工作区已切换，请重新选择要清理的已删除配置",
+    clearDeletedStateChanged: "已删除配置的状态已变化，未执行清理，请重新选择要清理的记录",
     // 第 2 节:写盘失败时该次操作回滚,列表区显示「本次操作已撤销」和原因
     undo: (reason) => `本次操作已撤销：${reason}`
   });
@@ -7702,6 +7710,20 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     if (known !== null) return known;
     const reason = typeof result?.reason === "string" && result.reason !== "" ? result.reason : null;
     return reason ?? "配置文件写入失败";
+  }
+  function clearDeletedFailureText({ cleared = 0, failed = 0, result = null }) {
+    let reason = null;
+    if (result?.code === "network") reason = "网络连接失败，请重新加载工作区确认结果";
+    else if (result?.code === "http") reason = `服务端返回 HTTP ${result.status}`;
+    else if (result?.code === "store/corrupted") reason = "运行记录文件损坏";
+    else if (result?.code === "config/corrupted") reason = "配置读取损坏";
+    else if (result?.code === "state/read-failed") reason = "工作区状态读取失败，请重新加载后再试";
+    else if (result?.reason === "log-remove-failed") reason = "原始日志文件删除失败";
+    else if (result?.reason === "not-clearable") reason = "记录状态已变化，不能清理";
+    else if (typeof result?.reason === "string" && result.reason !== "") reason = result.reason;
+    else if (typeof result?.code === "string" && result.code !== "") reason = result.code;
+    if (reason === null) reason = "未知原因";
+    return cleared > 0 ? `已清理 ${cleared} 条已删除配置的记录，${failed} 条清理失败（${reason}）。` : `清理已删除配置失败：${failed} 条未清理（${reason}）。`;
   }
   var BADGE_WORD = Object.freeze({ 准备中: "准备中", 运行中: "运行中", 已停止: "已停止" });
   var BADGE_CLASS_OF = Object.freeze({
@@ -8024,6 +8046,16 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       };
     });
     return { configRows, orphans, others, missingCount };
+  }
+  function orphanCleanupOf(orphans = []) {
+    const clearableRunIds = [];
+    let blocked = 0;
+    for (const orphan of orphans) {
+      const record = orphan?.record;
+      if (isConfirmedTerminal(record?.state) === true && typeof record?.runId === "string") clearableRunIds.push(record.runId);
+      else blocked += 1;
+    }
+    return { clearableRunIds, blocked, total: clearableRunIds.length + blocked };
   }
 
   // src/client-list/menu.js
@@ -10809,7 +10841,8 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-menu__item[aria-checked="true"] { opacity: 1; color: var(--rd-accent); background: var(--rd-bg-selected); }
 .rd-menu__item[aria-checked="true"]::after { content: ''; width: 5px; height: 10px; margin-inline-start: auto; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); flex: none; }
 .rd-menu__name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.rd-menu__item[data-menu-item="clear"]:is(:hover,:focus-visible):enabled { color: var(--rd-err); background: var(--dsw-alias-interactive-bg-hover-danger); }
+.rd-menu__item[data-menu-item="clear"]:is(:hover,:focus-visible):enabled,
+.rd-menu__item[data-menu-item="clearDeleted"]:is(:hover,:focus-visible):enabled { color: var(--rd-err); background: var(--dsw-alias-interactive-bg-hover-danger); }
 /* 菜单的键盘焦点项:与悬停同一底色,由方向键移动 */
 .rd-menu__item:focus-visible { background: var(--rd-bg-hover); outline: none; }
 /* 分组之间的分隔线:项按操作组排开 */
@@ -11370,7 +11403,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       };
       const fetchJson = async (path, init, workspaceId = null) => {
         const response = await fetch(`${API_PREFIX}${path}`, { ...init, headers: requestHeaders(init, workspaceId) });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        if (!response.ok) {
+          const error = new Error(`HTTP ${response.status}`);
+          error.status = response.status;
+          throw error;
+        }
         return response.json();
       };
       const fetchScanJson = async (path, init, workspaceId = null, onProgress = null) => {
@@ -13978,6 +14015,96 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           }
           return result;
         };
+        const readClearableOrphans = async (before, generation) => {
+          const [runsBody, scanBody] = await fetchBoth(before);
+          if (generation !== pageGeneration || !sameLoaded(before)) return { kind: "stale-workspace" };
+          const runs = readRunsResponse(runsBody, { workspaceId: before.id, title: before.title });
+          if (runs.ok !== true) {
+            return { kind: "unreadable", result: { code: runs.corrupted === true ? "store/corrupted" : "state/read-failed" } };
+          }
+          const scan = readScanResponse(scanBody, { workspaceId: before.id, title: before.title });
+          if (scan.ok !== true || scan.workspace === null || scan.workspace.id !== before.id || scan.workspace.path !== before.path) {
+            return { kind: "unreadable", result: { code: scan.corrupted === true ? "config/corrupted" : "state/read-failed" } };
+          }
+          const orphans = listPlanOf({
+            loaded: before,
+            configs: scan.configs,
+            runs: runs.runs,
+            anomaly: ANOMALY.NONE,
+            list: pageSession.list,
+            selected: null
+          }).orphans;
+          return { kind: "ok", clearableRunIds: new Set(orphanCleanupOf(orphans).clearableRunIds) };
+        };
+        const clearDeletedConfigs = async (confirm) => {
+          const generation = pageGeneration;
+          const before = pageSession.state.loaded;
+          if (before === null || !sameLoaded(confirm.workspace)) {
+            pushNotice(listText.clearDeletedSwitched);
+            bump();
+            return;
+          }
+          const runIds = Array.isArray(confirm.runIds) ? confirm.runIds : [];
+          if (runIds.length === 0) return;
+          setBusy(true);
+          try {
+            let cleared = 0;
+            let failed = 0;
+            let failure = null;
+            const replaceNotice = (text3) => {
+              pageSession.notices = (pageSession.notices ?? []).filter((item) => item.kind !== "clearDeleted");
+              if (text3 !== null) pushNotice(text3, { kind: "clearDeleted" });
+            };
+            const preflight = await readClearableOrphans(before, generation);
+            if (preflight.kind === "stale-workspace") return;
+            if (preflight.kind === "unreadable") {
+              await settleRows(before);
+              if (generation !== pageGeneration || !sameLoaded(before)) return;
+              replaceNotice(clearDeletedFailureText({ cleared: 0, failed: runIds.length, result: preflight.result }));
+              bump();
+              return;
+            }
+            if (runIds.some((runId) => preflight.clearableRunIds.has(runId) === false)) {
+              await settleRows(before);
+              if (generation !== pageGeneration || !sameLoaded(before)) return;
+              replaceNotice(listText.clearDeletedStateChanged);
+              bump();
+              return;
+            }
+            for (let index = 0; index < runIds.length; index += 1) {
+              const runId = runIds[index];
+              if (index > 0) {
+                const check = await readClearableOrphans(before, generation);
+                if (check.kind === "stale-workspace") return;
+                if (check.kind === "unreadable" || check.clearableRunIds.has(runId) === false) {
+                  failed = runIds.length - cleared;
+                  failure = failure ?? (check.kind === "unreadable" ? check.result : { reason: "not-clearable" });
+                  break;
+                }
+              }
+              try {
+                const result = await fetchJson(`/runs/${encodeURIComponent(runId)}`, { method: "DELETE", body: JSON.stringify({ confirm: true }) }, before.id);
+                if (generation !== pageGeneration) return;
+                if (result?.ok === true || result?.code === "run/not-found") {
+                  cleared += 1;
+                  continue;
+                }
+                failed += 1;
+                failure = failure ?? result;
+              } catch (error) {
+                failed += 1;
+                failure = failure ?? (Number.isInteger(error?.status) ? { code: "http", status: error.status, reason: `HTTP ${error.status}` } : { code: "network", reason: String(error?.message ?? error) });
+              }
+            }
+            if (generation !== pageGeneration || !sameLoaded(before)) return;
+            await settleRows(before);
+            if (generation !== pageGeneration || !sameLoaded(before)) return;
+            replaceNotice(failed > 0 ? clearDeletedFailureText({ cleared, failed, result: failure }) : null);
+            bump();
+          } finally {
+            if (generation === pageGeneration) setBusy(false);
+          }
+        };
         const cancelRestartForPanel = async (record, label) => {
           return await commitConfig("restart", { runId: record.runId, configId: record.configId, label, cancelRestart: true });
         };
@@ -14562,6 +14689,7 @@ ${state.loaded.path ?? ""}`;
           pageSession.confirm = null;
           if (confirm.kind === "rebuildTasks") pageSession.tasksRebuild = confirm;
           if (confirm.kind === "clear") return void commitConfig("clear", { runId: confirm.runId });
+          if (confirm.kind === "clearDeleted") return void clearDeletedConfigs(confirm);
           if (confirm.kind === "moveToNewGroup") {
             const name = String(confirm.value ?? "").trim();
             if (name === "") {
@@ -14880,7 +15008,11 @@ ${state.loaded.path ?? ""}`;
         const currentLogActions = logActions !== null && logActions.generation === openLogGeneration ? logActions : null;
         const logMenuItems = currentLogActions === null ? [] : logMenuOf(currentLogActions);
         const logMenuVisible = logMenuItems.some((item) => item.enabled === true);
-        const moreVisible = showHiddenToggle || logMenuVisible;
+        const orphanCleanup = anomaly === ANOMALY.NONE || anomaly === ANOMALY.NOT_WRITABLE ? orphanCleanupOf(plan.orphans) : { clearableRunIds: [], blocked: 0, total: 0 };
+        const showOrphanCleanup = orphanCleanup.total > 0;
+        const orphanCleanupEnabled = orphanCleanup.clearableRunIds.length > 0 && busy === false;
+        const orphanCleanupTitle = busy === true ? listText.clearDeletedBusy : orphanCleanup.clearableRunIds.length === 0 ? listText.clearDeletedUnavailable : listText.clearDeletedTitle(orphanCleanup.clearableRunIds.length);
+        const moreVisible = showHiddenToggle || logMenuVisible || showOrphanCleanup;
         const resetLogOpenCountdown = () => {
           const next = openLogResetCountdown(pageSession);
           if (next === pageSession.logOpen) return;
@@ -14969,6 +15101,30 @@ ${state.loaded.path ?? ""}`;
                     bump();
                   }
                 }) : null,
+                showOrphanCleanup ? h("button", {
+                  type: "button",
+                  className: "rd-menu__item",
+                  "data-role": "clear-deleted",
+                  "data-menu-item": "clearDeleted",
+                  disabled: orphanCleanupEnabled === false,
+                  title: orphanCleanupTitle,
+                  onClick: () => {
+                    if (moreRef.current !== null) moreRef.current.open = false;
+                    if (orphanCleanupEnabled === false) return;
+                    pageSession.confirm = {
+                      kind: "clearDeleted",
+                      workspace: state.loaded,
+                      runIds: [...orphanCleanup.clearableRunIds],
+                      text: listText.clearDeletedConfirm(orphanCleanup.clearableRunIds.length),
+                      notes: [
+                        listText.clearConfirmLogFile,
+                        orphanCleanup.blocked > 0 ? listText.clearDeletedRemaining(orphanCleanup.blocked) : null
+                      ].filter((note) => note !== null),
+                      okText: listText.menu.clearDeleted
+                    };
+                    bump();
+                  }
+                }, listText.menu.clearDeleted) : null,
                 logMenuVisible ? h(
                   "div",
                   { className: "rd-more__log-actions" },

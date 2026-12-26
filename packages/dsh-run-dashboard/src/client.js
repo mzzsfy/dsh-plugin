@@ -36,6 +36,7 @@ import {
 import {
   badgeClassOfRun,
   badgeTextOfRun,
+  clearDeletedFailureText,
   failureTitleOf,
   IDLE_PREFIX,
   isIdleRunId,
@@ -48,7 +49,7 @@ import {
 } from './client-list/format.js'
 import { nextSelection, rejectOf, selectionOf } from './client-list/state.js'
 import { anomalyOf, buttonTableOf, grayReasonsOf, groupHeaderMenuOf, isRecordLevel, logMenuOf, rowMenuOf } from './client-list/menu.js'
-import { createListState, listPlanOf, noteLoaded, noteSeen, packNotices, refreshZeroOrder, toggledMap } from './client-list/state.js'
+import { createListState, listPlanOf, noteLoaded, noteSeen, orphanCleanupOf, packNotices, refreshZeroOrder, toggledMap } from './client-list/state.js'
 import { ANOMALY, otherWorkspaceHeaderVisible, splitZeroedGroups, workspaceExpandedOf } from './client-list/visibility.js'
 import { createListView } from './client-list/view.js'
 import { detailLinesOf } from './client-list/detail.js'
@@ -1166,7 +1167,8 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-menu__item[aria-checked="true"] { opacity: 1; color: var(--rd-accent); background: var(--rd-bg-selected); }
 .rd-menu__item[aria-checked="true"]::after { content: ''; width: 5px; height: 10px; margin-inline-start: auto; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); flex: none; }
 .rd-menu__name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.rd-menu__item[data-menu-item="clear"]:is(:hover,:focus-visible):enabled { color: var(--rd-err); background: var(--dsw-alias-interactive-bg-hover-danger); }
+.rd-menu__item[data-menu-item="clear"]:is(:hover,:focus-visible):enabled,
+.rd-menu__item[data-menu-item="clearDeleted"]:is(:hover,:focus-visible):enabled { color: var(--rd-err); background: var(--dsw-alias-interactive-bg-hover-danger); }
 /* 菜单的键盘焦点项:与悬停同一底色,由方向键移动 */
 .rd-menu__item:focus-visible { background: var(--rd-bg-hover); outline: none; }
 /* 分组之间的分隔线:项按操作组排开 */
@@ -1748,7 +1750,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 
     const fetchJson = async (path, init, workspaceId = null) => {
       const response = await fetch(`${API_PREFIX}${path}`, { ...init, headers: requestHeaders(init, workspaceId) })
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      if (!response.ok) {
+        const error = new Error(`HTTP ${response.status}`)
+        error.status = response.status
+        throw error
+      }
       return response.json()
     }
 
@@ -4758,6 +4764,101 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }
         return result
       }
+      // 复核最新配置与记录中仍可清理的孤儿;清理接口不校验配置归属,校验与 DELETE 之间
+      // 仍有其他会话恢复配置的极小窗口,故每条 DELETE 前都重新读取一次
+      const readClearableOrphans = async (before, generation) => {
+        const [runsBody, scanBody] = await fetchBoth(before)
+        if (generation !== pageGeneration || !sameLoaded(before)) return { kind: 'stale-workspace' }
+        const runs = readRunsResponse(runsBody, { workspaceId: before.id, title: before.title })
+        if (runs.ok !== true) {
+          return { kind: 'unreadable', result: { code: runs.corrupted === true ? 'store/corrupted' : 'state/read-failed' } }
+        }
+        const scan = readScanResponse(scanBody, { workspaceId: before.id, title: before.title })
+        if (scan.ok !== true || scan.workspace === null || scan.workspace.id !== before.id || scan.workspace.path !== before.path) {
+          return { kind: 'unreadable', result: { code: scan.corrupted === true ? 'config/corrupted' : 'state/read-failed' } }
+        }
+        const orphans = listPlanOf({
+          loaded: before,
+          configs: scan.configs,
+          runs: runs.runs,
+          anomaly: ANOMALY.NONE,
+          list: pageSession.list,
+          selected: null,
+        }).orphans
+        return { kind: 'ok', clearableRunIds: new Set(orphanCleanupOf(orphans).clearableRunIds) }
+      }
+      // 已删除配置的批量清理:逐条复用单条记录清理接口,结束后统一对账
+      const clearDeletedConfigs = async (confirm) => {
+        const generation = pageGeneration
+        const before = pageSession.state.loaded
+        if (before === null || !sameLoaded(confirm.workspace)) {
+          pushNotice(listText.clearDeletedSwitched)
+          bump()
+          return
+        }
+        const runIds = Array.isArray(confirm.runIds) ? confirm.runIds : []
+        if (runIds.length === 0) return
+        setBusy(true)
+        try {
+          let cleared = 0
+          let failed = 0
+          let failure = null
+          const replaceNotice = (text) => {
+            pageSession.notices = (pageSession.notices ?? []).filter((item) => item.kind !== 'clearDeleted')
+            if (text !== null) pushNotice(text, { kind: 'clearDeleted' })
+          }
+          const preflight = await readClearableOrphans(before, generation)
+          if (preflight.kind === 'stale-workspace') return
+          if (preflight.kind === 'unreadable') {
+            await settleRows(before)
+            if (generation !== pageGeneration || !sameLoaded(before)) return
+            replaceNotice(clearDeletedFailureText({ cleared: 0, failed: runIds.length, result: preflight.result }))
+            bump()
+            return
+          }
+          if (runIds.some((runId) => preflight.clearableRunIds.has(runId) === false)) {
+            await settleRows(before)
+            if (generation !== pageGeneration || !sameLoaded(before)) return
+            replaceNotice(listText.clearDeletedStateChanged)
+            bump()
+            return
+          }
+          for (let index = 0; index < runIds.length; index += 1) {
+            const runId = runIds[index]
+            if (index > 0) {
+              const check = await readClearableOrphans(before, generation)
+              if (check.kind === 'stale-workspace') return
+              if (check.kind === 'unreadable' || check.clearableRunIds.has(runId) === false) {
+                failed = runIds.length - cleared
+                failure = failure ?? (check.kind === 'unreadable' ? check.result : { reason: 'not-clearable' })
+                break
+              }
+            }
+            try {
+              const result = await fetchJson(`/runs/${encodeURIComponent(runId)}`, { method: 'DELETE', body: JSON.stringify({ confirm: true }) }, before.id)
+              if (generation !== pageGeneration) return
+              if (result?.ok === true || result?.code === 'run/not-found') {
+                cleared += 1
+                continue
+              }
+              failed += 1
+              failure = failure ?? result
+            } catch (error) {
+              failed += 1
+              failure = failure ?? (Number.isInteger(error?.status)
+                ? { code: 'http', status: error.status, reason: `HTTP ${error.status}` }
+                : { code: 'network', reason: String(error?.message ?? error) })
+            }
+          }
+          if (generation !== pageGeneration || !sameLoaded(before)) return
+          await settleRows(before)
+          if (generation !== pageGeneration || !sameLoaded(before)) return
+          replaceNotice(failed > 0 ? clearDeletedFailureText({ cleared, failed, result: failure }) : null)
+          bump()
+        } finally {
+          if (generation === pageGeneration) setBusy(false)
+        }
+      }
       const cancelRestartForPanel = async (record, label) => {
         return await commitConfig('restart', { runId: record.runId, configId: record.configId, label, cancelRestart: true })
       }
@@ -5399,6 +5500,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         pageSession.confirm = null
         if (confirm.kind === 'rebuildTasks') pageSession.tasksRebuild = confirm
         if (confirm.kind === 'clear') return void commitConfig('clear', { runId: confirm.runId })
+        if (confirm.kind === 'clearDeleted') return void clearDeletedConfigs(confirm)
         if (confirm.kind === 'moveToNewGroup') {
           const name = String(confirm.value ?? '').trim()
           if (name === '') {
@@ -5752,7 +5854,18 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const currentLogActions = logActions !== null && logActions.generation === openLogGeneration ? logActions : null
       const logMenuItems = currentLogActions === null ? [] : logMenuOf(currentLogActions)
       const logMenuVisible = logMenuItems.some((item) => item.enabled === true)
-      const moreVisible = showHiddenToggle || logMenuVisible
+      // 配置读取可信时才判定孤儿;损坏/迁移/不可访问下配置列表不可信,不能据此删除记录
+      const orphanCleanup = anomaly === ANOMALY.NONE || anomaly === ANOMALY.NOT_WRITABLE
+        ? orphanCleanupOf(plan.orphans)
+        : { clearableRunIds: [], blocked: 0, total: 0 }
+      const showOrphanCleanup = orphanCleanup.total > 0
+      const orphanCleanupEnabled = orphanCleanup.clearableRunIds.length > 0 && busy === false
+      const orphanCleanupTitle = busy === true
+        ? listText.clearDeletedBusy
+        : orphanCleanup.clearableRunIds.length === 0
+          ? listText.clearDeletedUnavailable
+          : listText.clearDeletedTitle(orphanCleanup.clearableRunIds.length)
+      const moreVisible = showHiddenToggle || logMenuVisible || showOrphanCleanup
       const resetLogOpenCountdown = () => {
         // 复位事件:失焦、移出面板、打开模态框只复位倒计时,不清失败原因
         const next = openLogResetCountdown(pageSession)
@@ -5828,6 +5941,30 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                   bump()
                 },
               }) : null,
+              showOrphanCleanup ? h('button', {
+                type: 'button',
+                className: 'rd-menu__item',
+                'data-role': 'clear-deleted',
+                'data-menu-item': 'clearDeleted',
+                disabled: orphanCleanupEnabled === false,
+                title: orphanCleanupTitle,
+                onClick: () => {
+                  if (moreRef.current !== null) moreRef.current.open = false
+                  if (orphanCleanupEnabled === false) return
+                  pageSession.confirm = {
+                    kind: 'clearDeleted',
+                    workspace: state.loaded,
+                    runIds: [...orphanCleanup.clearableRunIds],
+                    text: listText.clearDeletedConfirm(orphanCleanup.clearableRunIds.length),
+                    notes: [
+                      listText.clearConfirmLogFile,
+                      orphanCleanup.blocked > 0 ? listText.clearDeletedRemaining(orphanCleanup.blocked) : null,
+                    ].filter((note) => note !== null),
+                    okText: listText.menu.clearDeleted,
+                  }
+                  bump()
+                },
+              }, listText.menu.clearDeleted) : null,
               logMenuVisible ? h('div', { className: 'rd-more__log-actions' },
                 ...logMenuItems.map((item) => h('button', {
                   key: item.id,

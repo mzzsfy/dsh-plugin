@@ -39,6 +39,7 @@ export const listText = Object.freeze({
   showHidden: '显示全部隐藏配置',
   showStopped: '显示已停止',
   stoppedGroups: (count) => `还有 ${count} 个工作区已全部停止`,
+  clearDeletedUnavailable: '已删除配置的记录尚未确认结束，暂无可清理记录',
   // 收纳条展开之后它自己变成「收起」
   collapseZeroedGroups: '收起',
   expand: '展开',
@@ -53,6 +54,7 @@ export const listText = Object.freeze({
     interruptPrepare: '中断准备',
     cancelRestart: '取消重启',
     clear: '彻底清空日志',
+    clearDeleted: '清理已删除配置',
     abandon: '放弃确认',
     retryCleanup: '重试清理',
     hide: '隐藏',
@@ -74,6 +76,12 @@ export const listText = Object.freeze({
   // 第 3 节:清理同时删日志文件,二次确认要写明不可恢复;没通过过清空点的那一档多一句
   clearConfirmLogFile: '运行记录和原始日志文件将被删除，不可恢复。',
   clearConfirmPrevious: '该文件是上一轮运行留下的内容',
+  clearDeletedConfirm: (count) => `清理当前工作区中 ${count} 条已删除配置的运行记录？`,
+  clearDeletedTitle: (count) => `清理当前工作区中 ${count} 条已删除配置的记录和日志`,
+  clearDeletedRemaining: (count) => `另有 ${count} 条已删除配置的记录尚未确认结束，不会被清理。`,
+  clearDeletedBusy: '正在处理',
+  clearDeletedSwitched: '工作区已切换，请重新选择要清理的已删除配置',
+  clearDeletedStateChanged: '已删除配置的状态已变化，未执行清理，请重新选择要清理的记录',
   // 第 2 节:写盘失败时该次操作回滚,列表区显示「本次操作已撤销」和原因
   undo: (reason) => `本次操作已撤销：${reason}`,
 })
@@ -96,6 +104,24 @@ export function undoTextOf(result) {
   if (known !== null) return known
   const reason = typeof result?.reason === 'string' && result.reason !== '' ? result.reason : null
   return reason ?? '配置文件写入失败'
+}
+
+// 批量清理的失败提示:说明已清理多少条,以及一条可理解的失败原因
+export function clearDeletedFailureText({ cleared = 0, failed = 0, result = null }) {
+  let reason = null
+  if (result?.code === 'network') reason = '网络连接失败，请重新加载工作区确认结果'
+  else if (result?.code === 'http') reason = `服务端返回 HTTP ${result.status}`
+  else if (result?.code === 'store/corrupted') reason = '运行记录文件损坏'
+  else if (result?.code === 'config/corrupted') reason = '配置读取损坏'
+  else if (result?.code === 'state/read-failed') reason = '工作区状态读取失败，请重新加载后再试'
+  else if (result?.reason === 'log-remove-failed') reason = '原始日志文件删除失败'
+  else if (result?.reason === 'not-clearable') reason = '记录状态已变化，不能清理'
+  else if (typeof result?.reason === 'string' && result.reason !== '') reason = result.reason
+  else if (typeof result?.code === 'string' && result.code !== '') reason = result.code
+  if (reason === null) reason = '未知原因'
+  return cleared > 0
+    ? `已清理 ${cleared} 条已删除配置的记录，${failed} 条清理失败（${reason}）。`
+    : `清理已删除配置失败：${failed} 条未清理（${reason}）。`
 }
 
 const BADGE_WORD = Object.freeze({ 准备中: '准备中', 运行中: '运行中', 已停止: '已停止' })

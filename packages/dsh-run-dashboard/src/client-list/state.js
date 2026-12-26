@@ -6,6 +6,7 @@
 import { idleRowOf, otherWorkspaceCounts } from './format.js'
 import { dockerServerFailureText } from '../client-docker-servers.js'
 import { ANOMALY, blocksRow, configRowVisibility, otherWorkspaceRowVisibility } from './visibility.js'
+import { isConfirmedTerminal } from '../lib/state.mjs'
 
 export function createListState() {
   return {
@@ -248,4 +249,16 @@ export function listPlanOf({ loaded, configs = [], runs = [], anomaly = ANOMALY.
     }
   })
   return { configRows, orphans, others, missingCount }
+}
+
+/** 已删除配置的孤儿记录清理计划:只有已确认终态的记录能被清理,其余留给用户处理 */
+export function orphanCleanupOf(orphans = []) {
+  const clearableRunIds = []
+  let blocked = 0
+  for (const orphan of orphans) {
+    const record = orphan?.record
+    if (isConfirmedTerminal(record?.state) === true && typeof record?.runId === 'string') clearableRunIds.push(record.runId)
+    else blocked += 1
+  }
+  return { clearableRunIds, blocked, total: clearableRunIds.length + blocked }
 }
