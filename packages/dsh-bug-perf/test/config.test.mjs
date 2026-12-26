@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { CONFIG_VERSION, DEFAULT_CONFIG, migrateConfig, normalizeConfig } from '../src/config.mjs'
+import { CONFIG_VERSION, DEFAULT_CONFIG, LIMITS, migrateConfig, normalizeConfig } from '../src/config.mjs'
 
 // Given 无配置, When 归一化, Then 各补丁默认开启(诊断上报默认关闭)且阈值取默认
 test('配置_缺省_功能默认值与阈值', () => {
@@ -175,6 +175,20 @@ test('配置_诊断上报_开关边界', () => {
   assert.equal(normalizeConfig({ diag: { reportEvery: 0 } }).diag.reportEvery, 1)
   assert.equal(normalizeConfig({ diag: { reportEvery: 99999 } }).diag.reportEvery, 720)
   assert.deepEqual(normalizeConfig({ diag: { reportEvery: 3, unknown: 1 } }).diag, { enabled: false, reportEvery: 3 })
+})
+
+// Given 终端快照配置缺省或显式覆盖, When 归一化, Then 开关与阈值按同一组边界收敛
+test('配置_终端快照_默认与边界', () => {
+  assert.deepEqual(normalizeConfig(undefined).terminalSnapshot, DEFAULT_CONFIG.terminalSnapshot)
+  const off = normalizeConfig({ terminalSnapshot: { enabled: false, budgetKiB: 1024 } })
+  assert.equal(off.terminalSnapshot.enabled, false)
+  assert.equal(off.terminalSnapshot.budgetKiB, 1024)
+  const bad = normalizeConfig({ terminalSnapshot: { enabled: 'yes', budgetKiB: '512' } })
+  assert.equal(bad.terminalSnapshot.enabled, true)
+  assert.equal(bad.terminalSnapshot.budgetKiB, DEFAULT_CONFIG.terminalSnapshot.budgetKiB)
+  assert.equal(normalizeConfig({ terminalSnapshot: { budgetKiB: 12.9 } }).terminalSnapshot.budgetKiB, DEFAULT_CONFIG.terminalSnapshot.budgetKiB)
+  assert.equal(normalizeConfig({ terminalSnapshot: { budgetKiB: 1024.9 } }).terminalSnapshot.budgetKiB, 1024)
+  assert.equal(normalizeConfig({ terminalSnapshot: { budgetKiB: 999999 } }).terminalSnapshot.budgetKiB, LIMITS.terminalSnapshot.budgetKiB.max)
 })
 
 // Given 旧版设置页把当时的默认值落盘, When 读取迁移, Then 旧默认值整节复写为当前默认值

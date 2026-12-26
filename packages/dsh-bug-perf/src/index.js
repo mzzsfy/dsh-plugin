@@ -9,6 +9,7 @@ import { createDiagStore, resolveDiagFile } from './diag-file.mjs'
 import { installListSlim } from './list-slim.mjs'
 import { installSessionWindow } from './session-window.mjs'
 import { installTerminalCoalesce } from './terminal-coalesce.mjs'
+import { installTerminalSnapshot } from './terminal-snapshot.mjs'
 
 export const name = 'dsh-bug-perf'
 // web profile 必有 webServer; 声明依赖让 apply 在服务就绪后执行,缺服务宿主即不激活本行
@@ -41,6 +42,10 @@ const SETTINGS_SCHEMA = z.object({
     enabled: z.boolean().default(DEFAULT_CONFIG.terminalCoalesce.enabled).description('终端输出合并:有订阅者时把连续小块按窗口合并成一次广播,降低逐帧渲染造成的吞吐上限;运行中关闭立即排空并直通,重新开启无需重装'),
     windowMs: z.number().default(DEFAULT_CONFIG.terminalCoalesce.windowMs).description('合并窗口(毫秒);窗口越大帧数越少,代价是输出延迟;运行中修改对新批次生效'),
   }).description('终端输出合并'),
+  terminalSnapshot: z.object({
+    enabled: z.boolean().default(DEFAULT_CONFIG.terminalSnapshot.enabled).description('终端快照瘦身:切回终端时完整快照超过预算,把可视区外的滚动历史降为纯文本,可视区继续保留样式与光标位置'),
+    budgetKiB: z.number().default(DEFAULT_CONFIG.terminalSnapshot.budgetKiB).description('完整快照预算(KiB);未超过预算时保持原样'),
+  }).description('终端快照瘦身'),
   socketKeepAlive: z.object({
     enabled: z.boolean().default(DEFAULT_CONFIG.socketKeepAlive.enabled).description('会话流保活:空闲时向会话流连接发送无害帧,避免宿主短心跳把公网连接误判为失联'),
     intervalMs: z.number().default(DEFAULT_CONFIG.socketKeepAlive.intervalMs).description('保活帧间隔(毫秒)'),
@@ -115,7 +120,7 @@ const readConfig = (ctx, config) => {
   const settings = ctx.get('settings')
   const stored = settings !== undefined && typeof settings.get === 'function' ? settings.get(NAMESPACE) : undefined
   const known = stored !== null && typeof stored === 'object'
-    && ['restartCoalesce', 'terminalWatchdog', 'terminalCoalesce', 'socketKeepAlive', 'stuckSession', 'jobStreamLimit', 'sessionWindow', 'listSlim', 'diag']
+    && ['restartCoalesce', 'terminalWatchdog', 'terminalCoalesce', 'terminalSnapshot', 'socketKeepAlive', 'stuckSession', 'jobStreamLimit', 'sessionWindow', 'listSlim', 'diag']
       .some((key) => stored[key] !== null && typeof stored[key] === 'object')
   return migrateConfig(known ? stored : unwrapVolatile(config))
 }
@@ -311,6 +316,10 @@ export function apply(ctx, config) {
   installTerminalCoalesce(ctx, {
     isEnabled: () => terminalCoalesce()?.enabled !== false,
     readWindow: () => normalizeConfig(unwrapVolatile(config)).terminalCoalesce.windowMs,
+  })
+  installTerminalSnapshot(ctx, {
+    isEnabled: () => normalizeConfig(unwrapVolatile(config)).terminalSnapshot.enabled,
+    readBudgetBytes: () => normalizeConfig(unwrapVolatile(config)).terminalSnapshot.budgetKiB * 1024,
   })
 
   // 设置页持久化双形:legacy settings 命名空间 / 0.1.7 行配置编辑器

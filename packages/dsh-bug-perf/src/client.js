@@ -28,6 +28,7 @@ window.__ModuleLoader__.load({
       restartCoalesce: { enabled: true, windowMs: 100 },
       terminalWatchdog: { enabled: true, checkMs: 2000, stallMs: 8000, cooldownMs: 60000 },
       terminalCoalesce: { enabled: true, windowMs: 8 },
+      terminalSnapshot: { enabled: true, budgetKiB: 512 },
       socketKeepAlive: { enabled: true, intervalMs: 1500 },
       stuckSession: { enabled: true, checkMs: 3000, stallMs: 60000, reconnect: true, maxReconnectAttempts: 2, reconnectIntervalMs: 120000 },
       jobStreamLimit: { enabled: true, base: 32, max: 48 },
@@ -43,6 +44,7 @@ window.__ModuleLoader__.load({
         cooldownMs: { min: 1000, max: 3600000 },
       },
       terminalCoalesce: { windowMs: { min: 4, max: 500 } },
+      terminalSnapshot: { budgetKiB: { min: 64, max: 8 * 1024 } },
       socketKeepAlive: { intervalMs: { min: 500, max: 60000 } },
       stuckSession: {
         checkMs: { min: 250, max: 60000 },
@@ -77,6 +79,7 @@ window.__ModuleLoader__.load({
       const restart = sectionOf(input.restartCoalesce)
       const watchdog = sectionOf(input.terminalWatchdog)
       const coalesce = sectionOf(input.terminalCoalesce)
+      const snapshot = sectionOf(input.terminalSnapshot)
       const keepAlive = sectionOf(input.socketKeepAlive)
       const stuck = sectionOf(input.stuckSession)
       const jobLimit = sectionOf(input.jobStreamLimit)
@@ -98,6 +101,10 @@ window.__ModuleLoader__.load({
         terminalCoalesce: {
           enabled: booleanOr(coalesce.enabled, DEFAULT_CONFIG.terminalCoalesce.enabled),
           windowMs: numberWithin(coalesce.windowMs, LIMITS.terminalCoalesce.windowMs, DEFAULT_CONFIG.terminalCoalesce.windowMs),
+        },
+        terminalSnapshot: {
+          enabled: booleanOr(snapshot.enabled, DEFAULT_CONFIG.terminalSnapshot.enabled),
+          budgetKiB: integerWithin(snapshot.budgetKiB, LIMITS.terminalSnapshot.budgetKiB, DEFAULT_CONFIG.terminalSnapshot.budgetKiB),
         },
         socketKeepAlive: {
           enabled: booleanOr(keepAlive.enabled, DEFAULT_CONFIG.socketKeepAlive.enabled),
@@ -1021,6 +1028,12 @@ window.__ModuleLoader__.load({
         title: '终端输出合并',
         description: '宿主逐帧广播、客户端逐帧渲染,大输出吞吐被帧率锁死;把连续小块按窗口合并后,构建日志与刷屏不再拖慢终端。',
         fields: [{ name: 'windowMs', label: '合并窗口', unit: '毫秒' }],
+      },
+      {
+        key: 'terminalSnapshot',
+        title: '终端快照瘦身',
+        description: '切回终端时宿主恢复整屏与滚动历史;完整快照超过预算后,滚动历史只保留文本,可视区继续保留颜色与光标位置。',
+        fields: [{ name: 'budgetKiB', label: '样式预算', unit: 'KiB' }],
       },
       {
         key: 'socketKeepAlive',

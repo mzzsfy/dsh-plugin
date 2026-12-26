@@ -38,6 +38,8 @@
     "zod": "4.6.6"
   },
   "devDependencies": {
+    "@xterm/addon-serialize": "0.14.0",
+    "@xterm/headless": "6.0.0",
     "esbuild": "0.28.2",
     "js-yaml": "^4.3.2",
     "jsdom": "26.1.0",
