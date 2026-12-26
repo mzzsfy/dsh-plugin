@@ -13,6 +13,8 @@ import { createConfigEditor } from '../src/lib/config-editor.mjs'
 import { apply } from '../src/index.js'
 import { parseTasksText } from '../src/lib/jsonc.mjs'
 import { createSettingsStore } from '../src/lib/settings.mjs'
+import { editDraft, openConfigEditor, submitDuplicate, submitSave, switchDraft } from '../src/client-editor.js'
+import { afterDuplicate, SAVE_ACTION } from '../src/editor-page.js'
 import { createFakeSubprocess } from './helpers/subprocess.mjs'
 
 const tasksText = (...tasks) => `${JSON.stringify({ version: '2.0.0', tasks }, null, 2)}\n`
@@ -472,6 +474,149 @@ test('路由:/tasks/rebuild 未确认时拒绝并返回 confirm-required', async
   })
 })
 
+async function openSavedConfig(request) {
+  const created = await request('/editor/save', {
+    method: 'POST', body: JSON.stringify({ mode: 'create', configuration: configOf({ targetId: null }) }),
+  })
+  assert.equal(created.ok, true, JSON.stringify(created))
+  const opened = await openConfigEditor({ request, entry: 'manage', configId: created.configId })
+  assert.equal(opened.ok, true)
+  return opened.state
+}
+
+test('编辑器：直接修改已有配置，保存后重开能读到新命令', async () => {
+  await withHttp(async ({ call: request }) => {
+    const state = await openSavedConfig(request)
+    const edited = editDraft(state, state.selectedId, { command: 'echo' })
+    const saved = await submitSave({ request, state: edited, action: SAVE_ACTION.UPDATE })
+    assert.equal(saved.ok, true, JSON.stringify(saved.result))
+    assert.equal((await request('/editor')).configs[0].command, 'echo')
+  })
+})
+
+test('编辑器：复制后切到副本并改名，正常保存不会把自己的复制判作外部修改', async () => {
+  await withHttp(async ({ call: request, workspace }) => {
+    const state = await openSavedConfig(request)
+    const copied = await submitDuplicate({ request, state, configId: state.selectedId })
+    assert.equal(copied.ok, true, JSON.stringify(copied.result))
+    const selected = switchDraft(afterDuplicate(state, copied.result), copied.result.configId)
+    const renamed = editDraft(selected, selected.selectedId, { label: 'svc-test' })
+    const saved = await submitSave({ request, state: renamed, action: SAVE_ACTION.UPDATE })
+    assert.equal(saved.ok, true, JSON.stringify(saved.result))
+    assert.deepEqual((await readLedger(workspace)).configs.map(item => item.label), ['svc', 'svc-test'])
+    assert.deepEqual((await readTasks(workspace)).tasks.map(item => item.label), ['用户任务', 'svc', 'svc-test'])
+  })
+})
+
+test('编辑器：复制事务认领已改名任务后，回执与真实提交一致，副本仍可保存', async () => {
+  await withHttp(async ({ call: request, workspace }) => {
+    await openSavedConfig(request)
+    const dir = join(workspace, '.vscode')
+    const ledger = await readLedger(workspace)
+    const [source] = ledger.configs
+    source.task.taskLabel = 'old'
+    await writeFile(join(dir, 'dsh-tasks.json'), JSON.stringify(ledger))
+    const original = task('svc', 'node', ['server.js'])
+    await writeFile(join(dir, 'tasks.json'), tasksText(original, { ...original, label: 'other' }))
+    const { state } = await openConfigEditor({ request, entry: 'manage', configId: source.configId })
+    const copied = await submitDuplicate({ request, state, configId: state.selectedId })
+    assert.equal(copied.ok, true, JSON.stringify(copied.result))
+    const committed = await readLedger(workspace)
+    assert.equal(committed.configs[0].task.taskLabel, 'other')
+    const selected = switchDraft(afterDuplicate(state, copied.result), copied.result.configId)
+    const renamed = editDraft(selected, selected.selectedId, { label: 'copy' })
+    const saved = await submitSave({ request, state: renamed, action: SAVE_ACTION.UPDATE })
+    assert.equal(saved.ok, true, JSON.stringify(saved.result))
+    assert.deepEqual(copied.result.base.ledger.txn, committed.txn)
+  })
+})
+
+test('编辑器：复制已写盘但连接中断，保留草稿并提示先核对结果，不能重试盲写', async () => {
+  await withHttp(async ({ call, workspace }) => {
+    const state = await openSavedConfig(call)
+    const request = async (path, init) => {
+      await call(path, init)
+      throw new Error('连接中断')
+    }
+    const copied = await submitDuplicate({ request, state, configId: state.selectedId })
+    assert.equal(copied.ok, false)
+    assert.equal(copied.readOnly, true)
+    assert.match(copied.failure.text, /无法确认复制结果/)
+    assert.equal((await readLedger(workspace)).configs.length, 2)
+  })
+})
+
+test('编辑器：复制时回滚未完成，不把不一致状态当成普通失败重试', async () => {
+  const request = async () => ({ ok: false, code: 'workspace/unavailable', restoreFailed: true, inconsistent: true })
+  const state = { base: { ledger: { configs: [] }, tasks: [] } }
+  const copied = await submitDuplicate({ request, state, configId: 'svc' })
+  assert.equal(copied.readOnly, true)
+  assert.match(copied.failure.text, /任务和配置可能不一致/)
+})
+
+test('编辑器：复制前任务已被外部修改，不能用复制回执把旧草稿当成最新内容', async () => {
+  await withHttp(async ({ call: request, workspace }) => {
+    const state = await openSavedConfig(request)
+    const path = join(workspace, '.vscode', 'tasks.json')
+    const tasks = await readTasks(workspace)
+    tasks.tasks.find(item => item.label === 'svc').command = 'external'
+    const external = JSON.stringify(tasks)
+    await writeFile(path, external)
+    const copied = await submitDuplicate({ request, state, configId: state.selectedId })
+    assert.equal(copied.ok, false)
+    assert.equal(copied.result.code, 'config/externally-modified')
+    assert.equal(await readFile(path, 'utf8'), external)
+    assert.equal((await readLedger(workspace)).configs.length, 1)
+  })
+})
+
+test('编辑器：其他窗口保存后再复制，不创建副本也不接受旧草稿', async () => {
+  await withHttp(async ({ call: request, workspace }) => {
+    const state = await openSavedConfig(request)
+    const other = editDraft(state, state.selectedId, { label: 'other-window' })
+    const saved = await submitSave({ request, state: other, action: SAVE_ACTION.UPDATE })
+    assert.equal(saved.ok, true, JSON.stringify(saved.result))
+    const copied = await submitDuplicate({ request, state, configId: state.selectedId })
+    assert.equal(copied.ok, false)
+    assert.equal(copied.result.code, 'config/externally-modified')
+    assert.deepEqual((await readLedger(workspace)).configs.map(item => item.label), ['other-window'])
+  })
+})
+
+test('编辑器：连续复制保留原草稿，之后外部修改副本仍拦截保存', async () => {
+  await withHttp(async ({ call: request, workspace }) => {
+    let state = await openSavedConfig(request)
+    state = editDraft(state, state.selectedId, { label: 'draft' })
+    for (const label of ['svc 副本', 'svc 副本 2']) {
+      const copied = await submitDuplicate({ request, state, configId: state.selectedId })
+      assert.equal(copied.ok, true, JSON.stringify(copied.result))
+      assert.equal(copied.result.config.label, label)
+      state = afterDuplicate(state, copied.result)
+    }
+    assert.equal(state.drafts.get(state.selectedId).label, 'draft')
+    const path = join(workspace, '.vscode', 'tasks.json')
+    const tasks = await readTasks(workspace)
+    tasks.tasks.find(item => item.label === 'svc 副本 2').command = 'external'
+    const external = JSON.stringify(tasks)
+    await writeFile(path, external)
+    const saved = await submitSave({ request, state, action: SAVE_ACTION.UPDATE })
+    assert.equal(saved.failure.kind, 'conflict')
+    assert.deepEqual(saved.result.files, ['tasks.json'])
+    assert.equal(await readFile(path, 'utf8'), external)
+  })
+})
+
+test('路由:/editor/duplicate 缺失或错误的基准不写盘', async () => {
+  await withHttp(async ({ call }) => {
+    const { selectedId: configId } = await openSavedConfig(call)
+    for (const base of [undefined, { ledger: {}, tasks: [] }, { ledger: { configs: [] }, tasks: {} }]) {
+      const reply = await call('/editor/duplicate', { method: 'POST', body: JSON.stringify({ configId, base }) })
+      assert.equal(reply.reason, 'invalid-base')
+    }
+    assert.equal((await call('/editor')).configs.length, 1)
+  })
+})
+
 test('路由:/editor/duplicate 缺 configId 时返回 config/invalid', async () => {
   await withHttp(async ({ call }) => {
     const targetId = await targetIdOf(call)
@@ -490,6 +635,7 @@ test('路由:/configs/duplicate 复制成功,名字按并集判唯一', async ()
     assert.equal(saved.ok, true, `create 失败: ${JSON.stringify(saved)}`)
     assert.equal(copy.ok, true, `duplicate 失败: ${JSON.stringify(copy)}`)
     assert.equal(copy.config.label, 'svc 副本')
+    assert.equal('base' in copy, false, '普通面板复制不回传工作区快照')
     assert.equal(copy.config.hidden, false)
   })
 })

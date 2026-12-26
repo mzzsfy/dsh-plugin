@@ -23,7 +23,7 @@ import {
   createSettingsSection,
   targetPayloadOf,
 } from './client-settings-view.js'
-import { closedEditorPlan, draftOf, NEW_DRAFT_KEY, newDraft, REBUILD_CONFIRM_TEXT } from './editor-page.js'
+import { afterDuplicate, closedEditorPlan, NEW_DRAFT_KEY, newDraft, REBUILD_CONFIRM_TEXT } from './editor-page.js'
 import {
   defaultSelectedKeys,
   scanFailureText,
@@ -4597,7 +4597,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const duplicateConfig = async (configId) => {
         const current = pageSession.editorState
         const bound = current?.boundWorkspace ?? null
-        if (current === null || bound === null) return
+        if (!bound || current.readOnly || pageSession.editorBusy) return
         const generation = pageGeneration
         pageSession.editorBusy = true
         renderEditorOverlayRef.current()
@@ -4609,23 +4609,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           })
           if (generation !== pageGeneration) return
           if (result.ok !== true) {
-            pageSession.editorState = { ...current, saveError: result.result ?? null }
+            pageSession.editorState = editorHalf.applySaveFailure(result.readOnly ? { ...current, readOnly: true } : current, result.failure)
             return
           }
-          // 复制是立即写盘的独立操作,不改变选择(r24 selectionAfterSave):
-          // 只把新副本补进草稿,选中的仍是原来那条
-          const drafts = new Map(current.drafts)
-          if (result.config !== undefined && result.config !== null) {
-            drafts.set(result.config.configId, draftOf(result.config))
-          }
-          pageSession.editorState = {
-            ...current,
-            drafts,
-            configs: result.config ? [...current.configs, result.config] : current.configs,
-            base: result.result?.base ?? current.base,
-            revision: result.revision ?? current.revision,
-            saveError: null
-          }
+          pageSession.editorState = afterDuplicate(current, result.result)
         } finally {
           // 旧一轮回来时不能清新会话的忙碌标记,也不能替它重绘
           if (generation === pageGeneration) {

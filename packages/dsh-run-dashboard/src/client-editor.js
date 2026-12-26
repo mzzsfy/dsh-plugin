@@ -32,7 +32,7 @@ import {
   saveFailureOf,
   selectionAfterSave,
 } from './editor-page.js'
-import { SELECTED_CONFLICT_HINT, reloadOnly, resetConflicts } from './editor-util.js'
+import { SELECTED_CONFLICT_HINT, isEditorBase, reloadOnly, resetConflicts } from './editor-util.js'
 import { ORDER_STEP } from './lib/order.mjs'
 
 export const PACKAGE_NAME = '@mzzsfy/dsh-run-dashboard'
@@ -416,9 +416,24 @@ export async function submitOverwrite({ state, request }) {
 
 // 复制:立即写盘,不改变选择
 export async function submitDuplicate({ state, request, configId }) {
-  const result = await request('/editor/duplicate', { method: 'POST', body: JSON.stringify({ configId }) })
-  if (result?.ok !== true) return { ok: false, result }
-  return { ok: true, result, config: result.config, revision: result.revision }
+  let result
+  try {
+    result = await request('/editor/duplicate', { method: 'POST', body: JSON.stringify({ configId, base: state.base }) })
+  } catch {
+    // 服务端可能已提交，不能继续沿用旧基准或自动重试。
+    result = null
+  }
+  if (result?.ok === true && result.config?.configId && isEditorBase(result.base)) return { ok: true, result }
+  const inconsistent = result?.inconsistent || result?.restoreFailed || result?.keptExternal
+  if (result?.ok === false && !inconsistent) {
+    const text = ['config/conflict', 'config/externally-modified'].includes(result.code)
+      ? '配置已在其他地方修改，未复制。请先保留草稿内容，再重新打开编辑器。'
+      : '复制失败，请重新打开编辑器后再试。'
+    return { ok: false, result, failure: { kind: 'duplicate', text } }
+  }
+  const reason = inconsistent ? '复制未完成，任务和配置可能不一致'
+    : result?.ok === true ? '配置已复制，但无法确认最新内容' : '无法确认复制结果'
+  return { ok: false, readOnly: true, failure: { kind: 'duplicate', text: `${reason}。请先复制草稿内容，再重新打开编辑器核对。` } }
 }
 
 // 重建任务文件:二次确认之后才调用
@@ -723,6 +738,7 @@ export function bannerOf(state) {
     return { kind: 'not-found', text: saveError.text ?? '保存失败：配置已被删除', actions: ['save-as'] }
   }
   if (saveError.kind === 'corrupted') return { kind: 'corrupted', text: saveError.text ?? '保存失败', actions: [] }
+  if (saveError.kind === 'duplicate') return { kind: 'duplicate', text: saveError.text, actions: [] }
   if (saveError.kind === 'internal') {
     return { kind: 'internal', text: saveError.text ?? '保存失败', actions: [] }
   }

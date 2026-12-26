@@ -510,12 +510,14 @@ export function rebuildPromptOf(state) {
 // ---------- 复制 ----------
 
 // 复制是立即写盘的独立操作:成功后刷新编辑器自己的外部修改基准,选择不变
-export function afterDuplicate(state, { config, base }) {
+export function afterDuplicate(state, { config, base, revision }) {
   return {
     ...state,
     configs: [...state.configs, config],
     drafts: new Map(state.drafts).set(config.configId, draftOf(config)),
-    base: base ?? state.base,
+    base,
+    revision,
+    saveError: null,
   }
 }
 

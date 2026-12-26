@@ -626,6 +626,7 @@ export function createWorkspaceStore({
       if (landed.ok === false) return { ok: false, code: 'config/corrupted', reason: 'taskLabel-mismatch', detail: landed.detail }
     }
     const candidateFingerprint = taskFileFingerprintOf(candidateTasks)
+    let committedLedger
     if (ledger !== null) {
       const groups = checkedLedger.groups ?? []
       // txn 契约(r24 L140):{ seq, state:"committed", tasksDigest, configsDigest }。
@@ -640,6 +641,7 @@ export function createWorkspaceStore({
       // 先按读取规则验证即将落盘的形态，避免投影已经替换才发现账本不可读。
       const candidate = validateLedgerShape(ledgerToDisk(ledger))
       if (!candidate.ok) return { ok: false, code: 'config/invalid', reason: candidate.reason, detail: candidate.detail }
+      committedLedger = candidate.ledger
     }
     // 投影事务:任务文件先落盘,再落补充文件(第 3 节「写盘的通用规则」)。
     // 事务开始前先把任务文件的原样记下来:恢复写回去的是**原始字节**,不是按内存账本重新生成
@@ -682,7 +684,10 @@ export function createWorkspaceStore({
         return writeFailureOf(written)
       }
       rememberSeq(workspace, ledger.txn.seq)
-      return { ok: true, revision: ledger.txn.seq, configs: ledger.configs, groups: ledger.groups }
+      const result = { ok: true, revision: ledger.txn.seq, configs: ledger.configs, groups: ledger.groups }
+      // 编辑器保持打开时，基准必须包含本次认领的任务名，跳写的任务文件则沿用原内容。
+      if (patch.returnBase) result.base = { ledger: committedLedger, tasks: tasksWritten ? candidateTasks : loaded.tasks.tasks }
+      return result
     }
     return { ok: true, revision: loaded.revision }
   }

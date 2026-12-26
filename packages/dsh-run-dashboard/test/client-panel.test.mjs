@@ -1309,7 +1309,7 @@ test('编辑器:顶部运行配置定位选中的本地配置，不受其他行�
 // 编辑器覆盖/另存/字段错误/复制:全部走真实挂载,失败态从服务端契约回来
 const failureRoutes = (configs, saveReply) => ({ path }) => {
   if (path === '/editor') {
-    return { ok: true, workspace: { id: WS_A.workspaceId, path: '/work/a', title: '工作区 A' }, base: null, revision: 3, configs, groups: [], targets: [], sdks: [], writable: true }
+    return { ok: true, workspace: { id: WS_A.workspaceId, path: '/work/a', title: '工作区 A' }, base: { ledger: { configs }, tasks: [] }, revision: 3, configs, groups: [], targets: [], sdks: [], writable: true }
   }
   if (path === '/editor/save') return saveReply
   if (path === '/editor/duplicate') return saveReply
@@ -1361,12 +1361,15 @@ test('编辑器:配置已被删除时出现「另存为新配置」并能提交'
 })
 
 test('编辑器:复制后编辑器保持打开,原选择与草稿保留,基准取本次响应', async (t) => {
-  const duplicated = { configId: 'cfg-a-copy', name: '已有配置(副本)', label: '已有配置', command: 'node', order: 1 }
+  const duplicated = { configId: 'cfg-a-copy', label: '已有配置 副本', command: 'node', order: 1 }
+  const before = { ledger: { configs: existingConfig }, tasks: [] }
+  const after = { ledger: { configs: [...existingConfig, duplicated] }, tasks: [{ label: duplicated.label, command: 'node' }] }
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
     workspaces: workspacesState(WS_A, WS_B),
     routes: ({ path }) => {
-      if (path === '/editor/duplicate') return { ok: true, config: duplicated, revision: 6, base: { configIdPaper: 'paper-1' } }
+      if (path === '/editor') return { ok: true, configs: existingConfig, revision: 5, base: before }
+      if (path === '/editor/duplicate') return { ok: true, config: duplicated, revision: 6, base: after }
       if (path === '/editor/save') return { ok: true, configId: 'cfg-a-copy', revision: 7, base: null }
       return failureRoutes(existingConfig, { ok: true })({ path })
     },
@@ -1382,13 +1385,14 @@ test('编辑器:复制后编辑器保持打开,原选择与草稿保留,基准�
   const dup = plugin.calls.find((call) => call.path === '/editor/duplicate')
   assert.ok(dup !== undefined, '发出复制请求')
   assert.equal(dup.headers['x-dsh-workspace-id'], WS_A.workspaceId, '打给绑定工作区')
+  assert.deepEqual(JSON.parse(dup.body).base, before, '复制基于打开时的快照，而不是未保存的草稿')
 
   // r24 selectionAfterSave:复制是立即写盘的独立操作,不改变选择
   assert.notEqual(plugin.document.querySelector('.rd-editor'), null, '复制后编辑器仍打开')
   const state = plugin.pageSession.editorState
   assert.equal(state.selectedId, 'cfg-a', '选择仍是原来那条,不跳到副本')
   assert.equal(state.revision, 6, '修订取本次复制响应')
-  assert.deepEqual(state.base, { configIdPaper: 'paper-1' }, '基准取本次复制响应')
+  assert.deepEqual(state.base, after, '基准取本次复制响应')
   assert.equal(state.drafts.has('cfg-a-copy'), true, '副本进了左栏')
   assert.equal(state.drafts.get('cfg-a').label, '改过的名字', '原来的草稿改动保留')
 
@@ -1398,8 +1402,76 @@ test('编辑器:复制后编辑器保持打开,原选择与草稿保留,基准�
   const payload = JSON.parse(String(save.body))
   assert.equal(payload.mode, 'update', '保存的是原配置的修改')
   assert.equal(payload.configuration.configId, 'cfg-a', '存的还是原来那条')
-  assert.deepEqual(payload.base, { configIdPaper: 'paper-1' }, '保存带的是复制响应给的基准')
+  assert.deepEqual(payload.base, after, '保存带的是复制响应给的基准')
   assert.equal(plugin.document.querySelector('.rd-editor'), null, '保存成功后关闭')
+})
+
+test('编辑器:复制遇到外部改动保留草稿，提示未复制，不把覆盖保存当成复制的出口', async t => {
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A, WS_B),
+    routes: failureRoutes(existingConfig, { ok: false, code: 'config/externally-modified' }),
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  const doc = plugin.document
+  await plugin.click(doc.querySelector('.rd-ball'))
+  await plugin.click(doc.querySelector('[data-role="open-configs"]'))
+  await plugin.typeInto(doc.querySelector('[data-field="label"]'), '尚未保存')
+  const pane = doc.querySelector('.rd-editor__right')
+  pane.scrollTop = 300
+  await plugin.click(buttonByText(doc, '复制'))
+  const sent = plugin.calls.find(call => call.path === '/editor/duplicate')
+  assert.deepEqual(JSON.parse(sent.body).base, { ledger: { configs: existingConfig }, tasks: [] })
+  assert.equal(doc.querySelector('[data-field="label"]').value, '尚未保存')
+  assert.equal(pane.scrollTop, 0, '复制失败后提示回到视野内')
+  assert.match(doc.querySelector('[data-banner="text"]')?.textContent ?? '', /已在其他地方修改.*未复制/)
+  assert.equal(buttonByText(doc, '覆盖'), undefined)
+  assert.equal(plugin.calls.some(call => call.path === '/editor/save'), false)
+})
+
+test('编辑器:复制已提交但回执缺少基准，不能继续无保护地写入', async t => {
+  const configs = [{ ...existingConfig[0], hooks: [
+    { kind: 'script', file: 'before.js', interpreter: 'node', interpreterArgs: [], args: [] },
+    { kind: 'script', command: 'echo after' },
+  ] }]
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A, WS_B),
+    routes: failureRoutes(configs, { ok: true, config: { configId: 'copy', label: '副本' }, revision: 4 }),
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  const doc = plugin.document
+  await plugin.click(doc.querySelector('.rd-ball'))
+  await plugin.click(doc.querySelector('[data-role="open-configs"]'))
+  await plugin.typeInto(doc.querySelector('[data-field="label"]'), '原草稿')
+  await editHook(plugin, '[data-hook-row="0"]')
+  await plugin.typeInto(doc.querySelector('[data-hook-field="interpreterArgs"]'), '--trace-warnings')
+  await editHook(plugin, '[data-hook-row="1"]')
+  await plugin.click(buttonByText(doc, '复制'))
+  const sent = plugin.calls.find(call => call.path === '/editor/duplicate')
+  assert.deepEqual(JSON.parse(sent.body).base, { ledger: { configs }, tasks: [] })
+  const label = doc.querySelector('[data-field="label"]')
+  assert.equal(label.value, '原草稿')
+  for (const field of [label, doc.querySelector('[data-field="args"]'), doc.querySelector('[data-env-key]')]) {
+    assert.equal(field.disabled, false)
+    assert.equal(field.readOnly, true)
+  }
+  label.focus()
+  assert.equal(doc.activeElement === label, true, '允许聚焦并复制未保存的文本')
+  assert.equal(buttonByText(doc, '保存').disabled, true)
+  for (const action of ['copy', 'delete', 'scan', 'new']) {
+    const button = doc.querySelector(`[data-editor-action="${action}"]`)
+    assert.equal(button.disabled, true)
+    assert.doesNotMatch(button.title, /目录不可写/)
+  }
+  assert.match(doc.querySelector('[data-banner="text"]')?.textContent ?? '', /已复制.*重新打开/)
+  assert.equal(doc.querySelector('[data-hook-field="command"]').readOnly, true)
+  await plugin.click(doc.querySelector('[data-hook-row="0"]'))
+  const args = doc.querySelector('[data-hook-field="interpreterArgs"]')
+  assert.equal(args?.value, '--trace-warnings', '其他脚本的草稿也能取回')
+  assert.equal(args.readOnly, true)
+  assert.equal(doc.querySelector('[data-hook-action="remove"]').disabled, true)
+  assert.equal(plugin.calls.some(call => call.path === '/editor/save'), false)
 })
 
 test('编辑器:保存失败时遮罩不关,重试成功后关闭', async (t) => {

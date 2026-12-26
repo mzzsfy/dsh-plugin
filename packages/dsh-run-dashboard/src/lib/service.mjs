@@ -2299,8 +2299,8 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       editor.saveConfiguration({ workspace, configuration, mode, base, overwrite, expectedRevision, orders }),
     scanConfigProjects: ({ workspace, options } = {}) => editor.scanProjects({ workspace, options }),
     importConfigSuggestions: ({ workspace, keys } = {}) => editor.importScan({ workspace, keys }),
-    duplicateConfigEditor: ({ workspace, configId, label, expectedRevision }) =>
-      editor.duplicateConfiguration({ workspace, configId, label, expectedRevision }),
+    duplicateConfigEditor: ({ workspace, configId, label, expectedRevision, base }) =>
+      editor.duplicateConfiguration({ workspace, configId, label, expectedRevision, base }),
     async deleteConfigEditor({ workspace, configId, expectedRevision, base }) {
       const result = await editor.deleteConfiguration({ workspace, configId, expectedRevision, base })
       if (result.ok === false) return result

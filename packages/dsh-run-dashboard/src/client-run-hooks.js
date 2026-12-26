@@ -107,7 +107,7 @@ export function createRunHooks({ h, hooks, toolIcon }) {
   const icon = (name, fallback) => toolIcon?.(name) ?? fallback
   // 参数输入保留输入原文(含尾随空格与未闭合引号),失焦后再按规范格式回显。
   // 定义在 createRunHooks 闭包里,组件类型稳定,不会按键重挂导致失焦。
-  function ArgumentsField({ field: fieldName, label: fieldLabel, value, disabled, serialize }) {
+  function ArgumentsField({ field: fieldName, label: fieldLabel, value, textProps, serialize }) {
     const [editing, setEditing] = hooks.useState(null)
     const formatted = formatArguments(value)
     const text = editing !== null && editing.formatted === formatted ? editing.text : formatted
@@ -118,7 +118,7 @@ export function createRunHooks({ h, hooks, toolIcon }) {
         className: 'rd-hooks__input',
         'data-hook-field': fieldName,
         value: text,
-        disabled,
+        ...textProps,
         spellCheck: false,
         placeholder: '空格分隔，双引号分组',
         onChange: (event) => {
@@ -129,7 +129,7 @@ export function createRunHooks({ h, hooks, toolIcon }) {
         onBlur: () => setEditing(null),
       }))
   }
-  return function RunHooks({ draft, configs, profile, onEdit, disabled, buildEditor }) {
+  return function RunHooks({ draft, configs, profile, onEdit, disabled, textProps = { disabled }, buildEditor }) {
     const list = hooksOfDraft(draft)
     const [selected, setSelected] = hooks.useState(null)
     const [editing, setEditing] = hooks.useState(null)
@@ -249,7 +249,7 @@ export function createRunHooks({ h, hooks, toolIcon }) {
           'aria-pressed': index === selectedIndex ? 'true' : 'false',
           onClick: () => {
             setSelected(index)
-            if (!Array.isArray(draft?.hooks)) setEditing(index)
+            if (textProps.readOnly || !Array.isArray(draft?.hooks)) setEditing(index)
           },
         },
         h('span', { key: 'order', className: 'rd-hooks__order' }, String(index + 1)),
@@ -317,7 +317,7 @@ export function createRunHooks({ h, hooks, toolIcon }) {
                   className: 'rd-hooks__input',
                   'data-hook-field': 'file',
                   value: file,
-                  disabled,
+                  ...textProps,
                   spellCheck: false,
                   placeholder: '脚本文件路径',
                   onChange: (event) => filePatch({ file: event.currentTarget.value }),
@@ -329,7 +329,7 @@ export function createRunHooks({ h, hooks, toolIcon }) {
                   className: 'rd-hooks__input',
                   'data-hook-field': 'interpreter',
                   value: interpreter,
-                  disabled,
+                  ...textProps,
                   spellCheck: false,
                   placeholder: '必填:解释器路径',
                   onChange: (event) => filePatch({ interpreter: event.currentTarget.value }),
@@ -337,8 +337,8 @@ export function createRunHooks({ h, hooks, toolIcon }) {
                 interpreter.trim() === ''
                   ? h('span', { className: 'rd-hooks__field-error', 'data-hook-error': 'interpreter' }, '解释器路径必填')
                   : null),
-              h(ArgumentsField, { key: 'interpreterArgs', field: 'interpreterArgs', label: '解释器参数', value: interpreterArgs, disabled, serialize: (next) => filePatch({ interpreterArgs: next }) }),
-              h(ArgumentsField, { key: 'args', field: 'args', label: '脚本参数', value: args, disabled, serialize: (next) => filePatch({ args: next }) }),
+              h(ArgumentsField, { key: 'interpreterArgs', field: 'interpreterArgs', label: '解释器参数', value: interpreterArgs, textProps, serialize: (next) => filePatch({ interpreterArgs: next }) }),
+              h(ArgumentsField, { key: 'args', field: 'args', label: '脚本参数', value: args, textProps, serialize: (next) => filePatch({ args: next }) }),
             ]
           : h('label', { key: 'label', className: 'rd-hooks__field' },
               h('span', { className: 'rd-hooks__field-label' }, '脚本文本'),
@@ -347,7 +347,7 @@ export function createRunHooks({ h, hooks, toolIcon }) {
                 rows: 3,
                 'data-hook-field': 'command',
                 value: textOf(item.command),
-                disabled,
+                ...textProps,
                 spellCheck: false,
                 placeholder: '在当前运行目标中执行的脚本',
                 onChange: (event) => replace(editIndex, { ...scriptTextOf(item), command: event.currentTarget.value }),

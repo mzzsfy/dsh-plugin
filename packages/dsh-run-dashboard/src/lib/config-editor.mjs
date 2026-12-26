@@ -514,7 +514,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
   // ---------- 写入 ----------
 
   // 一次提交:先写 tasks.json(投影),再写补充文件(账本);补充文件失败时,只有任务文件仍是本次写入的内容才恢复原字节
-  async function commit({ ws, tasksText, ledgerNext, expectTasksText, storeCommit = null, exempt = null }) {
+  async function commit({ ws, tasksText, ledgerNext, expectTasksText, storeCommit = null, exempt = null, returnBase = false }) {
     // 注入 store 时:排序、回滚、txn 计算全部交给适配器那一份(唯一写事务),
     // 编辑器不再维护第二套。期望字节不符的冲突判定在适配器之外先做,这里保留
     if (storeCommit !== null) {
@@ -527,7 +527,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
         }
         if (disk !== expectTasksText) return { ok: false, code: ERR.CONFIG_CONFLICT, reason: 'tasks-changed' }
       }
-      const committed = await storeCommit({ tasksText: typeof tasksText === 'string' ? tasksText : undefined, ledger: ledgerNext, ...(exempt === null ? {} : { exempt }) })
+      const committed = await storeCommit({ tasksText: typeof tasksText === 'string' ? tasksText : undefined, ledger: ledgerNext, returnBase, ...(exempt === null ? {} : { exempt }) })
       if (committed.ok === false) {
         return {
           ok: false,
@@ -539,7 +539,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
           ...(committed.keptExternal === true ? { keptExternal: true } : {}),
         }
       }
-      return { ok: true, revision: committed.revision ?? null }
+      return { ok: true, revision: committed.revision ?? null, base: committed.base }
     }
     const tasksPath = tasksPathOf(ws)
     let writtenTasks = false
@@ -609,7 +609,9 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       if (restoreFailed === true) return { ...writeFailure, restoreFailed: true, inconsistent: true }
       return writeFailure
     }
-    return { ok: true, revision: ledgerNext.txn?.seq ?? null }
+    const result = { ok: true, revision: ledgerNext.txn?.seq ?? null }
+    if (returnBase) result.base = baseNextOf({ ledger: ledgerNext, tasksText: writtenTasks ? tasksText : expectTasksText })
+    return result
   }
 
   // 构造补充文件:configs/groups/retiredIds 换成新的,txn 取本次提交写入之后的内容
@@ -685,6 +687,13 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
   function revisionConflict(loaded, expectedRevision) {
     if (expectedRevision == null || (loaded.ledger.txn != null && loaded.revision === expectedRevision)) return null
     return { ok: false, code: ERR.CONFIG_CONFLICT, reason: 'revision-mismatch', revision: loaded.revision }
+  }
+
+  // 编辑器比较打开时的基准与锁内原始快照，不把本次对账产生的改名算成外部写入。
+  function snapshotConflict(loaded, base) {
+    if (base == null) return null
+    const diff = diffSnapshot(base, loaded.disk ?? loaded)
+    return diff.changed ? { ok: false, code: 'config/externally-modified', files: diff.files, diff } : null
   }
 
   // 字段级校验:按 FIELD_ORDER 取第一个不合法项;existing 是磁盘上那一条(没有则 null)
@@ -845,11 +854,8 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       const orderPlan = orders === undefined || orders === null ? { ok: true, wanted: null } : ordersPlanOf(orders, diskConfigs)
       if (orderPlan.ok === false) return orderPlan.error
 
-      const diskNow = loaded.disk ?? loaded
-      if (overwrite !== true && base !== undefined && base !== null) {
-        const diff = diffSnapshot(base, diskNow)
-        if (diff.changed) return { ok: false, code: 'config/externally-modified', files: diff.files, diff }
-      }
+      const conflict = overwrite === true ? null : snapshotConflict(loaded, base)
+      if (conflict) return conflict
       // 另存为:草稿接着要新建,但 label 不沿用草稿的(沿用就一定与原配置重名)
       let draft = configuration
       if (mode === 'save-as') {
@@ -1247,7 +1253,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
 
   // ---------- 复制 ----------
 
-  async function duplicateConfiguration({ configId, label, expectedRevision, workspace: requested, group: groupOverride, ensureGroup = null }) {
+  async function duplicateConfiguration({ configId, label, expectedRevision, base, workspace: requested, group: groupOverride, ensureGroup = null }) {
     const ws = await workspaceOfCall(requested)
     if (ws === null) return { ok: false, code: ERR.WORKSPACE_UNAVAILABLE, reason: 'no-workspace' }
     return withLock(ws, async (loaded, storeCommit) => {
@@ -1256,7 +1262,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       if (loaded.tasksMissing === true && loaded.ledger.configs.length > 0) return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: 'tasks-file-missing' }
       const source = loaded.ledger.configs.find((item) => item.configId === configId) ?? null
       if (source === null) return { ok: false, code: ERR.CONFIG_NOT_FOUND, reason: 'config-not-found' }
-      const conflict = revisionConflict(loaded, expectedRevision)
+      const conflict = revisionConflict(loaded, expectedRevision) ?? snapshotConflict(loaded, base)
       if (conflict) return conflict
 
       // dirty 复制:显式给对象草稿且 sdkId 与磁盘不同(含新绑定或显式解绑)时走保存侧同一套实例解析;
@@ -1368,10 +1374,13 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
         expectTasksText: (loaded.disk ?? loaded).tasksText,
         storeCommit,
         exempt: { [copy.configId]: 'duplicated' },
+        returnBase: base != null,
       })
       if (result.ok === false) return result
       await rememberSeq(ws, result.revision)
-      return { ok: true, config: viewOf(copy), configId: copy.configId, revision: result.revision, appended: rewritten.appended ?? [] }
+      const reply = { ok: true, config: viewOf(copy), configId: copy.configId, revision: result.revision, appended: rewritten.appended ?? [] }
+      if (base != null) reply.base = result.base
+      return reply
     })
   }
 
@@ -1385,12 +1394,8 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       if (loaded.syntaxError !== null) return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: loaded.syntaxError.reason }
       const target = loaded.ledger.configs.find((item) => item.configId === configId) ?? null
       if (target === null) return { ok: false, code: ERR.CONFIG_NOT_FOUND, reason: 'config-not-found' }
-      const conflict = revisionConflict(loaded, expectedRevision)
+      const conflict = revisionConflict(loaded, expectedRevision) ?? snapshotConflict(loaded, base)
       if (conflict) return conflict
-      if (base !== undefined && base !== null) {
-        const diff = diffSnapshot(base, loaded.disk ?? loaded)
-        if (diff.changed) return { ok: false, code: 'config/externally-modified', files: diff.files, diff }
-      }
       const seq = await nextSeqOf(ws, loaded.revision)
       if (seq.ok === false) return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: 'txn-regressed' }
       const nextConfigs = loaded.ledger.configs.filter((item) => item.configId !== configId)
@@ -1415,17 +1420,17 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
         seq: seq.seq,
         tasksText: rewritten.text ?? loaded.tasksText,
       })
-      const result = await commit({ ws, tasksText: rewritten.text ?? null, ledgerNext, expectTasksText: (loaded.disk ?? loaded).tasksText, storeCommit })
+      const result = await commit({ ws, tasksText: rewritten.text ?? null, ledgerNext, expectTasksText: (loaded.disk ?? loaded).tasksText, storeCommit, returnBase: base !== undefined })
       if (result.ok === false) return result
       await rememberSeq(ws, result.revision)
       await onDeleted?.(ws, target)
       // base 只在编辑器删除(带了基准)时返回:面板与 Agent 的删除响应保持原形状
       if (base === undefined) return { ok: true, configId, revision: result.revision }
-      return { ok: true, configId, revision: result.revision, base: baseNextOf({ ledger: ledgerNext, tasksText: rewritten.text ?? loaded.tasksText }) }
+      return { ok: true, configId, revision: result.revision, base: result.base }
     })
   }
 
-  // 编辑器删除成功的 base:候选账本整份 + 候选任务文本解析出的任务数组。
+  // 复制或删除后编辑器保持打开。基准取本次事务的结果，不另行读盘吸收之后的外部修改。
   // 与 diffSnapshot 同一套语义口径(它只看语义,书写自由度不算差异);
   // 文本给不出来时按空任务数组计——删除本身没写任务文件的那条路就是它
   function baseNextOf({ ledger, tasksText }) {

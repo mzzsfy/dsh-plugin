@@ -49,6 +49,8 @@ export function generateCopyName(label, { taskLabels, configLabels }) {
 
 // ---------- 2. 语义比对 ----------
 
+export const isEditorBase = base => Array.isArray(base?.ledger?.configs) && Array.isArray(base?.tasks)
+
 const sortedEntries = (value) => {
   if (!isPlainObject(value)) return []
   return Object.keys(value)

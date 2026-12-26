@@ -570,7 +570,7 @@ function sdkEnvironmentLabel(instance, state) {
 }
 
 function createEnvironmentField(h, hooks) {
-  return function EnvironmentField({ draft, disabled, onEdit, fieldError }) {
+  return function EnvironmentField({ draft, disabled, textProps, onEdit, fieldError }) {
     const [bulk, setBulk] = hooks.useState(false)
     const rows = draft.envLines ?? []
     const blank = { key: '', value: '' }
@@ -593,15 +593,15 @@ function createEnvironmentField(h, hooks) {
           disabled: multiline, title: multiline ? '值中包含换行，请逐项编辑' : undefined,
           onClick: () => setBulk(!bulk) }, bulk ? '逐项编辑' : '批量编辑')),
       bulk ? h('textarea', { className: 'rd-editor__textarea', rows: 3, 'data-field': 'options.env',
-        'aria-label': '批量编辑环境变量', value: textValueOf(draft, 'options.env'), disabled, spellCheck: false,
+        'aria-label': '批量编辑环境变量', value: textValueOf(draft, 'options.env'), ...textProps, spellCheck: false,
         placeholder: placeholderOf('options.env'), onChange: event => onEdit(patchOf('options.env', event.currentTarget.value, draft)) })
         : h('div', { className: 'rd-editor__env-rows' },
           ...visible.map((row, index) => h('div', { key: index, className: 'rd-editor__env-row' },
             h('input', { className: 'rd-editor__input', 'data-env-key': index, 'aria-label': `变量名 ${index + 1}`, placeholder: '变量名',
-              value: row.key, disabled, spellCheck: false, autoComplete: 'off', onChange: event => update(index, { key: event.currentTarget.value }) }),
+              value: row.key, ...textProps, spellCheck: false, autoComplete: 'off', onChange: event => update(index, { key: event.currentTarget.value }) }),
             h('span', { 'aria-hidden': true }, '='),
             h('input', { className: 'rd-editor__input', 'data-env-value': index, 'aria-label': `变量值 ${index + 1}`, placeholder: '值',
-              value: row.value ?? '', disabled, spellCheck: false, autoComplete: 'off', onChange: event => update(index, { value: event.currentTarget.value }) }),
+              value: row.value ?? '', ...textProps, spellCheck: false, autoComplete: 'off', onChange: event => update(index, { value: event.currentTarget.value }) }),
             h('button', { className: 'rd-icon-button', type: 'button', 'data-env-action': 'remove', disabled: disabled || !rows.length,
               title: '移除变量', 'aria-label': `移除变量 ${index + 1}`, onClick: () => onEdit({ envLines: rows.filter((_, i) => i !== index) }) }, hooks.toolIcon?.('remove') ?? '−'))),
           h('button', { className: 'rd-editor__env-add', type: 'button', disabled, 'data-env-action': 'add', onClick: add }, hooks.toolIcon?.('add') ?? '+', '添加变量')),
@@ -769,7 +769,7 @@ function createProjectMappingPanel(h, hooks) {
 }
 
 function createFieldNode(h, ArgumentsInput) {
-  return function Field({ draft, field, disabled, onEdit, fieldError, placeholder = null, suggestions = [] }) {
+  return function Field({ draft, field, disabled, textProps, onEdit, fieldError, placeholder = null, suggestions = [] }) {
     const onChange = event => onEdit(patchOf(field, event.currentTarget.value, draft))
     const label = FIELD_LABELS[field]
   if (field === 'hidden') {
@@ -795,13 +795,13 @@ function createFieldNode(h, ArgumentsInput) {
   const control = field === 'targetId'
     ? targetControlOf(h, { field, value, disabled, onChange, placeholder, suggestions })
     : MULTILINE.has(field)
-      ? h('textarea', { key: 'control', className: 'rd-editor__textarea', rows: 3, value, disabled, 'data-field': field, onChange, placeholder: placeholder ?? undefined })
+      ? h('textarea', { key: 'control', className: 'rd-editor__textarea', rows: 3, value, ...textProps, 'data-field': field, onChange, placeholder: placeholder ?? undefined })
       : h(field === 'args' || field === 'build.args' ? ArgumentsInput : 'input', {
           key: 'control',
           className: 'rd-editor__input',
           type: numeric ? 'number' : 'text',
           value,
-          disabled,
+          ...textProps,
           placeholder: placeholder ?? undefined,
           'data-field': field,
           onChange,
@@ -930,6 +930,11 @@ export function createEditorView(h, hooks = {}) {
       setScanFilterCollapsed(prev => Array.isArray(prev) && prev.length > 0 ? [] : prev)
     }, [scanOpen])
     const dialog = hooks.useRef?.(null)
+    useEffect?.(() => {
+      if (state.saveError?.kind !== 'duplicate') return
+      const pane = dialog?.current?.querySelector('.rd-editor__right')
+      if (pane) pane.scrollTop = 0
+    }, [state.saveError])
     useEffect?.(() => { setChangeType(null); setEnvHint(null) }, [selectedId])
     const focusMore = () => dialog?.current?.querySelector(menuOpen === 'detail' ? '[data-role="editor-more"]' : '[data-role="editor-list-more"]')?.focus()
     const focusSelected = () => {
@@ -1050,6 +1055,10 @@ export function createEditorView(h, hooks = {}) {
     }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, leave, changeType, selectedId, configFilter, scanOpen, scanBusy, onScanClose, onScanFilter])
     const draft = selectedId === null ? undefined : state.drafts.get(selectedId)
     const disabled = busy === true || state.readOnly === true
+    // 复制结果未知时不再写盘，但要能用键盘选取草稿。
+    const recovering = state.readOnly && state.saveError?.kind === 'duplicate'
+    const textProps = recovering ? { readOnly: true } : { disabled }
+    const readOnlyHint = recovering ? '请重新打开编辑器核对复制结果' : '.vscode 目录不可写'
     const rows = [...state.drafts.entries()].map(([id, value]) => {
       const row = rowOf(value)
       return { id, row: { ...row, label: row.label?.trim() || value.command?.trim() || (value.configId == null ? '新建配置' : '未命名配置') } }
@@ -1158,7 +1167,7 @@ export function createEditorView(h, hooks = {}) {
           }
           if (profile) {
             const resolved = resolveSdkCommand(profile, 'run', draft.sdkValues)
-            children.push(h(SdkFields, { key: `sdk:${selectedId}:${profile.id}`, profile, values: draft.sdkValues, disabled,
+            children.push(h(SdkFields, { key: `sdk:${selectedId}:${profile.id}`, profile, values: draft.sdkValues, disabled, textProps,
               onChange: values => updateTemplate(profile, values) }))
             if (!resolved.ok) children.push(h('span', { key: 'sdk-error', className: 'rd-editor__field-error' },
               `${profile.fields?.find(item => item.id === resolved.field)?.name ?? resolved.field}：${resolved.reason}`))
@@ -1167,7 +1176,7 @@ export function createEditorView(h, hooks = {}) {
         if (draft?.sdkProfileId && (field === 'command' || field === 'args')) continue
         if (field === 'sdkId') continue
         if (field === 'options.env') {
-          children.push(h(EnvironmentField, { key: `env:${selectedId}`, draft: draft ?? {}, disabled, fieldError, onEdit: applyEditTo }))
+          children.push(h(EnvironmentField, { key: `env:${selectedId}`, draft: draft ?? {}, disabled, textProps, fieldError, onEdit: applyEditTo }))
           continue
         }
         // 启动前任务统一交给 RunHooks；旧 build/beforeRun 保留可编辑，但不重复铺入口。
@@ -1179,6 +1188,7 @@ export function createEditorView(h, hooks = {}) {
               draft: draft ?? {},
               field: sub,
               disabled,
+              textProps,
               fieldError,
               placeholder: placeholderOf(sub),
               onEdit: applyEditTo,
@@ -1194,6 +1204,7 @@ export function createEditorView(h, hooks = {}) {
             })),
             profile: lifecycleProfile,
             disabled,
+            textProps,
             buildEditor,
             onEdit: applyEditTo,
           }))
@@ -1204,6 +1215,7 @@ export function createEditorView(h, hooks = {}) {
           draft: draft ?? {},
           field,
           disabled,
+          textProps,
           fieldError,
           placeholder: field === 'options.cwd' && target && target.type !== 'local' ? `${target.name ?? target.type} 内的目录，如 /app`
               : placeholderOf(field),
@@ -1285,7 +1297,7 @@ export function createEditorView(h, hooks = {}) {
         h('span', { key: 'title', className: 'rd-editor__title', title: state.workspace?.path ?? '' }, '运行配置'),
         ...listActions.map(action => h('button', {
           key: action.id, className: 'rd-icon-button', type: 'button', 'data-editor-action': action.id,
-          title: action.id === 'scan' ? (action.hint ?? action.label) : state.readOnly ? '.vscode 目录不可写' : action.label, 'aria-label': action.label, disabled: disabled || action.blocked,
+          title: action.hint ?? (state.readOnly ? readOnlyHint : action.label), 'aria-label': action.label, disabled: disabled || action.blocked,
           onClick: action.run,
         }, icon(action.glyph))),
         more('list', '更多选项'),

@@ -2,6 +2,7 @@
 // 每个处理器首行必须回问宿主闸门(由 withRouteGate 统一保证,见 index.js)。
 
 import { pipeline } from 'node:stream/promises'
+import { isEditorBase } from './editor-util.js'
 import { SCAN_IMPORT_MAX_KEYS } from './lib/config-editor.mjs'
 import { SCAN_PROGRESS_INTERVAL_MS } from './lib/project-scan.mjs'
 import { subprocessUnavailable } from './lib/service.mjs'
@@ -524,7 +525,7 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
         // 其余调用方(面板与 Agent)走原删除,载荷不参与
         if (url.searchParams.get('editor') === 'true') {
           const body = await readBody(req)
-          if (!Array.isArray(body?.base?.ledger?.configs) || !Array.isArray(body?.base?.tasks)) {
+          if (!isEditorBase(body?.base)) {
             sendJson(res, 200, { ok: false, code: 'config/invalid', reason: body === null ? 'invalid-json' : 'invalid-base', parameter: 'base' })
             return
           }
@@ -1007,6 +1008,10 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
           sendJson(res, 200, { ok: false, code: 'config/invalid', reason: 'configId-required', parameter: 'configId' })
           return
         }
+        if (!isEditorBase(body.base)) {
+          sendJson(res, 200, { ok: false, code: 'config/invalid', reason: 'invalid-base', parameter: 'base' })
+          return
+        }
         const resolved = await workspaceOf(req)
         if (resolved.ok === false) {
           sendJson(res, 200, { ok: false, code: 'workspace/unavailable' })
@@ -1016,6 +1021,7 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
         sendJson(res, 200, await service.duplicateConfigEditor({
           workspace: resolved.workspace,
           configId: body.configId,
+          base: body.base,
           label: typeof body.label === 'string' ? body.label : undefined,
           expectedRevision: typeof body.expectedRevision === 'number' ? body.expectedRevision : undefined,
         }))

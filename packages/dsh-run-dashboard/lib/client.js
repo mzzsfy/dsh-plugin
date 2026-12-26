@@ -42,6 +42,7 @@
   });
 
   // src/editor-util.js
+  var isEditorBase = (base) => Array.isArray(base?.ledger?.configs) && Array.isArray(base?.tasks);
   var CONFLICT_LIMIT = 2;
   var emptyConflictState = () => ({ rounds: 0 });
   var resetConflicts = () => emptyConflictState();
@@ -367,6 +368,16 @@
   function rebuildPromptOf(state) {
     if (state.tasksFileMissing !== true) return null;
     return { kind: "tasks-file-missing", text: REBUILD_CONFIRM_TEXT, actions: ["rebuild", "cancel"] };
+  }
+  function afterDuplicate(state, { config, base, revision }) {
+    return {
+      ...state,
+      configs: [...state.configs, config],
+      drafts: new Map(state.drafts).set(config.configId, draftOf(config)),
+      base,
+      revision,
+      saveError: null
+    };
   }
   var FORBIDDEN_ACTIONS = Object.freeze(["run", "restart", "open-log", "delete"]);
 
@@ -847,9 +858,20 @@
     return submitSave({ state, request, action: SAVE_ACTION.UPDATE, overwrite: true });
   }
   async function submitDuplicate({ state, request, configId }) {
-    const result = await request("/editor/duplicate", { method: "POST", body: JSON.stringify({ configId }) });
-    if (result?.ok !== true) return { ok: false, result };
-    return { ok: true, result, config: result.config, revision: result.revision };
+    let result;
+    try {
+      result = await request("/editor/duplicate", { method: "POST", body: JSON.stringify({ configId, base: state.base }) });
+    } catch {
+      result = null;
+    }
+    if (result?.ok === true && result.config?.configId && isEditorBase(result.base)) return { ok: true, result };
+    const inconsistent = result?.inconsistent || result?.restoreFailed || result?.keptExternal;
+    if (result?.ok === false && !inconsistent) {
+      const text3 = ["config/conflict", "config/externally-modified"].includes(result.code) ? "配置已在其他地方修改，未复制。请先保留草稿内容，再重新打开编辑器。" : "复制失败，请重新打开编辑器后再试。";
+      return { ok: false, result, failure: { kind: "duplicate", text: text3 } };
+    }
+    const reason = inconsistent ? "复制未完成，任务和配置可能不一致" : result?.ok === true ? "配置已复制，但无法确认最新内容" : "无法确认复制结果";
+    return { ok: false, readOnly: true, failure: { kind: "duplicate", text: `${reason}。请先复制草稿内容，再重新打开编辑器核对。` } };
   }
   async function submitRebuild({ request }) {
     return request("/tasks/rebuild", { method: "POST", body: JSON.stringify({ confirm: true }) });
@@ -1103,6 +1125,7 @@ ${confirmOverwriteText({
       return { kind: "not-found", text: saveError.text ?? "保存失败：配置已被删除", actions: ["save-as"] };
     }
     if (saveError.kind === "corrupted") return { kind: "corrupted", text: saveError.text ?? "保存失败", actions: [] };
+    if (saveError.kind === "duplicate") return { kind: "duplicate", text: saveError.text, actions: [] };
     if (saveError.kind === "internal") {
       return { kind: "internal", text: saveError.text ?? "保存失败", actions: [] };
     }
@@ -1219,7 +1242,7 @@ ${confirmOverwriteText({
         onChange: (event) => onPick(event.currentTarget.value)
       }, children);
     }
-    function FieldControl({ field, value, disabled, onChange }) {
+    function FieldControl({ field, value, disabled, textProps, onChange }) {
       if (field.type === "switch") {
         return h(SwitchControl, {
           fieldId: field.id,
@@ -1242,7 +1265,7 @@ ${confirmOverwriteText({
           key: "control",
           className: "rd-editor__input",
           value,
-          disabled,
+          ...textProps,
           spellCheck: false,
           placeholder: field.placeholder ?? void 0,
           "data-field": field.id,
@@ -1255,7 +1278,7 @@ ${confirmOverwriteText({
         className: "rd-editor__input",
         type: "text",
         value: textOf(value),
-        disabled,
+        ...textProps,
         spellCheck: false,
         placeholder: field.placeholder ?? void 0,
         "data-field": field.id,
@@ -1263,13 +1286,13 @@ ${confirmOverwriteText({
         onChange: (event) => onChange(event.currentTarget.value)
       });
     }
-    function FieldRow({ field, value, disabled, onChange }) {
+    function FieldRow({ field, value, disabled, textProps, onChange }) {
       if (field.type === "switch") {
         return h(FieldControl, { field, value, disabled, onChange });
       }
       return h("label", { className: "rd-editor__field" }, [
         h("span", { key: "label", className: "rd-editor__field-label" }, field.name),
-        h(FieldControl, { key: "control", field, value, disabled, onChange })
+        h(FieldControl, { key: "control", field, value, disabled, textProps, onChange })
       ]);
     }
     function ArgsInput({ value, onChange, ...props }) {
@@ -1280,7 +1303,7 @@ ${confirmOverwriteText({
         onChange: (event) => onChange(parseArguments(event.currentTarget.value))
       });
     }
-    return function SdkFields({ profile, values, onChange, disabled }) {
+    return function SdkFields({ profile, values, onChange, disabled, textProps = { disabled } }) {
       const fields = Array.isArray(profile?.fields) ? profile.fields : [];
       const current = values && typeof values === "object" && !Array.isArray(values) ? values : {};
       const [visible, setVisible] = useState({});
@@ -1300,6 +1323,7 @@ ${confirmOverwriteText({
           field,
           value: current[field.id],
           disabled,
+          textProps,
           onChange: (value) => onChange({ ...current, [field.id]: value })
         }));
       }
@@ -2240,7 +2264,7 @@ ${confirmOverwriteText({
       dangerouslySetInnerHTML: { __html: STYLE }
     });
     const icon = (name, fallback) => toolIcon?.(name) ?? fallback;
-    function ArgumentsField({ field: fieldName, label: fieldLabel, value, disabled, serialize }) {
+    function ArgumentsField({ field: fieldName, label: fieldLabel, value, textProps, serialize }) {
       const [editing, setEditing] = hooks.useState(null);
       const formatted = formatArguments(value);
       const text3 = editing !== null && editing.formatted === formatted ? editing.text : formatted;
@@ -2253,7 +2277,7 @@ ${confirmOverwriteText({
           className: "rd-hooks__input",
           "data-hook-field": fieldName,
           value: text3,
-          disabled,
+          ...textProps,
           spellCheck: false,
           placeholder: "空格分隔，双引号分组",
           onChange: (event) => {
@@ -2265,7 +2289,7 @@ ${confirmOverwriteText({
         })
       );
     }
-    return function RunHooks({ draft, configs, profile, onEdit, disabled, buildEditor }) {
+    return function RunHooks({ draft, configs, profile, onEdit, disabled, textProps = { disabled }, buildEditor }) {
       const list2 = hooksOfDraft(draft);
       const [selected, setSelected] = hooks.useState(null);
       const [editing, setEditing] = hooks.useState(null);
@@ -2376,7 +2400,7 @@ ${confirmOverwriteText({
             "aria-pressed": index === selectedIndex ? "true" : "false",
             onClick: () => {
               setSelected(index);
-              if (!Array.isArray(draft?.hooks)) setEditing(index);
+              if (textProps.readOnly || !Array.isArray(draft?.hooks)) setEditing(index);
             }
           },
           h("span", { key: "order", className: "rd-hooks__order" }, String(index + 1)),
@@ -2460,7 +2484,7 @@ ${confirmOverwriteText({
                 className: "rd-hooks__input",
                 "data-hook-field": "file",
                 value: file,
-                disabled,
+                ...textProps,
                 spellCheck: false,
                 placeholder: "脚本文件路径",
                 onChange: (event) => filePatch({ file: event.currentTarget.value })
@@ -2475,15 +2499,15 @@ ${confirmOverwriteText({
                 className: "rd-hooks__input",
                 "data-hook-field": "interpreter",
                 value: interpreter,
-                disabled,
+                ...textProps,
                 spellCheck: false,
                 placeholder: "必填:解释器路径",
                 onChange: (event) => filePatch({ interpreter: event.currentTarget.value })
               }),
               interpreter.trim() === "" ? h("span", { className: "rd-hooks__field-error", "data-hook-error": "interpreter" }, "解释器路径必填") : null
             ),
-            h(ArgumentsField, { key: "interpreterArgs", field: "interpreterArgs", label: "解释器参数", value: interpreterArgs, disabled, serialize: (next) => filePatch({ interpreterArgs: next }) }),
-            h(ArgumentsField, { key: "args", field: "args", label: "脚本参数", value: args, disabled, serialize: (next) => filePatch({ args: next }) })
+            h(ArgumentsField, { key: "interpreterArgs", field: "interpreterArgs", label: "解释器参数", value: interpreterArgs, textProps, serialize: (next) => filePatch({ interpreterArgs: next }) }),
+            h(ArgumentsField, { key: "args", field: "args", label: "脚本参数", value: args, textProps, serialize: (next) => filePatch({ args: next }) })
           ] : h(
             "label",
             { key: "label", className: "rd-hooks__field" },
@@ -2493,7 +2517,7 @@ ${confirmOverwriteText({
               rows: 3,
               "data-hook-field": "command",
               value: textOf4(item.command),
-              disabled,
+              ...textProps,
               spellCheck: false,
               placeholder: "在当前运行目标中执行的脚本",
               onChange: (event) => replace(editIndex, { ...scriptTextOf(item), command: event.currentTarget.value })
@@ -3806,7 +3830,7 @@ ${confirmOverwriteText({
     return `${instance?.name ?? instance?.sdkId ?? ""}${suffix ? `（${suffix}）` : ""}`;
   }
   function createEnvironmentField(h, hooks) {
-    return function EnvironmentField({ draft, disabled, onEdit, fieldError }) {
+    return function EnvironmentField({ draft, disabled, textProps, onEdit, fieldError }) {
       const [bulk, setBulk] = hooks.useState(false);
       const rows = draft.envLines ?? [];
       const blank = { key: "", value: "" };
@@ -3844,7 +3868,7 @@ ${confirmOverwriteText({
           "data-field": "options.env",
           "aria-label": "批量编辑环境变量",
           value: textValueOf(draft, "options.env"),
-          disabled,
+          ...textProps,
           spellCheck: false,
           placeholder: placeholderOf("options.env"),
           onChange: (event) => onEdit(patchOf("options.env", event.currentTarget.value, draft))
@@ -3860,7 +3884,7 @@ ${confirmOverwriteText({
               "aria-label": `变量名 ${index + 1}`,
               placeholder: "变量名",
               value: row.key,
-              disabled,
+              ...textProps,
               spellCheck: false,
               autoComplete: "off",
               onChange: (event) => update(index, { key: event.currentTarget.value })
@@ -3872,7 +3896,7 @@ ${confirmOverwriteText({
               "aria-label": `变量值 ${index + 1}`,
               placeholder: "值",
               value: row.value ?? "",
-              disabled,
+              ...textProps,
               spellCheck: false,
               autoComplete: "off",
               onChange: (event) => update(index, { value: event.currentTarget.value })
@@ -4062,7 +4086,7 @@ ${confirmOverwriteText({
     };
   }
   function createFieldNode(h, ArgumentsInput) {
-    return function Field({ draft, field, disabled, onEdit, fieldError, placeholder = null, suggestions = [] }) {
+    return function Field({ draft, field, disabled, textProps, onEdit, fieldError, placeholder = null, suggestions = [] }) {
       const onChange = (event) => onEdit(patchOf(field, event.currentTarget.value, draft));
       const label = FIELD_LABELS[field];
       if (field === "hidden") {
@@ -4084,12 +4108,12 @@ ${confirmOverwriteText({
         return null;
       }
       const numeric = field === "order" || field === "build.timeoutMs";
-      const control = field === "targetId" ? targetControlOf(h, { field, value, disabled, onChange, placeholder, suggestions }) : MULTILINE.has(field) ? h("textarea", { key: "control", className: "rd-editor__textarea", rows: 3, value, disabled, "data-field": field, onChange, placeholder: placeholder ?? void 0 }) : h(field === "args" || field === "build.args" ? ArgumentsInput : "input", {
+      const control = field === "targetId" ? targetControlOf(h, { field, value, disabled, onChange, placeholder, suggestions }) : MULTILINE.has(field) ? h("textarea", { key: "control", className: "rd-editor__textarea", rows: 3, value, ...textProps, "data-field": field, onChange, placeholder: placeholder ?? void 0 }) : h(field === "args" || field === "build.args" ? ArgumentsInput : "input", {
         key: "control",
         className: "rd-editor__input",
         type: numeric ? "number" : "text",
         value,
-        disabled,
+        ...textProps,
         placeholder: placeholder ?? void 0,
         "data-field": field,
         onChange
@@ -4192,6 +4216,11 @@ ${confirmOverwriteText({
         setScanFilterCollapsed((prev) => Array.isArray(prev) && prev.length > 0 ? [] : prev);
       }, [scanOpen]);
       const dialog = hooks.useRef?.(null);
+      useEffect?.(() => {
+        if (state.saveError?.kind !== "duplicate") return;
+        const pane = dialog?.current?.querySelector(".rd-editor__right");
+        if (pane) pane.scrollTop = 0;
+      }, [state.saveError]);
       useEffect?.(() => {
         setChangeType(null);
         setEnvHint(null);
@@ -4327,6 +4356,9 @@ ${confirmOverwriteText({
       }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, leave, changeType, selectedId, configFilter, scanOpen, scanBusy, onScanClose, onScanFilter]);
       const draft = selectedId === null ? void 0 : state.drafts.get(selectedId);
       const disabled = busy === true || state.readOnly === true;
+      const recovering = state.readOnly && state.saveError?.kind === "duplicate";
+      const textProps = recovering ? { readOnly: true } : { disabled };
+      const readOnlyHint = recovering ? "请重新打开编辑器核对复制结果" : ".vscode 目录不可写";
       const rows = [...state.drafts.entries()].map(([id, value]) => {
         const row = rowOf(value);
         return { id, row: { ...row, label: row.label?.trim() || value.command?.trim() || (value.configId == null ? "新建配置" : "未命名配置") } };
@@ -4475,6 +4507,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
                 profile,
                 values: draft.sdkValues,
                 disabled,
+                textProps,
                 onChange: (values) => updateTemplate(profile, values)
               }));
               if (!resolved.ok) children.push(h(
@@ -4487,7 +4520,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           if (draft?.sdkProfileId && (field === "command" || field === "args")) continue;
           if (field === "sdkId") continue;
           if (field === "options.env") {
-            children.push(h(EnvironmentField, { key: `env:${selectedId}`, draft: draft ?? {}, disabled, fieldError, onEdit: applyEditTo }));
+            children.push(h(EnvironmentField, { key: `env:${selectedId}`, draft: draft ?? {}, disabled, textProps, fieldError, onEdit: applyEditTo }));
             continue;
           }
           if (field === "build") {
@@ -4500,6 +4533,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
                 draft: draft ?? {},
                 field: sub,
                 disabled,
+                textProps,
                 fieldError,
                 placeholder: placeholderOf(sub),
                 onEdit: applyEditTo
@@ -4516,6 +4550,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
               })),
               profile: lifecycleProfile,
               disabled,
+              textProps,
               buildEditor,
               onEdit: applyEditTo
             }));
@@ -4526,6 +4561,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             draft: draft ?? {},
             field,
             disabled,
+            textProps,
             fieldError,
             placeholder: field === "options.cwd" && target && target.type !== "local" ? `${target.name ?? target.type} 内的目录，如 /app` : placeholderOf(field),
             suggestions: [],
@@ -4628,7 +4664,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             className: "rd-icon-button",
             type: "button",
             "data-editor-action": action.id,
-            title: action.id === "scan" ? action.hint ?? action.label : state.readOnly ? ".vscode 目录不可写" : action.label,
+            title: action.hint ?? (state.readOnly ? readOnlyHint : action.label),
             "aria-label": action.label,
             disabled: disabled || action.blocked,
             onClick: action.run
@@ -14182,7 +14218,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const duplicateConfig = async (configId) => {
           const current = pageSession.editorState;
           const bound = current?.boundWorkspace ?? null;
-          if (current === null || bound === null) return;
+          if (!bound || current.readOnly || pageSession.editorBusy) return;
           const generation = pageGeneration;
           pageSession.editorBusy = true;
           renderEditorOverlayRef.current();
@@ -14194,21 +14230,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             });
             if (generation !== pageGeneration) return;
             if (result.ok !== true) {
-              pageSession.editorState = { ...current, saveError: result.result ?? null };
+              pageSession.editorState = applySaveFailure(result.readOnly ? { ...current, readOnly: true } : current, result.failure);
               return;
             }
-            const drafts = new Map(current.drafts);
-            if (result.config !== void 0 && result.config !== null) {
-              drafts.set(result.config.configId, draftOf(result.config));
-            }
-            pageSession.editorState = {
-              ...current,
-              drafts,
-              configs: result.config ? [...current.configs, result.config] : current.configs,
-              base: result.result?.base ?? current.base,
-              revision: result.revision ?? current.revision,
-              saveError: null
-            };
+            pageSession.editorState = afterDuplicate(current, result.result);
           } finally {
             if (generation === pageGeneration) {
               pageSession.editorBusy = false;

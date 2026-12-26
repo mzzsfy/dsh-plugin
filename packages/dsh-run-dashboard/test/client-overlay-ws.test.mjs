@@ -295,11 +295,11 @@ test('ACC-LIST-50 在运行配置中复制隐藏的实例配置，关闭后默�
     routes: ({ path, method }) => {
       if (path === '/scan') return scanOf('/work/a', [...configs], [], [])
       if (path === '/runs') return { ok: true, runs: [record('r1', 'original', 'running')] }
-      if (path === '/editor') return { ...scanOf('/work/a', [...configs], [], []), base: { ledger: {}, tasks: [] } }
+      if (path === '/editor') return { ...scanOf('/work/a', [...configs], [], []), base: { ledger: { configs }, tasks: [] } }
       if (path === '/editor/duplicate' && method === 'POST') {
         const copy = { ...config('copy', 2000), label: '服务副本', hidden: false }
         configs.push(copy)
-        return { ok: true, config: copy, configId: copy.configId }
+        return { ok: true, config: copy, configId: copy.configId, revision: 2, base: { ledger: { configs }, tasks: [] } }
       }
       return { ok: true }
     },
