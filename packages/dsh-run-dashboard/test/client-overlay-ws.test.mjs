@@ -698,7 +698,8 @@ test('ACC-WS-93 右键表按六种行分别取值:record/config/orphan/other/临
   assert.equal(recordRow.byId.has('viewLog'), false)
   assert.equal(recordRow.byId.get('manageGroup').enabled, true)
   assert.equal(recordRow.byId.get('hide').enabled, true, '运行中隐藏可点')
-  for (const id of ['editConfig', 'duplicate', 'deleteConfig']) assert.equal(recordRow.byId.has(id), false)
+  assert.equal(recordRow.byId.get('editConfig').enabled, true)
+  for (const id of ['duplicate', 'deleteConfig']) assert.equal(recordRow.byId.has(id), false)
   assert.equal(recordRow.byId.get('copyConfigId').enabled, true)
   assert.equal(recordRow.byId.get('copyRunId').enabled, true)
   assert.equal(recordRow.byId.has('openLogDir'), false)
@@ -753,7 +754,7 @@ test('ACC-WS-93 右键表按六种行分别取值:record/config/orphan/other/临
 test('ACC-WS-93 隐藏不影响运行与重启:隐藏配置记录行上运行/重启按按钮表取值,隐藏不改运行结果', () => {
   const shown = menuRowOf({ kind: 'record', state: 'stopped', hidden: false })
   const hidden = menuRowOf({ kind: 'record', state: 'stopped', hidden: true })
-  for (const id of ['run', 'restart', 'stop', 'clear', 'manageGroup', 'copyRunId']) {
+  for (const id of ['run', 'restart', 'stop', 'clear', 'editConfig', 'manageGroup', 'copyRunId']) {
     assert.equal(hidden.byId.get(id)?.enabled, shown.byId.get(id)?.enabled, `隐藏不改变 ${id} 的取值`)
   }
   assert.equal(hidden.byId.get('run').enabled, true, '隐藏配置的已停止记录「运行」照常可点')

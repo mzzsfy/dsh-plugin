@@ -362,23 +362,24 @@ test('置灰清单:文件级损坏的悬停按细分原因取那一句', () => {
 
 // ---------- 右键菜单 ----------
 
-test('右键菜单:只留运行、列表整理和标识，不带配置编辑操作', () => {
+test('右键菜单:编辑配置位于运行操作之后、移到分组之前', () => {
   const items = rowMenuOf({ kind: 'record', state: 'running', inGroup: true })
   assert.deepEqual(items.map(item => `${item.group}:${item.id}`), [
     'run:run', 'run:restart', 'run:stop',
-    'config:manageGroup', 'config:hide',
+    'config:editConfig', 'config:manageGroup', 'config:hide',
     'ids:copyConfigId', 'ids:copyRunId',
   ])
 })
 
-test('右键菜单:终态记录可彻底清空日志和移到分组，但不能改配置内容', () => {
+test('右键菜单:终态记录可清日志、编辑和分组，不直接提供复制或删除配置', () => {
   const items = menuById(rowMenuOf({ kind: 'record', state: 'stopped', anomaly: ANOMALY.NONE }))
   assert.equal(items.get('run').enabled, true)
   assert.equal(items.get('restart').enabled, false)
   assert.equal(items.get('clear').enabled, true)
   assert.equal(items.get('clear').text, '彻底清空日志')
   assert.equal(items.has('viewLog'), false)
-  assert.equal(items.has('editConfig'), false)
+  assert.equal(items.get('editConfig').enabled, true)
+  assert.equal(items.get('editConfig').level, 'config')
   assert.equal(items.has('duplicate'), false)
   assert.equal(items.get('hide').enabled, true)
   assert.equal(items.has('deleteConfig'), false)
@@ -451,14 +452,17 @@ test('右键菜单:临时显示的行没有任何配置级项', () => {
   assert.equal(items.has('viewLog'), false)
 })
 
-test('右键菜单:五种不可写状态下配置级项一律置灰且悬停写明原因', () => {
+test('右键菜单:不可写时整理项置灰；编辑入口允许只读查看，损坏或不可访问时说明原因', () => {
   for (const anomaly of NOT_WRITABLE_STATES) {
     const items = menuById(rowMenuOf({ kind: 'record', state: 'stopped', anomaly }))
     for (const id of ['hide', 'manageGroup']) {
       assert.equal(items.get(id).enabled, false, `${anomaly} 下 ${id} 必须置灰`)
       assert.ok(items.get(id).title)
     }
-    for (const id of ['editConfig', 'duplicate', 'deleteConfig']) assert.equal(items.has(id), false)
+    const edit = items.get('editConfig')
+    assert.equal(edit.enabled, anomaly === ANOMALY.NOT_WRITABLE)
+    assert.equal(edit.title, grayReasonsOf({ anomaly }).editConfig)
+    for (const id of ['duplicate', 'deleteConfig']) assert.equal(items.has(id), false)
   }
 })
 

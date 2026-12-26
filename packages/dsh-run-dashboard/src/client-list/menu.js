@@ -173,6 +173,7 @@ export function rowMenuOf({ kind, state, hidden = false, anomaly = ANOMALY.NONE,
   const configLevel = temp === false && kind !== 'orphan' && kind !== 'other'
   if (configLevel === true) {
     const plan = gray.plan
+    push('editConfig', listText.menu.editConfig, gray.editConfig === null, gray.editConfig, 'config', null, 'config')
     push('manageGroup', listText.menu.manageGroup, plan === null, plan, 'config', null, 'config')
     if (hidden === false) push('hide', listText.menu.hide, plan === null, plan, 'config', null, 'config')
   }

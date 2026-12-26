@@ -209,37 +209,142 @@ test('列表区:右键打开菜单不改变选择而点菜单项才切;双击无
   assert.equal(plugin.calls.filter((call) => call.path.endsWith('/log')).length, logBefore, '再点当前行不重读日志')
 })
 
-test('列表区:右键与行尾更多都没有编辑、复制或删除配置，配置从顶部进入', async (t) => {
+test('列表区:右键和行尾更多编辑目标配置，不切换当前日志；取消不写，保存只修改目标行', async (t) => {
+  const configs = [config('c1', 1000, { label: '首行', command: 'node' }), config('c2', 2000, { label: '服务', command: 'npm' })]
+  const base = { ledger: { configs }, tasks: [] }
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
     workspaces: workspacesState(WS_A, WS_B),
     routes: makeRoutes({
-      configs: [config('c1', 1000)],
-      runs: [],
+      configs,
+      runs: [record('r1', 'c1', 'stopped'), record('r2', 'c2', 'failed-exit')],
       extra: ({ path }) => {
-        if (path === '/editor') {
-          return { ok: true, workspace: { id: WS_A.workspaceId, path: '/work/a', title: '工作区 A' }, base: null, revision: 1, configs: [{ configId: 'c1', label: 'c1', command: 'node', order: 1000 }], groups: [], targets: [], sdks: [], writable: true }
-        }
+        if (path === '/editor') return { ok: true, configs, base, revision: 1, writable: true }
+        if (path === '/editor/save') return { ok: true, configId: 'c2', revision: 2 }
         return undefined
       },
     }),
   })
   t.after(() => plugin.dispose())
   await plugin.refresh()
-  await plugin.click(plugin.document.querySelector('.rd-ball'))
-  await plugin.contextMenu(plugin.document.querySelector('.rd-list .rd-row'))
-  const menu = plugin.document.querySelector('[data-role="row-menu"]')
-  assert.ok(menu !== null, '右键出菜单')
-  assert.equal(plugin.document.querySelector('.rd-editor'), null, '右键不直接开编辑器')
-  assert.doesNotMatch(menu.textContent, /编辑配置|复制配置|删除配置/)
-  await plugin.keyDown(plugin.document.activeElement, 'Escape')
-  await plugin.click(plugin.document.querySelector('[data-role="row-more"]'))
-  assert.doesNotMatch(plugin.document.querySelector('[data-role="row-menu"]').textContent, /编辑配置|复制配置|删除配置/)
-  assert.equal(plugin.calls.some(call => call.path.startsWith('/editor') || call.method !== 'GET'), false)
-  await plugin.keyDown(plugin.document.activeElement, 'Escape')
-  await plugin.click(plugin.document.querySelector('.rd-float-bar [data-role="open-configs"]'))
-  assert.notEqual(plugin.document.querySelector('.rd-editor'), null)
-  assert.equal(plugin.document.querySelector('.rd-editor__row--selected .rd-editor__row-label').textContent, 'c1')
+  const doc = plugin.document
+  await plugin.click(doc.querySelector('.rd-ball'))
+  await plugin.click(doc.querySelector('.rd-row[data-config-id="c1"]'))
+  const target = () => doc.querySelector('.rd-row[data-config-id="c2"]')
+  await plugin.contextMenu(target())
+  const menu = doc.querySelector('[data-role="row-menu"]')
+  assert.doesNotMatch(menu.textContent, /复制配置|删除配置/)
+  assert.equal(plugin.calls.some(call => call.path.startsWith('/editor')), false, '展开菜单不读编辑器')
+  const edit = menu.querySelector('[data-menu-item="editConfig"]')
+  assert.equal(edit?.textContent, '编辑配置')
+  assert.equal(edit.getAttribute('aria-haspopup'), 'dialog')
+  await plugin.keyDown(edit, 'Enter')
+  assert.equal(doc.querySelector('[data-role="row-menu"]'), null)
+  assert.equal(doc.querySelector('[data-field="label"]').value, '服务')
+  assert.equal(plugin.pageSession.selectedRunId, 'r1')
+  await plugin.click(buttonByText(doc, '取消'))
+  assert.equal(doc.querySelector('.rd-editor'), null)
+  assert.equal(plugin.calls.some(call => call.method !== 'GET'), false)
+
+  await plugin.click(target().querySelector('[data-role="row-more"]'))
+  await plugin.click(doc.querySelector('[data-menu-item="editConfig"]'))
+  const command = doc.querySelector('[data-field="command"]')
+  assert.equal(command.value, 'npm')
+  await plugin.typeInto(command, 'pnpm')
+  await plugin.click(buttonByText(doc, '保存'))
+  const writes = plugin.calls.filter(call => call.method !== 'GET')
+  assert.deepEqual(writes.map(call => call.path), ['/editor/save'])
+  assert.equal(writes[0].headers['x-dsh-workspace-id'], WS_A.workspaceId)
+  const payload = JSON.parse(writes[0].body)
+  assert.equal(payload.mode, 'update')
+  assert.equal(payload.configuration.configId, 'c2')
+  assert.equal(payload.configuration.command, 'pnpm')
+  assert.deepEqual(payload.base, base)
+  assert.equal(plugin.pageSession.selectedRunId, 'r1')
+})
+
+test('列表区:编辑配置时目标已被移除，提示重新加载而不是打开首行', async t => {
+  const first = config('c1', 1000, { label: '保留', command: 'node' })
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A, WS_B),
+    routes: makeRoutes({
+      configs: [first, config('gone', 2000)],
+      extra: ({ path }) => path === '/editor' ? { ok: true, configs: [first], writable: true } : undefined,
+    }),
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  const doc = plugin.document
+  await plugin.click(doc.querySelector('.rd-ball'))
+  await plugin.contextMenu(doc.querySelector('.rd-row[data-config-id="gone"]'))
+  await plugin.click(doc.querySelector('[data-menu-item="editConfig"]'))
+  assert.equal(doc.querySelector('.rd-editor'), null)
+  assert.match(textOf(doc), /配置已不存在.*重新加载/)
+  assert.equal(plugin.calls.some(call => call.method !== 'GET'), false)
+  await plugin.click(doc.querySelector('[data-role="open-configs"]'))
+  assert.equal(doc.querySelector('[data-field="label"]').value, '保留', '顶部仍可打开配置管理')
+})
+
+test('列表区:编辑配置读取异常后可重试，不遗留忙碌状态', async t => {
+  const configs = [config('c1', 1000, { label: '服务', command: 'node' })]
+  let fail = true
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A),
+    routes: makeRoutes({ configs, extra: ({ path }) => {
+      if (path !== '/editor') return undefined
+      if (fail) return new Response(null, { status: 503 })
+      return { ok: true, configs, writable: true }
+    } }),
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  const doc = plugin.document
+  await plugin.click(doc.querySelector('.rd-ball'))
+  const edit = async () => {
+    await plugin.click(doc.querySelector('[data-role="row-more"]'))
+    await plugin.click(doc.querySelector('[data-menu-item="editConfig"]'))
+  }
+  await edit()
+  assert.equal(doc.querySelector('.rd-editor'), null)
+  assert.match(textOf(doc), /无法读取运行配置.*重试/)
+  fail = false
+  await edit()
+  assert.equal(doc.querySelector('[data-field="label"]').value, '服务')
+})
+
+test('列表区:收起后旧编辑请求不得在新工作区弹出或解除新请求的忙碌状态', async t => {
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A, WS_B),
+    routes: ({ path, headers }) => {
+      const other = headers['x-dsh-workspace-id'] === WS_B.workspaceId
+      const configs = [config('same-id', 1000, { label: other ? '乙' : '甲', command: 'node' })]
+      if (path === '/scan') return scanOf(other ? '/work/b' : '/work/a', configs, [], [])
+      if (path === '/editor') return { ok: true, configs, writable: true }
+      return { ok: true, runs: [] }
+    },
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  const doc = plugin.document
+  const gate = plugin.holdEach('/editor')
+  const openAndEdit = async () => {
+    await plugin.click(doc.querySelector('.rd-ball'))
+    await plugin.click(doc.querySelector('[data-role="row-more"]'))
+    await plugin.click(doc.querySelector('[data-menu-item="editConfig"]'))
+  }
+  await openAndEdit()
+  await gate.waitFor(1)
+  await plugin.keyDown(doc.body, 'Escape')
+  await plugin.setSessions(sessionsState(SESSION_B))
+  await openAndEdit()
+  gate.release(0)
+  await plugin.refresh()
+  assert.equal(doc.querySelector('.rd-editor'), null, '不挂载已收起的甲工作区编辑器')
+  assert.equal(plugin.pageSession.editorBusy, true)
+  await gate.waitFor(2)
+  gate.release(1)
+  await plugin.refresh()
+  assert.equal(doc.querySelector('[data-field="label"]').value, '乙')
 })
 
 test('从顶部进入运行配置：删除必须在编辑器内二次确认，提交原配置 ID 与编辑基准', async (t) => {
@@ -290,7 +395,7 @@ test('列表区:终态菜单只留一个日志文件入口，彻底清空日志�
   await plugin.contextMenu(plugin.document.querySelector('.rd-list .rd-row'))
   const menu = plugin.document.querySelector('[data-role="row-menu"]')
   assert.deepEqual([...menu.querySelectorAll('[role="menuitem"]')].map(node => node.textContent), [
-    '运行', '重启', '停止', '彻底清空日志', '新建分组…', '隐藏',
+    '运行', '重启', '停止', '彻底清空日志', '编辑配置', '新建分组…', '隐藏',
     '复制 configId', '复制 runId', '打开原始日志文件',
   ])
   await plugin.click(menu.querySelector('[data-menu-item="clear"]'))
@@ -987,13 +1092,14 @@ test('列表区:启动被服务端拒绝时给出原因提示,不改变选择', 
   assert.match(feedback.textContent ?? '', /run\/conflict/, '被拒原因在日志末尾')
 })
 
-test('列表区:状态点运行绿圆、准备绿方、正常停止灰圆、异常失败红圆与未运行空心圆', async (t) => {
+test('列表区:状态点仅准备中与停止中为绿色方块，其余状态保留圆形', async (t) => {
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A, WS_B),
     routes: makeRoutes({
       configs: [
         config('c-running', 1000), config('c-preparing', 2000), config('c-stopped', 3000),
         config('c-exited', 4000), config('c-failed', 5000), config('c-cleanup', 6000), config('c-idle', 7000),
+        config('c-stopping', 8000), config('c-unconfirmed', 9000),
       ],
       runs: [
         record('r-running', 'c-running', 'running'),
@@ -1002,6 +1108,8 @@ test('列表区:状态点运行绿圆、准备绿方、正常停止灰圆、异�
         record('r-exited', 'c-exited', 'exited'),
         record('r-failed', 'c-failed', 'failed-exit'),
         record('r-cleanup', 'c-cleanup', 'stop-unconfirmed-cleanup'),
+        record('r-stopping', 'c-stopping', 'stopping'),
+        record('r-unconfirmed', 'c-unconfirmed', 'stop-unconfirmed-live'),
       ],
     }),
   })
@@ -1027,6 +1135,12 @@ test('列表区:状态点运行绿圆、准备绿方、正常停止灰圆、异�
   assert.equal(running.borderRadius, '50%', '正在运行是圆点')
   assert.equal(preparing.backgroundColor, 'rgb(34, 139, 85)', '准备中使用绿色')
   assert.ok(['0', '0px'].includes(preparing.borderRadius), '准备中是正方形')
+  const stopping = colorOf('stopping')
+  assert.equal(stopping.backgroundColor, running.backgroundColor)
+  assert.equal(stopping.borderRadius, preparing.borderRadius, '停止中与准备中都用方块')
+  for (const state of ['failed-exit', 'stop-unconfirmed-live', 'stop-unconfirmed-cleanup']) {
+    assert.equal(colorOf(state).borderRadius, '50%', `${state} 仍用圆点`)
+  }
   for (const normal of [stopped, exited]) {
     assert.equal(normal.backgroundColor, 'rgb(138, 143, 152)', '正常停止使用实心灰色')
     assert.equal(normal.borderRadius, '50%', '正常停止是实心圆点')

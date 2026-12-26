@@ -55,6 +55,7 @@ export const listText = Object.freeze({
     clearDeleted: '清理已删除配置',
     abandon: '放弃确认',
     retryCleanup: '重试清理',
+    editConfig: '编辑配置',
     hide: '隐藏',
     removeEmptyGroup: '移除空分组',
     manageGroup: '移到分组',

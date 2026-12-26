@@ -231,7 +231,7 @@ test('`.vscode` 不可写:/scan 的 writable:false 显示顶部提示,运行可�
   assert.equal(hide.title, '.vscode 目录不可写')
   const run = plugin.document.querySelector('[data-menu-item="run"]')
   assert.equal(run.disabled, false, '运行不写配置文件,照常可用')
-  assert.equal(plugin.document.querySelector('[data-menu-item="editConfig"]'), null)
+  assert.equal(plugin.document.querySelector('[data-menu-item="editConfig"]').disabled, false, '只读时仍可打开配置')
   const edit = plugin.document.querySelector('[data-role="open-configs"]')
   assert.equal(edit.disabled, false, '编辑器入口可用')
 })

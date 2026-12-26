@@ -8136,6 +8136,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       clearDeleted: "清理已删除配置",
       abandon: "放弃确认",
       retryCleanup: "重试清理",
+      editConfig: "编辑配置",
       hide: "隐藏",
       removeEmptyGroup: "移除空分组",
       manageGroup: "移到分组",
@@ -8746,6 +8747,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     const configLevel = temp === false && kind !== "orphan" && kind !== "other";
     if (configLevel === true) {
       const plan = gray.plan;
+      push("editConfig", listText.menu.editConfig, gray.editConfig === null, gray.editConfig, "config", null, "config");
       push("manageGroup", listText.menu.manageGroup, plan === null, plan, "config", null, "config");
       if (hidden === false) push("hide", listText.menu.hide, plan === null, plan, "config", null, "config");
     }
@@ -9021,7 +9023,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       if (rect.left >= width + menuInset) return "left";
       return "inline";
     }
-    function Menu({ menu, onPick, onClose, logRow, onLogFile, onLogCopy }) {
+    function Menu({ menu, onPick, onClose, logRow, onLogFile, onLogCopy, editBusy = false }) {
       const rootRef = useRef(null);
       const subRef = useRef(null);
       const mainHeight = useRef(0);
@@ -9129,13 +9131,13 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             role: item.name ? "menuitemradio" : "menuitem",
             "aria-checked": item.name ? !item.enabled : void 0,
             "aria-label": item.id === "back" ? "返回主菜单" : void 0,
-            "aria-haspopup": item.id === "manageGroup" ? "menu" : item.id === "moveToNewGroup" ? "dialog" : void 0,
+            "aria-haspopup": item.id === "manageGroup" ? "menu" : item.id === "moveToNewGroup" || item.id === "editConfig" ? "dialog" : void 0,
             "aria-expanded": item.id === "manageGroup" ? inGroups : void 0,
             "data-group-side": item.id === "manageGroup" && inGroups ? groupMenu.side : void 0,
             className: "rd-menu__item",
             "data-menu-item": item.id,
             "data-group": item.group,
-            disabled: item.enabled !== true,
+            disabled: item.enabled !== true || item.id === "editConfig" && editBusy,
             title: item.name ?? item.title ?? void 0,
             onMouseEnter: main ? () => {
               if (item.id === "manageGroup" && item.enabled) showChoices(true);
@@ -10716,7 +10718,7 @@ ${SCAN_KIND_TONE_RULES}
 }
 /* 运行状态使用通行交通色：绿=活动，灰=正常停止，红=异常或未确认，不跟随主题的通用状态槽位。 */
 .rd-dot { display: block; width: 8px; height: 8px; flex: none; border-radius: 50%; background: #d74444; }
-.rd-badge--preparing .rd-dot { background: #228b55; border-radius: 0; }
+.rd-badge--preparing .rd-dot, .rd-row[data-state="stopping"] .rd-dot { background: #228b55; border-radius: 0; }
 .rd-badge--running .rd-dot { background: #228b55; }
 .rd-badge--stopped .rd-dot { background: #d74444; }
 .rd-badge--normal-stop .rd-dot { background: #8a8f98; }
@@ -13289,6 +13291,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           editorState: null,
           editorHost: null,
           editorBusy: false,
+          editorOpening: null,
           editorScan: null,
           // 原始日志入口状态:倒计时起点 + 失败原因,只属于当前选中的记录(键是 runId)
           logOpen: openLogInitial(),
@@ -14243,21 +14246,28 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         };
         const openEditor = useCallback(async (entry, configId) => {
           const loaded = pageSession.state.loaded;
-          if (loaded === null) return;
+          if (loaded === null || pageSession.editorBusy || pageSession.editorState) return;
           const generation = pageGeneration;
+          const opening = new AbortController();
+          pageSession.editorOpening = opening;
           pageSession.editorScan = null;
           pageSession.editorBusy = true;
           bump();
           try {
             const opened = await openConfigEditor({
-              entry,
+              entry: entry === "row" ? "manage" : entry,
               configId,
-              request: (path, init) => fetchJson(path, init, loaded.id)
+              request: (path) => fetchJson(path, { signal: opening.signal }, loaded.id).catch(() => ({ ok: false, code: "editor/open-failed" }))
             });
-            if (generation !== pageGeneration) return;
+            if (generation !== pageGeneration || opening.signal.aborted || !sameLoaded(loaded)) return;
             if (opened.ok !== true) {
               if (channelUnavailable(opened)) return;
+              pushNotice("无法读取运行配置，请重新加载工作区后重试。");
               pageSession.state = { ...pageSession.state, staleError: opened.reason ?? opened.code ?? "editor/open-failed" };
+              return;
+            }
+            if (entry === "row" && opened.state.selectedId !== configId) {
+              pushNotice("配置已不存在，请重新加载工作区。");
               return;
             }
             const doc = globalThis.document;
@@ -14266,7 +14276,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             pageSession.editorHost = host;
             pageSession.editorState = { ...opened.state, boundWorkspace: loaded };
           } finally {
-            if (generation === pageGeneration) {
+            if (generation === pageGeneration && pageSession.editorOpening === opening) {
+              pageSession.editorOpening = null;
               pageSession.editorBusy = false;
               renderEditorOverlayRef.current();
               bump();
@@ -15028,6 +15039,7 @@ ${state.loaded.path ?? ""}`;
                 ephemeral: row.config?.ephemeral === true
               }),
               groups: sequence.filter((unit) => unit.kind === "group" && unit.meta?.ephemeral !== true).map((unit) => unit.meta),
+              workspace: state.loaded,
               target: row
             };
             if (row.record?.logOriginUnknown) void resolveMenuLog(pageSession.menu);
@@ -15128,6 +15140,14 @@ ${state.loaded.path ?? ""}`;
             };
             bump();
             return;
+          }
+          if (item.id === "editConfig") {
+            if (!menu.workspace || !sameLoaded(menu.workspace)) {
+              pushNotice("工作区已切换，请重新选择要编辑的配置。");
+              bump();
+              return;
+            }
+            return void openEditor("row", configId);
           }
           if (item.id === "hide") return void commitConfig("setMeta", { configId, label, patch: { hidden: true } });
           if (item.id === "moveOutGroup") return void commitConfig("setGroup", { configId, label, group: null });
@@ -15526,7 +15546,7 @@ ${state.loaded.path ?? ""}`;
               type: "button",
               className: "rd-float-reload rd-toolbar-new",
               "data-role": "open-configs",
-              disabled: busy || editBlocked !== null,
+              disabled: busy || pageSession.editorBusy || editBlocked !== null,
               title: editBlocked ?? "运行配置",
               "aria-label": "运行配置",
               "aria-haspopup": "dialog",
@@ -15789,6 +15809,7 @@ ${state.loaded.path ?? ""}`;
             ),
             h(Menu, {
               menu: pageSession.menu,
+              editBusy: busy || pageSession.editorBusy,
               logRow: pageSession.menu?.target?.record ? rowModelOf(pageSession.menu.target) : null,
               onLogFile: () => onLogFile(pageSession.menu.target),
               onLogCopy: () => copyText(String(pageSession.menu.target.record?.logPath ?? ""), "已复制原始日志文件路径"),
@@ -16089,6 +16110,11 @@ ${state.loaded.path ?? ""}`;
         }, [expanded, cancelGesture]);
         const closePanel = () => {
           if (pageSession.deepOpen === true || pageSession.editorState !== null) return;
+          if (pageSession.editorOpening) {
+            pageSession.editorOpening.abort();
+            pageSession.editorOpening = null;
+            pageSession.editorBusy = false;
+          }
           cancelGesture();
           setExpanded(false);
         };

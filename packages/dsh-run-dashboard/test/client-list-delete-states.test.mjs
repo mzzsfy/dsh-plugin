@@ -51,7 +51,9 @@ const deleteItemOf = async (plugin, configId = 'c1') => {
   assert.ok(row !== null, `配置行 ${configId} 在`)
   await plugin.contextMenu(row)
   assert.ok(plugin.document.querySelector('[data-role="row-menu"]') !== null, '右键菜单出现')
-  for (const id of ['editConfig', 'duplicate', 'deleteConfig']) assert.equal(menuItemOf(plugin.document, id), null)
+  for (const id of ['duplicate', 'deleteConfig']) assert.equal(menuItemOf(plugin.document, id), null)
+  const edit = menuItemOf(plugin.document, 'editConfig')
+  assert.equal(edit.disabled, plugin.document.querySelector('[data-role="open-configs"]').disabled)
   await plugin.keyDown(plugin.document.activeElement, 'Escape')
   const entry = plugin.document.querySelector('[data-role="open-configs"]')
   if (entry.disabled) return { disabled: true, title: entry.title, item: entry }

@@ -32,9 +32,10 @@ test('ACC-WS-95:全局运行记录损坏不改其余入口的悬停', () => {
   assert.equal(buttons.get('run').title, '运行记录文件损坏')
   assert.equal(buttons.get('restart').title, '运行记录文件损坏')
 
-  // 新建与运行配置都在顶部，不经过行菜单
+  // 编辑入口沿用顶部置灰原因，不在行菜单中提供新建
   const items = new Map(rowMenuOf({ kind: 'config', state: 'idle', anomaly: ANOMALY.STORE_CORRUPTED }).map((item) => [item.id, item]))
-  assert.equal(items.has('editConfig'), false)
+  assert.equal(items.get('editConfig').enabled, false)
+  assert.equal(items.get('editConfig').title, '运行记录文件损坏')
   assert.equal(items.has('newConfig'), false)
 })
 

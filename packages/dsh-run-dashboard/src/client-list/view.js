@@ -260,7 +260,7 @@ export function createListView({ React }) {
     if (rect.left >= width + menuInset) return 'left'
     return 'inline'
   }
-  function Menu({ menu, onPick, onClose, logRow, onLogFile, onLogCopy }) {
+  function Menu({ menu, onPick, onClose, logRow, onLogFile, onLogCopy, editBusy = false }) {
     const rootRef = useRef(null)
     const subRef = useRef(null)
     const mainHeight = useRef(0)
@@ -376,13 +376,13 @@ export function createListView({ React }) {
           role: item.name ? 'menuitemradio' : 'menuitem',
           'aria-checked': item.name ? !item.enabled : undefined,
           'aria-label': item.id === 'back' ? '返回主菜单' : undefined,
-          'aria-haspopup': item.id === 'manageGroup' ? 'menu' : item.id === 'moveToNewGroup' ? 'dialog' : undefined,
+          'aria-haspopup': item.id === 'manageGroup' ? 'menu' : item.id === 'moveToNewGroup' || item.id === 'editConfig' ? 'dialog' : undefined,
           'aria-expanded': item.id === 'manageGroup' ? inGroups : undefined,
           'data-group-side': item.id === 'manageGroup' && inGroups ? groupMenu.side : undefined,
           className: 'rd-menu__item',
           'data-menu-item': item.id,
           'data-group': item.group,
-          disabled: item.enabled !== true,
+          disabled: item.enabled !== true || (item.id === 'editConfig' && editBusy),
           title: item.name ?? item.title ?? undefined,
           onMouseEnter: main ? () => {
             if (item.id === 'manageGroup' && item.enabled) showChoices(true)
