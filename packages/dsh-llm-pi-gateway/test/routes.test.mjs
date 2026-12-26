@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { registerFingerprintRoutes } from '../src/routes.mjs'
 import { createModelFingerprint } from '../src/fingerprint.mjs'
+import { createMonitor } from '../src/monitor.mjs'
 
 const SNAPSHOT_PATH = '/api/dsh-llm-pi-gateway/fingerprint'
 const IDENTIFY_PATH = '/api/dsh-llm-pi-gateway/fingerprint/identify'
@@ -172,7 +173,8 @@ test('巡检接口: 只接受明确开关、合法间隔及官方目录里的模
   const saved = []
   let available = true
   registerFingerprintRoutes(makeCtx({ server }), makeDeps({
-    monitor: { configure: async row => saved.push(row), snapshot: () => saved.slice(-1) },
+    monitor: { configure: async row => saved.push(row), snapshot: () => saved.slice(-1),
+      canEnable: () => true, verified: () => ['echo/a/b', 'echo/missing'] },
     monitorRoute: async (p, m) => available && p === 'echo' && m === 'a/b' ? {} : null,
   }))
   const send = async (body, extra) => {
@@ -183,7 +185,7 @@ test('巡检接口: 只接受明确开关、合法间隔及官方目录里的模
   }
   const config = { provider: 'echo', model: 'a/b', enabled: true }
   for (const patch of [{ enabled: 1 }, { intervalMinutes: 0 }, { intervalMinutes: 1.5 }, { intervalMinutes: 1441 },
-    { reasoningEffort: 'high' }, { model: ' a' }, { model: '' }, { enabled: undefined }, { changes: [] }]) {
+    { reasoningEffort: 'high' }, { model: ' a' }, { model: '' }, { enabled: undefined }, { changes: [] }, { verified: true }]) {
     assert.equal((await send({ ...config, ...patch })).status, 400)
   }
   assert.equal((await send(config, { origin: 'https://other.invalid', host: 'local.invalid' })).status, 403)
@@ -210,7 +212,8 @@ test('两个窗口的启停交错：停止提交后，先前还在查目录的�
   const started = Promise.withResolvers(), lookup = Promise.withResolvers()
   const writes = []
   registerFingerprintRoutes(makeCtx({ server }), makeDeps({
-    monitor: { configure: async row => writes.push(row.enabled), snapshot: () => [] },
+    monitor: { configure: async row => writes.push(row.enabled), snapshot: () => [],
+      canEnable: () => true, verified: () => ['echo/m'] },
     monitorRoute: () => { started.resolve(); return lookup.promise },
   }))
   const send = async enabled => {
@@ -225,6 +228,135 @@ test('两个窗口的启停交错：停止提交后，先前还在查目录的�
   lookup.resolve({})
   assert.equal(await early, 409)
   assert.deepEqual(writes, [false])
+})
+
+const model = { provider: 'echo', model: 'm/x' }
+const enable = { ...model, enabled: true }
+const scored = { decision: 'scored', prediction: 'a', usedOutputs: 3,
+  samples: Array.from({ length: 3 }, () => ({ complete: true, stopReason: 'stop' })) }
+
+function verificationRoutes(t, { identify = async () => scored, monitorRoute = async () => ({}),
+  rows = new Map(), putMonitor = async row => rows.set(`${row.provider}/${row.model}`, row) } = {}) {
+  const server = makeServer(), active = new Set(), notifications = []
+  const history = { ...makeHistory(), monitors: () => rows.values(), putMonitor }
+  const monitor = createMonitor({ history, active, resolveCall: monitorRoute, sample: assert.fail,
+    refresh: () => notifications.push(monitor.verified()) })
+  monitor.restore()
+  const dispose = registerFingerprintRoutes(makeCtx({ server }), makeDeps({ active, monitor, history, monitorRoute, identify }))
+  t.after(() => { dispose(); return monitor.dispose() })
+  const request = async (url, body) => {
+    const res = makeRes()
+    await server.handler(url)(makeReq({ url, body, method: body ? 'POST' : 'GET', headers: { 'content-type': 'application/json' } }), res)
+    return { status: res.status, body: body?.stream ? JSON.parse(/event: result\ndata: (.*)/.exec(res.body)[1]) : JSON.parse(res.body) }
+  }
+  return { server, notifications, check: body => request(IDENTIFY_PATH, body), config: body => request(MONITOR_PATH, body),
+    summary: body => request(HISTORY_PATH, body) }
+}
+
+test('页面提交成功历史不能解锁；手动识别落盘后 SSE 与巡检快照只解锁同一路由', async t => {
+  const lookups = []
+  const f = verificationRoutes(t, { monitorRoute: (...args) => { lookups.push(args); return {} } })
+  assert.equal((await f.summary({ key: 'echo/m/x', verified: true, failed: false, ...scored })).status, 200)
+  const denied = await f.config(enable)
+  assert.equal(denied.status, 409)
+  assert.match(denied.body.error, /先.*识别/)
+  assert.deepEqual((await f.check({ ...model, stream: true })).body.verified, true)
+  assert.deepEqual((await f.config()).body, { monitors: [], verified: ['echo/m/x'] })
+  assert.equal((await f.config({ ...enable, provider: 'other' })).status, 409)
+  assert.equal((await f.config({ ...enable, model: 'other' })).status, 409)
+  assert.deepEqual(lookups, [])
+  const opened = await f.config(enable)
+  assert.equal(opened.status, 200)
+  assert.equal(opened.body.monitors[0].enabled, true)
+  assert.deepEqual(opened.body.verified, ['echo/m/x'])
+  assert.deepEqual(f.notifications[0], ['echo/m/x'])
+  assert.equal((await f.config({ ...enable, enabled: false })).status, 200)
+})
+
+test('复测撤销旧资格：在途重启、并发开启和之前已在查目录的开启均不能复用旧结果', async t => {
+  const rows = new Map(), lookup = Promise.withResolvers(), started = Promise.withResolvers()
+  const checking = Promise.withResolvers(), result = Promise.withResolvers()
+  const f = verificationRoutes(t, { rows,
+    identify: async () => { if (!rows.size) return scored; checking.resolve(); return result.promise },
+    monitorRoute: () => { started.resolve(); return lookup.promise },
+  })
+  assert.equal((await f.check(model)).body.results[0].verified, true)
+  const opening = f.config(enable)
+  await started.promise
+  const retest = f.check(model)
+  await checking.promise
+  lookup.resolve({})
+  assert.equal((await opening).status, 409)
+  assert.equal((await f.config(enable)).status, 409)
+  const restarted = verificationRoutes(t, { rows })
+  assert.deepEqual((await restarted.config()).body, { monitors: [], verified: [] })
+  result.resolve({ ...scored, usedOutputs: 2 })
+  assert.equal((await retest).body.results[0].verified, false)
+  assert.equal((await f.config(enable)).status, 409)
+  assert.deepEqual(f.notifications, [['echo/m/x'], []])
+})
+
+test('开启落盘时拒绝并发复测，避免新失败和旧启动交错', async t => {
+  const writing = Promise.withResolvers(), resume = Promise.withResolvers()
+  let attempts = 0
+  const f = verificationRoutes(t, { identify: () => ++attempts === 1 ? scored : { decision: 'partial' },
+    putMonitor: async row => { if (row.enabled) { writing.resolve(); await resume.promise } } })
+  await f.check(model)
+  const opening = f.config(enable)
+  await writing.promise
+  assert.equal((await f.config(enable)).status, 409)
+  const check = f.check(model)
+  await new Promise(resolve => setImmediate(resolve))
+  resume.resolve()
+  assert.equal((await check).status, 409)
+  assert.equal(attempts, 1)
+  assert.equal((await opening).status, 200)
+  await f.config({ ...enable, enabled: false })
+})
+
+test('旧验证无法撤销时不发复测，恢复存储后重试，失败结果重启仍不能开启', async t => {
+  const rows = new Map([['echo/m/x', { ...model, verified: true }]])
+  let writable = false, calls = 0
+  const f = verificationRoutes(t, { rows, identify: () => { calls++; return { decision: 'partial' } },
+    putMonitor: async row => { if (!writable) throw Error('disk'); rows.set('echo/m/x', row) } })
+  assert.equal((await f.check(model)).status, 503)
+  assert.equal((await f.check(model)).status, 503)
+  assert.equal(calls, 0)
+  assert.equal((await f.config(enable)).status, 409)
+  writable = true
+  assert.equal((await f.check(model)).body.results[0].verified, false)
+  assert.equal(calls, 1)
+  assert.equal((await verificationRoutes(t, { rows }).config(enable)).status, 409)
+})
+
+test('SSE 授予资格落盘期间断开，不发布资格且不留可恢复的验证', async t => {
+  const rows = new Map(), writing = Promise.withResolvers(), resume = Promise.withResolvers()
+  const f = verificationRoutes(t, { rows, putMonitor: async row => {
+    if (row.verified) { writing.resolve(); await resume.promise }
+    rows.set('echo/m/x', row)
+  } })
+  const res = Object.assign(new EventEmitter(), makeRes())
+  const pending = f.server.handler(IDENTIFY_PATH)(makeReq({ url: IDENTIFY_PATH, method: 'POST',
+    headers: { 'content-type': 'application/json' }, body: { ...model, stream: true } }), res)
+  await writing.promise
+  res.destroyed = true
+  res.emit('close')
+  resume.resolve()
+  await pending
+  assert.doesNotMatch(res.body, /event: result/)
+  assert.deepEqual((await f.config()).body.verified, [])
+  assert.ok(f.notifications.every(keys => !keys.length))
+  assert.equal((await verificationRoutes(t, { rows }).config(enable)).status, 409)
+})
+
+test('资格写入异常不抹掉手动结果；识别抛错仍返回未验证结果', async t => {
+  const f = verificationRoutes(t, { putMonitor: async () => { throw new Error('disk') } })
+  const res = await f.check(model)
+  assert.equal(res.status, 200)
+  assert.deepEqual(res.body.results[0], { ...model, ...scored, verified: false })
+  assert.equal((await f.config(enable)).status, 409)
+  const failed = verificationRoutes(t, { identify: () => { throw new Error('upstream') } })
+  assert.deepEqual((await failed.check(model)).body.results[0], { ...model, error: 'upstream', verified: false })
 })
 
 test('巡检已占用同一模型时手动识别不另发挑战', async () => {

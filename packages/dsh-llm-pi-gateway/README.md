@@ -45,11 +45,17 @@ Anthropic 标记由 sessionId 派生，不包含原始 sessionId；同 owner 内
 
 入口由客户端 MutationObserver 补插（`data-dsh-llm-pi-gateway-fingerprint` 标记幂等、卸载时清理），浮层经宿主 keyed slot `settings.models.provider-card`（key = `llm-pi-ai`）承载。路由键按第一个 `/` 分隔供应商和模型，供应商标识不能含 `/`，模型标识可以。
 
-识别历史：每次识别（成功或失败）的摘要（`最像模型 (概率)` 或失败原因 + 时间）在 `result` 到达或该行终态时即写入 `/api/dsh-llm-pi-gateway/fingerprint/history`（不等流结束），落宿主 `storageDomain` 的 `llm_pi_gateway_fingerprint` 域（`$DSH_HOME/storages/llm_pi_gateway_fingerprint.json`），不再写浏览器 `localStorage`；页面刷新、宿主重启后列表的「上次识别」列仍在，逐模型增量更新不互相覆盖。存储域不可用时降级为空表、写操作报错，不影响指纹识别本身。
+第一次使用，先点某个模型旁的「识别」。列表直接显示进度和最像的模型；失败时展开原因，检查渠道后点「重新识别」。想看各次回答、候选排名或速度，展开「查看识别详情」。思考等级、刷新路由和更新参考库在「高级设置」中。
+
+识别历史：每次识别（成功或失败）的摘要（`最像模型 (概率)` 或失败原因 + 时间）在 `result` 到达或该行终态时即写入 `/api/dsh-llm-pi-gateway/fingerprint/history`（不等流结束），落宿主 `storageDomain` 的 `llm_pi_gateway_fingerprint` 域（`$DSH_HOME/storages/llm_pi_gateway_fingerprint.json`），不写浏览器 `localStorage`；页面刷新、宿主重启后列表的「识别结果」仍在。存储域不可用时写操作报错，不影响指纹识别本身。
 
 ### 后台巡检与变更日志
 
-在「设置 → 模型 → 编辑供应商 → 指纹检测」中，找到要监测的模型，设置间隔并点击「开启巡检」。**默认关闭；开启后立即发出一条计费挑战，默认每个模型每分钟一条。** 多个模型分别计费。关弹窗、关浏览器或收起悬浮窗都不会停止宿主巡检。可在模型行或悬浮窗停止，全部停用后悬浮窗隐藏。宿主重启后只恢复已启用的模型，不补发离线期间的请求。
+**先识别，再决定要不要定时检测。** 只有该渠道、该模型最近一次手动识别（含对比页复测）全部样本有效、完整评分并得到首选匹配后，才会出现「设置巡检」。未检测、识别中、失败、断流、仅有部分排名都不能新开巡检。资格由宿主写入 `monitors` 表，不采信手动历史摘要，也不跨渠道复用。验证通过不自动启动，验证本身不额外发问。
+
+点击「设置巡检」，选择间隔并核对预计每日请求量，点「确认开启」才开始。**开启后立即发出一条计费挑战，默认每个模型每分钟一条。** 多个模型分别计费。关闭页面、收起悬浮窗或手动复测失败不会停止运行中的巡检。可在模型行、巡检管理或悬浮窗停止。宿主重启只恢复仍启用且验证有效的任务，不补发离线期间的请求。旧版无验证记录的任务不会自动恢复，变更日志仍可查看。
+
+手动识别的 `result.verified` 表示宿主是否已保存巡检资格。若存储故障导致无法撤销上次资格，会在复测前返回提示，不发起该轮请求；若新资格保存失败，仍可看本次识别结果，但不能开启巡检。
 
 每轮只新增一条挑战，和同一供应商、同一模型前两次有效巡检的回答一起在本地评分。首次启用从空窗口逐轮积累，手动识别历史不混入。失败或回答数字不足不挤掉旧样本；上游拒绝关闭思考时，下一轮才改用 `low`。同模型有识别在途时跳过该轮。样本只留在内存，重启后重新积累，仍与重启前保存的匹配比较；手动停用再开启则重新建立基线。
 
@@ -64,7 +70,7 @@ Anthropic 标记由 sessionId 派生，不包含原始 sessionId；同 owner 内
 | 路由 | 方法 | 用途 |
 | --- | --- | --- |
 | `/api/dsh-llm-pi-gateway/fingerprint` | GET | 当前 route 的被动观测快照、可检测 provider/model 列表 |
-| `/api/dsh-llm-pi-gateway/fingerprint/monitor` | GET/POST | GET 返回 `monitors`（含已停用项及倒序 `changes`）；POST 指定 `provider`、`model`、布尔 `enabled`，开启可带 `intervalMinutes`（整数 1–1440）与 `reasoningEffort`（`off` 或 `low`）。重复开启不重启，改间隔先停止再开启。批停使用 `{stop:[{provider,model},…]}`，不超过 `MAX_STOPS`，逐项保存，非原子操作。成功返回最新状态 |
+| `/api/dsh-llm-pi-gateway/fingerprint/monitor` | GET/POST | 返回 `monitors`（含已停用项及倒序 `changes`）与 `verified`（已验证的 `provider/model` 键）。POST 指定 `provider`、`model`、布尔 `enabled`，未验证时拒绝开启。开启可带 `intervalMinutes`（整数 1–1440）与 `reasoningEffort`（`off` 或 `low`）。重复开启不重启，改间隔先停止再开启。批停使用 `{stop:[{provider,model},…]}`，不超过 `MAX_STOPS`，逐项保存，非原子操作 |
 | `/api/dsh-llm-pi-gateway/fingerprint/history` | GET/POST | 识别历史：GET 读当前摘要集合；POST 提交 `summaries` 数组持久化到宿主存储域，返回最新集合 |
 | `/api/dsh-llm-pi-gateway/fingerprint/identify` | POST | 模型识别：每次调用识别一个模型（body：`provider`、`model`，可选 `stream: true`、`reasoningEffort`），发 3 条随机整数挑战（约 300 个整数/条），离线参考库评分给出最像的前 3 名；`stream: true` 走 SSE 逐条推送挑战、输出与评分，同一模型重复在途请求按 409 拒绝 |
 | `/api/dsh-llm-pi-gateway/fingerprint/refresh` | POST | 强制更新参考库（删本地缓存后重新下载），返回参考库构建时间 |

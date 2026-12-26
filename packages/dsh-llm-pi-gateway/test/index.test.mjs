@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import { apply, Config, inject } from '../src/index.js'
 import { deriveMarker } from '../src/marker.mjs'
 import { setDetectorForTest } from '../src/dubias.mjs'
+import { createIdentifyScheduler } from '../src/identify-run.mjs'
 import { setImmediate as settle } from 'node:timers/promises'
 
 const OFFICIAL_PROVIDER = 'echo-anthropic'
@@ -29,24 +30,27 @@ function makeHost({ registered = true } = {}) {
 }
 
 // cordis 形态的假 ctx:on 返回注销器,effect 立即执行并留存其注销器;
-// storageDomain 桩提供 open→单表读写,记录历史域在 dispose 时关闭
+// storageDomain 桩按表隔离，记录历史域在 dispose 时关闭
 function makeStorageDomain() {
-  const rows = new Map()
+  const summaries = new Map(), monitors = new Map()
   const closed = []
   return {
-    rows,
+    monitors,
     closed,
     async open(spec) {
       return {
         name: spec.name,
-        table: () => ({
-          get: (key) => rows.get(key),
-          entries: () => rows.entries(),
-          keys: () => rows.keys(),
-          size: rows.size,
-          put: async (key, value) => { rows.set(key, value) },
-          delete: async (key) => rows.delete(key),
-        }),
+        table: (name) => {
+          const rows = name === 'monitors' ? monitors : summaries
+          return {
+            get: (key) => rows.get(key),
+            entries: () => rows.entries(),
+            keys: () => rows.keys(),
+            size: rows.size,
+            put: async (key, value) => { rows.set(key, value) },
+            delete: async (key) => rows.delete(key),
+          }
+        },
         close: async () => { closed.push(spec.name) },
       }
     },
@@ -192,7 +196,7 @@ test('巡检入口注册失败回滚所有路由、历史域和计费调度', as
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 })
   const { llm } = makeHost()
   const { ctx, storageDomain } = makeHarness(llm)
-  storageDomain.rows.set(`${OFFICIAL_PROVIDER}/m`, { provider: OFFICIAL_PROVIDER, model: 'm', enabled: true,
+  storageDomain.monitors.set(`${OFFICIAL_PROVIDER}/m`, { provider: OFFICIAL_PROVIDER, model: 'm', enabled: true, verified: true,
     match: null, changes: [], intervalMinutes: 1, reasoningEffort: 'off' })
   let probes = 0
   llm.listModels = async () => { probes++; return [] }
@@ -226,56 +230,78 @@ test('宿主装配：零页面时仍调度官方路由，目录移除不再发�
   ctx.fiber.entry = { options: { name: '@mzzsfy/dsh-llm-pi-gateway' } }
   ctx.effect = ctx.fiber.effect
   const model = 'echo/model'
-  let calls = 0
+  let calls = 0, disconnected = false
   host.llm.listModels = async () => [{ id: model }]
   host.adapter.stream = async function* () {
     calls++
     yield { type: 'text-delta', text: '1,2,3' }
-    yield { type: 'finish', reason: { kind: 'stop' } }
+    if (!disconnected) yield { type: 'finish', reason: { kind: 'stop' } }
   }
   setDetectorForTest({
-    sdk: { generateChallenges: () => [{ prompt: 'test', expected_count: 3 }], parseNumbers: text => text.split(',') },
-    loaded: { analyze: () => ({ decision: 'scored', used_outputs: 3, prediction: 'x' }) },
+    scheduler: createIdentifyScheduler({ intervalMs: 0 }),
+    sdk: { generateChallenges: n => Array.from({ length: n }, () => ({ prompt: 'test', expected_count: 3 })), parseNumbers: text => text.split(',') },
+    loaded: { analyze: outputs => ({ decision: 'scored', used_outputs: outputs.length, prediction: 'x' }) },
   })
-  const url = '/api/dsh-llm-pi-gateway/fingerprint/monitor'
-  async function request(enabled) {
-    const payload = Buffer.from(JSON.stringify({ provider: OFFICIAL_PROVIDER, model, enabled }))
+  const snapshot = '/api/dsh-llm-pi-gateway/fingerprint'
+  const url = `${snapshot}/monitor`
+  const target = { provider: OFFICIAL_PROVIDER, model }
+  async function request(path, input, expected = 200) {
     let body
-    await routes.get(url)({ url, method: enabled == null ? 'GET' : 'POST', headers: { 'content-type': 'application/json' },
-      async *[Symbol.asyncIterator]() { yield payload },
-    }, { writeHead(status) { assert.equal(status, 200) }, end(value) { body = JSON.parse(value) } })
-    return body.monitors[0]
+    await routes.get(path)({ url: path, method: input ? 'POST' : 'GET', headers: { 'content-type': 'application/json' },
+      async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(input)) },
+    }, { writeHead(status) { assert.equal(status, expected) }, end(value) { body = JSON.parse(value) } })
+    return body
   }
   const tick = async (ms = 60 * 1000) => { t.mock.timers.tick(ms); await settle() }
   t.after(() => harness.dispose())
   await apply(ctx)
   assert.ok(routes.has(url))
   host.llm.directory.set('ambiguous', { provider: `${OFFICIAL_PROVIDER}/extra`, settingsNs: 'llm-pi-ai' })
-  const snapshot = url.slice(0, url.lastIndexOf('/'))
   await routes.get(snapshot)({ url: snapshot, method: 'GET', headers: {} }, {
     writeHead(status) { assert.equal(status, 200) },
     end(value) { assert.deepEqual(JSON.parse(value).providers.map(item => item.provider), [OFFICIAL_PROVIDER]) },
   })
-  await request(true)
-  await tick(0); await tick(); await tick()
-  assert.equal(calls, 3)
-  assert.equal((await request()).match.id, 'x')
-  host.llm.listModels = async () => []
+  const key = `${OFFICIAL_PROVIDER}/${model}`
+  const start = { ...target, enabled: true }
+  await request(`${snapshot}/history`, { key, verdict: 'x', failed: false, verified: true })
+  await request(url, start, 409)
+  assert.equal(calls, 0)
+  assert.equal((await request(`${snapshot}/identify`, target)).results[0].verified, true)
+  assert.deepEqual(await request(url), { monitors: [], verified: [key] })
   await tick()
   assert.equal(calls, 3)
+  disconnected = true
+  const failed = (await request(`${snapshot}/identify`, target)).results[0]
+  assert.equal(failed.decision, 'scored')
+  assert.equal(failed.verified, false)
+  await request(url, start, 409)
+  disconnected = false
+  assert.equal((await request(`${snapshot}/identify`, target)).results[0].verified, true)
+  assert.equal(calls, 9)
+  harness.dispose()
+  await tick()
+  await apply(ctx)
+  assert.deepEqual(await request(url), { monitors: [], verified: [key] })
+  await request(url, start)
+  await tick(0); await tick(); await tick()
+  assert.equal(calls, 12)
+  assert.equal((await request(url)).monitors[0].match.id, 'x')
+  host.llm.listModels = async () => []
+  await tick()
+  assert.equal(calls, 12)
   harness.dispose()
   assert.ok(!routes.has(url))
   await tick()
   host.llm.listModels = async () => [{ id: model }]
   await apply(ctx)
   await tick()
-  assert.equal(calls, 4)
-  await request(false)
+  assert.equal(calls, 13)
+  await request(url, { ...target, enabled: false })
   harness.dispose()
   await tick()
   await apply(ctx)
   await tick()
-  assert.equal(calls, 4)
+  assert.equal(calls, 13)
 })
 
 test('dispose 后停止注入并注销监听,同进程 reapply 以新配置恢复', async () => {

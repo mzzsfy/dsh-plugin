@@ -5,6 +5,21 @@ import * as detector from '../src/dubias.mjs'
 afterEach(() => detector.setDetectorForTest(null))
 
 const target = { provider: 'echo', model: 'route/x' }
+test('手动识别必须完整排名且每条回答均可用于巡检，单条异常也不授予资格', () => {
+  const sample = { stopReason: 'stop', errorMessage: '', complete: true, numbers: 2, expected_count: 3 }
+  const full = { decision: 'scored', prediction: 'a', usedOutputs: 3, samples: [sample, sample, sample] }
+  const valid = detector.isVerifiedIdentification
+  assert.equal(valid(full), true)
+  for (const patch of [{ error: 'failure' }, { decision: 'partial' }, { usedOutputs: 2 }, { prediction: '' },
+    { samples: undefined }, { samples: full.samples.slice(1) }]) {
+    assert.equal(valid({ ...full, ...patch }), false)
+  }
+  for (const patch of [{ stopReason: '' }, { stopReason: 'error' }, { stopReason: 'timeout' }, { stopReason: 'abort' },
+    { stopReason: 'aborted' }, { errorMessage: 'error' }, { complete: false, numbers: 1 }]) {
+    assert.equal(valid({ ...full, samples: [sample, { ...sample, ...patch }, sample] }), false)
+  }
+})
+
 function fixture(replies, decision = 'scored') {
   const calls = [], evaluations = []
   detector.setDetectorForTest({

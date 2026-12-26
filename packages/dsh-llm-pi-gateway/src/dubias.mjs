@@ -54,6 +54,21 @@ export async function refreshDetector() {
   return { builtAt: loaded.builtAt }
 }
 
+function finishedSample({ stopReason, errorMessage }) {
+  return stopReason && !errorMessage && !['error', 'timeout', 'aborted', 'abort'].includes(stopReason)
+}
+
+function fullRanking(decision, prediction, usedOutputs) {
+  return decision === 'scored' && usedOutputs === IDENTIFY_CHALLENGES && typeof prediction === 'string' && prediction.trim() !== ''
+}
+
+// 手动评分允许残缺回答；解锁巡检还需逐条确认数字达标且流正常结束。
+export function isVerifiedIdentification(result) {
+  return !result.error && fullRanking(result.decision, result.prediction, result.usedOutputs)
+    && Array.isArray(result.samples) && result.samples.length === IDENTIFY_CHALLENGES
+    && result.samples.every(sample => sample?.complete === true && finishedSample(sample))
+}
+
 // 巡检不走手动识别的并发和重发路径；旧回答仅用于本地评分。
 export async function sampleFingerprint(req, route, previous, signal, onSend) {
   signal.throwIfAborted()
@@ -62,7 +77,7 @@ export async function sampleFingerprint(req, route, previous, signal, onSend) {
   const effort = req.reasoningEffort ?? IDENTIFY_REASONING_EFFORT
   const answer = await ask(req, route, challenge.prompt, 0, effort, { signal, onSend })
   signal.throwIfAborted()
-  if (!answer.stopReason || answer.errorMessage || ['error', 'timeout', 'aborted', 'abort'].includes(answer.stopReason)) {
+  if (!finishedSample(answer)) {
     const retry = effort === 'off' && nextReasoningRetry(answer.errorMessage)
     return { outputs: previous, retry, error: retry ? '上游不支持关闭思考，下轮改用低等级' : '请求失败或超时，下轮再试' }
   }
@@ -74,7 +89,7 @@ export async function sampleFingerprint(req, route, previous, signal, onSend) {
   const outputs = [...previous, { text, expected_count: challenge.expected_count, ttftMs, speed }].slice(-IDENTIFY_CHALLENGES)
   if (outputs.length < IDENTIFY_CHALLENGES) return { outputs }
   const result = loaded.analyze(outputs.map(({ text, expected_count }) => ({ text, expected_count })))
-  if (result.decision !== 'scored' || result.used_outputs !== IDENTIFY_CHALLENGES || !result.prediction) {
+  if (!fullRanking(result.decision, result.prediction, result.used_outputs)) {
     return { outputs, error: '参考库未给出完整排名' }
   }
   return {

@@ -40,7 +40,7 @@ async function mount(t, monitors = [], permission = 'default', connect = true) {
   const calls = [], subscriptions = new Set(), slots = new Map(), cleanups = []
   const root = loadReactDom().createRoot(document.body.appendChild(document.createElement('div')))
   const fixture = {
-    monitors, calls, subscriptions, toasts: [], desktop: [], prompts: 0, providers, history: {},
+    monitors, calls, subscriptions, toasts: [], desktop: [], prompts: 0, providers, history: {}, verified: ['echo/org/alpha'],
     float: () => document.querySelector('aside[aria-label="指纹巡检"]'),
     open: () => click(button(document, /^指纹检测$/)),
     dialog: () => document.querySelector('[role="dialog"]'),
@@ -68,7 +68,7 @@ async function mount(t, monitors = [], permission = 'default', connect = true) {
   const fetch = async (url, options) => {
     if (url === PATH) return fixture.directory ?? Response.json({ providers: fixture.providers, history: fixture.history })
     calls.push({ url, method: options?.method ?? 'GET', body: options?.body && JSON.parse(options.body), signal: options?.signal })
-    return fixture.respond?.(calls.at(-1)) ?? Response.json({ monitors: fixture.monitors })
+    return fixture.respond?.(calls.at(-1)) ?? Response.json({ monitors: fixture.monitors, verified: fixture.verified })
   }
   let definition
   window.__ModuleLoader__ = { load(entry) { definition = entry } }
@@ -135,18 +135,120 @@ test('首连恢复启用项：悬浮窗汇总最新检测与变更；失效合�
   assert.equal(f.calls.length, 4)
 })
 
+const setupMonitor = async f => {
+  await click(button(f.row(), /设置巡检/))
+  return f.dialog().querySelector('[aria-label="设置巡检 echo/org/alpha"][role="group"]')
+}
+
+test('首次使用只需识别，失败给重试，完整验证后先看费用再确认，取消不计费', async t => {
+  const f = await mount(t)
+  f.verified = []
+  await f.tick(1000); await f.reset()
+  await f.open()
+  assert.match(f.dialog().textContent, /先.*识别/)
+  assert.equal(f.dialog().querySelector('input[type="number"]'), null)
+  assert.equal(button(f.dialog(), /允许本机通知/), undefined)
+  assert.equal(f.dialog().querySelector('select').closest('details').open, false)
+  let pass = false
+  f.respond = ({ url }) => {
+    if (url.endsWith('/identify')) {
+      const result = pass ? { decision: 'scored', prediction: 'a', predictionName: 'Alpha', usedOutputs: 3, verified: true }
+        : { decision: 'partial', prediction: 'a', predictionName: 'Alpha', usedOutputs: 1, verified: false }
+      return new Response(`event: result\ndata: ${JSON.stringify(result)}\n\n`)
+    }
+    if (url.endsWith('/history')) return Response.json({ history: {} })
+  }
+  await click(button(f.row(), /^识别$/))
+  assert.match(f.row().textContent, /样本不足/)
+  assert.equal(button(f.row(), /设置巡检/), undefined)
+  pass = true
+  await click(button(f.row(), /重新识别/))
+  assert.equal(f.dialog().querySelector('[aria-label="模型识别结果"]').closest('details').open, false)
+  assert.match(f.row().textContent, /Alpha/)
+  const panel = await setupMonitor(f)
+  assert.match(panel.textContent, /1,?440/)
+  await change(panel.querySelector('input'), '10')
+  assert.match(panel.textContent, /144 条/)
+  await click(button(panel, /取消/))
+  assert.equal(f.dialog().querySelector('input[type="number"]'), null)
+  assert.equal(f.prompts, 0)
+  assert.equal(f.calls.filter(call => call.url.endsWith('/monitor') && call.method === 'POST').length, 0)
+})
+
+test('另一行启停的迟到响应不能重新解锁刚复测失败的模型', async t => {
+  const f = await mount(t, [{ ...enabled, model: 'beta' }])
+  const pending = Promise.withResolvers()
+  f.respond = ({ url, method }) => {
+    if (url.endsWith('/monitor')) return method === 'POST' ? pending.promise : new Promise(() => {})
+    if (url.endsWith('/identify')) return new Response('event: result\ndata: {"verified":false,"error":"请求失败"}\n\n')
+    if (url.endsWith('/history')) return Response.json({ history: {} })
+  }
+  await f.open()
+  assert.ok(button(f.row(), /设置巡检/))
+  await click(button(f.row('beta'), /停止巡检/))
+  await click(button(f.row(), /^识别$/))
+  await act(() => pending.resolve(Response.json({ monitors: [], verified: ['echo/org/alpha'] })))
+  assert.equal(button(f.row(), /设置巡检/), undefined)
+  assert.equal(f.prompts, 0)
+})
+
+test('另一窗口刚验证成功时，把过往失败与当前的巡检资格分开呈现', async t => {
+  const f = await mount(t)
+  f.history.echo = { 'echo/org/alpha': { key: 'echo/org/alpha', at: stamp, failed: true, verdict: '失败：旧记录' } }
+  await f.open()
+  assert.match(f.row().textContent, /已通过验证/)
+  assert.doesNotMatch(f.row().textContent, /识别未通过/)
+  assert.ok(button(f.row(), /设置巡检/))
+})
+
+test('巡检只认宿主验证，不认历史排名；同名另一站通过不解锁，验证变化及时反映', async t => {
+  const f = await mount(t)
+  f.history.echo = { 'echo/org/alpha': { key: 'echo/org/alpha', at: stamp, failed: false, match: first, verdict: 'Alpha' } }
+  f.verified = ['other/org/alpha']
+  await f.tick(1000); await f.reset()
+  await f.open()
+  const start = () => button(f.row(), /设置巡检/)
+  assert.equal(start(), undefined)
+  assert.match(f.row().textContent, /重新识别/)
+  assert.deepEqual(f.posts(), [])
+  assert.equal(f.prompts, 0)
+  f.verified = ['echo/org/alpha']
+  await f.tick(1000); await f.send({ type: 'refresh' })
+  assert.equal(start().disabled, false)
+  assert.equal(button(f.row('beta'), /设置巡检/), undefined)
+  await setupMonitor(f)
+  f.verified = []
+  await f.tick(1000); await f.send({ type: 'refresh' })
+  assert.equal(start(), undefined)
+  assert.equal(f.dialog().querySelector('input[type="number"]'), null)
+  f.monitors = [enabled]
+  await f.tick(1000); await f.send({ type: 'refresh' })
+  assert.equal(button(f.row(), /停止巡检/).disabled, false)
+})
+
+test('巡检管理空状态引导回到模型检测，不为未计费模型提示授权', async t => {
+  const f = await mount(t, [], 'denied')
+  await f.open()
+  assert.doesNotMatch(f.dialog().textContent, /本机通知/)
+  await click(button(f.dialog(), /^巡检管理$/))
+  await click(button(f.dialog(), /去识别模型/))
+  assert.ok(button(f.row(), /^识别$/))
+  assert.deepEqual(f.posts(), [])
+})
+
 test('手动启停：仅所选行发送命令，默认为每分钟一次，旧读取不能复活已停的任务', async t => {
   const f = await mount(t)
   await f.open()
   assert.equal(f.float(), null)
-  assert.match(f.dialog().textContent, /持续计费/)
   assert.equal(f.calls.length, 1, '打开弹窗复用全局快照')
-  assert.equal(f.row().querySelector('input[type="number"]').value, '1')
+  const setup = await setupMonitor(f)
+  assert.match(setup.textContent, /持续计费/)
+  assert.equal(setup.querySelector('input[type="number"]').value, '1')
   f.monitors = [{ ...enabled, count: 1, match: null, changes: [] }]
-  await click(button(f.row(), /开启巡检/))
+  await click(button(setup, /确认开启/))
   assert.deepEqual(f.posts(), [{ ...target, enabled: true, intervalMinutes: 1, reasoningEffort: 'off' }])
   assert.match(f.row().textContent, /1\/3/)
-  assert.ok(button(f.row('beta'), /开启巡检/))
+  assert.equal(button(f.row('beta'), /设置巡检/), undefined)
   assert.ok(f.float())
   const stale = Promise.withResolvers()
   f.respond = () => stale.promise
@@ -158,28 +260,29 @@ test('手动启停：仅所选行发送命令，默认为每分钟一次，旧�
   assert.deepEqual(f.posts()[1], { ...target, enabled: false })
   await act(() => stale.resolve(Response.json({ monitors: [enabled] })))
   assert.equal(f.float(), null)
-  assert.ok(button(f.row(), /开启巡检/))
+  assert.ok(button(f.row(), /设置巡检/))
 })
 
 test('间隔必须是范围内的整分钟，开启采用指定间隔和思考等级；保存失败可重试', async t => {
   const f = await mount(t)
   await f.open()
-  const minutes = f.row().querySelector('input[type="number"]')
+  const setup = await setupMonitor(f)
+  const minutes = setup.querySelector('input[type="number"]')
   assert.ok(minutes)
   for (const value of ['', '0', '1.5', '1441']) {
     await change(minutes, value)
-    assert.equal(button(f.row(), /开启巡检/).disabled, true)
-    assert.match(f.row().textContent, /1.*1440/)
+    assert.equal(button(setup, /确认开启/).disabled, true)
+    assert.match(setup.textContent, /1.*1440/)
   }
   assert.deepEqual(f.posts(), [])
   await change(minutes, '1440')
   await change(f.dialog().querySelector('select'), 'low')
   f.respond = () => Response.json({ error: '无法写入' }, { status: 502 })
-  await click(button(f.row(), /开启巡检/))
+  await click(button(setup, /确认开启/))
   assert.deepEqual(f.posts(), [{ ...target, enabled: true, intervalMinutes: 1440, reasoningEffort: 'low' }])
   assert.match(f.dialog().textContent, /无法写入/)
   assert.equal(f.float(), null)
-  assert.equal(button(f.row(), /开启巡检/).disabled, false)
+  assert.equal(button(setup, /确认开启/).disabled, false)
 })
 
 test('离开弹窗仍可看各路由状态和变更；收起不停止，停止最后一个才移除悬浮窗', async t => {
@@ -213,7 +316,7 @@ test('重新打开后停用项保留变更日志，显示年月日、前后候�
     { ...enabled, provider: 'other', changes: [{ ...older, from: { id: 'd', name: 'Delta', probability: 1 } }] },
   ])
   await f.open()
-  assert.ok(button(f.row(), /开启巡检/))
+  assert.ok(button(f.row(), /设置巡检/))
   await click(button(f.row(), /变更日志/))
   const log = f.row().querySelector('ol')
   assert.equal(log.children.length, 2)
@@ -232,6 +335,7 @@ test('独立授权：恢复和刷新不请求权限、不重放历史；仅真�
   assert.equal(f.prompts, 0)
   assert.deepEqual(f.toasts, [])
   assert.deepEqual(f.desktop, [])
+  await click(button(f.dialog(), /^巡检管理$/))
   await click(button(f.dialog(), /允许本机通知/))
   assert.equal(f.prompts, 1)
   assert.deepEqual(f.posts(), [])
@@ -249,7 +353,7 @@ test('开启时拒绝浏览器通知不阻止保存、日志和页内提示，�
   await f.open()
   f.decision = 'denied'
   f.monitors = [enabled]
-  await click(button(f.row(), /开启巡检/))
+  await click(button(await setupMonitor(f), /确认开启/))
   assert.equal(f.prompts, 1)
   assert.match(f.dialog().textContent, /本机通知.*(拒绝|阻止)/)
   assert.deepEqual(f.posts(), [{ ...target, enabled: true, intervalMinutes: 1, reasoningEffort: 'off' }])
@@ -420,8 +524,8 @@ test('写结果丢失：超时解锁后按启停意图对账，实际已成功�
   await f.open()
   f.respond = call => call.method === 'POST' ? new Promise(() => {}) : null
   f.monitors = [enabled]
-  await click(button(f.row(), /开启巡检/))
-  assert.ok(button(f.row(), /保存中/))
+  await click(button(await setupMonitor(f), /确认开启/))
+  assert.ok(button(f.dialog(), /保存中/))
   await f.tick(60 * 1000)
   assert.equal(f.calls[1].signal.aborted, true)
   assert.ok(button(f.row(), /停止巡检/))
@@ -430,7 +534,7 @@ test('写结果丢失：超时解锁后按启停意图对账，实际已成功�
   await click(button(f.row(), /停止巡检/))
   await f.tick(60 * 1000)
   assert.equal(f.float(), null)
-  assert.ok(button(f.row(), /开启巡检/))
+  assert.ok(button(f.row(), /设置巡检/))
   assert.doesNotMatch(f.dialog().textContent, /超时|失败|未知状态/)
   assert.equal(f.posts().length, 2)
 })
@@ -447,12 +551,12 @@ test('已授权但本机无法创建通知时，页内提示正常，权限区�
 test('模型行操作可按完整路由区分，输入错误关联到对应间隔，保留原生多选语义', async t => {
   const f = await mount(t)
   await f.open()
-  assert.match(button(f.row(), /开启巡检/).getAttribute('aria-label') ?? '', /echo\/org\/alpha/)
+  assert.match(button(f.row(), /设置巡检/).getAttribute('aria-label') ?? '', /echo\/org\/alpha/)
   const box = f.row().querySelector('input[type="checkbox"]')
   assert.equal(box.closest('.lpg-switch'), null, '选择模型不用滑动开关')
   await click(box)
   assert.ok(box.checked)
-  const minutes = f.row().querySelector('input[type="number"]')
+  const minutes = (await setupMonitor(f)).querySelector('input[type="number"]')
   await change(minutes, '0')
   assert.match(document.getElementById(minutes.getAttribute('aria-describedby')).textContent, /整数/)
 })
@@ -608,11 +712,15 @@ test('同一次失败的回写与刷新有另一页更新的匹配时，以新�
 
 test('单站及同名多站按需复测：显示挑战数和潜在重试，回显各站 SSE，持久化匹配与指标，部分结果无概率', async t => {
   const f = await mount(t)
+  f.verified = []
+  await f.tick(1000); await f.reset()
   const writes = []
   f.respond = ({ url, body }) => {
     if (url === `${PATH}/identify`) {
       const partial = body.provider === 'other'
+      if (!partial) f.verified = ['echo/org/alpha']
       const result = {
+        verified: !partial, finishedAt: stamp,
         key: `${body.provider}/${body.model}`, decision: partial ? 'partial' : 'scored', prediction: partial ? 'a' : 'b',
         predictionName: partial ? 'Alpha' : 'Beta', probability: 0.86, ttftMs: 100, speed: 12.34, samples: [], top: [],
       }
@@ -637,6 +745,8 @@ test('单站及同名多站按需复测：显示挑战数和潜在重试，回�
   assert.deepEqual(writes.find(item => item.key === 'other/org/alpha'), {
     key: 'other/org/alpha', failed: false, verdict: 'Alpha', at: stamp, match: first, ttftMs: 100, speed: 12.34,
   })
+  await click(button(f.dialog(), /^模型检测$/))
+  assert.ok(button(f.row(), /设置巡检/))
   await click(button(f.dialog(), /^关闭$/))
   await f.open()
   await click(button(f.dialog(), /^同模型对比$/))

@@ -21,16 +21,18 @@ test('巡检启停、匹配基线与变更日志一并落盘，重启可查，�
   t.after(() => rm(root, { recursive: true, force: true }))
   const first = createHistoryStore(await openFacility(root))
   await first.putSummary({ ...SUMMARY, key: 'echo/m/x' })
+  const verified = { provider: 'other', model: 'm/x', verified: true }
+  await first.putMonitor(verified)
   const from = { id: 'a', name: 'A', probability: null }
   const to = { id: 'b', name: 'B', probability: 0.6 }
-  const row = { provider: 'echo', model: 'm/x', enabled: false, intervalMinutes: 1, reasoningEffort: 'off',
+  const row = { provider: 'echo', model: 'm/x', verified: false, enabled: false, intervalMinutes: 1, reasoningEffort: 'off',
     match: to, matchedAt: 123, ttftMs: 0, speed: 36, changes: [{ at: 123, from, to }] }
   await first.putMonitor({ ...row, outputs: [{ text: 'secret' }] })
   await first.close()
   assert.doesNotMatch(await readFile(join(root, `${DOMAIN_NAME}.json`), 'utf8'), /secret/)
   const second = createHistoryStore(await openFacility(root))
   await second.ready
-  assert.deepEqual(second.monitors(), [row])
+  assert.deepEqual(second.monitors().sort((a, b) => a.provider.localeCompare(b.provider)), [row, verified])
   assert.deepEqual(second.snapshot().echo['echo/m/x'], { ...SUMMARY, key: 'echo/m/x' })
   await second.close()
 })

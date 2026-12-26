@@ -16,7 +16,7 @@ async function setup(t, overrides = {}) {
   const requests = [], changes = [], writes = [], active = new Set()
   const scores = []
   const history = {
-    monitors: () => [],
+    monitors: () => [{ provider: target.provider, model: target.model, verified: true }],
     async putMonitor(row) { writes.push(structuredClone(row)) },
   }
   const monitor = createMonitor({
@@ -35,6 +35,58 @@ async function setup(t, overrides = {}) {
   monitor.restore()
   return { monitor, active, scores, changes, requests, writes, history, tick, configure }
 }
+
+test('未验证不能计费，同名其他渠道、旧启用记录和验证失败不得解锁；验证本身不启用', async t => {
+  const old = { ...monitorConfig.parse(target), match: match('old'), changes: [] }
+  const writes = []
+  const f = await setup(t, { history: { monitors: () => [old], async putMonitor(row) { writes.push(row) } } })
+  await f.tick()
+  assert.equal(f.requests.length, 0)
+  assert.equal(f.monitor.snapshot()[0].enabled, false)
+  assert.equal(f.monitor.snapshot()[0].match.id, 'old')
+  assert.equal(writes.at(-1).enabled, false)
+  await assert.rejects(f.configure(target), /先.*识别/)
+  await f.monitor.verify({ ...target, provider: 'other' }, true)
+  assert.equal(f.monitor.snapshot().length, 1)
+  await assert.rejects(f.configure(target), /先.*识别/)
+  await f.monitor.verify(target, true)
+  await f.tick()
+  assert.equal(f.requests.length, 0)
+  assert.equal(writes.at(-1).enabled, false)
+  await f.configure(target)
+  await f.tick(0)
+  assert.equal(f.requests.length, 1)
+  await f.monitor.verify(target, false)
+  assert.equal(f.monitor.snapshot()[0].enabled, true)
+  await f.configure({ ...target, enabled: false })
+  assert.equal(writes.at(-1).verified, false)
+  await assert.rejects(f.configure(target), /先.*识别/)
+  await f.tick()
+  assert.equal(f.requests.length, 1)
+})
+
+test('资格提交前不开放启用；存储失效时不发布新资格，也不沿用上次验证', async t => {
+  const f = await setup(t)
+  const save = f.history.putMonitor
+  const writing = Promise.withResolvers(), resume = Promise.withResolvers()
+  f.history.putMonitor = async () => { writing.resolve(); await resume.promise }
+  const grant = f.monitor.verify({ provider: 'other', model: target.model }, true)
+  await writing.promise
+  assert.deepEqual(f.monitor.verified(), [key])
+  const denied = f.configure({ ...target, provider: 'other' })
+  resume.resolve()
+  await grant
+  await assert.rejects(denied, /先.*识别/)
+  f.history.putMonitor = async () => { throw new Error('disk') }
+  await assert.rejects(f.monitor.verify(target, false), /撤销/)
+  assert.equal(await f.monitor.verify(target, true), false)
+  await assert.rejects(f.configure(target), /先.*识别/)
+  assert.deepEqual(f.monitor.verified(), ['other/m/x'])
+  assert.deepEqual(f.monitor.snapshot(), [])
+  f.history.putMonitor = save
+  await f.tick()
+  assert.equal(f.requests.length, 0)
+})
 
 test('按路由显式启动，重复启用不额外计费；每分钟一次，概率波动不报，换模及恢复分别记一条', async t => {
   const f = await setup(t)
@@ -113,8 +165,8 @@ test('手动识别或慢请求在途跳过当轮；停用会中断，迟到结�
   const pending = Promise.withResolvers()
   let signal, calls = 0
   const f = await setup(t, { sample(req, route, prev, abort) { signal = abort; calls++; return pending.promise } })
-  f.active.add(key)
   await f.configure(target)
+  f.active.add(key)
   await f.tick(0)
   assert.equal(calls, 0)
   f.active.delete(key)
@@ -132,12 +184,13 @@ test('手动识别或慢请求在途跳过当轮；停用会中断，迟到结�
 })
 
 test('恢复只排启用项，不补发；保留基线、变更有界，新样本不跨供应商复用；卸载清除调度', async t => {
-  const saved = { ...monitorConfig.parse(target), match: match('a'),
+  const saved = { ...monitorConfig.parse(target), verified: true, match: match('a'),
     changes: Array.from({ length: CHANGE_LIMIT }, (_, i) => ({ at: CHANGE_LIMIT - i, from: match('b'), to: match('a') })) }
   const f = await setup(t, { history: {
     monitors: () => [saved, { ...saved, provider: 'stopped', enabled: false }], async putMonitor() {},
   } })
   f.scores.push(match('b'))
+  await f.monitor.verify({ ...target, provider: 'other' }, true)
   await f.tick(0)
   assert.equal(f.requests.length, 0)
   await f.tick()

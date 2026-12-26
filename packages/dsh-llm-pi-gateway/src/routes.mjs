@@ -1,10 +1,10 @@
 // 模型指纹检测路由:被动快照 + 显式 POST 触发的识别(会真实调用上游并计费)。
 // 路由复用宿主连接闸门,不新增认证层;写请求走宿主闸门 + 同源 + JSON 三重闸门。
 
-import { errorMessageOf } from './dubias.mjs'
+import { errorMessageOf, isVerifiedIdentification } from './dubias.mjs'
 import { z } from 'zod'
 import { interruptible } from './identify-run.mjs'
-import { DIRECTORY_TIMEOUT_MS } from './monitor.mjs'
+import { DIRECTORY_TIMEOUT_MS, VERIFY_FIRST } from './monitor.mjs'
 import { monitorConfig } from './history.mjs'
 import { withRouteGate } from './route-gate.mjs'
 
@@ -88,6 +88,8 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
   if (server === undefined || typeof server.register !== 'function') return () => {}
   const lifetime = new AbortController()
   const opening = new Map()
+  const enabling = new Set()
+  const snapshot = () => ({ monitors: monitor.snapshot(), verified: monitor.verified() })
   async function configure(command, res) {
     const { provider, model, enabled } = command
     const key = `${provider}/${model}`
@@ -103,6 +105,8 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
         return sendJson(res, 503, { error: '有巡检未能停止，请刷新检查宿主存储和运行状态' })
       }
     } else {
+      if (enabling.has(key)) return sendJson(res, 409, { error: '正在保存巡检设置，请勿重复开启' })
+      if (!monitor.canEnable(key)) return sendJson(res, 409, { error: VERIFY_FIRST })
       opening.get(key)?.abort()
       const controller = new AbortController()
       opening.set(key, controller)
@@ -112,15 +116,18 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
         signal.throwIfAborted()
         if (res.destroyed) return
         if (!route) return sendJson(res, 404, { error: '未找到可巡检的官方模型路由' })
-        await monitor.configure(command)
-      } catch {
+        // 查目录时复测可抢先；提交开启后不再允许同一路由的复测插队。
+        enabling.add(key)
+        try { await monitor.configure(command) } finally { enabling.delete(key) }
+      } catch (error) {
+        if (error?.message === VERIFY_FIRST) return sendJson(res, 409, { error: VERIFY_FIRST })
         if (controller.signal.aborted) return sendJson(res, 409, { error: '巡检操作已被较新的设置取代' })
         return sendJson(res, 503, { error: '无法开启巡检，请检查模型目录与宿主存储后重试' })
       } finally {
         if (opening.get(key) === controller) opening.delete(key)
       }
     }
-    return sendJson(res, 200, { monitors: monitor.snapshot() })
+    return sendJson(res, 200, snapshot())
   }
   const dispatch = async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost')
@@ -142,7 +149,7 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
         if (!parsed.success) return sendJson(res, 400, { error: '请检查模型、巡检开关、间隔和思考等级；供应商标识不能含斜杠' })
         return configure(parsed.data, res)
       }
-      return sendJson(res, 200, { monitors: monitor.snapshot() })
+      return sendJson(res, 200, snapshot())
     }
     if (url.pathname === HISTORY_ROUTE && req.method === 'GET') {
       sendJson(res, 200, { history: history?.snapshot?.() ?? {} })
@@ -182,6 +189,7 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
           return sendJson(res, 400, { error: '每次识别须指定一个 provider 和 model' })
         }
         const key = `${provider}/${model}`
+        if (enabling.has(key)) return sendJson(res, 409, { error: '正在开启巡检，请稍后再识别' })
         if (active.has(key)) return sendJson(res, 409, { error: '该模型正在识别' })
         const target = resolveCall(provider, model)
         if (!target) return sendJson(res, 404, { error: `未找到可识别的官方 route: ${key}` })
@@ -190,8 +198,13 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
         const signal = AbortSignal.any([controller.signal, lifetime.signal])
         const abort = () => { if (!res.writableEnded) controller.abort() }
         active.add(key)
+        opening.get(key)?.abort()
         res.once?.('close', abort)
         try {
+          // 先撤销旧资格，避免复测期间重启后凭旧结果恢复计费。
+          try { if (monitor) await monitor.verify(item, false) }
+          catch { return sendJson(res, 503, { error: '无法更新上次验证，请检查宿主存储后重新识别，本次未发送请求' }) }
+          if (signal.aborted || res.destroyed) return res.end()
           const stream = body.stream === true ? openStream(res, key, signal) : null
           let result
           try {
@@ -199,10 +212,13 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
           } catch (error) {
             result = { error: errorMessageOf(error instanceof Error ? error.message : String(error)) }
           }
+          const verified = !signal.aborted && !res.destroyed && monitor && isVerifiedIdentification(result)
+            ? await monitor.verify(item, true, signal) : false
           if (controller.signal.aborted || res.destroyed) return
           if (signal.aborted) return res.end()
-          if (stream) return stream.finish({ ...item, ...result })
-          return sendJson(res, 200, { results: [{ ...item, ...result }] })
+          const outcome = { ...item, ...result, verified }
+          if (stream) return stream.finish(outcome)
+          return sendJson(res, 200, { results: [outcome] })
         } finally {
           active.delete(key)
           res.removeListener?.('close', abort)

@@ -5,10 +5,13 @@ import { interruptible } from './identify-run.mjs'
 const MINUTE_MS = 60 * 1000
 export const DIRECTORY_TIMEOUT_MS = 10 * 1000
 const keyOf = row => `${row.provider}/${row.model}`
+export const VERIFY_FIRST = '请先手动识别该渠道的此模型，完整验证通过后再开启巡检'
 
 // 只串行化状态提交，不让上游阻塞停用操作。计时器、样本与请求均归本次启用所有。
 export function createMonitor({ history, resolveCall, active, refresh, notify, sample = sampleFingerprint }) {
   const jobs = new Map()
+  const verified = new Set()
+  const revoking = new Set()
   let closed = false
   let pending = Promise.resolve()
   function commit(fn) {
@@ -16,6 +19,10 @@ export function createMonitor({ history, resolveCall, active, refresh, notify, s
     pending = result.catch(() => {})
     return result
   }
+
+  // 资格与任务分开管理，落盘时才合并；巡检采样和停用不能写回过期资格。
+  const save = row => history.putMonitor({ ...row, verified: verified.has(keyOf(row)) })
+  const canEnable = key => verified.has(key) && !active.has(key)
 
   function install(row, immediate) {
     const key = keyOf(row)
@@ -65,7 +72,7 @@ export function createMonitor({ history, resolveCall, active, refresh, notify, s
           changes: change ? [change, ...job.row.changes].slice(0, CHANGE_LIMIT) : job.row.changes,
         }
         if (change || (!from && to) || next.reasoningEffort !== reasoningEffort) {
-          try { await history.putMonitor(next) } catch {
+          try { await save(next) } catch {
             job.error = '巡检结果保存失败，请检查宿主存储'
             return
           }
@@ -87,20 +94,62 @@ export function createMonitor({ history, resolveCall, active, refresh, notify, s
 
   return {
     restore() {
-      for (const row of history.monitors()) if (!closed && !jobs.has(keyOf(row))) install(row, false)
+      for (const { verified: passed, ...row } of history.monitors()) {
+        const key = keyOf(row)
+        if (closed || jobs.has(key)) continue
+        if (passed === true) verified.add(key)
+        if (row.enabled === undefined) continue
+        if (row.enabled && !verified.has(key)) {
+          row.enabled = false
+          // 即使写回失败，重启仍会按缺少资格处理；复测也只能保存停用状态。
+          void commit(() => save(row))
+        }
+        install(row, false)
+      }
+    },
+    verified: () => [...verified],
+    canEnable,
+    verify({ provider, model }, passed, signal) {
+      const key = `${provider}/${model}`
+      return commit(async () => {
+        if (closed || signal?.aborted) return false
+        if (verified.has(key) === passed && !revoking.has(key)) return passed
+        const row = jobs.get(key)?.row ?? { provider, model }
+        verified.delete(key)
+        if (passed) {
+          try { await history.putMonitor({ ...row, verified: true }) }
+          catch { return false }
+          if (!closed && !signal?.aborted) verified.add(key)
+        }
+        // 复测或授予写入中断都要清除旧凭据。失败时保留待撤销标记，下次复测先重试。
+        if (!verified.has(key)) {
+          revoking.add(key)
+          try { await save(row) }
+          catch {
+            if (!closed) refresh()
+            throw new Error('无法撤销旧验证')
+          }
+          revoking.delete(key)
+        }
+        if (!closed) refresh()
+        return verified.has(key)
+      })
     },
     snapshot: () => Array.from(jobs.values(), job => ({
       ...job.row, count: job.outputs.length, lastAt: job.lastAt, error: job.error,
     })),
-    configure(config) {
+    async configure(config) {
+      const key = keyOf(config)
+      if (config.enabled && !canEnable(key)) throw new Error(VERIFY_FIRST)
       return commit(async () => {
         if (closed) throw new Error('巡检服务已关闭')
-        const current = jobs.get(keyOf(config))?.row
+        if (config.enabled && !canEnable(key)) throw new Error(VERIFY_FIRST)
+        const current = jobs.get(key)?.row
         if (current?.enabled === config.enabled || (!current && !config.enabled)) return
         const next = config.enabled
           ? { ...config, match: null, matchedAt: null, ttftMs: null, speed: null, changes: current?.changes ?? [] }
           : { ...current, enabled: false }
-        await history.putMonitor(next)
+        await save(next)
         if (closed) return
         install(next, next.enabled)
         refresh()

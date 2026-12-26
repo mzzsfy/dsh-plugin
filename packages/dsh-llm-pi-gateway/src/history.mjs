@@ -21,11 +21,14 @@ export const monitorConfig = z.object({
 })
 const match = z.object({ id: z.string().min(1), name: z.string(), probability: z.number().min(0).max(1).nullable() })
 const metric = z.number().finite().nonnegative().nullable().optional()
+// 只验证过的路由不是停用项；旧巡检行缺少资格时不得恢复调度。
+const verification = monitorConfig.pick({ provider: true, model: true }).extend({ verified: z.boolean() }).strict()
 const monitorSchema = monitorConfig.extend({
+  verified: z.boolean().optional(),
   match: match.nullable(),
   matchedAt: metric, ttftMs: metric, speed: metric,
   changes: z.array(z.object({ at: z.number(), from: match, to: match })).max(CHANGE_LIMIT),
-})
+}).or(verification)
 
 // 摘要只含展示所需字段,不存挑战全文;at 可空(老记录/异常路径)
 const summarySchema = z.object({
