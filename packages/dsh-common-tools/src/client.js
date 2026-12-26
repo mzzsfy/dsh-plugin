@@ -317,7 +317,7 @@ window.__ModuleLoader__.load({
     const RETRY_MIN_MS = 1000
     const RETRY_MAX_MS = 30 * 1000
     const CONNECT_TIMEOUT_MS = 10 * 1000
-    // 旧 host 收到未知帧即关连接:hello 发出后在此窗内被关即判定为老帧模式
+    // 只在 hello 等待窗口内按策略拒绝关闭码识别旧 host。
     const HELLO_GRACE_MS = 3000
     // UTF-8 字节长按协议消息计算:编码器单例复用,避免每帧 new TextEncoder
     const TEXT_ENCODER = new TextEncoder()
@@ -411,20 +411,20 @@ window.__ModuleLoader__.load({
         clearTimeout(busState.timeout)
         busState.socket = null
         busState.closing = false
-        if (busState.hello === 'unsupported') return
-        // 旧 host 把未知帧判为非法帧并以 1008 关闭:本页保持老帧模式;其余关闭(超时/抖动/重启)回 idle 重试协商
-        if (busState.hello === 'sent') {
-          const rejected = event?.code === 1008 && Date.now() - busState.helloAt <= HELLO_GRACE_MS
-          busState.hello = rejected ? 'legacy' : 'idle'
-        }
         busState.ready.clear()
         for (const subscription of busState.subscriptions) subscription.ready = false
+        if (busState.hello === 'unsupported') return
+        // 旧 host 把未知帧判为非法帧并以 1008 关闭:本页保持老帧模式;其余关闭(超时/抖动/重启)回 idle 重试协商
+        if (busState.hello !== 'legacy') {
+          const rejected = busState.hello === 'sent' && event?.code === 1008 && Date.now() - busState.helloAt <= HELLO_GRACE_MS
+          busState.hello = rejected ? 'legacy' : 'idle'
+        }
         if (busState.owners.size === 0) return
         const delay = Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** Math.min(busState.attempts++, 5))
         busState.retry = setTimeout(() => { busState.retry = null; connectBus() }, delay * (0.5 + Math.random() / 2))
       }
       socket.onmessage = event => {
-        if (busState.socket !== socket) return
+        if (busState.socket !== socket || busState.hello === 'unsupported') return
         let frame
         try { frame = JSON.parse(event.data) } catch { return }
         if (!frame || typeof frame !== 'object') return
@@ -432,6 +432,7 @@ window.__ModuleLoader__.load({
           const protocols = Array.isArray(frame.protocols) ? frame.protocols : []
           if (protocols.includes(PROTOCOL)) { busState.hello = 'ok'; return }
           busState.hello = 'unsupported'
+          busState.ready.clear()
           console.warn('dsh-common-tools(bus): 帧协议不兼容(本端 ' + PROTOCOL + ', 宿主 ' + (protocols.join('/') || '未知') + '), 总线停用')
           socket.close()
           return
@@ -552,7 +553,7 @@ window.__ModuleLoader__.load({
         dirty = false
         if (timer !== null) { clearTimeout(timer); timer = null }
       }
-      return { refresh, cancel, dispose() { active = false; cancel() } }
+      return { refresh, cancel, dispose() { cancel(); active = false } }
     }
 
     // ---- 通用悬浮提示 ----

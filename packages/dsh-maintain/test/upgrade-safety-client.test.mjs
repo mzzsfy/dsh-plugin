@@ -112,6 +112,22 @@ function toggleSafeMode(nodes, checked) {
 
 const readyDialog = () => mountDialog({ safeModeUpgradeAvailable: true })
 
+for (const autoRestart of [true, false]) {
+  test(`UP-01 自动重启=${autoRestart}：已有工作时说明中断，原按钮仍直接提交`, async () => {
+    const dialog = mountDialog({ activeWork: { total: 3, agents: 1, jobs: 1, terminals: 1 } })
+    dialog.requests[0].resolve(PASS)
+    await flush()
+    getSwitch(dialog.commit(), '安装后自动重启宿主').props.onChange({ target: { checked: autoRestart } })
+    const nodes = dialog.commit()
+    assert.match(dialogText(nodes), /中断.*回合.*后台任务.*终端/)
+    assert.match(dialogText(nodes), /不保证.*(继续|恢复)/)
+    const install = installButton(nodes)
+    assert.equal(install.props.disabled, false)
+    install.props.onClick()
+    assert.deepEqual(dialog.confirmations.map(args => args.slice(0, 2)), [[targetVersion, autoRestart]])
+  })
+}
+
 const postUpgrade = (post) => loadFunction('function onUpgrade(', 'function onRestoreSafeMode(', {
   UPGRADE_URL: '/api/maintain/upgrade', setUpgradeDialogOpen() {}, markBusy() {}, post,
 })

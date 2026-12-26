@@ -1650,8 +1650,8 @@ window.__ModuleLoader__.load({
     const HEAD_HINT = '开关与选项自动保存。悬停选项查看说明。'
     const CATEGORY_HINTS = {
       completed: 'AI 单个回合正常结束，不代表整个任务一定完成',
-      error: 'AI 回合因错误结束，或被手动停止',
-      interrupted: '会话关闭时，未正常结束的回合被标记为中断',
+      error: 'AI 回合因错误结束。手动停止不发通知',
+      interrupted: '宿主报告回合中断，或明确因会话释放、上级取消、宿主钩子而停止。取消原因不明时不通知',
       approval: 'AI 请求工具授权，或因等待审批结束回合',
       ask: 'AI 向用户提出问题，等待回答',
       'max-tokens': 'AI 回复达到输出长度上限',

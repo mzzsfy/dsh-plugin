@@ -6,7 +6,7 @@
  */
 
 import { handledAtStop, matchMarker, turnSnapshot } from './closure.mjs'
-import { isHostCancel } from './cancel.mjs'
+import { blocksRecovery, isHostCancel } from './cancel.mjs'
 import { cooldownFor, fillTemplate } from './config.mjs'
 import { parseFailureFacts } from './failure.mjs'
 import { goalOwnsRecovery, isRecoveryBoundary } from './goal.mjs'
@@ -183,6 +183,7 @@ export function createEngine({
     if (state?.reconciledSeq !== undefined && events !== undefined &&
         boundaryOf(events)?.seq === state.reconciledSeq) return true
     const boundary = events && boundaryOf(events)
+    if (boundary && (blocksRecovery(boundary.data?.reason) || boundary.seq <= state?.stoppedSeq)) return true
     if (cancelled.has(sessionId) && boundary?.seq === cancelled.get(sessionId)) return true
     // 普通、撤销及待删回执都只拥有原边界，不能吞掉停机期间更晚的失败。
     if (receipt && boundary?.seq > receipt.seq) return false
@@ -229,7 +230,7 @@ export function createEngine({
       const { events, header } = observation
       if (!Array.isArray(events)) return undefined
       if (header?.id !== undefined && header.id !== sessionId) throw new Error('观察返回了不同的会话')
-      return { events, header }
+      return { events, header, prepared: observation.source === 'prepared' }
     } finally {
       observation[Symbol.dispose]?.()
     }
@@ -326,6 +327,13 @@ export function createEngine({
     return events.findLast((event) => event.type === 'turn/start' || event.type === 'turn/end')
   }
 
+  // followup 可同步开轮，不能用 version 拦截正常开轮；只撤销已停止的投递授权。
+  function goalPermission(state, id) {
+    const before = state.stoppedSeq
+    return () => !disposed && !config.paused && config.resumeGoals && config.resumePausedGoals &&
+      !isSessionArchived(id) && state.stoppedSeq === before
+  }
+
   /** 仅在宿主仍持有当前回合时续一步，不在串行钩子里等待独立恢复的宽限或退避。 */
   async function onTurnStopping({ agent, turn, signal }) {
     try {
@@ -368,6 +376,7 @@ export function createEngine({
   function superseded(events, recovery) {
     const boundary = boundaryOf(events)
     if (boundary === undefined || boundary.seq < recovery.seq) throw new Error('观察切面尚未追到待补发回合')
+    if (blocksRecovery(boundary.data?.reason)) return true
     if (boundary.type !== (recovery.open ? 'turn/start' : 'turn/end') ||
         boundary.seq !== recovery.seq || boundary.data?.turn !== recovery.turn) return true
     if (hasPendingInput(events)) return true
@@ -533,7 +542,7 @@ export function createEngine({
       // 投递可同步触发新回合，先登记消息来源。
       rememberSent(state, message.id)
       // 提交错误向上传播,由 fire 的 failed 重试接住;目标恢复由入口在投递成功后处理
-      if (submitRecovery(ctx, agent, message, config) !== 'submitted') {
+      if (submitRecovery(ctx, agent, message, config, goalPermission(state, session.id)) !== 'submitted') {
         finish()
         return
       }
@@ -556,7 +565,7 @@ export function createEngine({
       const nextSeq = agent?.session?.seq ?? session.seq
       const stale = Number.isSafeInteger(nextSeq) && nextSeq - 1 !== state.cursor
       // agent 不存在时无法比相位,先走重读真分支
-      const needsRead = attempt > 0 || stale || agent === undefined || activeFlipped(agent, decision)
+      const needsRead = attempt > 0 || stale || decision.prepared || agent === undefined || activeFlipped(agent, decision)
       if (agent !== undefined && !needsRead) {
         deliver(agent, decision, state.cursor)
         return
@@ -569,7 +578,6 @@ export function createEngine({
           finish()
           return
         }
-        const boundary = boundaryOf(events)
         if (settleObserved(state, events)) {
           state.pending = undefined
           return
@@ -581,7 +589,13 @@ export function createEngine({
         const live = await resolveRecoverableAgent(session.id, state)
         if (!current()) return
         if (live === undefined) throw new Error('会话 agent 正在释放或未就绪')
-        deliver(live, boundary === undefined ? decision : latestDecision(boundary, state, events), events.at(-1)?.seq ?? -1)
+        const latest = view.prepared ? await observeSession(session.id) : view
+        if (!current()) return
+        if (!latest || latest.prepared) throw new Error('物化后会话观察尚未就绪')
+        if (latest !== view && (isDerivedSessionHeader(latest.header) || hasUnadmittedInput(latest.events) ||
+            settleObserved(state, latest.events))) return finish()
+        const boundary = boundaryOf(latest.events)
+        deliver(live, boundary === undefined ? decision : latestDecision(boundary, state, latest.events), latest.events.at(-1)?.seq ?? -1)
       }).catch(failed)
     } catch (error) {
       failed(error)
@@ -727,7 +741,10 @@ export function createEngine({
           const agent = ctx.agents.get(session.id)
           if (agent !== undefined) state.dying = agent
         }
-        if (reason?.kind === 'aborted' && !isHostCancel(reason)) return
+        if (blocksRecovery(reason)) {
+          state.stoppedSeq = event.seq
+          return
+        }
         if (isSubagent(session)) return
         const turn = event.data?.turn
         // 不等异步观察，防止暂停或换代将工具主动结束误判为可恢复的空答或截断。
@@ -780,6 +797,8 @@ export function createEngine({
       }
       const { events } = view
       const recovery = state.recovery
+      const observed = boundaryOf(events)
+      if (blocksRecovery(observed?.data?.reason) || observed?.seq <= state.stoppedSeq) return finishRecovery(state)
       if (hasUnadmittedInput(events)) {
         finishRecovery(state)
         try { ctx.logger?.warn?.(`[keep-working] ${session.id}: 宿主已领取原输入但未写入历史，停止自动继续，请核对并重发原请求`) } catch {}
@@ -811,6 +830,7 @@ export function createEngine({
       // 目标恢复由投递入口在成功后处理,判定本身不再有目标交接分支
       handleTurnEnd(session, state, boundary, events,
         event === undefined ? recovery?.dueAt : undefined)
+      if (view.prepared && state.pending) state.pending.prepared = true
     } catch (error) {
       if (!current()) return
       retryRecovery(session.id, state, attempt, error, (next) => observeTurnEnd(session, state, event, version, next, errorAgent))
@@ -949,7 +969,7 @@ export function createEngine({
       saveRecovery(state)
       if (disposed || config.paused || state.version !== version) return 'pending'
       if (messageId !== undefined) rememberSent(state, messageId)
-      if (submit() === false) {
+      if (submit(goalPermission(state, id)) === false) {
         if (!disposed && state.version === version) finishRecovery(state)
         return false
       }

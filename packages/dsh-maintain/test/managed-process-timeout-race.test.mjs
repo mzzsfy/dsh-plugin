@@ -1,6 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { runProcess, terminateProcessTree } from '../src/managed-process.mjs'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { runProcess } from '../src/managed-process.mjs'
 
 const root = { pid: 9001, ppid: 1, name: 'root', startedAt: 1000, commandLine: 'root' }
 const child = { pid: 9002, ppid: 9001, name: 'child', startedAt: 1010, commandLine: 'child' }
@@ -10,29 +12,70 @@ const readTree = (pid, { rows }) => {
   if (!found) return { rootPid: pid, root: null, processes: [] }
   return { rootPid: pid, root: found, processes: rows.filter((row) => row.pid === pid || row.ppid === pid) }
 }
-const hanging = ['-e', 'setInterval(() => {}, 1000)']
+const hanging = ['-e', 'setTimeout(() => {}, 15000)']
 
-test('超时 close 竞态: root 已退出但子进程仍存活时不得误判退出', async t => {
-  let current = [root, child]
-  let terminated = 0
+for (const timeoutFirst of [false, true]) {
+test(`UP-02 首轮快照迟到：不误杀、不丢弃已采到的启动时间（超时先到=${timeoutFirst}）`, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  const snapshot = Promise.withResolvers()
+  const closed = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  let terminated = false
+  const timeoutMs = 800
+  const pending = runProcess({
+    executable: process.execPath,
+    args: ['-e', 'console.log("closed")'],
+    timeoutMs,
+    stage: 'validate',
+    query: {
+      spawn(...args) {
+        const child = spawn(...args)
+        closed.resolve(once(child, 'close'))
+        return child
+      },
+      listProcesses: async () => [],
+      async readProcessTree(pid) {
+        started.resolve()
+        await snapshot.promise
+        return { root: { ...root, pid }, processes: [] }
+      },
+      terminate: () => { terminated = true },
+    },
+  })
+  await started.promise
+  if (timeoutFirst) t.mock.timers.tick(timeoutMs)
+  await closed.promise
+  if (!timeoutFirst) t.mock.timers.tick(timeoutMs)
+  snapshot.resolve()
+  const result = await pending
+  assert.equal(terminated, false)
+  assert.equal(result.ok, !timeoutFirst)
+  assert.equal(result.timedOut, timeoutFirst)
+  assert.equal(result.stillRunning, false)
+  assert.equal(result.stdoutTail.trim(), 'closed')
+  assert.equal(result.processStartedAt, root.startedAt)
+})
+}
+
+test('UP-02 超时 close 竞态: root 已退出但子进程仍存活时不得误判退出', async () => {
+  let terminated = false
   const result = await runProcess({
     executable: process.execPath,
     args: hanging,
     timeoutMs: 150,
     stage: 'install',
     query: {
-      listProcesses: async () => rowsOf(current),
-      readProcessTree: readTree,
-      terminate: () => { terminated++; current = [] },
+      listProcesses: async () => rowsOf(terminated ? [child] : [root, child]),
+      readProcessTree: pid => ({ root: { ...root, pid }, processes: [{ ...child, ppid: pid }] }),
+      terminate: proc => { terminated = true; proc.kill('SIGKILL') },
     },
   })
-  t.after(() => terminateProcessTree(null))
   assert.equal(result.timedOut, true)
   assert.equal(result.ok, false)
-  assert.ok(terminated >= 1)
-  assert.equal(result.stillRunning, false)
-  assert.equal(result.stillRunningConfirmed, false)
-  assert.deepEqual(result.residualPids, [])
+  assert.equal(terminated, true)
+  assert.equal(result.stillRunning, true)
+  assert.equal(result.stillRunningConfirmed, true)
+  assert.deepEqual(result.residualPids, [child.pid])
   assert.match(result.error.message, /超时|无法确认/)
 })
 
@@ -45,15 +88,14 @@ test('查询失败无法确认写入者退出时必须标记 unknown 并要求�
     query: {
       listProcesses: async () => null,
       readProcessTree: readTree,
-      terminate: () => {
-        current = []
-      },
+      terminate: proc => proc.kill('SIGKILL'),
     },
   })
   assert.equal(result.ok, false)
   assert.equal(result.timedOut, true)
-  assert.equal(result.stillRunning, false)
+  assert.equal(result.stillRunning, true)
   assert.equal(result.stillRunningConfirmed, false)
+  assert.equal(result.error.code, 'PROCESS_UNKNOWN')
   assert.match(result.error.message, /超时|无法确认/)
 })
 
@@ -71,7 +113,7 @@ test('超时后 close 不能提前结算: 查询仍在进行时保持统一核�
         return rowsOf([root])
       },
       readProcessTree: readTree,
-      terminate: () => {},
+      terminate: proc => proc.kill('SIGKILL'),
     },
   })
   assert.equal(result.ok, false)

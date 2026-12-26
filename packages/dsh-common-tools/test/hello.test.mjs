@@ -46,6 +46,41 @@ function environment() {
   return { load, owner, instances, warns, timers, fire, state: () => window.__dshCommonToolsBus }
 }
 
+test('TOAST-02 已成功协商后重连新宿主，仍须先协商，不兼容即停止', () => {
+  const f = environment()
+  f.owner().bus.subscribe(() => {})
+  const first = f.instances[0]
+  first.open()
+  first.frame({ type: 'hello', protocol: PROTOCOL, protocols: [PROTOCOL] })
+  first.close(1006)
+  assert.ok(f.fire(timer => timer.ms < 10000))
+  const next = f.instances[1]
+  next.open()
+  assert.equal(next.sent[0].type, 'hello')
+  next.frame({ type: 'hello', protocols: [PROTOCOL + 1] })
+  assert.equal(next.closed, true)
+  assert.equal(f.fire(timer => timer.ms < 10000), false)
+})
+
+test('TOAST-02 协商被拒后关闭期间的迟到订阅确认和消息不能唤起回调', () => {
+  const f = environment()
+  const calls = []
+  const subscribe = () => f.owner().bus.subscribe(x => calls.push(x), { onReset: () => calls.push('reset') })
+  subscribe()
+  const socket = f.instances[0]
+  socket.open()
+  const close = socket.close.bind(socket)
+  socket.close = () => { socket.readyState = 2 }
+  socket.frame({ type: 'hello', protocols: [PROTOCOL + 1] })
+  socket.frame({ type: 'ready', revision: socket.sent.at(-1).revision, plugins: ['a'] })
+  socket.frame({ type: 'message', plugin: 'a', payload: 'late' })
+  close()
+  subscribe()
+  assert.deepEqual(calls, [])
+  assert.equal(f.timers.size, 0)
+  assert.equal(f.instances.length, 1)
+})
+
 test('Given 新 host 协议有交集 When 收到 hello Then 协商为 ok 且不告警', () => {
   const f = environment()
   f.owner().bus.subscribe(() => {})

@@ -28,8 +28,7 @@ class BrokenStorage {
 }
 
 // 以注入的 stub 加载真实 src/client.js,返回捕获的模块对象、页内通知捕获表与 window 桩。
-// shortTimers:闪烁常量替换为毫秒级,配合真实定时器验证硬顶与重入(node:test mock.timers
-// 拦截不到 new Function 沙箱里的 timer,不能用于本 loader)
+// 闪烁回归注入同一组时钟和定时器，避免跨真实时间等待。
 function loadClient({ storage, payload, onFetch, fetchImpl, document: documentOverride, shortTimers, timerImpl = setTimeout, clearTimerImpl = clearTimeout, intervalImpl = setInterval, clearIntervalImpl = clearInterval, dateImpl = Date, reactImpl, indexedDB, abortSignalImpl = AbortSignal, notificationImpl, currentSessionId = null, sessionsById = null }) {
   const raw = readFileSync(join(PKG_ROOT, 'src', 'client.js'), 'utf8').replace('__test: { poll,', '__test: { startTitleBlink, playAudible, poll,')
   assert.ok(raw.includes('__test: { startTitleBlink, playAudible, poll,'), '测试钩子注入锚点失效:src/client.js 的 __test 行格式已变,核对替换锚点')
@@ -716,7 +715,8 @@ test('Given 标题闪烁进行中 When 窗口重获焦点 Then 标题立即复�
   winStub['turn-notify:polling'].abort()
 })
 
-test('Given 连环错误通知重入闪烁 When 硬顶到期 Then 标题必停', async () => {
+test('Given 连环错误通知重入闪烁 When 硬顶到期 Then 标题必停', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: Date.now() })
   const dom = { hasFocus: () => false, title: 'dsh', hidden: true }
   const { mod, document: doc } = loadClient({
     storage: new FakeStorage(),
@@ -724,14 +724,19 @@ test('Given 连环错误通知重入闪烁 When 硬顶到期 Then 标题必停',
     document: dom,
     shortTimers: true,
   })
-  const { poll } = mod.__test
+  const { poll, startTitleBlink } = mod.__test
   await poll()
   await poll()
-  // 同批两事件:第一条启动闪烁(单条 60ms 即停),第二条重入重排至硬顶 200ms
-  const sawBlink = await scanTitleBlink(doc, 150)
-  assert.ok(sawBlink, '重入应延长闪烁,不得按单条时长提前复位')
-  await sleep(200)
-  assert.equal(doc.title.indexOf('⏳'), -1, '硬顶到期标题必复位,不允许无限续闪')
+  // 初次须由真实通知链触发；间隔小于单次时长，连续重入直至硬顶。
+  for (let elapsed = 20; elapsed < 200; elapsed += 20) {
+    t.mock.timers.tick(20)
+    if (elapsed % 40 === 0) startTitleBlink()
+    else assert.ok(doc.title.startsWith('⏳'), `第 ${elapsed}ms 应仍在闪烁`)
+  }
+  t.mock.timers.tick(20)
+  assert.equal(doc.title, 'dsh', '硬顶到期标题必复位')
+  t.mock.timers.tick(20)
+  assert.equal(doc.title, 'dsh', '硬顶后不可复活')
 })
 
 async function scanTitleBlink(doc, ms) {

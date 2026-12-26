@@ -3453,7 +3453,93 @@ test('目标 blocked 且声明过阻塞：本轮没有末标，普通错误照�
   assert.equal(Object.values(calls).flat().length, 0)
 })
 
-for (const reason of [unknownFailure, { kind: 'max-tokens' }, { kind: 'blocked' }, { kind: 'interrupted' }, { kind: 'aborted', reason: { kind: 'shutdown' } }]) {
+for (const kind of ['user', undefined, 'legacy', 'shutdown']) {
+  test(`KEEP-02 ${kind} 取消：实时不补发也不恢复暂停目标`, async () => {
+    const { h, writes } = closingGoalHarness('paused')
+    h.emit(turnStart(0, TURN))
+    h.emit(userMessage(1))
+    await h.emit(turnEnd(2, TURN, { kind: 'aborted', ...(kind && { reason: { kind } }) }))
+    await drainRecovery(h)
+    assert.deepEqual([h.delivered, writes], [[], []])
+  })
+}
+
+test('KEEP-05 已见停止后，不能再让旧快照或已取消的回合提交，独立新回合仍可恢复', async () => {
+  const { h, writes } = closingGoalHarness('paused')
+  const old = [turnStart(0, TURN), turnEnd(1, TURN, unknownFailure)]
+  const stop = turnEnd(3, TURN + 1, { kind: 'aborted', reason: { kind: 'user' } })
+  h.emit(turnStart(2, TURN + 1))
+  await h.emit(stop)
+  const sent = []
+  for (const events of [old, [stop]]) h.engine.recoverFromScan('s1', events, 'stale', () => sent.push('old'))
+  assert.deepEqual(sent, [])
+  h.emit(turnStart(4, TURN + 2))
+  h.emit(userMessage(5))
+  await h.emit(turnEnd(6, TURN + 2, unknownFailure))
+  await drainRecovery(h)
+  assert.equal(h.sent.length, 1)
+  assert.equal(writes.length, 1)
+})
+
+test('KEEP-05 旧回执物化前是合成中断，物化后同序号用户已停止', async () => {
+  const h = createHarness({
+    journal: { list: () => [{ id: 's1', seq: 1, turn: TURN, dueAt: START_TIME, cold: true }], put() {}, remove() {} },
+    sessionSeq: 2, isAgentAvailable: () => live,
+    observe: async () => ({ header: {}, source: live ? 'live' : 'prepared', events: [turnStart(0, TURN),
+      turnEnd(1, TURN, live ? { kind: 'aborted', reason: { kind: 'user' } } : { kind: 'interrupted' })] }),
+    resolveAgent: (_, agent) => { live = true; return { agent } },
+  })
+  let live = false
+  await drainRecovery(h)
+  assert.equal(live, true)
+  assert.deepEqual(h.delivered, [])
+})
+
+test('KEEP-05 同序号的实时旧失败不能越过观察里的停止', async () => {
+  const h = createHarness({ observe: async () => ({ header: {}, events: [turnStart(0, TURN),
+    turnEnd(1, TURN, { kind: 'aborted', reason: { kind: 'user' } })] }) })
+  h.emit(turnStart(0, TURN))
+  await h.emit(turnEnd(1, TURN, unknownFailure))
+  await drainRecovery(h)
+  assert.deepEqual(h.delivered, [])
+})
+
+test('KEEP-03 实时：显式普通来源不被旧委派深度覆盖，旧子会话不补发', async () => {
+  for (const [header, count] of [
+    [{ origin: 'side', parentSession: 'root', delegationDepth: 2 }, 1],
+    [{ origin: 'rewind', parentSession: 'root', delegationDepth: 1 }, 1],
+    [{ parentSession: 'root', delegationDepth: 1 }, 0],
+    [{ parentSession: null, delegationDepth: 2 }, 1],
+    [{ origin: 'subagent', parentSession: 's1' }, 0],
+  ]) {
+    const h = createHarness({ header, config: { graceMs: 0 } })
+    h.emit(turnStart(0, TURN))
+    h.emit(userMessage(1))
+    await h.emit(turnEnd(2, TURN, unknownFailure))
+    await drainRecovery(h)
+    assert.equal(h.sent.length, count, JSON.stringify(header))
+  }
+})
+
+for (const stopped of [true, false]) {
+  test(`KEEP-05 补发同步开轮后${stopped ? '已停止则禁止' : '未停止允许'}恢复暂停目标`, async () => {
+    const { h, writes } = closingGoalHarness('paused')
+    const send = h.agent.followup
+    h.agent.followup = message => {
+      send(message)
+      h.emit(turnStart(3, TURN + 1))
+      if (stopped) h.emit(turnEnd(4, TURN + 1, { kind: 'aborted', reason: { kind: 'user' } }))
+    }
+    h.emit(turnStart(0, TURN))
+    h.emit(userMessage(1))
+    await h.emit(turnEnd(2, TURN, unknownFailure))
+    await drainRecovery(h)
+    assert.equal(h.sent.length, 1)
+    assert.equal(writes.length, stopped ? 0 : 1)
+  })
+}
+
+for (const reason of [unknownFailure, { kind: 'max-tokens' }, { kind: 'blocked' }, { kind: 'interrupted' }, { kind: 'aborted', reason: { kind: 'hook', reason: 'lost login' } }]) {
   for (const phase of ['active', 'paused']) {
     test(`${phase} 遇到 ${reason.kind} 且无队列：按当前目标相位判定末标`, async () => {
       const { h, writes } = closingGoalHarness(phase)

@@ -127,7 +127,7 @@ test('恢复边界:异常终态、宿主级取消与未闭合算边界,人的停
   }
   assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'aborted', reason: { kind: 'disposed' } })), true)
   assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'aborted', reason: { kind: 'parent' } })), true)
-  assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'aborted' })), true, '识别不出的取消按宿主级')
+  assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'aborted' })), false, '缺原因不得授权恢复')
   assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'aborted', reason: { kind: 'user' } })), false)
   assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'completed' })), false)
   assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'forked' })), false)

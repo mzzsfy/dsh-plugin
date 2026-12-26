@@ -1189,7 +1189,7 @@ function OpsCard(props) {
           }, restartConfirmLabel(props.armed, props.activeWorkTotal))),
         h('div', { className: 'dm-field__hint' },
           '重启直接终止宿主进程,以非零退出码 75 离场;依赖进程管理器(pm2 自动拉起 / systemd 默认 Restart=on-failure / supervisor 默认 autorestart=unexpected 等托管循环)据此重启,手动终端启动的进程不会自动恢复。',
-          '在跑回合保持中断状态(不写结束记录),下次启动按中断收起;装了自动继续类插件会从断点续跑。'),
+          '重启可能中断工作。即使装有自动继续插件，也不保证恢复任务。请在重启后核对会话、队列和后台任务。'),
         h('div', { className: 'dm-field__hint' }, '重启后本页自动检测宿主恢复并刷新;若长时间未恢复请手动刷新。'))),
   )
 }
@@ -1299,6 +1299,8 @@ function UpgradeDialog(props) {
       h('div', { className: 'dm-dialog__title' }, '确认安装'),
       h('div', { className: 'dm-dialog__hint' }, '版本变更:当前 运行 ' + (status.runningVersion || '未知') + ' / 已装 ' + (status.installedVersion || '未知')),
       h('div', { className: 'dm-notice dm-notice--warn' }, changeLine),
+      h('div', { className: 'dm-notice dm-notice--warn' },
+        '切换版本前会直接中断运行中的回合、后台任务和终端，即使关闭自动重启也一样。重启只针对宿主，不保证任务继续。请先保存工作。'),
       safeModeSupported ? h('label', { className: 'dm-switch' },
         ...switchToggle({ checked: safeMode, disabled: safeModeDisabled, onChange: (e) => {
            const checked = e.target.checked

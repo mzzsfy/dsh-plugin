@@ -924,6 +924,101 @@ function backlogHarness(events, nextTurn, nextStep = [], options = {}) {
   return { ...h, scan, batches, pulses, removed }
 }
 
+for (const kind of ['user', undefined, 'legacy', 'shutdown', 'disposed', 'parent', 'hook']) {
+  for (const queued of [false, true]) {
+    test(`KEEP-02 冷扫 ${kind}、${queued ? '原队列' : '空队列'}：只有明确宿主中断可恢复`, async () => {
+      const a = queuedMessage('A')
+      const events = [...danglingTail, ...(queued ? [inboxSpliced(4, 'next-turn', [a])] : []),
+        turnEnd(queued ? 5 : 4, TURN, { kind: 'aborted', ...(kind && { reason: { kind } }) })]
+      const h = backlogHarness(events, queued ? [a] : [])
+      const allowed = ['disposed', 'parent', 'hook'].includes(kind)
+      const result = await h.scan()
+      assert.equal(result.resumed, Number(allowed))
+      assert.equal(h.sent.length, Number(allowed && !queued))
+      assert.deepEqual(h.batches, allowed && queued ? [[a]] : [])
+      if (!allowed) assert.deepEqual(h.resumed, [])
+    })
+  }
+}
+
+for (const queued of [false, true]) {
+  test(`KEEP-03 物化后实际为子会话时不${queued ? '唤醒' : '补发'}`, async () => {
+    const a = queuedMessage('A')
+    const h = backlogHarness([...danglingTail, ...(queued ? [inboxSpliced(4, 'next-turn', [a])] : [])],
+      queued ? [a] : [], [], { onMaterialize(agent) { agent.session.header = { origin: 'subagent' } } })
+    await h.scan()
+    assert.deepEqual([h.sent, h.pulses], [[], []])
+  })
+}
+
+test('KEEP-04 继承父失败不补发，自身失败及普通重开仍可补发', async () => {
+  const failed = [...danglingTail, turnEnd(4, TURN, { kind: 'error' })]
+  const cut = event(5, 'session/end-seed', { inherited: true })
+  for (const [tail, count] of [
+    [[cut], 0], [[event(5, 'session/end-seed', {})], 1],
+    [[cut, turnStart(6, TURN + 1), userMessage(7), turnEnd(8, TURN + 1, { kind: 'error' })], 1],
+  ]) {
+    const h = backlogHarness([...failed, ...tail], [], [], { header: { origin: 'side', parentSession: 'root' } })
+    await h.scan()
+    assert.equal(h.sent.length, count)
+  }
+})
+
+for (const queued of [false, true]) {
+  test(`KEEP-05 prepared 合成中断，物化后同序号实际为停止，不${queued ? '唤醒' : '补发'}`, async () => {
+    const a = queuedMessage('A')
+    const prefix = [...danglingTail, ...(queued ? [inboxSpliced(4, 'next-turn', [a])] : [])]
+    const prepared = [...prefix, turnEnd(prefix.length + 1, TURN, { kind: 'interrupted' })]
+    const live = [...prefix, turnEnd(prefix.length + 1, TURN, { kind: 'aborted', reason: { kind: 'user' } })]
+    const h = backlogHarness(prepared, queued ? [a] : [])
+    h.ctx.get('sessionQuery').observeSession = async id => ({
+      header: { id }, cursor: prepared.length,
+      ...(h.agentsById.has(id) ? { source: 'live', events: live } : { source: 'prepared', events: prepared }),
+    })
+    const result = await h.scan()
+    assert.equal(result.resumed, 0)
+    assert.deepEqual([h.sent, h.pulses], [[], []])
+    assert.deepEqual(h.agentsById.get('s1').inbox.nextTurn, queued ? [a] : [])
+  })
+}
+
+for (const change of ['归档', '切为子代理', '替换代理']) {
+  test(`KEEP-03 补发已受理时${change}，不重投也不再写目标`, async () => {
+    const archived = []
+    const writes = []
+    const h = backlogHarness(danglingTail, [], [], {
+      archived,
+      goals: { get: () => ({ id: 'g', revision: 1, phase: 'paused' }), resume: (_, ref) => writes.push(ref) },
+      onMaterialize(agent) {
+        const send = agent.followup
+        agent.followup = message => {
+          send(message)
+          if (change === '归档') archived.push(agent.id)
+          if (change === '切为子代理') agent.session.header = { origin: 'subagent' }
+          if (change === '替换代理') h.agentsById.set(agent.id, { ...agent })
+        }
+      },
+    })
+    await h.scan()
+    assert.equal(h.sent.length, 1)
+    assert.deepEqual(writes, [])
+  })
+}
+
+test('KEEP-05 消息构造期间收到停止，旧扫描不得发送或恢复目标', async () => {
+  const history = [...danglingTail, turnEnd(4, TURN, { kind: 'error' })]
+  const resumed = []
+  const h = backlogHarness(history, [], [], { goals: {
+    get: () => ({ id: 'g', revision: 1, phase: 'paused' }), resume: (_, ref) => resumed.push(ref),
+  } })
+  await h.scan({ createUserMessage(input) {
+    history.push(turnStart(5, TURN + 1), turnEnd(6, TURN + 1, { kind: 'aborted', reason: { kind: 'user' } }))
+    h.agentsById.get('s1').session.seq = 7
+    return { id: 'stale', ...input }
+  } })
+  assert.deepEqual([h.sent, resumed], [[], []])
+})
+
 for (const [label, tail] of [['已结案', closedTail], ['有回答', openTail], ['首轮尚未开始', []],
   ['未闭合', danglingTail], ['最终错误', [...danglingTail, turnEnd(4, TURN, { kind: 'error' })]]]) {
   test(`重启积压：${label}，按原 ID 领取 S+A、B，无模型可见补发`, async () => {

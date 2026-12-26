@@ -5,6 +5,18 @@ import * as host from '../src/host.js'
 
 const source = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8')
 const flush = () => new Promise(resolve => setImmediate(resolve))
+test('TOAST-02 销毁立即撤销已排补拉，不留到超时', async t => {
+  const scheduled = new Set()
+  t.mock.method(globalThis, 'setTimeout', fn => { scheduled.add(fn); return fn })
+  t.mock.method(globalThis, 'clearTimeout', fn => scheduled.delete(fn))
+  const work = client().createSnapshotRefresh(() => {})
+  await work.refresh()
+  work.refresh()
+  assert.equal(scheduled.size, 1)
+  work.dispose()
+  assert.equal(scheduled.size, 0)
+})
+
 function client() {
   let definition
   const window = { __ModuleLoader__: { load(value) { definition = value } } }

@@ -2,6 +2,7 @@
 // delegationDepth(普通 fork 的 depth 为 0,不算)
 export function isDerivedSessionHeader(header) {
   if (!header) return false
-  if (header.origin === 'subagent') return true
-  return header.parentSession !== undefined && (header.delegationDepth ?? 0) >= 1
+  if (header.origin !== undefined) return header.origin === 'subagent'
+  return typeof header.parentSession === 'string' && header.parentSession.trim() !== '' &&
+    Number.isSafeInteger(header.delegationDepth) && header.delegationDepth >= 1
 }

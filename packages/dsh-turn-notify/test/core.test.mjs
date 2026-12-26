@@ -135,7 +135,7 @@ function baseSettings(overrides) {
 test('turn/end reason.kind 映射到六分类', () => {
   assert.equal(mapEventToCategory('turn/end', { reason: { kind: 'completed' } }), CATEGORY_DONE)
   assert.equal(mapEventToCategory('turn/end', { reason: { kind: 'error' } }), CATEGORY_ERROR)
-  assert.equal(mapEventToCategory('turn/end', { reason: { kind: 'aborted' } }), CATEGORY_ERROR)
+  assert.equal(mapEventToCategory('turn/end', { reason: { kind: 'aborted' } }), null)
   assert.equal(mapEventToCategory('turn/end', { reason: { kind: 'interrupted' } }), 'interrupted')
   assert.equal(mapEventToCategory('turn/end', { reason: { kind: 'blocked' } }), CATEGORY_APPROVAL)
   assert.equal(mapEventToCategory('turn/end', { reason: { kind: 'max-tokens' } }), 'max-tokens')
@@ -184,6 +184,8 @@ test('rootsOnly 按子代理会话过滤', () => {
   const fork = { parentSession: 'root', delegationDepth: 0 }
   assert.equal(isSubagent(subByOrigin), true)
   assert.equal(isSubagent(subByDepth), true)
+  for (const origin of ['side', 'rewind']) assert.equal(isSubagent({ ...subByDepth, origin }), false)
+  for (const parentSession of ['', ' ', null]) assert.equal(isSubagent({ ...subByDepth, parentSession }), false)
   assert.equal(isSubagent(fork), false)
   assert.equal(isSubagent({ delegationDepth: 1 }), false, '无 parentSession 的 depth 不判子会话')
   assert.equal(isSubagent({}), false)

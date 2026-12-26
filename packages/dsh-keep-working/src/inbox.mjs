@@ -1,4 +1,6 @@
 import { REMINDER_SOURCE } from './closure.mjs'
+import { blocksRecovery } from './cancel.mjs'
+import { isDerivedSessionHeader } from './session-kind.mjs'
 
 /** 恢复请求的生产者，不冒充真人输入。 */
 export const RESUME_SOURCE = 'keep-working:resume'
@@ -122,7 +124,7 @@ export function bootBacklog(events, since) {
       } else if (open && outcome !== 'canceled') claimed.push(...removed)
     }
   }
-  if (reason?.kind === 'aborted' && reason.reason?.kind === 'user') return
+  if (blocksRecovery(reason)) return
   if (hasUnadmittedInput(events)) return
   const turns = queues['next-turn']
   const steps = queues['next-step']
@@ -198,15 +200,18 @@ export async function wakeBacklog(agent, backlog, createUserMessage, current, ki
 }
 
 /** 在同步投递点重新检查宿主，观察不到完整队列时也不发送。 */
-export function submitRecovery(ctx, agent, message, config) {
-  if (agent.status !== 'idle' || !inboxEmpty(agent)) return 'skipped'
+export function submitRecovery(ctx, agent, message, config, canResume = () => true) {
+  if (isDerivedSessionHeader(agent.session?.header) || agent.status !== 'idle' || !inboxEmpty(agent)) return 'skipped'
   agent.followup(message)
   try {
+    if (!config.resumeGoals || !config.resumePausedGoals || !canResume()) return 'submitted'
     const goals = ctx.get('goals')
-    if (!config.resumeGoals || !config.resumePausedGoals || typeof goals?.get !== 'function') return 'submitted'
+    if (typeof goals?.get !== 'function') return 'submitted'
     const view = goals.get(agent)
     if (view?.phase !== 'paused' || typeof view.id !== 'string' || view.id === '' ||
-        !Number.isSafeInteger(view.revision) || view.revision <= 0) return 'submitted'
+        !Number.isSafeInteger(view.revision) || view.revision <= 0 || !canResume() ||
+        isDerivedSessionHeader(agent.session?.header) ||
+        (ctx.agents && ctx.agents.get(agent.id) !== agent)) return 'submitted'
     goals.resume(agent, { id: view.id, revision: view.revision })
   } catch (error) {
     try {
