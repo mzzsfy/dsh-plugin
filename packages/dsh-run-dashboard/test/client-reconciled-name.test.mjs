@@ -2,7 +2,7 @@
 //
 // Given 一个真实临时工作区(.vscode/dsh-tasks.json + .vscode/tasks.json),
 //      When 用户在 VS Code 里给 DSH 任务改名/对调名字,再走真实读取链(store.read → 面板 /scan → DOM),
-//      Then 面板行、日志标题与详情区显示的名字取对账后的结果;
+//      Then 面板行与详情区显示的名字取对账后的结果,日志区不再显示标题;
 //      且任务未写盘(补充文件仍是旧名)时,任务文件原样保留,不偷写。
 //
 // 支路 A(认领改名):C-gamma 的任务被改名 G2(旧名空出,digest 相等)。
@@ -94,7 +94,6 @@ async function openPanel(t, plugin, id) {
 
 const rowLabelOf = (document, configId) =>
   document.querySelector(`[data-config-id="${configId}"] .rd-row__label`)?.textContent ?? null
-const logTitle = (document) => document.querySelector('.rd-logbar__title')?.textContent ?? null
 const detailItem = (document, key) => document.querySelector(`.rd-log-tail [data-item="${key}"]`)?.textContent ?? null
 
 test('ACC-LIST-30 支路A:用户把任务改名后,真实读取链认领并让面板行与详情显示新名', async (t) => {
@@ -124,7 +123,7 @@ test('ACC-LIST-30 支路A:用户把任务改名后,真实读取链认领并让�
   assert.equal(gamma.label, 'G2', 'configs[].label 应已同步为新名(显示名的出处)')
   assert.equal(gamma.taskLabel, 'G2', 'taskLabel 应指向新名')
 
-  // 面板 DOM:行名、日志标题、详情名字行都取对账后的名字
+  // 面板 DOM:行名与详情名字行取对账后的名字,日志标题已移除
   const plugin = await loadPlugin({
     sessions: { byId: { [SESSION_A]: { id: SESSION_A, retainedBy: { mainView: 1 } } } },
     workspaces: { items: [WS_A], state: 'ready', phase: 'ready', archivedSessionIds: [], pinnedSessionIds: [] },
@@ -139,11 +138,11 @@ test('ACC-LIST-30 支路A:用户把任务改名后,真实读取链认领并让�
   assert.equal(rowLabelOf(plugin.document, 'c-gamma'), 'G2', '面板行显示名应取对账后的新名')
   assert.equal(rowLabelOf(plugin.document, 'c-alpha'), 'Alpha', '未受对账影响的行保持原名')
 
-  // 选中改名那行:标题与详情用对账后的名字。详情的名字/徽章行在面板装配时被裁掉
+  // 选中改名那行:详情用对账后的名字。详情的名字/徽章行在面板装配时被裁掉
   // (client.js 组装 logTail 时过滤 'name'),改名证据落在详情的 note-renamed 一行
   const row = plugin.document.querySelector('[data-config-id="c-gamma"]')
   await plugin.click(row)
-  assert.match(logTitle(plugin.document), /G2/, '日志标题的配置段应是对账后的新名')
+  assert.equal(plugin.document.querySelector('.rd-logbar__title'), null, '日志标题已移除')
   assert.equal(detailItem(plugin.document, 'note-renamed'), '任务 Gamma 已改名为 G2', '详情应带改名提示')
 
   // 未写盘边界:读取不落盘,补充文件里 c-gamma 仍是旧 label

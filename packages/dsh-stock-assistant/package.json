@@ -1,6 +1,6 @@
 {
   "name": "@mzzsfy/dsh-stock-assistant",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "description": "股票单页面工具：独立于会话的自选、多平台数据路由与行情查看",
   "type": "module",
   "main": "src/index.js",
@@ -25,7 +25,8 @@
         "0.2.1-rc.3": "compatible",
         "0.2.1-rc.5": "compatible",
         "0.2.2-rc.1": "compatible",
-        "0.2.2-rc.3": "compatible"
+        "0.2.2-rc.3": "compatible",
+        "0.4.0-alpha.1": "compatible"
       }
     }
   },

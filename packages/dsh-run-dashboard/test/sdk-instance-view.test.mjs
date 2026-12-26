@@ -2,7 +2,7 @@
 // 契约：
 //   - sdks[] 提供 { sdkId, name, type }，type 对应 sdkProfiles[].id
 //   - 先选运行类型，过滤可绑定的工具；更换运行环境不改模板字段
-//   - 跨类型清空前确认；管理目标和工具时保留草稿
+//   - 跨类型清空前确认；环境管理入口只提示到设置页，不改草稿与绑定
 //   - 坏实例引用显式保留可修复；仅切目标不得影响 SDK
 //   - 保存/重开/清空往返；语义指纹计入 sdkId
 
@@ -280,55 +280,61 @@ test('渲染：一个下拉选 SDK 实例；实例标签带名称与环境/binDi
   }
 })
 
-test('渲染：就地管理返回只更新候选；不丢草稿、不改绑定，远程主机按启动目录展示项目目录', async t => {
-  const state = makeState()
+test('渲染：点击管理环境和 SDK 只提示到设置页管理，不打开内嵌管理页也不改草稿', async t => {
+  const state = makeState({ extraConfigs: [{ ...BASE_CONFIG, configId: 'cfg-b', label: '库存服务' }] })
   const before = structuredClone(state.drafts.get('cfg-a'))
-  const added = { targetId: 'ssh-shop', type: 'ssh', name: '开发机', sshHost: 'build' }
   let loads = 0
+  let saves = 0
+  let selects = 0
   const view = await mount({
-    Manager: ({ initialType }) => view.React.createElement('span', { 'data-role': 'manager-type' }, initialType),
-    onRefreshCatalog: async () => { state.targets = [...state.targets, added]; loads++ },
+    Manager: () => view.React.createElement('span', { 'data-role': 'manager-mounted' }, '不应出现'),
+    onRefreshCatalog: async () => { loads++ },
+    onSave: () => { saves++ },
+    onSelect: () => { selects++ },
   })
   t.after(view.dispose)
   await view.render(state)
-  const open = () => view.container.querySelector('[data-role="manage-environments"]')
-  await view.React.act(async () => open().click())
-  assert.equal(view.container.querySelector('[data-role="manager-type"]').textContent, 'node')
-  assert.equal(view.container.querySelector('.rd-editor__right').hasAttribute('inert'), true)
-  await view.React.act(async () => view.container.querySelector('[data-role="return-to-draft"]').click())
+  const open = view.container.querySelector('[data-role="manage-environments"]')
+  assert.ok(open !== null)
+  assert.equal(view.container.querySelector('[data-role="manage-environments-hint"]'), null, '点击前不显示提示')
+  await view.React.act(async () => open.click())
+  await view.React.act(async () => open.click())
+  const hint = view.container.querySelector('[data-role="manage-environments-hint"]')
+  assert.ok(hint !== null, '点击后显示引导提示')
+  assert.equal(view.container.querySelectorAll('[data-role="manage-environments-hint"]').length, 1, '重复点击只保留一条提示')
+  assert.equal(hint.getAttribute('role'), 'status')
+  assert.match(hint.textContent, /环境和 SDK.*设置页.*运行看板/)
+  state.selectedId = 'cfg-b'
   await view.render(state)
-  assert.equal(loads, 1)
-  assert.equal(view.dom.document.activeElement, open())
-  assert.deepEqual(state.drafts.get('cfg-a'), before)
-  assert.deepEqual(view.calls, [])
-  const option = [...view.field('sdkId').options].find(item => item.value === '__system:ssh-shop')
-  assert.match(option.closest('optgroup').getAttribute('label'), /开发机/)
-  await view.drive(view.field('sdkId'), option.value)
+  assert.equal(view.container.querySelector('[data-role="manage-environments-hint"]'), null, '切换配置后提示清除')
+  state.selectedId = 'cfg-a'
   await view.render(state)
-  assert.equal(view.field('entry').value, 'main.js')
-  assert.match(view.container.querySelector('[data-role="remote-source"]').textContent, /主机.*\/work\/a.*不会自动上传/)
+  assert.equal(view.container.querySelector('[data-role="manage-environments-hint"]'), null, '切回原配置不复活提示')
+  assert.equal(view.container.querySelector('[data-role="manager-mounted"]'), null, '不挂载管理组件')
+  assert.equal(view.container.querySelector('.rd-editor__manager'), null, '不打开第二套管理页')
+  assert.equal(view.container.querySelector('[data-role="return-to-draft"]'), null, '没有内嵌管理返回条')
+  assert.equal(view.container.querySelector('.rd-editor__right').hasAttribute('inert'), false, '编辑器仍可编辑')
+  assert.deepEqual(state.drafts.get('cfg-a'), before, '草稿与绑定不变')
+  assert.equal(loads, 0, '不刷新候选目录')
+  assert.equal(saves, 0, '不触发保存')
+  assert.equal(selects, 0, '不触发选择')
+  assert.deepEqual(view.calls, [], '不触发编辑或保存')
 })
 
-test('渲染：环境页加载中不可返回，加载完成后焦点在对话框内', async t => {
-  let busy
-  const view = await mount({
-    Manager: ({ onBusy }) => { busy = onBusy; return null },
-    onRefreshCatalog: async () => {},
-  })
+test('渲染：只读配置仍可点击环境管理入口查看提示', async t => {
+  const view = await mount()
   t.after(view.dispose)
-  await view.render(makeState())
-  await view.React.act(async () => view.container.querySelector('[data-role="manage-environments"]').click())
-  const back = view.container.querySelector('[data-role="return-to-draft"]')
-  await view.React.act(async () => busy(true))
-  await view.React.act(async () => back.click())
-  assert.ok(back.isConnected)
-  const body = view.dom.document.body
-  body.tabIndex = -1
-  body.focus()
-  body.removeAttribute('tabindex')
-  assert.equal(view.dom.document.activeElement, body)
-  await view.React.act(async () => busy(false))
-  assert.equal(view.dom.document.activeElement, back)
+  const state = { ...makeState(), readOnly: true }
+  await view.render(state)
+  const open = view.container.querySelector('[data-role="manage-environments"]')
+  assert.equal(open.disabled, false, '仅显示提示，只读时也可点击')
+  assert.equal(view.container.querySelector('[data-role="manage-environments-hint"]'), null)
+  await view.React.act(async () => open.click())
+  await view.React.act(async () => open.click())
+  const hint = view.container.querySelector('[data-role="manage-environments-hint"]')
+  assert.ok(hint !== null)
+  assert.equal(view.container.querySelectorAll('[data-role="manage-environments-hint"]').length, 1, '重复点击只保留一条提示')
+  assert.match(hint.textContent, /先保存当前配置并关闭编辑器/)
 })
 
 test('渲染：同类型版本切换保留已填的模板值', async () => {

@@ -118,7 +118,7 @@ const pricingRulesSchema = z.array(pricingRuleShape).refine(
   { message: '定价表必须单币种:非空 currency 全表一致' },
 )
 
-// 四个开关全量提交:缺键即视为非法,避免半套开关被当成"其余关闭"静默落盘
+// 开关全量提交:缺键即视为非法,避免半套开关被当成"其余关闭"静默落盘
 const featuresSchema = z.object(
   Object.fromEntries(FEATURE_KEYS.map((key) => [key, z.boolean()])),
 ).strict()
@@ -442,7 +442,7 @@ const whatifHandler = (deps) => async (req, res) => {
   writeJson(res, { ok: true, value: { ...outcome, from, to } })
 }
 
-// 四模块开关:GET 回当前开关与可用性,POST 整体替换(客户端提交全量四键)
+// 模块开关:GET 回当前开关与可用性,POST 整体替换(客户端提交全量键)
 const featuresHandler = (deps) => async (req, res) => {
   const features = deps.features ?? INACTIVE_FEATURES
   if ((req.method ?? METHOD_GET) === METHOD_GET) {

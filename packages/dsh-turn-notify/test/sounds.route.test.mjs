@@ -288,14 +288,24 @@ test('upload 主路径:内容寻址落盘,非法扩展与超限体拒绝,同内�
   const expectedId = 'snd-' + createHash('sha256').update(wav).digest('hex').slice(0, 16)
   assert.equal(ok.body.id, expectedId)
   const names = await listNames()
-  assert.deepEqual(names, [expectedId + '.wav'])
+  assert.deepEqual(names.sort(), ['index.json', expectedId + '.wav'])
   assert.deepEqual(await readFile(join(soundsDir, expectedId + '.wav')), wav)
+  assert.deepEqual(JSON.parse(await readFile(join(soundsDir, 'index.json'), 'utf8')), { [expectedId]: 'clip' })
   // 同内容重传:幂等返回既有 id,不产生第二份文件
   const again = makeRes()
-  await upload(bodyReq('clip.wav', wav), again)
+  await upload(bodyReq('重命名后.wav', wav), again)
   assert.equal(again.status, 200)
   assert.equal(again.body.id, expectedId)
-  assert.deepEqual(await listNames(), [expectedId + '.wav'])
+  assert.deepEqual((await listNames()).sort(), ['index.json', expectedId + '.wav'])
+  assert.deepEqual(JSON.parse(await readFile(join(soundsDir, 'index.json'), 'utf8')), { [expectedId]: 'clip' },
+    '已有展示名不被同内容新文件的文件名覆盖')
+  // 历史未记名条目同内容重传:按本次文件名补写展示名
+  await rm(join(soundsDir, 'index.json'))
+  const backfill = makeRes()
+  await upload(bodyReq('补名.wav', wav), backfill)
+  assert.equal(backfill.status, 200)
+  assert.equal(backfill.body.id, expectedId)
+  assert.deepEqual(JSON.parse(await readFile(join(soundsDir, 'index.json'), 'utf8')), { [expectedId]: '补名' })
   // 非法扩展名 400
   const badExt = makeRes()
   await upload(bodyReq('a.txt', Buffer.from('x')), badExt)

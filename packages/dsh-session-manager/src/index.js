@@ -1,7 +1,7 @@
 // dsh-session-manager Host 半区:自动归档评估 + 取消归档 + 删除(回收站) + 已删除台账与重挂载。
 // 评估三触发源共用同一门闩:新会话创建(session/created,按工作区限定)、settings 就绪后的
 // 启动补扫(全量)、每日周期轮(全量,经宿主 timer 软依赖);取消归档与删除后的归档清理经
-// 官方 workspaceRegistry.unarchiveSession(0.2.1-rc.2 起);删除按失败矩阵
+// 官方 workspaceRegistry.unarchiveSession;删除按失败矩阵
 // 执行链路:公共 stat 快照定位 → trash → detach → 归档清理,台账记录删除产物路径供回收站还原后
 // 一键重挂载(官方 attachSession)。面板数据不在此处:client 侧以 session.list
 // 行与归档集合做交集。
@@ -39,8 +39,6 @@ import { withRouteGate } from './route-gate.mjs'
 export const name = 'dsh-session-manager'
 
 export const inject = ['webServer', 'workspaceRegistry', 'sessionQuery', 'storageDomain', 'agents', 'sessions', 'sessionPersistence']
-
-const NAMESPACE = 'session-manager'
 
 // 已删除台账域:global 单列表,条目为回收站还原后重挂载所需的最小信息;
 // heldPath 仅回收区降级条目携带(暂存路径,重挂载时移回 path 原位置)
@@ -128,17 +126,11 @@ const SETTINGS_SCHEMA = schemastery.object({
     .description('周期评估间隔小时数,0 表示关闭周期评估;变更经周期 tick 对账,关闭即时暂停、重启用最迟下个 tick 生效'),
 })
 
-// 0.1.7 宿主以静态 Config 导出生成设置节表单(maintain 同构);legacy 宿主经
-// settings.register 注册同名命名空间。根级 volatile 包装:0.1.7 下整节为 live
-// 表单,节写经 loader 原地热更;旧宿主 schemastery 无 volatile 方法,特性检测原样返回
-export const Config = volatileWrap(SETTINGS_SCHEMA)
+// 宿主以静态 Config 导出生成设置节表单;根级 volatile 包装让整节为 live 表单,
+// 节写经 loader 原地热更。
+export const Config = SETTINGS_SCHEMA.volatile()
 
-function volatileWrap(schema) {
-  return typeof schema.volatile === 'function' ? schema.volatile() : schema
-}
-
-// volatile ref 动态解包(get 协议):0.1.7 下 apply 入参 config 为整节单 ref;
-// legacy 宿主 config 为普通对象原样透传
+// volatile ref 动态解包(get 协议):apply 入参 config 为整节单 ref。
 function unwrapVolatile(value) {
   return typeof value?.get === 'function' ? value.get() : value
 }
@@ -162,11 +154,7 @@ function respondError(ctx, res, error) {
 }
 
 function readSettings(ctx, config) {
-  const settings = ctx.get('settings')
-  // 双形读(maintain 同构):legacy settings 命名空间 get;0.1.7+ apply 入参
-  // config 整节解包。方法面守卫兼防:服务在但缺 get(宿主升级变更面)时回落默认值,
-  // 防 timer 回调抛错崩进程
-  const value = settings && typeof settings.get === 'function' ? settings.get(NAMESPACE) : unwrapVolatile(config)
+  const value = unwrapVolatile(config)
   const days = Number(value && value.autoArchiveDays)
   const hours = Number(value && value.autoArchiveIntervalHours)
   return {
@@ -191,15 +179,8 @@ function readAutoArchivePatch(body) {
   return patch
 }
 
-// settings 双形写(maintain 同构,判定延迟到使用点):legacy 方法面以 register 为准
-// (0.1.7 的 settings.update 名义在场但按命名空间找条目必败,不可作判据);
-// 0.1.7+ 走 configEditor.edit 落 profile 条目(fiber.entry,与命名空间解耦)
+// 写经 configEditor.edit 落 profile 条目(fiber.entry,与命名空间解耦)
 async function persistSettings(ctx, patch) {
-  const settings = ctx.get('settings')
-  if (typeof settings?.register === 'function' && typeof settings?.update === 'function') {
-    await settings.update(NAMESPACE, patch)
-    return
-  }
   const editor = ctx.get('configEditor')
   const entry = ctx.fiber?.entry
   if (!editor || typeof editor.edit !== 'function' || !entry) throw new Error('宿主设置服务不可用')
@@ -357,7 +338,7 @@ function decodeZstdPrefix(buffer) {
 
 /**
  * 产物空白探测:读文件头部并按产物编码解码——zstd 产物先解压再按行判定,
- * 解压不可用/失败时退回事件数(readSession 的 events 长度);两者都不可得按
+ * 解压不可用/失败时退回事件数(observeSession 的事件计数);两者都不可得按
  * 非空白处理(宁可漏归档不可误归档)。live 会话不走此处(seq=0 直接判定)。
  * @param path - 会话产物文件路径
  * @param readEventCount - 事件数兜底读取器,返回该会话事件总数
@@ -413,9 +394,6 @@ export function apply(ctx, config) {
   // 清理路径发起的 unarchive(删除收尾/幽灵清理/级联/启动自愈)与用户恢复共用宿主事件:
   // 清理期间按会话抑制事件记账,避免把内部清理误记为用户恢复;并发的外部恢复不受影响。
   const unarchiveCleanupIds = new Set()
-  // 无事件宿主补记宽限:上一轮评估看到的归档集合。评估轮次对比集合移除补记用户恢复;
-  // 内部清理实际移除时同步从该基线剔除,避免把清理误当恢复。
-  let previousArchivedIds
   // 删除路由同 id 并发去重(进程内)
   const inFlightDeletes = new Set()
 
@@ -498,8 +476,6 @@ export function apply(ctx, config) {
       if (!current()) return
       const registry = ctx.workspaceRegistry
       const archived = new Set(registry.archivedSessionIds.map(String))
-      // 无事件宿主:本轮开始前对比归档集合移除,先把用户原生恢复补记为宽限
-      reconcileArchivedRemovals(archived)
       const sessionsService = ctx.get('sessions')
       const agents = ctx.get('agents')
       const persistence = ctx.get('sessionPersistence')
@@ -541,7 +517,7 @@ export function apply(ctx, config) {
           if (unarchiveGraceActive(unarchiveGraceBySession.get(String(header.id)), monotonicNow())) continue
           const artifact = await resolveArtifact(persistence, header, artifactMap)
           if (!current()) return
-          // 无观测能力(旧宿主)与产物不落盘同规跳过:仅凭 createdAt 判活跃会绕过
+          // 无观测能力的第三方后端与产物不落盘同规跳过:仅凭 createdAt 判活跃会绕过
           // mtime 保护,与 delete 的 unsupportedBackend 拒绝口径对齐
           if (artifact === undefined || artifact.missing) continue
           const activityAt = await safeMtime(artifact.path)
@@ -557,18 +533,14 @@ export function apply(ctx, config) {
             ? live.seq === 0
             : Boolean(await artifactIsBlank(artifact.path, async () => {
               const query = ctx.sessionQuery
-              if (typeof query.observeSession === 'function') {
-                const observation = await query.observeSession(header.id, { projectionMode: 'none' })
-                try {
-                  if (Number.isInteger(observation.persistedEventCount)) return observation.persistedEventCount
-                  if (Number.isInteger(observation.cursor)) return observation.cursor + 1
-                  return undefined
-                } finally {
-                  observation[Symbol.dispose]?.()
-                }
+              const observation = await query.observeSession(header.id, { projectionMode: 'none' })
+              try {
+                if (Number.isInteger(observation.persistedEventCount)) return observation.persistedEventCount
+                if (Number.isInteger(observation.cursor)) return observation.cursor + 1
+                return undefined
+              } finally {
+                observation[Symbol.dispose]?.()
               }
-              const snapshot = await query.readSession(header.id)
-              return snapshot && Array.isArray(snapshot.events) ? snapshot.events.length : undefined
             }))
           if (!current()) return
           candidates.push({
@@ -599,13 +571,9 @@ export function apply(ctx, config) {
           continue
         }
         if (!current()) return
-        if (previousArchivedIds !== undefined) previousArchivedIds.add(id)
         ctx.logger && ctx.logger.info && ctx.logger.info('session-manager 已归档会话: ' + id)
       }
       if (!current()) return
-      // 基线刷新到本轮结束时的事实:本轮新归档的会话若在下一轮前被原生恢复,
-      // 下一轮对比仍能补记宽限;本轮期间发生的移除同样在收尾对比中补记
-      reconcileArchivedRemovals(new Set(registry.archivedSessionIds.map(String)))
     })()
     // 超时先中止当前代,不提前复位门闩;宿主调用永不落定时由硬上界作废旧代,
     // 否则自动归档会永久停摆。旧代 current() 因 activeEvaluation 失配恒假。
@@ -646,21 +614,17 @@ export function apply(ctx, config) {
     evaluateArchives(cwd)
   })
 
-  // 取消归档:官方 workspaceRegistry.unarchiveSession(0.2.1-rc.2+ 串行实现,
-  // 未归档 id 幂等不写)写穿 state,无私有直写的读改写窗口与快照失同步问题;
-  // 合并自愈语义随私有写一并退役(开发守则:移除被宿主能力取代的实现)。
+  // 取消归档:官方 workspaceRegistry.unarchiveSession(注册表内部串行,
+  // 未归档 id 幂等不写)写穿 state,无私有直写的读改写窗口与快照失同步问题。
   // 本入口同时服务清理路径,事件记账按 id 抑制;用户取消归档路由在调用后显式记账。
-  // 清理的实际移除同步剔除无事件宿主基线,集合差分不会把它误记为用户恢复。
-  async function removeArchivedId(sessionId, { cleanup = true } = {}) {
+  async function removeArchivedId(sessionId) {
     const sid = String(sessionId)
-    const wasArchived = ctx.workspaceRegistry.archivedSessionIds.map(String).includes(sid)
     unarchiveCleanupIds.add(sid)
     try {
       await ctx.workspaceRegistry.unarchiveSession(sid)
     } finally {
       unarchiveCleanupIds.delete(sid)
     }
-    if (cleanup && wasArchived && previousArchivedIds !== undefined) previousArchivedIds.delete(sid)
   }
 
   // 台账记账:trash 成功即记录,路径为回收站「原位置」还原所需。
@@ -724,28 +688,16 @@ export function apply(ctx, config) {
   }
 
   // 宿主外部恢复(官方 workspace.unarchiveSession / 撤销 toast)不经插件路由,同样要记
-  // 宽限:0.2.2 宿主在移除归档标记前派发 workspace/session-unarchiving(parallel),
-  // 监听即覆盖两种恢复入口。清理路径的 unarchive 已在 unarchiveCleanupIds 登记时抑制,
+  // 宽限:宿主在移除归档标记前派发 workspace/session-unarchiving(parallel),监听即
+  // 覆盖两种恢复入口。清理路径的 unarchive 已在 unarchiveCleanupIds 登记时抑制,
   // 不把删除/自愈当成用户恢复。事件面能力门:精简上下文无 on 时跳过,插件路由的显式
-  // 记账仍在;无事件旧宿主由 reconcileArchivedRemovals 按集合差分补记。
+  // 记账仍在。
   if (typeof ctx.on === 'function') {
     ctx.on('workspace/session-unarchiving', ({ sessionId } = {}) => {
       if (sessionId === undefined || sessionId === null) return
       if (unarchiveCleanupIds.has(String(sessionId))) return
       recordUnarchiveGrace(sessionId)
     })
-  }
-
-  // 无事件宿主补记宽限:事件面缺失(0.2.1 / 0.2.2-rc.1)时,原生恢复只表现为
-  // 归档集合移除。对比上一轮评估集合,按会话补记用户恢复;首次评估只建基线。
-  // 内部清理的实际移除会在 removeArchivedId 中同步剔除基线,不会被误当恢复。
-  function reconcileArchivedRemovals(archivedNow) {
-    if (previousArchivedIds !== undefined) {
-      for (const id of previousArchivedIds) {
-        if (!archivedNow.has(id)) recordUnarchiveGrace(id)
-      }
-    }
-    previousArchivedIds = archivedNow
   }
 
   function pruneUnarchiveGrace(nowMs) {
@@ -1003,7 +955,7 @@ export function apply(ctx, config) {
             sendJson(res, 400, { error: MESSAGES.derivedSession })
             return
           }
-          await removeArchivedId(sessionId, { cleanup: false })
+          await removeArchivedId(sessionId)
           // 取消归档成功后缓存仍可用(header 未变),但该 id 可能曾被删除路径写脏,
           // 一并失效:后续重挂载/删除按持久层现状重新判定
           headerCache.delete(sessionId)
@@ -1296,7 +1248,7 @@ export function apply(ctx, config) {
       },
     },
     {
-      // 自动归档配置:读回生效值(含默认回退),写经 settings.update 部分更新;
+      // 自动归档配置:读回生效值(含默认回退),写经 configEditor 部分更新;
       // 0 = 关闭(阈值天数关自动归档,间隔小时数关周期轮),与评估逻辑同源语义
       path: '/api/session-manager/auto-archive',
       handler: async (req, res) => {
@@ -1447,18 +1399,11 @@ export function apply(ctx, config) {
   })
 
   ctx.inject(['settings'], (settingsCtx) => {
-    // 方法面守卫:settings 服务在但缺 register(宿主升级变更面)时跳过注册,
-    // 周期轮与启动补扫按 readSettings 的默认值降级运行,不因服务形变炸 fiber;
-    // 0.1.7 关闭原生自动设置页,设置面由本包自带分区承担(maintain 同构)
-    if (typeof settingsCtx.settings.register !== 'function') {
-      if (typeof settingsCtx.settings?.configure === 'function') {
-        settingsCtx.effect(() => settingsCtx.settings.configure({ auto: false }, ctx.fiber))
-      }
-    } else {
-      settingsCtx.settings.register(NAMESPACE, SETTINGS_SCHEMA, { base: config })
+    // 关闭原生自动设置页,设置面由本包自带分区承担
+    if (typeof settingsCtx.settings?.configure === 'function') {
+      settingsCtx.effect(() => settingsCtx.settings.configure({ auto: false }, ctx.fiber))
     }
-    // 启动补扫与归档集合自愈只依赖 workspaceRegistry/sessionQuery,与设置方法面无关:
-    // 必须放在 register 分支之外,否则现役宿主(无 register)上永远不执行
+    // 启动补扫与归档集合自愈只依赖 workspaceRegistry/sessionQuery
     // 两条启动路径都可能无需扫描;只在同次激活共享首次实际请求,后续轮次必须重新列。
     let startupRecords
     const listSessions = () => startupRecords ??= ctx.sessionQuery.listSessions()
@@ -1484,8 +1429,7 @@ async function mapWithConcurrency(items, limit, worker) {
 
 // 产物真源:公共 SessionPersistence 契约的 stat()/list() 快照。快照的 location
 // 由后端按实际选中的代解析——旧代产物(formatStatus=migration-required)指向真实
-// 历史文件;locate() 是 JSONL 后端私有诊断钩子,按当前代编码拼路径,旧代时会指向
-// 不存在的当前代文件,只给没有 stat 的旧宿主兜底。
+// 历史文件。
 function artifactFromSnapshot(snapshot) {
   const location = snapshot && snapshot.location
   if (!location || typeof location.path !== 'string') return undefined
@@ -1502,8 +1446,6 @@ async function listArtifactMap(persistence) {
   try {
     const snapshots = await persistence.list()
     if (!Array.isArray(snapshots)) return null
-    // 旧宿主 list() 返回裸 header(无 header 字段):不能当快照用,交给 locate 兜底
-    if (snapshots.length > 0 && snapshots.every((snapshot) => !snapshot || !snapshot.header)) return null
     const map = new Map()
     for (const snapshot of snapshots) {
       const id = snapshot && snapshot.header ? String(snapshot.header.id) : undefined
@@ -1525,13 +1467,6 @@ async function resolveArtifact(persistence, header, artifactMap) {
     if (snapshot === undefined) return { missing: true }
     const artifact = artifactFromSnapshot(snapshot)
     return artifact === undefined ? { missing: true } : artifact
-  }
-  // 没有 stat 的旧宿主:先看 list 快照(新版契约),再退回私有 locate
-  const listed = artifactMap === null ? null : await listArtifactMap(persistence)
-  if (listed instanceof Map) return listed.get(id) ?? { missing: true }
-  if (persistence && typeof persistence.locate === 'function') {
-    const located = persistence.locate(header)
-    if (located && typeof located.path === 'string') return { path: located.path }
   }
   return undefined
 }

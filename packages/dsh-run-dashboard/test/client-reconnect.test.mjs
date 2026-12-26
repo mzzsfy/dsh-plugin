@@ -352,10 +352,10 @@ test('缺口分隔条:四种来源互不吞掉,区间首尾与按行号定位的
 })
 test('瞬时提示:文案用全角标点', async () => {
   const { tests } = await loadClient()
-  assert.equal(tests.transientText.cleared(3), '日志已清空，开始第 3 轮日志')
+  assert.equal(tests.transientText.cleared(), '日志已清空')
   assert.equal(tests.transientText.residue('inst-42'), '目标内可能有残留进程，标识 inst-42')
   // 没有半角顿号形式的旧文案
-  assert.equal(tests.transientText.cleared(3).includes(','), false)
+  assert.equal(tests.transientText.cleared().includes(','), false)
   assert.equal(tests.transientText.residue('x').includes(','), false)
 })
 

@@ -1,7 +1,7 @@
 {
   "name": "@mzzsfy/dsh-shell-select",
   "description": "Windows shell 接管:替换默认 pwsh 工具为可配置多客户端的 shell 工具(git bash/WSL/cmd/pwsh,自定义路径,默认客户端,模型按名选择);支持命令 deny 黑名单、会话终端卡增强和直接 pwsh 接管徽章,接管失败自动回退官方 pwsh 链",
-  "version": "0.5.4",
+  "version": "0.6.0",
   "type": "module",
   "main": "src/index.js",
   "exports": {
@@ -22,7 +22,7 @@
         "@deepseek-ai/dsh-client-ui-primitives"
       ]
     },
-    "hostMin": "0.1.7-rc.1",
+    "hostMin": "0.3.0-rc.1",
     "compatibility": {
       "dshReleases": {
         "0.2.0-rc.1": "unknown",
@@ -30,7 +30,8 @@
         "0.2.1-alpha.1": "unknown",
         "0.2.1-rc.5": "compatible",
         "0.2.2-rc.1": "compatible",
-        "0.2.2-rc.3": "compatible"
+        "0.2.2-rc.3": "compatible",
+        "0.4.0-alpha.1": "compatible"
       }
     }
   },
@@ -51,15 +52,15 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.2",
-    "@deepseek-ai/dsh-home-paths": ">=0.1.7-rc.1",
-    "@deepseek-ai/dsh-jobs": ">=0.1.5-rc.2",
-    "@deepseek-ai/dsh-llm": ">=0.1.5-rc.2",
-    "@deepseek-ai/dsh-sandbox": ">=0.1.5-rc.2",
-    "@deepseek-ai/dsh-scope": ">=0.1.7-rc.1",
-    "@deepseek-ai/dsh-settings": ">=0.1.7-rc.1",
-    "@deepseek-ai/dsh-shell": ">=0.1.5-rc.2",
-    "@deepseek-ai/dsh-timeout": ">=0.1.5-rc.2",
-    "@deepseek-ai/dsh-tools": ">=0.1.5-rc.2",
+    "@deepseek-ai/dsh-home-paths": ">=0.3.0-rc.1",
+    "@deepseek-ai/dsh-jobs": ">=0.3.0-rc.1",
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1",
+    "@deepseek-ai/dsh-sandbox": ">=0.3.0-rc.1",
+    "@deepseek-ai/dsh-scope": ">=0.3.0-rc.1",
+    "@deepseek-ai/dsh-settings": ">=0.3.0-rc.1",
+    "@deepseek-ai/dsh-shell": ">=0.3.0-rc.1",
+    "@deepseek-ai/dsh-timeout": ">=0.3.0-rc.1",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1",
     "@deepseek-ai/schemastery": "^3.18.4",
     "react": "^18.2.0"
   },

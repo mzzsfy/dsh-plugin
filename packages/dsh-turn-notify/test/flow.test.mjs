@@ -37,6 +37,7 @@ function loadClient({ storage, payload, onFetch, fetchImpl, document: documentOv
     ? raw.replace('const TOAST_MS = 6 * 1000', 'const TOAST_MS = 60')
       .replace('const BLINK_MS = 1 * 1000', 'const BLINK_MS = 20')
       .replace('const BLINK_MAX_MS = 30 * 1000', 'const BLINK_MAX_MS = 200')
+      .replace('const AUDIO_START_TIMEOUT_MS = 2 * 1000', 'const AUDIO_START_TIMEOUT_MS = 20')
     : raw
   const modules = []
   const shown = []
@@ -224,10 +225,10 @@ test('navigation registry through full factory/apply/projection click survives e
 test('foregroundSystem real factory/poll preserves native silence, permissions, routes and page sound', async (t) => {
   const cases = [
     { name: 'quiet desktop', silent: true, audio: false },
-    { name: 'background desktop', focus: false, audio: true },
-    { name: 'hidden despite focus', hidden: true, audio: true },
-    { name: 'idleAway', idle: 5 * 60 * 1000, audio: true },
-    { name: 'focusQuiet off', prefs: { dnd: '0' }, audio: true },
+    { name: 'background desktop', focus: false, audio: true, silent: true },
+    { name: 'hidden despite focus', hidden: true, audio: true, silent: true },
+    { name: 'idleAway', idle: 5 * 60 * 1000, audio: true, silent: true },
+    { name: 'focusQuiet off', prefs: { dnd: '0' }, audio: true, silent: true },
     { name: 'sound switch off is not quiet', focus: false, prefs: { sound: '0' }, audio: false },
     { name: 'category mute is not quiet', focus: false, prefs: { 'sound-categories': '{"ask":false}' }, audio: false },
     { name: 'sound route exclusion is not quiet', focus: false, routes: ['system', 'toast'], audio: false },
@@ -289,6 +290,123 @@ test('foregroundSystem real factory/poll preserves native silence, permissions, 
       }
     } finally { off() }
   })
+})
+
+test('系统通知静音防叠音:提示音实际出声才静音,未解锁或加载失败保留系统自身提示音', async (t) => {
+  const cases = [
+    { name: '自定义音效实际播放', storage: {}, ctxState: 'running', soundOk: true, starts: 1, silent: true },
+    { name: '仅系统通知', storage: { 'turn-notify:sound': '0' }, ctxState: 'running', soundOk: true, starts: 0, silent: undefined },
+    { name: '音频未解锁', storage: {}, ctxState: 'suspended', soundOk: true, starts: 0, silent: undefined },
+    { name: '音量为零', storage: { 'turn-notify:volume': '0' }, ctxState: 'running', soundOk: true, starts: 0, silent: undefined },
+    { name: '自定义音效加载失败', storage: {}, ctxState: 'running', soundOk: false, starts: 0, silent: undefined },
+    { name: '自定义音效加载挂起', storage: {}, ctxState: 'running', soundOk: true, hang: true, starts: 0, silent: undefined },
+    { name: '页内提示音补位实际播放', storage: { 'turn-notify:sound': '0', 'turn-notify:page-sound': '1' }, ctxState: 'running', soundOk: true, starts: 1, silent: true },
+  ]
+  for (const c of cases) await t.test(c.name, async () => {
+    const native = []
+    let bufferStarts = 0
+    let projectionCalls = 0
+    let soundAborted = false
+    class NotificationStub {
+      static permission = 'granted'
+      constructor(text, options) { native.push({ text, options }) }
+    }
+    const f = loadClient({
+      storage: new FakeStorage(c.storage),
+      shortTimers: c.hang === true,
+      document: { hasFocus: () => false, addEventListener() {}, removeEventListener() {}, documentElement: { dataset: {} } },
+      notificationImpl: NotificationStub,
+      fetchImpl: async (path, options) => {
+        if (path === '/api/turn-notify/sounds') return { ok: true, json: async () => ({ sounds: [{ id: 'snd-custom', ext: 'wav', name: '自定义' }] }) }
+        if (path.startsWith('/api/turn-notify/sound?')) {
+          if (c.hang) return new Promise((resolve, reject) => {
+            options.signal.addEventListener('abort', () => { soundAborted = true; reject(new Error('aborted')) }, { once: true })
+          })
+          return c.soundOk ? { ok: true, arrayBuffer: async () => new ArrayBuffer(8) } : { ok: false, status: 500 }
+        }
+        if (path === '/api/turn-notify/projection') {
+          projectionCalls += 1
+          return { ok: true, json: async () => projectionCalls === 1
+            ? { version: 0, units: [], soundMapping: {} }
+            : { version: 1, units: [{ id: 'custom-1', category: 'completed', text: '完成', summary: '小结' }], soundMapping: { completed: 'snd-custom' } } }
+        }
+        return { ok: true, json: async () => ({}) }
+      },
+    })
+    f.window.AudioContext = class {
+      state = c.ctxState
+      currentTime = 0
+      async resume() {}
+      async close() {}
+      async decodeAudioData() { return {} }
+      createGain() { return { gain: { value: 1, setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} } }
+      createOscillator() { return { frequency: { setValueAtTime() {} }, connect() {}, start() { bufferStarts += 1 }, stop() {} } }
+      createBufferSource() { return { connect() {}, start: () => { bufferStarts += 1 } } }
+    }
+    const off = f.mod.__test.start()
+    try {
+      for (const listener of f.window.listeners.pointerdown ?? []) listener()
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(await f.mod.__test.poll(), true)
+      assert.equal(await f.mod.__test.poll(), true)
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(native.length, 1)
+      assert.equal(bufferStarts, c.starts)
+      if (c.hang) assert.equal(soundAborted, true, '等待上限到后中止音效加载')
+      const { silent, ...options } = native[0].options
+      assert.deepEqual(options, { tag: 'custom-1', body: '小结' })
+      assert.equal(silent, c.silent)
+    } finally { off() }
+  })
+})
+
+test('投影中止于提示音加载在途:不再弹系统通知也不登记二次提醒', async () => {
+  const native = [], timers = []
+  let projectionCalls = 0
+  const controller = new AbortController()
+  class NotificationStub {
+    static permission = 'granted'
+    constructor(text, options) { native.push({ text, options }) }
+  }
+  const f = loadClient({
+    storage: new FakeStorage(),
+    document: { hasFocus: () => false, addEventListener() {}, removeEventListener() {}, documentElement: { dataset: {} } },
+    notificationImpl: NotificationStub,
+    timerImpl: (fn, delay) => { timers.push(delay); return setTimeout(fn, delay) },
+    clearTimerImpl: id => clearTimeout(id),
+    fetchImpl: async (path, options) => {
+      if (path === '/api/turn-notify/sounds') return { ok: true, json: async () => ({ sounds: [{ id: 'snd-custom', ext: 'wav', name: '自定义' }] }) }
+      if (path === '/api/turn-notify/projection') {
+        projectionCalls += 1
+        return { ok: true, json: async () => projectionCalls === 1
+          ? { version: 0, units: [], soundMapping: {} }
+          : { version: 1, units: [{ id: 'custom-abort', category: 'ask', text: '待确认', summary: '小结' }], soundMapping: { ask: 'snd-custom' } } }
+      }
+      if (path.startsWith('/api/turn-notify/sound?')) return new Promise((resolve, reject) => {
+        options.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+        controller.abort()
+      })
+      return { ok: true, json: async () => ({}) }
+    },
+  })
+  f.window.AudioContext = class {
+    state = 'running'
+    currentTime = 0
+    async resume() {}
+    async close() {}
+    async decodeAudioData() { return {} }
+    createGain() { return { gain: { value: 1, setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} } }
+    createBufferSource() { return { connect() {}, start() {} } }
+  }
+  const off = f.mod.__test.start()
+  try {
+    for (const listener of f.window.listeners.pointerdown ?? []) listener()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(await f.mod.__test.pollOnce(controller.signal), true)
+    assert.equal(await f.mod.__test.pollOnce(controller.signal), false)
+    assert.equal(native.length, 0, '中止后不创建系统通知')
+    assert.ok(!timers.includes(10 * 60 * 1000), '中止后不登记二次提醒')
+  } finally { off() }
 })
 
 test('F22 Given 每隔5秒再通知 When 到首次30秒绝对期限 Then 重入不延长且恢复原标题', () => {

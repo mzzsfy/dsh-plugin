@@ -133,7 +133,6 @@ function makeCtx({
   settingsValue,
   settingsService: settingsServiceOverride,
   timerAvailable,
-  readSessions,
   observeSession,
   configRef,
   configEditor,
@@ -145,15 +144,8 @@ function makeCtx({
   const disposers = []
   const ledgerDomain = ledger === undefined ? makeLedgerDomain([]) : ledger
   const workspaceList = workspaces || []
-  const settingsState = { value: settingsValue }
   const settingsService = settingsServiceOverride ?? {
-    get: () => settingsState.value,
-    register: () => ({ resolved: undefined }),
-    // 宿主 update 为异步串行:合并进微任务队列后生效,读旧值发生在 flush 前
-    update: (ns, patch) => new Promise((resolve) => queueMicrotask(() => {
-      settingsState.value = { ...(settingsState.value || {}), ...patch }
-      resolve()
-    })),
+    configure: () => () => {},
   }
   // timer 服务桩:模拟宿主 timer 激活后的 interval;unref 保证测试进程可自然退出
   const intervalStub = (fn, ms) => {
@@ -161,24 +153,14 @@ function makeCtx({
     timer.unref()
     return () => clearInterval(timer)
   }
-  // readSession 桩:sessionId → 事件数组(工厂形态则调用后抛错);reads 记录实际读取次数供缓存断言
   // headers 支持同步或异步函数形态:每次列会话现求值,模拟宿主按产物现状动态列会话;
   // 数组形态在调用点同步快照(门闩时序测试依赖该语义,禁入 await 链)
-  const readCounts = new Map()
   const sessionQuery = {
     observeSession,
     listSessions: async () => {
       if (typeof headers !== 'function') return headers.map((header) => ({ header }))
       const list = await headers()
       return list.map((header) => ({ header }))
-    },
-    readSession: async (sessionId) => {
-      readCounts.set(sessionId, (readCounts.get(sessionId) || 0) + 1)
-      const events = readSessions ? readSessions[sessionId] : undefined
-      if (typeof events === 'function') throw events()
-      if (events === undefined) throw new Error('桩未配置该会话产物')
-      const list = typeof headers !== 'function' ? headers : await headers()
-      return { session: list.find((header) => header.id === sessionId), events }
     },
   }
   const services = {
@@ -227,7 +209,7 @@ function makeCtx({
       return services[prop]
     },
   })
-  apply(ctx, configRef)
+  apply(ctx, configRef ?? settingsValue ?? {})
   return {
     handlers: new Map(routes.map((route) => [route.path, route.handler])),
     eventHandlers,
@@ -236,7 +218,6 @@ function makeCtx({
     registry: services.workspaceRegistry,
     logger: base.logger,
     emitted: base.emitted,
-    readCounts,
     // 模拟宿主插件卸载:按注册逆序释放全部 effect
     disposeAll: () => {
       while (disposers.length > 0) disposers.pop()()
@@ -246,7 +227,7 @@ function makeCtx({
       const injected = {
         settings: settingsService,
         interval: timerAvailable === false ? undefined : intervalStub,
-        // 注入上下文的 effect 桩:0.1.7 分支经它注册 configure 装配
+      // 注入上下文的 effect 桩:经它注册 configure 装配
         effect(fn) {
           const disposer = fn()
           if (typeof disposer === 'function') disposers.push(disposer)
@@ -300,6 +281,26 @@ function response() {
   state.writeHead = (status) => { state.status = status }
   state.end = (text) => { state.body = JSON.parse(text) }
   return state
+}
+
+// 现代宿主持久层契约:stat(id) 返回带 location 的公共快照,夹具只声明路径映射
+function statPersistence(find) {
+  return {
+    stat: async (id) => {
+      const found = find({ id })
+      if (!found || typeof found.path !== 'string') return undefined
+      return { location: { kind: 'jsonl', path: found.path } }
+    },
+  }
+}
+
+// 现代配置写回夹具:configEditor.edit 合并写回 profile 条目配置
+function configStoreEditor(store) {
+  return {
+    async edit(entry, change) {
+      Object.assign(store, change({ ...store }, {}))
+    },
+  }
 }
 
 const HEADER = { id: 's1', cwd: 'C:\\x', createdAt: 0 }
@@ -391,7 +392,7 @@ test('自动归档评估门闩:评估进行中的新触发被丢弃不排队', s
       archivedIds: [],
       headers,
       agents: new Map(),
-      sessionPersistence: { locate: (header) => ({ path: alivePath }) },
+      sessionPersistence: statPersistence(() => ({ path: alivePath })),
     })
     eventHandlers['session/created']({ header: { id: 'trigger', cwd } })
     // 首轮启动后立即补新候选并连发两触发:首轮候选列表已捕获(s1),门闩正常时
@@ -422,7 +423,7 @@ test('并发删除:台账串行化不丢条目', skipMissingDeps, async () => {
       headers,
       agents: new Map([['a', { status: 'idle' }], ['b', { status: 'idle' }]]),
       domain: makeDomain(['a', 'b']),
-      sessionPersistence: { locate: (header) => header.id === 'a' ? { path: artifactA.locatedPath } : { path: artifactB.locatedPath } },
+      sessionPersistence: statPersistence((header) => header.id === 'a' ? { path: artifactA.locatedPath } : { path: artifactB.locatedPath }),
       workspaces: [workspace],
     })
     const resA = response()
@@ -456,7 +457,7 @@ test('同 id 并发删除:第二个请求收到 in-flight 提示', skipMissingDe
       headers: [HEADER],
       agents: IDLE_S1,
       domain: makeDomain(['s1']),
-      sessionPersistence: { locate: (header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined },
+      sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined),
       workspaces: [workspace],
     })
     const first = response()
@@ -486,7 +487,7 @@ test('多工作区 detach:首个失败不终止后续,全部失败进日志', sk
       headers: [HEADER],
       agents: IDLE_S1,
       domain: makeDomain(['s1']),
-      sessionPersistence: { locate: (header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined },
+      sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined),
       workspaces: [broken, healthy],
     })
     const res = response()
@@ -525,7 +526,7 @@ test('台账 deletedAt 为删除时刻的数值(面板排序依据)', skipMissin
       headers: [HEADER],
       agents: IDLE_S1,
       domain: makeDomain(['s1']),
-      sessionPersistence: { locate: (header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined },
+      sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined),
     })
     const res = response()
     await withTrashStub(async () => {}, async () => {
@@ -562,7 +563,7 @@ test('取消归档宽限:恢复后 graceMs 内同进程评估暂停,不秒归档
       archivedIds: [],
       headers,
       agents: new Map(),
-      sessionPersistence: { locate: () => ({ path: artifact }) },
+      sessionPersistence: statPersistence(() => ({ path: artifact })),
       domain: makeDomain([]),
     })
     const { activateSettings, registry, handlers, eventHandlers } = ctxBundle
@@ -598,7 +599,7 @@ test('取消归档宽限:宿主外部恢复事件也记账(不经插件路由)',
       archivedIds: [],
       headers,
       agents: new Map(),
-      sessionPersistence: { locate: () => ({ path: artifact }) },
+      sessionPersistence: statPersistence(() => ({ path: artifact })),
       domain: makeDomain([]),
     })
     activateSettings()
@@ -633,7 +634,7 @@ test('删除清理触发的 unarchive 不写宽限:删除后评估照常归档',
       archivedIds: [],
       headers,
       agents: new Map(),
-      sessionPersistence: { locate: () => ({ path: artifact }) },
+      sessionPersistence: statPersistence(() => ({ path: artifact })),
       domain: makeDomain([]),
     })
     activateSettings()
@@ -656,38 +657,6 @@ test('删除清理触发的 unarchive 不写宽限:删除后评估照常归档',
   }
 })
 
-// Given 无 workspace/session-unarchiving 事件的旧宿主上原生恢复只移除归档集合,
-// When 下一轮评估开始, Then 对比上一轮集合补记宽限,不把刚恢复的会话秒归档
-test('取消归档宽限:无事件宿主按归档集合移除补记', skipMissingDeps, async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'sm-grace-diff-'))
-  try {
-    const artifact = path.join(dir, 's1.jsonl')
-    await writeFile(artifact, '{"header":1}\n{"event":0}\n')
-    const stale = Date.now() - 30 * 24 * 60 * 60 * 1000
-    await utimes(artifact, stale / 1000, stale / 1000)
-    const headers = [{ id: 's1', cwd: 'C:\\x', createdAt: stale }]
-    const { activateSettings, registry, eventHandlers } = makeCtx({
-      archivedIds: [],
-      headers,
-      agents: new Map(),
-      sessionPersistence: { locate: () => ({ path: artifact }) },
-      domain: makeDomain([]),
-    })
-    activateSettings()
-    await waitFor(() => registry.archiveCalls.length > 0)
-    assert.deepEqual(registry.archiveCalls, ['s1'])
-    // 等首轮评估门闩复位并完成基线刷新
-    await new Promise((resolve) => setTimeout(resolve, 60))
-    // 旧宿主原生恢复:直接改变归档集合,不派发 workspace/session-unarchiving
-    registry.state.archivedSessionIds = []
-    eventHandlers['session/created']({ header: { cwd: 'C:\\x' } })
-    await new Promise((resolve) => setTimeout(resolve, 80))
-    assert.deepEqual(registry.archiveCalls, ['s1'], '无事件宿主也必须补记宽限,不得秒归档')
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
 test('info 路由:会话不存在拒绝', skipMissingDeps, async () => {
   const { handlers } = makeCtx({ archivedIds: [], headers: [], agents: new Map() })
   const res = response()
@@ -696,7 +665,7 @@ test('info 路由:会话不存在拒绝', skipMissingDeps, async () => {
   assert.equal(res.body.error, '会话不存在')
 })
 
-test('info 路由:locate 缺失按不支持返回', skipMissingDeps, async () => {
+test('info 路由:stat 缺失按不支持返回', skipMissingDeps, async () => {
   const { handlers } = makeCtx({ archivedIds: [], headers: [HEADER], agents: new Map() })
   const res = response()
   await handlers.get('/api/session-manager/info')(request('s1'), res)
@@ -709,7 +678,7 @@ test('info 路由:产物已缺失按 missing 返回,不裸抛', skipMissingDeps,
     archivedIds: [],
     headers: [HEADER],
     agents: new Map(),
-    sessionPersistence: { locate: (header) => header.id === 's1' ? { path: GHOST_PATH } : undefined },
+    sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: GHOST_PATH } : undefined),
   })
   const res = response()
   await handlers.get('/api/session-manager/info')(request('s1'), res)
@@ -717,7 +686,7 @@ test('info 路由:产物已缺失按 missing 返回,不裸抛', skipMissingDeps,
   assert.deepEqual(res.body, { supported: true, sizeBytes: 0, missing: true })
 })
 
-test('sizes 路由:批量返回产物大小,缺失与 locate 缺失按标记返回,重复 id 去重', skipMissingDeps, async () => {
+test('sizes 路由:批量返回产物大小,缺失与 stat 缺失按标记返回,重复 id 去重', skipMissingDeps, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'sm-sizes-'))
   const presentPath = path.join(dir, 'session.jsonl.zstd')
   await writeFile(presentPath, 'log-bytes')
@@ -730,11 +699,9 @@ test('sizes 路由:批量返回产物大小,缺失与 locate 缺失按标记返�
         { id: 's3', cwd: 'C:\\x', createdAt: 0 },
       ],
       agents: new Map(),
-      sessionPersistence: {
-        locate: (header) => header.id === 's1'
-          ? { path: presentPath }
-          : header.id === 's2' ? { path: GHOST_PATH } : undefined,
-      },
+      sessionPersistence: statPersistence((header) => header.id === 's1'
+        ? { path: presentPath }
+        : header.id === 's2' ? { path: GHOST_PATH } : undefined),
     })
     const res = response()
     await handlers.get('/api/session-manager/sizes')(requestJson({ sessionIds: ['s1', 's2', 's3', 'unknown', 's1'] }), res)
@@ -742,7 +709,7 @@ test('sizes 路由:批量返回产物大小,缺失与 locate 缺失按标记返�
     assert.deepEqual(res.body.sizes, {
       s1: { supported: true, sizeBytes: Buffer.byteLength('log-bytes') },
       s2: { supported: true, sizeBytes: 0, missing: true },
-      s3: { supported: false },
+      s3: { supported: true, sizeBytes: 0, missing: true },
       unknown: { supported: false },
     })
   } finally {
@@ -750,7 +717,7 @@ test('sizes 路由:批量返回产物大小,缺失与 locate 缺失按标记返�
   }
 })
 
-test('sizes 路由:单个会话 locate 抛错不拖垮整批', skipMissingDeps, async () => {
+test('sizes 路由:单个会话 stat 抛错不拖垮整批', skipMissingDeps, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'sm-sizes-err-'))
   const presentPath = path.join(dir, 'session.jsonl.zstd')
   await writeFile(presentPath, 'ok')
@@ -762,12 +729,10 @@ test('sizes 路由:单个会话 locate 抛错不拖垮整批', skipMissingDeps, 
         { id: 's2', cwd: 'C:\\x', createdAt: 0 },
       ],
       agents: new Map(),
-      sessionPersistence: {
-        locate: (header) => {
-          if (header.id === 's1') throw new Error('后端故障')
-          return { path: presentPath }
-        },
-      },
+      sessionPersistence: statPersistence((header) => {
+        if (header.id === 's1') throw new Error('后端故障')
+        return { path: presentPath }
+      }),
     })
     const res = response()
     await handlers.get('/api/session-manager/sizes')(requestJson({ sessionIds: ['s1', 's2'] }), res)
@@ -835,7 +800,7 @@ test('删除路由:宿主放行后业务正常进入(0.3.0 闸门链路回归)',
   assert.equal(res.body.error, '当前存储后端不支持按会话删除')
 })
 
-test('删除路由:运行中会话被守卫拒绝,不触发 locate 与 trash', skipMissingDeps, async () => {
+test('删除路由:运行中会话被守卫拒绝,不触发 stat 与 trash', skipMissingDeps, async () => {
   const { handlers } = makeCtx({
     archivedIds: ['s1'],
     headers: [HEADER],
@@ -847,7 +812,7 @@ test('删除路由:运行中会话被守卫拒绝,不触发 locate 与 trash', s
   assert.equal(res.body.error, '运行中的会话不可删除')
 })
 
-test('删除路由:非运行中的已归档会话因 locate 缺失拒绝(守卫未误拦)', skipMissingDeps, async () => {
+test('删除路由:非运行中的已归档会话因 stat 缺失拒绝(守卫未误拦)', skipMissingDeps, async () => {
   const { handlers } = makeCtx({
     archivedIds: ['s1'],
     headers: [HEADER],
@@ -878,7 +843,7 @@ test('删除路由:未归档且空闲的会话拒绝', skipMissingDeps, async ()
       archivedIds: [],
       headers: [HEADER],
       agents: new Map([['s1', { status: 'idle' }]]),
-      sessionPersistence: { locate: (header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined },
+      sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined),
     })
     const res = response()
     await handlers.get('/api/session-manager/delete')(request('s1'), res)
@@ -901,9 +866,7 @@ test('自动归档评估:产物不可读的会话不参与归档(防删除后复
     { id: 's1', cwd, createdAt: stale },
     { id: 's2', cwd, createdAt: stale },
   ]
-  const sessionPersistence = {
-    locate: (header) => header.id === 's1' ? { path: alivePath } : { path: path.join(dir, 'gone.jsonl') },
-  }
+  const sessionPersistence = statPersistence((header) => header.id === 's1' ? { path: alivePath } : { path: path.join(dir, 'gone.jsonl') })
   const { eventHandlers, registry, logger } = makeCtx({
     archivedIds: [],
     headers,
@@ -959,9 +922,7 @@ test('自动归档评估:zstd 产物按解压文本判空白,压缩字节含换�
         { id: 's2', cwd, createdAt: stale },
       ],
       agents: new Map(),
-      sessionPersistence: {
-        locate: (header) => ({ path: header.id === 's1' ? blankPath : plainPath }),
-      },
+      sessionPersistence: statPersistence((header) => ({ path: header.id === 's1' ? blankPath : plainPath })),
     })
     eventHandlers['session/created']({ header: { id: 'trigger', cwd } })
     await waitFor(() => registry.archiveCalls.length > 0)
@@ -980,7 +941,7 @@ test('自动归档评估:zstd 解压失败退回事件数判定空白', {
   const dir = await mkdtemp(path.join(tmpdir(), 'sm-eval-zstd-fallback-'))
   try {
     const brokenPath = path.join(dir, 'broken.jsonl.zstd')
-    // 合法魔数 + 非法帧体:解压必失败,走 readSession 的事件数
+    // 合法魔数 + 非法帧体:解压必失败,走 observeSession 的事件数
     await writeFile(brokenPath, Buffer.concat([
       Buffer.from([0x28, 0xb5, 0x2f, 0xfd]),
       Buffer.from('not-a-zstd-frame-with-\n\nnewlines'),
@@ -996,8 +957,8 @@ test('自动归档评估:zstd 解压失败退回事件数判定空白', {
         { id: 's2', cwd, createdAt: stale },
       ],
       agents: new Map(),
-      sessionPersistence: { locate: () => ({ path: brokenPath }) },
-      readSessions: { s1: [], s2: [{ type: 'turn/start' }, { type: 'turn/end' }] },
+      sessionPersistence: statPersistence(() => ({ path: brokenPath })),
+      observeSession: async (id) => ({ persistedEventCount: id === 's1' ? 0 : 2, [Symbol.dispose]() {} }),
     })
     eventHandlers['session/created']({ header: { id: 'trigger', cwd } })
     await waitFor(() => registry.archiveCalls.length > 0)
@@ -1006,9 +967,9 @@ test('自动归档评估:zstd 解压失败退回事件数判定空白', {
     await rm(dir, { recursive: true, force: true })
   }
 })
-// F1:旧代产物(migration-required)的真实文件是历史代路径,私有 locate 按当前代
-// 拼出的路径不存在。公共 stat()/list() 快照的 location 指向真实历史文件,info/
-// sizes/自动归档都必须以快照为真源,否则整类旧会话永不归档且面板误报产物缺失
+// F1:旧代产物(migration-required)的真实文件是历史代路径。公共 stat()/list()
+// 快照的 location 指向真实历史文件,info/sizes/自动归档都必须以快照为真源,
+// 否则整类旧会话永不归档且面板误报产物缺失
 test('旧代产物:migration-required 快照指向历史文件,自动归档与 info/sizes 不误报缺失', skipMissingDeps, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'sm-oldgen-'))
   try {
@@ -1018,8 +979,6 @@ test('旧代产物:migration-required 快照指向历史文件,自动归档与 i
     const DAY_MS = 24 * 60 * 60 * 1000
     const stale = Date.now() - 30 * DAY_MS
     await utimes(oldPath, stale / 1000, stale / 1000)
-    const bogusPath = path.join(dir, 's1.session.v4.jsonl.zstd')
-    let locateCalls = 0
     const snapshot = {
       header: HEADER,
       formatStatus: 'migration-required',
@@ -1030,7 +989,6 @@ test('旧代产物:migration-required 快照指向历史文件,自动归档与 i
     const sessionPersistence = {
       stat: async (id) => String(id) === 's1' ? snapshot : undefined,
       list: async () => [snapshot],
-      locate: () => { locateCalls += 1; return { kind: 'jsonl', path: bogusPath } },
     }
     const { handlers, eventHandlers, registry } = makeCtx({
       archivedIds: [],
@@ -1047,44 +1005,6 @@ test('旧代产物:migration-required 快照指向历史文件,自动归档与 i
     eventHandlers['session/created']({ header: { id: 'trigger', cwd: 'C:\\x' } })
     await waitFor(() => registry.archiveCalls.length > 0)
     assert.deepEqual(registry.archiveCalls, ['s1'], '旧代产物超期必须照常归档')
-    assert.equal(locateCalls, 0, '公共 stat/list 可用时不得调用私有 locate')
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
-// F1 list 兜底:旧宿主没有 stat 时,公共 list 快照仍需支撑 info/sizes/自动归档
-test('旧代产物:后端仅提供公共 list 快照时,info/sizes 与自动归档仍走快照', skipMissingDeps, async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'sm-oldgen-list-'))
-  try {
-    const oldPath = path.join(dir, 's1.session.v3.jsonl')
-    const oldBody = '{"header":1}\n{"event":0}\n'
-    await writeFile(oldPath, oldBody)
-    const DAY_MS = 24 * 60 * 60 * 1000
-    const stale = Date.now() - 30 * DAY_MS
-    await utimes(oldPath, stale / 1000, stale / 1000)
-    const snapshot = {
-      header: HEADER,
-      formatStatus: 'migration-required',
-      revision: 'rev-old-list',
-      sizeBytes: Buffer.byteLength(oldBody),
-      location: { kind: 'jsonl', path: oldPath },
-    }
-    const { handlers, eventHandlers, registry } = makeCtx({
-      archivedIds: [],
-      headers: [HEADER],
-      agents: new Map(),
-      sessionPersistence: { list: async () => [snapshot] },
-    })
-    const info = response()
-    await handlers.get('/api/session-manager/info')(request('s1'), info)
-    assert.deepEqual(info.body, { supported: true, sizeBytes: Buffer.byteLength(oldBody) })
-    const sizes = response()
-    await handlers.get('/api/session-manager/sizes')(requestJson({ sessionIds: ['s1'] }), sizes)
-    assert.deepEqual(sizes.body.sizes.s1, { supported: true, sizeBytes: Buffer.byteLength(oldBody) })
-    eventHandlers['session/created']({ header: { id: 'trigger', cwd: 'C:\\x' } })
-    await waitFor(() => registry.archiveCalls.length > 0)
-    assert.deepEqual(registry.archiveCalls, ['s1'])
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -1132,7 +1052,7 @@ test('自动归档评估:单会话 stat 抛错只跳过该会话,健康会话照
   }
 })
 
-test('自动归档评估:locate 缺失(第三方后端)的会话不参与归档', skipMissingDeps, async () => {
+test('自动归档评估:stat 缺失(第三方后端)的会话不参与归档', skipMissingDeps, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'sm-eval-nolocate-'))
   try {
     const alivePath = path.join(dir, 'alive.jsonl')
@@ -1149,11 +1069,9 @@ test('自动归档评估:locate 缺失(第三方后端)的会话不参与归档'
       archivedIds: [],
       headers,
       agents: new Map(),
-      // s2 locate 返回 undefined(抽象后端契约允许):仅凭 createdAt 判活跃会绕过
+      // s2 stat 返回 undefined(抽象后端契约允许):仅凭 createdAt 判活跃会绕过
       // mtime 保护,与 delete 的 unsupportedBackend 拒绝对齐
-      sessionPersistence: {
-        locate: (header) => header.id === 's1' ? { path: alivePath } : undefined,
-      },
+      sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: alivePath } : undefined),
     })
     eventHandlers['session/created']({ header: { id: 'trigger', cwd } })
     await waitFor(() => registry.archiveCalls.length > 0)
@@ -1183,9 +1101,7 @@ test('自动归档评估:subagent 内部会话不参与归档(官方主列表不
       archivedIds: [],
       headers,
       agents: new Map(),
-      sessionPersistence: {
-        locate: (header) => ({ path: header.id === 'plain' ? plainPath : childPath }),
-      },
+      sessionPersistence: statPersistence((header) => ({ path: header.id === 'plain' ? plainPath : childPath })),
     })
     eventHandlers['session/created']({ header: { id: 'trigger', cwd } })
     await waitFor(() => registry.archiveCalls.length > 0)
@@ -1249,7 +1165,7 @@ test('启动评估:产物等待中恢复或运行不误归档,损坏压缩前缀
     const headers = ['busy', 'restored', 'blank', 'stale'].map(id => ({ id, cwd: dir, createdAt: 0 }))
     const agents = new Map()
     const observed = [], disposed = []
-    const { activateSettings, registry, readCounts } = makeCtx({
+    const { activateSettings, registry } = makeCtx({
       headers, archivedIds: [], agents,
       sessionPersistence: { list: async () => {
         agents.set('busy', { status: 'running' })
@@ -1267,13 +1183,12 @@ test('启动评估:产物等待中恢复或运行不误归档,损坏压缩前缀
     assert.deepEqual(registry.archiveCalls, ['stale'])
     assert.deepEqual(observed, ['blank', 'stale'].map(id => [id, { projectionMode: 'none' }]))
     assert.deepEqual(disposed, ['blank', 'stale'])
-    assert.equal(readCounts.size, 0)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
 })
 
-test('0.2.2 形态:settings 无 register 时启动自愈与全量补扫仍执行', skipMissingDeps, async () => {
+test('settings 服务无 legacy 方法面:启动自愈与全量补扫仍执行', skipMissingDeps, async () => {
   const DAY_MS = 24 * 60 * 60 * 1000
   const stale = Date.now() - 30 * DAY_MS
   const dir = await mkdtemp(path.join(tmpdir(), 'sm-no-register-'))
@@ -1290,7 +1205,7 @@ test('0.2.2 形态:settings 无 register 时启动自愈与全量补扫仍执行
       archivedIds: ['child'],
       headers,
       agents: new Map(),
-      sessionPersistence: { locate: () => ({ path: artifact }) },
+      sessionPersistence: statPersistence(() => ({ path: artifact })),
     })
     activateSettings()
     await waitFor(() => registry.archiveCalls.length > 0 && registry.unarchiveCalls.length > 0)
@@ -1321,9 +1236,7 @@ test('启动评估:settings 就绪后全量归档超期会话,不限于单工作
       archivedIds: [],
       headers,
       agents: new Map(),
-      sessionPersistence: {
-        locate: (header) => ({ path: header.id === 'a' ? artifactA : artifactB }),
-      },
+      sessionPersistence: statPersistence((header) => ({ path: header.id === 'a' ? artifactA : artifactB })),
     })
     activateSettings()
     await waitFor(() => registry.archiveCalls.length >= 2)
@@ -1374,11 +1287,9 @@ test('周期评估:每日定时补扫首轮不可评估的会话', skipMissingDe
         { id: 'b', cwd: 'C:\\x', createdAt: stale },
       ],
       agents: new Map(),
-      sessionPersistence: {
-        locate: (header) => (header.id === 'b' && !bReadable)
-          ? { path: path.join(dir, 'gone.jsonl') }
-          : { path: header.id === 'a' ? artifactA : artifactB },
-      },
+      sessionPersistence: statPersistence((header) => (header.id === 'b' && !bReadable)
+        ? { path: path.join(dir, 'gone.jsonl') }
+        : { path: header.id === 'a' ? artifactA : artifactB }),
     })
     activateSettings()
     await waitFor(() => registry.archiveCalls.length > 0)
@@ -1439,9 +1350,7 @@ test('周期评估:间隔设置运行时变更经 tick 对账(0 重启用 / 关�
       headers,
       agents: new Map(),
       settingsValue,
-      sessionPersistence: {
-        locate: (header) => ({ path: readable[header.id] ? artifacts[header.id] : path.join(dir, 'gone-' + header.id) }),
-      },
+      sessionPersistence: statPersistence((header) => ({ path: readable[header.id] ? artifacts[header.id] : path.join(dir, 'gone-' + header.id) })),
     })
     activateSettings()
     // 启动补扫只看 autoArchiveDays(默认 7),intervalHours=0 不影响首轮
@@ -1474,10 +1383,8 @@ test('周期评估:间隔设置运行时变更经 tick 对账(0 重启用 / 关�
   }
 })
 
-test('settings 方法面缺失(0.1.7 SettingsForms 形态):tick 与 status 路由不抛错,配置回落默认', skipMissingDeps, async () => {
+test('settings 缺 configure 方法:tick 与 status 路由不抛错,配置按 apply 入参运行', skipMissingDeps, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'sm-methodface-'))
-  // 宿主 0.1.7-alpha.1 将 settings 服务换形为 SettingsForms:缺 get/register,仅剩 update。
-  // 旧形态直接 settings.get 会在 timer 回调抛 TypeError 崩进程(实测事故),守卫后应回落默认值
   const DAY_MS = 24 * 60 * 60 * 1000
   const TICK_MS = 60 * 1000
   mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() })
@@ -1486,16 +1393,16 @@ test('settings 方法面缺失(0.1.7 SettingsForms 形态):tick 与 status 路�
     await writeFile(artifact, '{"header":1}\n{"event":0}\n')
     const stale = Date.now() - 30 * DAY_MS
     await utimes(artifact, stale / 1000, stale / 1000)
-    const settingsForms = { update: async () => {} }
+    const settingsForms = {}
     const { activateSettings, handlers, registry } = makeCtx({
       archivedIds: [],
       headers: [{ id: 'a', cwd: 'C:\\x', createdAt: stale }],
       agents: new Map(),
       settingsService: settingsForms,
-      sessionPersistence: { locate: () => ({ path: artifact }) },
+      sessionPersistence: statPersistence(() => ({ path: artifact })),
     })
     activateSettings()
-    // 守卫生效:配置读不到回落默认(days=7,intervalHours=24),30 天超期夹具到期即按默认轮归档
+    // 配置缺省按默认(days=7,intervalHours=24),30 天超期夹具到期即按默认轮归档
     mock.timers.tick(DAY_MS + TICK_MS)
     await waitFor(() => registry.archiveCalls.includes('a'))
     assert.deepEqual(registry.archiveCalls, ['a'], '配置缺失按默认间隔正常评估,不因服务形变停摆')
@@ -1535,9 +1442,7 @@ test('周期评估:缩短间隔经 earliest 钳制前移,不等满旧周期', sk
       ],
       agents: new Map(),
       settingsValue,
-      sessionPersistence: {
-        locate: (header) => readable[header.id] ? { path: artifacts[header.id] } : { path: path.join(dir, 'gone-' + header.id) },
-      },
+      sessionPersistence: statPersistence((header) => readable[header.id] ? { path: artifacts[header.id] } : { path: path.join(dir, 'gone-' + header.id) }),
     })
     activateSettings()
     await waitFor(() => registry.archiveCalls.length > 0)
@@ -1569,7 +1474,7 @@ test('定时服务缺失:周期评估降级,状态接口提示且不影响启动
       archivedIds: [],
       headers: [{ id: 'a', cwd: 'C:\\x', createdAt: stale }],
       agents: new Map(),
-      sessionPersistence: { locate: () => ({ path: artifact }) },
+      sessionPersistence: statPersistence(() => ({ path: artifact })),
       timerAvailable: false,
     })
     activateSettings()
@@ -1610,9 +1515,7 @@ test('周期评估:到期 tick 恰逢门闩占用时保持到期态,下个 tick 
       archivedIds: [],
       headers,
       agents: new Map(),
-      sessionPersistence: {
-        locate: (header) => readable[header.id] ? { path: artifacts[header.id] } : { path: path.join(dir, 'gone-' + header.id) },
-      },
+      sessionPersistence: statPersistence((header) => readable[header.id] ? { path: artifacts[header.id] } : { path: path.join(dir, 'gone-' + header.id) }),
     })
     activateSettings()
     // 启动补扫:a 归档(桩回写 archived),b/c 不可读留候选
@@ -1671,7 +1574,7 @@ test('自动归档评估:卸载中止在途批次,await 后不再归档', skipMi
       archivedIds: [],
       headers,
       agents: new Map(),
-      sessionPersistence: { locate: () => ({ path: artifact.locatedPath }) },
+      sessionPersistence: statPersistence(() => ({ path: artifact.locatedPath })),
       domain: makeDomain([]),
     })
     bundle.eventHandlers['session/created']({ header: { cwd: 'C:\\x' } })
@@ -1709,7 +1612,7 @@ test('自动归档评估:超时不提前释放门闩,旧批次收尾后不再归
       archivedIds: [],
       headers,
       agents: new Map(),
-      sessionPersistence: { locate: () => ({ path: artifact.locatedPath }) },
+      sessionPersistence: statPersistence(() => ({ path: artifact.locatedPath })),
       domain: makeDomain([]),
     })
     bundle.eventHandlers['session/created']({ header: { cwd: 'C:\\x' } })
@@ -1839,7 +1742,7 @@ test('取消归档宽限:墙钟前跳不缩短宽限', skipMissingDeps, async ()
       archivedIds: ['s1'],
       headers: [header],
       agents: new Map(),
-      sessionPersistence: { locate: () => ({ path: artifact.locatedPath }) },
+      sessionPersistence: statPersistence(() => ({ path: artifact.locatedPath })),
       domain: makeDomain(['s1']),
     })
     await bundle.registry.unarchiveSession('s1')
@@ -1873,7 +1776,7 @@ async function withTrashStub(stub, run) {
 
 const IDLE_S1 = new Map([['s1', { status: 'idle' }]])
 
-// locate 契约实证:返回会话目录下的日志文件;stat 为真实 fs,产物以临时文件承载
+// 快照契约实证:location 返回会话目录下的日志文件;stat 为真实 fs,产物以临时文件承载
 async function makeLocatedArtifact(sessionId = 's1') {
   const root = await mkdtemp(path.join(tmpdir(), 'sm-del-'))
   const locatedDir = path.join(root, sessionId)
@@ -1897,7 +1800,7 @@ test('删除成功:trash 目标为会话目录,台账记录目录路径', skipMi
       headers: [HEADER],
       agents: IDLE_S1,
       domain,
-      sessionPersistence: { locate: (header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined },
+      sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined),
       workspaces: [workspace],
     })
     const trashed = []
@@ -1907,7 +1810,7 @@ test('删除成功:trash 目标为会话目录,台账记录目录路径', skipMi
     })
     assert.equal(res.status, 200)
     assert.deepEqual(res.body, { ok: true, mode: 'os' })
-    // locate 给的是日志文件,trash 必须上移到会话目录,否则残留空目录
+    // 快照 location 给的是日志文件,trash 必须上移到会话目录,否则残留空目录
     assert.deepEqual(trashed, [artifact.locatedDir])
     assert.equal(ledger.state.deleted.length, 1)
     assert.equal(ledger.state.deleted[0].sessionId, 's1')
@@ -1930,7 +1833,7 @@ test('删除成功:同 id 残留台账被替换,无重复条目', skipMissingDep
       headers: [HEADER],
       agents: IDLE_S1,
       domain: makeDomain(['s1']),
-      sessionPersistence: { locate: (header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined },
+      sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined),
       ledger: makeLedgerDomain([{ sessionId: 's1', path: 'old', deletedAt: 1 }]),
     })
     const res = response()
@@ -1956,7 +1859,7 @@ test('删除:系统回收站不可用时降级搬入插件回收区,台账记录
       headers: [HEADER],
       agents: IDLE_S1,
       domain: makeDomain(['s1']),
-      sessionPersistence: { locate: (header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined },
+      sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined),
     })
     const res = response()
     await withExecutorStub({ trashPath: async () => { throw new Error('gio: not found') } }, async () => {
@@ -1987,7 +1890,7 @@ test('删除:回收站命令 spawn ENOENT 走回收区降级,不按产物缺失'
       headers: [HEADER],
       agents: IDLE_S1,
       domain: makeDomain(['s1']),
-      sessionPersistence: { locate: (header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined },
+      sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined),
     })
     const spawnError = Object.assign(new Error('spawn gio ENOENT'), {
       code: 'ENOENT',
@@ -2022,7 +1925,7 @@ test('删除:回收站与回收区均失败时拒绝且台账不写', skipMissin
       headers: [HEADER],
       agents: IDLE_S1,
       domain: makeDomain(['s1']),
-      sessionPersistence: { locate: (header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined },
+      sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined),
     })
     const res = response()
     await withExecutorStub({
@@ -2051,7 +1954,7 @@ test('删除:产物已缺失时跳过 trash 与台账,完成列表清理(同 id 
     headers: [HEADER],
     agents: IDLE_S1,
     domain,
-    sessionPersistence: { locate: (header) => header.id === 's1' ? { path: GHOST_PATH } : undefined },
+    sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: GHOST_PATH } : undefined),
     ledger: makeLedgerDomain([{ sessionId: 's1', path: GHOST_DIR, deletedAt: 1 }]),
     workspaces: [workspace],
   })
@@ -2081,7 +1984,7 @@ test('删除:处置期产物消失按幽灵语义收尾,不写台账不谎报已
       headers: [HEADER],
       agents: IDLE_S1,
       domain: makeDomain(['s1']),
-      sessionPersistence: { locate: (header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined },
+      sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined),
       workspaces: [workspace],
     })
     // 真实 gio 对消失目标以非零退出报告(execFile error.code 为退出码),不是 spawn ENOENT
@@ -2121,7 +2024,7 @@ test('删除:回收区 mkdir ENOENT 不按产物缺失收尾', skipMissingDeps, 
       headers: [HEADER],
       agents: IDLE_S1,
       domain: makeDomain(['s1']),
-      sessionPersistence: { locate: (header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined },
+      sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined),
       workspaces: [workspace],
     })
     const mkdirError = Object.assign(new Error("ENOENT: no such file or directory, mkdir '" + process.env.DSH_QUARANTINE_DIR + "'"), {
@@ -2155,7 +2058,7 @@ test('删除:产物缺失且无归档记录无台账时拒绝(防新建会话未
     headers: [HEADER],
     agents: IDLE_S1,
     domain: makeDomain([]),
-    sessionPersistence: { locate: (header) => header.id === 's1' ? { path: GHOST_PATH } : undefined },
+    sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: GHOST_PATH } : undefined),
     workspaces: [workspace],
   })
   const res = response()
@@ -2174,7 +2077,7 @@ test('删除:产物已缺失时运行中守卫仍然生效', skipMissingDeps, as
     headers: [HEADER],
     agents: new Map([['s1', { status: 'running' }]]),
     domain: makeDomain([]),
-    sessionPersistence: { locate: (header) => header.id === 's1' ? { path: GHOST_PATH } : undefined },
+    sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: GHOST_PATH } : undefined),
   })
   const res = response()
   await withTrashStub(async () => {}, async () => {
@@ -2191,7 +2094,7 @@ test('删除:产物已缺失且幽灵 detach 失败时保留归档与台账', sk
     archivedIds: ['s1'],
     headers: [HEADER],
     agents: IDLE_S1,
-    sessionPersistence: { locate: (header) => header.id === 's1' ? { path: GHOST_PATH } : undefined },
+    sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: GHOST_PATH } : undefined),
     ledger,
     workspaces: [workspace],
   })
@@ -2216,7 +2119,7 @@ test('删除:幽灵 detach 成功但归档清理失败时聚合归档失败点',
     archivedIds: ['s1'],
     headers: [HEADER],
     agents: IDLE_S1,
-    sessionPersistence: { locate: (header) => header.id === 's1' ? { path: GHOST_PATH } : undefined },
+    sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: GHOST_PATH } : undefined),
     workspaces: [workspace],
   })
   // 官方取消归档半失败:注入 unarchiveSession 抛错
@@ -2242,7 +2145,7 @@ test('删除:回收窗口内会话恢复运行,响应警告形态且无 partial 
       headers: [HEADER],
       agents,
       domain: makeDomain(['s1']),
-      sessionPersistence: { locate: (header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined },
+      sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined),
     })
     const res = response()
     // trash 桩内翻转运行态:模拟 OS 回收异步窗口内的执行期翻转
@@ -2259,26 +2162,26 @@ test('删除:回收窗口内会话恢复运行,响应警告形态且无 partial 
 
 test('归档评估:超期运行中会话零产物 IO(早退,core 过滤为第二道防线)', skipMissingDeps, async () => {
   const stale = Date.now() - 30 * 24 * 60 * 60 * 1000
-  let locateCalls = 0
+  let statCalls = 0
   const { activateSettings, registry } = makeCtx({
     archivedIds: [],
     headers: [{ id: 's1', cwd: 'C:\\x', createdAt: stale }],
     agents: new Map([['s1', { status: 'running' }]]),
     sessionPersistence: {
-      locate: (header) => {
-        locateCalls += 1
-        return { path: 'C:\\x\\s1\\session.jsonl.zstd' }
+      stat: async () => {
+        statCalls += 1
+        return { location: { kind: 'jsonl', path: 'C:\\x\\s1\\session.jsonl.zstd' } }
       },
     },
   })
-  // 历史启动对齐(运行中会话即时路径)也走 locate:等它跑完并清零计数,
+  // 历史启动对齐(运行中会话即时路径)也走 stat:等它跑完并清零计数,
   // 此后断言只针对归档评估的产物 IO
   await new Promise((resolve) => setTimeout(resolve, 30))
-  locateCalls = 0
+  statCalls = 0
   activateSettings()
-  // 等评估轮跑完(正常会话路径必然触达 locate):running 会话不得产生 locate 调用
+  // 等评估轮跑完(正常会话路径必然触达 stat):running 会话不得产生 stat 调用
   await new Promise((resolve) => setTimeout(resolve, 250))
-  assert.equal(locateCalls, 0, '运行中会话应在产物 IO 前早退')
+  assert.equal(statCalls, 0, '运行中会话应在产物 IO 前早退')
   assert.deepEqual(registry.archiveCalls, [])
 })
 
@@ -2289,7 +2192,7 @@ test('删除:取消归档半失败时响应 partial 且台账已记录', skipMis
       archivedIds: ['s1'],
       headers: [HEADER],
       agents: IDLE_S1,
-      sessionPersistence: { locate: (header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined },
+      sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined),
     })
     registry.unarchiveSession = async () => { throw new Error('unarchive boom') }
     const res = response()
@@ -2317,7 +2220,7 @@ test('删除:detach 与台账同时失败时,partial 消息聚合两个失败点
       headers: [HEADER],
       agents: IDLE_S1,
       domain: makeDomain(['s1']),
-      sessionPersistence: { locate: (header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined },
+      sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined),
       ledger: brokenLedger,
       workspaces: [workspace],
     })
@@ -2346,7 +2249,7 @@ test('台账域打开失败:删除其余成功仍响应 partial', skipMissingDep
       archivedIds: ['s1'],
       headers: [HEADER],
       agents: IDLE_S1,
-      sessionPersistence: { locate: (header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined },
+      sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined),
       openRejected: new Error('ledger down'),
     })
     const res = response()
@@ -2373,7 +2276,7 @@ test('台账写入失败:删除其余成功仍响应 partial', skipMissingDeps, 
       headers: [HEADER],
       agents: IDLE_S1,
       domain: makeDomain(['s1']),
-      sessionPersistence: { locate: (header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined },
+      sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined),
       ledger: brokenLedger,
     })
     const res = response()
@@ -2477,7 +2380,7 @@ test('重挂载:回收区暂存条目自动移回原位置后挂载成功', skip
       headers: async () => ((await access(locatedPath).then(() => true, () => false)) ? [HEADER] : []),
       agents: new Map(),
       workspaces: [workspace],
-      sessionPersistence: { locate: (header) => header.id === 's1' ? { path: locatedPath } : undefined },
+      sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: locatedPath } : undefined),
       ledger: makeLedgerDomain([{ sessionId: 's1', path: originalDir, heldPath, deletedAt: 1 }]),
     })
     const res = response()
@@ -2527,7 +2430,7 @@ test('重挂载:原位置已有产物时跳过移回(手工还原场景)', skipM
       headers: [HEADER],
       agents: new Map(),
       workspaces: [workspace],
-      sessionPersistence: { locate: (header) => header.id === 's1' ? { path: locatedPath } : undefined },
+      sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: locatedPath } : undefined),
       ledger: makeLedgerDomain([{ sessionId: 's1', path: originalDir, heldPath, deletedAt: 1 }]),
     })
     const res = response()
@@ -2555,7 +2458,7 @@ test('删除:回收区降级加 detach 失败聚合为回收区前缀 partial', 
       agents: IDLE_S1,
       domain: makeDomain(['s1']),
       workspaces: [workspace],
-      sessionPersistence: { locate: (header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined },
+      sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined),
     })
     const res = response()
     await withExecutorStub({ trashPath: async () => { throw new Error('gio: not found') } }, async () => {
@@ -2702,7 +2605,12 @@ async function postJson(handlers, routePath, body) {
 }
 
 test('自动归档配置:GET 回显生效值(未配置回默认),POST 持久,GET 反映新值', skipMissingDeps, async () => {
-  const { handlers } = makeCtx({ archivedIds: [], headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }], agents: new Map() })
+  const store = {}
+  const { handlers } = makeCtx({
+    archivedIds: [], headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }], agents: new Map(),
+    configRef: { get: () => ({ ...store }) },
+    configEditor: configStoreEditor(store),
+  })
   const initial = response()
   await handlers.get('/api/session-manager/auto-archive')(getRequest2('/api/session-manager/auto-archive', 'GET'), initial)
   assert.deepEqual(initial.body, { days: DEFAULT_AUTO_ARCHIVE_DAYS, intervalHours: DEFAULT_AUTO_ARCHIVE_INTERVAL_HOURS }, '未配置时回显默认值')
@@ -2714,7 +2622,12 @@ test('自动归档配置:GET 回显生效值(未配置回默认),POST 持久,GET
 })
 
 test('自动归档配置:单字段部分更新,未提交字段保持不变', skipMissingDeps, async () => {
-  const { handlers } = makeCtx({ archivedIds: [], headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }], agents: new Map() })
+  const store = {}
+  const { handlers } = makeCtx({
+    archivedIds: [], headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }], agents: new Map(),
+    configRef: { get: () => ({ ...store }) },
+    configEditor: configStoreEditor(store),
+  })
   const onlyDays = await postJson(handlers, '/api/session-manager/auto-archive', { days: 3 })
   assert.deepEqual(onlyDays.body, { days: 3, intervalHours: DEFAULT_AUTO_ARCHIVE_INTERVAL_HOURS }, '仅更新 days')
   const onlyHours = await postJson(handlers, '/api/session-manager/auto-archive', { intervalHours: 12 })
@@ -2722,7 +2635,12 @@ test('自动归档配置:单字段部分更新,未提交字段保持不变', ski
 })
 
 test('自动归档配置:0 值合法且持久(阈值天数关自动归档,间隔小时数关周期轮)', skipMissingDeps, async () => {
-  const { handlers } = makeCtx({ archivedIds: [], headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }], agents: new Map() })
+  const store = {}
+  const { handlers } = makeCtx({
+    archivedIds: [], headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }], agents: new Map(),
+    configRef: { get: () => ({ ...store }) },
+    configEditor: configStoreEditor(store),
+  })
   const off = await postJson(handlers, '/api/session-manager/auto-archive', { days: 0, intervalHours: 0 })
   assert.deepEqual(off.body, { days: 0, intervalHours: 0 })
   const reread = response()
@@ -2792,9 +2710,17 @@ test('Config 导出契约:根级 volatile 包装,validate 产整节单 ref,默�
   assert.equal(provided.autoArchiveDays, 3)
 })
 
-test('0.1.7 形态:settings 无 get/register 时读回落 config ref 节值', skipMissingDeps, async () => {
-  // Given settingsForms 只有 update(0.1.7 真实方法面)+ config ref 携带用户值
-  const settingsForms = { update: async () => {} }
+test('manifest:hostMin 与 dsh* peer 下限对齐现代宿主', async () => {
+  const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(manifest.dsh.hostMin, '0.3.0-rc.1')
+  for (const name of ['@deepseek-ai/dsh-settings', '@deepseek-ai/dsh-storage-domain']) {
+    assert.equal(manifest.peerDependencies[name], '>=0.3.0-rc.1')
+  }
+})
+
+test('settings 无 legacy 方法时读回 config ref 节值', skipMissingDeps, async () => {
+  // Given settings 仅有 configure + config ref 携带用户值
+  const settingsForms = { configure: () => () => {} }
   const configRef = { get: () => ({ autoArchiveDays: 3, autoArchiveIntervalHours: 12 }) }
   const { handlers } = makeCtx({
     archivedIds: [],
@@ -2810,9 +2736,9 @@ test('0.1.7 形态:settings 无 get/register 时读回落 config ref 节值', sk
   assert.deepEqual(res.body, { days: 3, intervalHours: 12 })
 })
 
-test('0.1.7 形态:auto-archive POST 经 configEditor.edit 落 fiber.entry 并回显新值', skipMissingDeps, async () => {
-  // Given settingsForms 只有 update + configEditor 桩(合并写回 configStore)
-  const settingsForms = { update: async () => {} }
+test('auto-archive POST 经 configEditor.edit 落 fiber.entry 并回显新值', skipMissingDeps, async () => {
+  // Given settings 仅有 configure + configEditor 桩(合并写回 configStore)
+  const settingsForms = { configure: () => () => {} }
   const configStore = { autoArchiveDays: 7 }
   const editCalls = []
   const configRef = { get: () => ({ ...configStore }) }
@@ -2839,9 +2765,9 @@ test('0.1.7 形态:auto-archive POST 经 configEditor.edit 落 fiber.entry 并�
   assert.equal(configStore.autoArchiveDays, 3)
 })
 
-test('0.1.7 形态:configEditor 缺失即 400 拒写,配置不变', skipMissingDeps, async () => {
-  // Given settingsForms 只有 update 且无 configEditor
-  const settingsForms = { update: async () => {} }
+test('configEditor 缺失即 400 拒写,配置不变', skipMissingDeps, async () => {
+  // Given settings 仅有 configure 且无 configEditor
+  const settingsForms = { configure: () => () => {} }
   const configRef = { get: () => ({}) }
   const { handlers } = makeCtx({
     archivedIds: [],
@@ -2857,8 +2783,8 @@ test('0.1.7 形态:configEditor 缺失即 400 拒写,配置不变', skipMissingD
   assert.ok(denied.body.error)
 })
 
-test('0.1.7 形态:settings.configure 在场即关闭原生自动页', skipMissingDeps, () => {
-  // Given settingsForms 带 configure 无 register
+test('settings.configure 在场即关闭原生自动页', skipMissingDeps, () => {
+  // Given settings 带 configure
   const configureCalls = []
   const settingsForms = { configure: (presentation, owner) => { configureCalls.push({ presentation, owner }); return () => {} } }
   const { activateSettings } = makeCtx({
@@ -3026,7 +2952,7 @@ test('删除父会话:级联回收全部派生子会话且不记台账(子会话
       archivedIds: ['p'],
       headers,
       agents: new Map(headers.map((header) => [header.id, { status: 'idle' }])),
-      sessionPersistence: { locate: (header) => ({ path: path.join(artifacts.paths[header.id], 'session.jsonl.zstd') }) },
+      sessionPersistence: statPersistence((header) => ({ path: path.join(artifacts.paths[header.id], 'session.jsonl.zstd') })),
     })
     const trashed = []
     const res = response()
@@ -3159,7 +3085,7 @@ test('删除父会话:级联子会话不写已删除台账,台账写入仍只此
       archivedIds: ['p'],
       headers,
       agents: new Map(headers.map((header) => [header.id, { status: 'idle' }])),
-      sessionPersistence: { locate: (header) => ({ path: path.join(artifacts.paths[header.id], 'session.jsonl.zstd') }) },
+      sessionPersistence: statPersistence((header) => ({ path: path.join(artifacts.paths[header.id], 'session.jsonl.zstd') })),
       ledger,
     })
     const res = response()
@@ -3185,7 +3111,7 @@ test('删除父会话:子会话运行中拒绝整次删除,父产物不动', ski
       archivedIds: ['p'],
       headers,
       agents: new Map([['p', { status: 'idle' }], ['c', { status: 'running' }]]),
-      sessionPersistence: { locate: (header) => ({ path: path.join(artifacts.paths[header.id], 'session.jsonl.zstd') }) },
+      sessionPersistence: statPersistence((header) => ({ path: path.join(artifacts.paths[header.id], 'session.jsonl.zstd') })),
     })
     const trashed = []
     const res = response()
@@ -3211,7 +3137,7 @@ test('删除父会话:普通 fork 不随父级联(只回收父目录)', skipMiss
       archivedIds: ['p'],
       headers,
       agents: new Map([['p', { status: 'idle' }], ['f', { status: 'idle' }]]),
-      sessionPersistence: { locate: (header) => ({ path: path.join(artifacts.paths[header.id], 'session.jsonl.zstd') }) },
+      sessionPersistence: statPersistence((header) => ({ path: path.join(artifacts.paths[header.id], 'session.jsonl.zstd') })),
     })
     const trashed = []
     const res = response()
@@ -3238,7 +3164,7 @@ test('删除父会话:父产物缺失的幽灵清理同样级联子会话', skip
       archivedIds: ['p'],
       headers,
       agents: new Map([['p', { status: 'idle' }], ['c', { status: 'idle' }]]),
-      sessionPersistence: { locate: (header) => ({ path: path.join(artifacts.root, header.id, 'session.jsonl.zstd') }) },
+      sessionPersistence: statPersistence((header) => ({ path: path.join(artifacts.root, header.id, 'session.jsonl.zstd') })),
     })
     const trashed = []
     const res = response()
@@ -3265,7 +3191,7 @@ test('删除父会话:子会话回收失败时如实返回 partial 与失败清�
       archivedIds: ['p'],
       headers,
       agents: new Map([['p', { status: 'idle' }], ['c', { status: 'idle' }]]),
-      sessionPersistence: { locate: (header) => ({ path: path.join(artifacts.paths[header.id], 'session.jsonl.zstd') }) },
+      sessionPersistence: statPersistence((header) => ({ path: path.join(artifacts.paths[header.id], 'session.jsonl.zstd') })),
     })
     const res = response()
     await withExecutorStub({
@@ -3307,7 +3233,7 @@ test('删除:资格判定到执行之间会话被恢复 → 409 中止且无副�
       headers,
       agents: IDLE_S1,
       domain: makeDomain(['s1']),
-      sessionPersistence: { locate: () => ({ path: artifact.locatedPath }) },
+      sessionPersistence: statPersistence(() => ({ path: artifact.locatedPath })),
       workspaces: [makeWorkspace('C:\\x', ['s1'])],
     })
     const trashed = []
@@ -3336,7 +3262,7 @@ test('删除:处置窗口内会话被恢复(OS 回收) → 409 且不写台账�
       headers: [HEADER],
       agents: IDLE_S1,
       domain: makeDomain(['s1']),
-      sessionPersistence: { locate: () => ({ path: artifact.locatedPath }) },
+      sessionPersistence: statPersistence(() => ({ path: artifact.locatedPath })),
       workspaces: [workspace],
     })
     const res = response()
@@ -3367,7 +3293,7 @@ test('删除:处置窗口内会话被恢复(回收区) → 回退暂存并 409',
       headers: [HEADER],
       agents: IDLE_S1,
       domain: makeDomain(['s1']),
-      sessionPersistence: { locate: () => ({ path: artifact.locatedPath }) },
+      sessionPersistence: statPersistence(() => ({ path: artifact.locatedPath })),
       workspaces: [workspace],
     })
     const heldPath = path.join(process.env.DSH_QUARANTINE_DIR, 'held-s1-rollback')
@@ -3413,7 +3339,7 @@ test('删除父会话:子会话 detach 失败计入 failed+partial,不谎报已�
       archivedIds: ['p', 'c'],
       headers,
       agents: IDLE_PC,
-      sessionPersistence: { locate: (header) => ({ path: path.join(artifacts.paths[header.id], 'session.jsonl.zstd') }) },
+      sessionPersistence: statPersistence((header) => ({ path: path.join(artifacts.paths[header.id], 'session.jsonl.zstd') })),
       workspaces: [workspace],
     })
     const res = response()
@@ -3467,7 +3393,7 @@ test('删除成功后失效 header 缓存:后续 info 不再读到已删除会�
       headers: async () => (present.value ? [HEADER] : []),
       agents: IDLE_S1,
       domain: makeDomain(['s1']),
-      sessionPersistence: { locate: () => ({ path: artifact.locatedPath }) },
+      sessionPersistence: statPersistence(() => ({ path: artifact.locatedPath })),
     })
     const primed = response()
     await handlers.get('/api/session-manager/info')(request('s1'), primed)
@@ -3487,9 +3413,9 @@ test('删除成功后失效 header 缓存:后续 info 不再读到已删除会�
   }
 })
 
-// Given 第三方会话后端不提供 stat/list/locate 观测能力, When 删除 / info / 自动归档评估,
+// Given 第三方会话后端不提供 stat 观测能力, When 删除 / info / 自动归档评估,
 // Then 一律按「不可定位」处理,不把 TypeError 原文回给面板、整轮评估不停摆
-test('无 stat/list/locate 观测能力:删除与 info 按后端不支持处理,不回传 TypeError', skipMissingDeps, async () => {
+test('无 stat 观测能力:删除与 info 按后端不支持处理,不回传 TypeError', skipMissingDeps, async () => {
   const { handlers } = makeCtx({
     archivedIds: ['s1'],
     headers: [HEADER],
@@ -3507,7 +3433,7 @@ test('无 stat/list/locate 观测能力:删除与 info 按后端不支持处理,
   assert.deepEqual(info.body, { supported: false })
 })
 
-test('无 stat/list/locate 观测能力:自动归档评估不整轮抛错,周期状态与归档集合不受污染', skipMissingDeps, async () => {
+test('无 stat 观测能力:自动归档评估不整轮抛错,周期状态与归档集合不受污染', skipMissingDeps, async () => {
   const stale = Date.now() - 30 * 24 * 60 * 60 * 1000
   const bundle = makeCtx({
     archivedIds: [],
@@ -3550,7 +3476,7 @@ test('台账读改写定时器在操作落定后清理', skipMissingDeps, async 
       headers: [HEADER],
       agents: IDLE_S1,
       domain: makeDomain(['s1']),
-      sessionPersistence: { locate: () => ({ path: artifact.locatedPath }) },
+      sessionPersistence: statPersistence(() => ({ path: artifact.locatedPath })),
     })
     const res = response()
     await withTrashStub(async () => {}, async () => {
@@ -3602,9 +3528,7 @@ test('台账迟到写不与后续写交错覆盖:两条删除条目都保留', s
       headers,
       agents: new Map([['a', { status: 'idle' }], ['b', { status: 'idle' }]]),
       domain: makeDomain(['a', 'b']),
-      sessionPersistence: {
-        locate: (header) => header.id === 'a' ? { path: artifactA.locatedPath } : { path: artifactB.locatedPath },
-      },
+      sessionPersistence: statPersistence((header) => header.id === 'a' ? { path: artifactA.locatedPath } : { path: artifactB.locatedPath }),
       ledger,
       workspaces: [makeWorkspace('C:\\x', ['a', 'b'])],
     })
@@ -3654,7 +3578,7 @@ test('取消归档宽限按会话:恢复 s1 不阻止同轮归档 s2', skipMissi
       archivedIds: [],
       headers,
       agents: new Map(),
-      sessionPersistence: { locate: (header) => ({ path: artifacts[header.id] }) },
+      sessionPersistence: statPersistence((header) => ({ path: artifacts[header.id] })),
     })
     activateSettings()
     await waitFor(() => registry.archiveCalls.length > 0)
@@ -3690,7 +3614,7 @@ test('删除父会话:父级与级联半失败文案合并不互相覆盖', skip
       archivedIds: ['p'],
       headers,
       agents: IDLE_PC,
-      sessionPersistence: { locate: (header) => ({ path: path.join(artifacts.paths[header.id], 'session.jsonl.zstd') }) },
+      sessionPersistence: statPersistence((header) => ({ path: path.join(artifacts.paths[header.id], 'session.jsonl.zstd') })),
       ledger,
     })
     const res = response()

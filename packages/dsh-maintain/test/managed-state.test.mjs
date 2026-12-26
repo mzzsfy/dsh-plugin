@@ -630,3 +630,19 @@ test('safe-mode record:写入、读取、清除', async (t) => {
   await clearSafeModeRecord({ root })
   assert.equal(await readSafeModeRecord({ root }), null)
 })
+
+test('reconcileManagedState:中断工作清单随本人升级结果透出', () => {
+  const stoppedWork = [{ kind: 'agent', id: 'a1', label: 'demo' }, { kind: 'job', id: 'j1' }]
+  const own = reconcileManagedState({
+    state: { ...ownedState, phase: 'ready-to-switch', stoppedWork },
+    ...runningTarget,
+    profileId,
+  })
+  assert.deepEqual(own.stoppedWork, stoppedWork)
+  const legacy = reconcileManagedState({
+    state: { ...ownedState, profileId: undefined, stoppedWork },
+    ...runningTarget,
+    profileId,
+  })
+  assert.deepEqual(legacy.stoppedWork, [], '无归属历史记录不得带出中断清单')
+})

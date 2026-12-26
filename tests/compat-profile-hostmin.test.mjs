@@ -52,7 +52,7 @@ test('形态无法比较按 skip 语义放行,入口缺失包仍不入 bundles',
   assert.deepEqual(bundles, ['@mzzsfy/dsh-weird'])
 })
 
-test('真实仓库双槽过滤:所有 hostMin 包在基线槽摘出、主测槽全量', (t) => {
+test('真实仓库旧宿主过滤:所有 hostMin 包在 0.3 主测槽全量、低于下限的旧宿主摘出', (t) => {
   // 从仓库 manifest 动态枚举,新增 hostMin 包自动纳入断言,不再维护手写四包清单
   const hostMinPackages = readdirSync(new URL('../packages/', import.meta.url))
     .filter((name) => existsSync(new URL(`../packages/${name}/package.json`, import.meta.url)))
@@ -61,7 +61,7 @@ test('真实仓库双槽过滤:所有 hostMin 包在基线槽摘出、主测槽�
       return typeof manifest.dsh?.hostMin === 'string'
     })
   assert.ok(hostMinPackages.length >= 9, `hostMin 包数量 ${hostMinPackages.length}`)
-  const full = enumeratePackages({ hostVersion: '0.2.2-rc.1' })
+  const full = enumeratePackages({ hostVersion: '0.3.0-rc.5' })
   const baseline = enumeratePackages({ hostVersion: '0.1.5-rc.3' })
   for (const name of hostMinPackages) {
     assert.ok(full.bundles.includes(`@mzzsfy/${name}`), `主测槽应含 ${name}`)

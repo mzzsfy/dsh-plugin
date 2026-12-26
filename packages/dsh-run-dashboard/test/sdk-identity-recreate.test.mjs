@@ -55,7 +55,7 @@ async function mountSdkSettings(t, service) {
     async add(name, binDir) {
       await type('label', name)
       await type('bin', binDir)
-      assert.equal(field('id').value, '', '常规新增不填高级选项中的条目 ID')
+      assert.equal(field('id'), null, '常规新增不再提供条目 ID 输入')
       const index = submitted.length
       await click(button('保存 SDK'))
       assert.equal(submitted.length, index + 1, field('form-error')?.textContent)

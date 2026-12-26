@@ -107,6 +107,28 @@ test('失焦且已授权时页内、声音与系统通知都放行', () => {
   assert.equal(systems.length, 1)
   assert.equal(systems[0].title, '行情提醒')
   assert.equal(systems[0].options.body, '跌破成本 10.00')
+  assert.notEqual(systems[0].options.silent, true, '音频不可用时保留系统自身提示音')
+})
+
+test('失焦且提示音实际发声时系统通知静音', () => {
+  const { mod, systems, windowStub } = loadClient({ focused: false, permission: 'granted' })
+  let starts = 0
+  windowStub.AudioContext = class {
+    state = 'running'
+    currentTime = 0
+    resume() { return Promise.resolve() }
+    close() { return Promise.resolve() }
+    createGain() { return { gain: { value: 1, exponentialRampToValueAtTime() {}, setValueAtTime() {} }, connect() {} } }
+    createOscillator() { return { frequency: { setValueAtTime() {} }, connect() {}, start() { starts += 1 }, stop() {} } }
+  }
+  const disposeAudio = mod.__test.startAudio()
+  try {
+    const result = mod.__test.notifyExternal({ key: 'k2', title: '行情提醒' })
+    assert.deepEqual(result.delivered, ['toast', 'sound', 'system'])
+    assert.equal(systems.length, 1)
+    assert.ok(starts > 0, '内置音已起播')
+    assert.equal(systems[0].options.silent, true, '提示音实际发声时原生通知静音')
+  } finally { disposeAudio() }
 })
 
 test('未授权时降级标题闪烁', async () => {
@@ -133,7 +155,7 @@ test('本机开关照旧约束外部提醒', () => {
   assert.ok(result.delivered.includes('system'), '系统通知仍有自己的开关')
   assert.equal(toasts.length, 0)
   assert.equal(systems.length, 1)
-})
+  assert.notEqual(systems[0].options.silent, true, '提示音关闭时保留系统自身提示音')})
 
 test('关掉备用标题闪烁后, 未授权的外部提醒不再闪', async () => {
   const storage = new FakeStorage({ 'turn-notify:degrade-hint': '0' })

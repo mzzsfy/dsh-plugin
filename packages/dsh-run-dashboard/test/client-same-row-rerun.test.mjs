@@ -27,8 +27,8 @@ async function mount(t, { queued = false, late = null } = {}) {
   await plugin.click(q('.rd-ball'))
   await plugin.click(q('.rd-row[data-config-id="test"]'))
   return { plugin, q, fail: async () => {
-    run = { ...current, state: 'failed-exit', failureStage: '退出', exitCode: 7 }
-    await plugin.emitFrame({ kind: 'state', runId: run.runId, runSeq: run.runSeq, state: run.state, failureMark: run.state })
+    run = { ...current, state: 'failed-exit', failureMark: 'failed-exit', failureStage: '退出', exitCode: 7 }
+    await plugin.emitFrame({ kind: 'state', ...run })
   }, start: () => plugin.click(q('.rd-row [data-action="run"]')), advance: async (source = null) => {
     run = current
     if (source) return plugin.deliverRaw(source, 'message', { data: JSON.stringify({ kind: 'state', ...run }) })
@@ -39,9 +39,12 @@ async function mount(t, { queued = false, late = null } = {}) {
 test('选中记录实时失败后补齐本代退出码，不沿用上代的退出码', async t => {
   const { plugin, q, start, fail } = await mount(t)
   await start()
+  const runsReads = () => plugin.calls.filter((call) => call.path === '/runs' && call.method === 'GET').length
+  const before = runsReads()
   await fail()
   await plugin.refresh()
   assert.match(q('.rd-log-tail')?.textContent ?? '', /失败阶段：退出；退出码 7/)
+  assert.equal(runsReads(), before, '终态状态帧自带退出码，不额外补拉 /runs')
 })
 
 test('同一行再次运行：旧代退出后不切行，接受新代并持续跟随新流', async t => {
@@ -50,8 +53,8 @@ test('同一行再次运行：旧代退出后不切行，接受新代并持续�
   const prior = plugin.sources.findLast(source => source.url.includes('runId=same'))
   await start()
   assert.equal(q('.rd-log-text')?.textContent, 'new')
+  assert.equal(q('.rd-logbar__title'), null, '日志不再显示标题')
   assert.equal(prior.readyState, 2)
-  assert.match(q('.rd-logbar__title').textContent, /第 22 轮/)
   const selected = plugin.sources.filter(s => s.readyState !== 2 && s.url.includes('runId=same'))
   assert.equal(selected.length, 1)
   assert.match(selected[0].url, /seq=22/)
@@ -64,13 +67,12 @@ test('同一行再次运行：旧代退出后不切行，接受新代并持续�
 
 test('同一行再次运行：排队尚未过清空点，收到全局新代状态后解除清屏并换流', async t => {
   const { plugin, q, start, advance } = await mount(t, { queued: true })
-  await plugin.click(q('[data-role="clear-display"]'))
+  await plugin.logMenuAction('clearDisplay')
   await start()
-  assert.match(q('.rd-logbar__title').textContent, /已清空显示/)
+  assert.match(q('.rd-empty')?.textContent ?? '', /已清空显示/)
   await advance()
   assert.equal(q('.rd-log-text')?.textContent, 'new')
-  assert.match(q('.rd-logbar__title').textContent, /第 22 轮/)
-  assert.doesNotMatch(q('.rd-logbar__title').textContent, /已清空显示/)
+  assert.equal(q('.rd-empty'), null, '新代内容回来之后不再显示已清空标记')
 })
 
 test('同一行再次运行：选中订阅先收到换代帧，无须等待全局刷新', async t => {
@@ -92,7 +94,6 @@ test('同一行再次运行：选中订阅先收到换代帧，无须等待全�
   assert.notEqual(switched, prior)
   assert.match(switched.url, /seq=22\b/)
   assert.equal(q('.rd-log-text')?.textContent, 'new')
-  assert.match(q('.rd-logbar__title').textContent, /第 22 轮/)
   assert.doesNotMatch(q('.rd-log').textContent, /old|退出码/)
   const stream = switched
   await plugin.deliverRaw(stream, 'message', { data: JSON.stringify({ kind: 'output', runId: 'same', runSeq: 22, startByte: 4, endByte: 9, text: 'live\n' }) })
@@ -122,9 +123,9 @@ test('失败说明直接接在最后一行输出后，列表不展开；清屏�
   assert.equal(tail.closest('button,[role="button"]'), null)
   await plugin.click(tail)
   assert.equal(q('.rd-menu'), null)
-  await plugin.click(q('[data-role="clear-display"]'))
+  await plugin.logMenuAction('clearDisplay')
   assert.equal(q('.rd-log-tail'), null)
-  await plugin.click(q('[data-role="clear-display"]'))
+  await plugin.logMenuAction('clearDisplay')
   assert.match(q('.rd-log-tail').textContent, /退出码 1/)
   await plugin.click(q('[data-config-id="other"]'))
   assert.equal(q('.rd-log-tail'), null)

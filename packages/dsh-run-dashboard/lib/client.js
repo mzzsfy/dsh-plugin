@@ -446,6 +446,44 @@
 }
 .rd-editor__title { font-weight: 600; font-size: 14px; flex: 1 1 auto; }
 .rd-editor__group { padding: 6px 10px 2px; font-size: 11px; font-weight: 500; color: var(--rd-text-3); }
+.rd-editor__config-search {
+  position: sticky;
+  top: 52px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 8px 4px;
+  padding: 2px 0 4px;
+  background: var(--dsw-alias-bg-module-platform);
+}
+.rd-editor__config-search-input { flex: 1 1 auto; }
+.rd-editor__config-search-input::-webkit-search-cancel-button { display: none; }
+.rd-editor__config-search-clear {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--rd-text-3);
+  cursor: pointer;
+}
+.rd-editor__config-search-clear:hover { background: var(--rd-bg-hover); color: var(--rd-text); }
+.rd-editor__config-search-clear:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: 0; }
+.rd-editor__config-search-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 12px;
+  color: var(--rd-text-3);
+  font-size: 12px;
+  text-align: center;
+}
 .rd-editor__row {
   display: flex;
   align-items: center;
@@ -473,11 +511,6 @@
 .rd-editor__row-label { border: 0; background: none; padding: 0; font: inherit; color: inherit; text-align: left; min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .rd-editor__detail-head { display: flex; align-items: center; gap: 4px; padding: 0 16px 0 20px; height: 52px; position: sticky; top: 0; z-index: 2; background: var(--rd-bg-panel); border-bottom: 1px solid var(--rd-line); }
 .rd-editor__detail-title { font-weight: 600; font-size: 16px; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rd-editor__manager { position: absolute; inset: 0; z-index: 4; overflow: auto; overscroll-behavior: contain; background: var(--rd-bg-panel); }
-.rd-editor__manager .rd-editor__detail-head { gap: 16px; }
-.rd-editor__manager .rd-settings { max-width: 100%; padding: 16px 20px; }
-.rd-editor__manager .rd-settings-management { grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); }
-.rd-editor__manager .rd-settings-management > section { min-width: 0; }
 .rd-editor :is(.rd-editor__head,.rd-editor__detail-head) .rd-icon-button { display: inline-grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 0; border-radius: var(--dsw-radius-sm); cursor: pointer; background: transparent; color: var(--rd-text-2); font: inherit; line-height: 1; flex: none; }
 .rd-editor .rd-icon-button:enabled:is(:hover,[aria-expanded=true]) { background: var(--rd-bg-hover); color: var(--rd-text); }
 .rd-editor .rd-icon-button:disabled { opacity: .4; cursor: not-allowed; }
@@ -572,6 +605,8 @@
   .rd-editor { flex-direction: column; width: 100%; height: 100%; max-height: 100dvh; border: 0; border-radius: 0; }
   .rd-editor__left { width: 100%; border: 0; overflow: visible; }
   .rd-editor__head { height: 48px; padding-inline: 12px; }
+  .rd-editor__config-search { display: none; }
+  .rd-editor__config-search-empty { display: none; }
   .rd-editor__row, .rd-editor__switch + .rd-editor__title { display: none; }
   .rd-editor__section[data-section=task] { grid-template-columns: minmax(0,1fr); }
   .rd-editor__head { margin-bottom: 0; }
@@ -2018,7 +2053,7 @@ ${confirmOverwriteText({
         const interpreter = typeof item.interpreter === "string" ? item.interpreter : "";
         const interpreterArgs = stringListOf(item.interpreterArgs);
         const args = stringListOf(item.args);
-        const textOf3 = (value) => typeof value === "string" ? value : "";
+        const textOf4 = (value) => typeof value === "string" ? value : "";
         const formOption = (value, label) => h(
           "label",
           { key: `form-${value}`, className: "rd-hooks__form-option" },
@@ -2093,7 +2128,7 @@ ${confirmOverwriteText({
               className: "rd-hooks__textarea",
               rows: 3,
               "data-hook-field": "command",
-              value: textOf3(item.command),
+              value: textOf4(item.command),
               disabled,
               spellCheck: false,
               placeholder: "在当前运行目标中执行的脚本",
@@ -2167,6 +2202,184 @@ ${confirmOverwriteText({
       if (editor !== null) parts.push(editor);
       return h("div", { key: "run-hooks", className: "rd-hooks", "data-run-hooks": "" }, [styleNode(), ...parts]);
     };
+  }
+
+  // src/lib/state.mjs
+  var NON_TERMINAL_STATES = Object.freeze([
+    "queued",
+    "building",
+    "starting",
+    "running",
+    "stopping",
+    "restarting",
+    "stop-unconfirmed-live",
+    "stop-unconfirmed-cleanup"
+  ]);
+  var TERMINAL_STATES = Object.freeze([
+    "exited",
+    "stopped",
+    "failed-spawn",
+    "failed-beforeRun",
+    "failed-build",
+    "failed-exit"
+  ]);
+  var ALL_STATES = Object.freeze([...NON_TERMINAL_STATES, ...TERMINAL_STATES]);
+  var STATE_SET = new Set(ALL_STATES);
+  var isKnownState = (state) => STATE_SET.has(state);
+  var TERMINAL_SET = new Set(TERMINAL_STATES);
+  var isConfirmedTerminal = (state) => TERMINAL_SET.has(state);
+  var UNCONFIRMED_STATES = Object.freeze(["stop-unconfirmed-live", "stop-unconfirmed-cleanup"]);
+  var UNCONFIRMED_SET = new Set(UNCONFIRMED_STATES);
+  var PREPARING_STATES = Object.freeze(["queued", "building", "starting", "restarting"]);
+  var PREPARING_SET = new Set(PREPARING_STATES);
+  var BADGES = Object.freeze({
+    PREPARING: "准备中",
+    RUNNING: "运行中",
+    STOPPED: "已停止"
+  });
+  var BADGE_OF = Object.freeze({
+    queued: BADGES.PREPARING,
+    building: BADGES.PREPARING,
+    starting: BADGES.PREPARING,
+    restarting: BADGES.PREPARING,
+    running: BADGES.RUNNING,
+    stopping: BADGES.RUNNING,
+    "stop-unconfirmed-live": BADGES.RUNNING,
+    "stop-unconfirmed-cleanup": BADGES.STOPPED,
+    exited: BADGES.STOPPED,
+    stopped: BADGES.STOPPED,
+    "failed-spawn": BADGES.STOPPED,
+    "failed-beforeRun": BADGES.STOPPED,
+    "failed-build": BADGES.STOPPED,
+    "failed-exit": BADGES.STOPPED
+  });
+  function badgeOf(state) {
+    const badge = BADGE_OF[state];
+    if (badge === void 0) throw new Error(`未知内部状态: ${state}`);
+    return badge;
+  }
+  var AUX_OF = Object.freeze({
+    stopping: "停止处理中",
+    "stop-unconfirmed-live": "停止未确认",
+    "stop-unconfirmed-cleanup": "停止清理未确认"
+  });
+  function auxiliaryMarkOf(state) {
+    return AUX_OF[state] ?? null;
+  }
+  var FAILED_STATES = Object.freeze(["failed-spawn", "failed-beforeRun", "failed-build", "failed-exit"]);
+  var FAILED_SET = new Set(FAILED_STATES);
+  var hasFailureMark = (state) => FAILED_SET.has(state);
+  var FAILURE_CAUSE = Object.freeze({
+    SPAWN: "failed-spawn",
+    BEFORE_RUN: "failed-beforeRun",
+    BUILD: "failed-build",
+    EXIT: "failed-exit",
+    INTERRUPTED: "interrupted",
+    USER_STOP: "user-stop"
+  });
+  var STOP_PATH_STATES = Object.freeze(["stopping"]);
+  var STOP_PATH_SET = new Set(STOP_PATH_STATES);
+  var INTERRUPTED_FROM_VALUES = Object.freeze(["running", "stopping"]);
+  var INTERRUPTED_FROM_SET = new Set(INTERRUPTED_FROM_VALUES);
+  var PROBE_RESULTS = Object.freeze({
+    RUNNING: "running",
+    EXITED_CARRIER_CLEAN: "exited-carrier-clean",
+    EXITED_CARRIER_DIRTY: "exited-carrier-dirty",
+    FAILED: "probe-failed"
+  });
+
+  // src/model/list-search.js
+  var IDLE_STATE = "idle";
+  var IDLE_SEARCH_WORDS = "空闲 未运行 尚无记录";
+  var FAILED_SEARCH_WORDS = "失败 运行失败";
+  var textOf2 = (value) => typeof value === "string" || typeof value === "number" ? String(value) : "";
+  var appendValue = (parts, value) => {
+    if (Array.isArray(value)) {
+      for (const item of value) appendValue(parts, item);
+    } else if (typeof value === "string" || typeof value === "number") {
+      const text3 = textOf2(value).trim();
+      if (text3 !== "") parts.push(text3);
+    }
+  };
+  var normalizedText = (parts) => parts.join("\n").toLowerCase().replaceAll("\\", "/");
+  function stateSearchTextOf(state) {
+    const value = typeof state === "string" && state !== "" ? state : IDLE_STATE;
+    if (value === IDLE_STATE) return `${IDLE_STATE} ${IDLE_SEARCH_WORDS}`;
+    if (isKnownState(value) === false) return value;
+    const parts = [value, badgeOf(value), auxiliaryMarkOf(value)];
+    if (value === "queued") parts.push("排队");
+    if (FAILED_STATES.includes(value)) parts.push(FAILED_SEARCH_WORDS);
+    if (value === "stopped") parts.push("已停止 停止");
+    if (NON_TERMINAL_STATES.includes(value)) parts.push("活动");
+    return parts.filter((part) => part !== null).join(" ");
+  }
+  function configSearchTextOf(config) {
+    const parts = [];
+    if (config === null || typeof config !== "object") return "";
+    appendValue(parts, [
+      config.label,
+      config.name,
+      config.configId,
+      config.command,
+      config.args,
+      config.options?.cwd,
+      config.cwd,
+      config.group,
+      config.sdkProfileId,
+      config.targetId
+    ]);
+    for (const step of [config.build, ...Array.isArray(config.beforeRun) ? config.beforeRun : []]) {
+      if (step === null || typeof step !== "object") {
+        appendValue(parts, step);
+        continue;
+      }
+      appendValue(parts, [step.command, step.args, step.cwd]);
+    }
+    if (Array.isArray(config.hooks)) {
+      for (const hook of config.hooks) {
+        if (hook === null || typeof hook !== "object") continue;
+        appendValue(parts, [
+          hook.kind,
+          hook.configId,
+          hook.command,
+          hook.file,
+          hook.interpreter,
+          hook.interpreterArgs,
+          hook.args
+        ]);
+      }
+    }
+    return normalizedText(parts);
+  }
+  function recordSearchTextOf(record) {
+    if (record === null || typeof record !== "object") return "";
+    const parts = [];
+    appendValue(parts, [
+      record.runId,
+      record.configId,
+      record.configLabel,
+      record.group,
+      record.workspace,
+      record.failureStage,
+      record.failureDetail,
+      Number.isInteger(record.exitCode) ? `退出码 ${record.exitCode}` : null
+    ]);
+    parts.push(stateSearchTextOf(record.state));
+    return normalizedText(parts);
+  }
+  function listSearchTokens(query) {
+    if (typeof query !== "string") return [];
+    return query.toLowerCase().replaceAll("\\", "/").trim().split(/\s+/).filter((token) => token !== "");
+  }
+  function createListSearch(query) {
+    const tokens = listSearchTokens(query);
+    const active = tokens.length > 0;
+    const matches = (searchText) => {
+      if (active === false) return true;
+      const haystack = typeof searchText === "string" ? searchText.toLowerCase().replaceAll("\\", "/") : "";
+      return tokens.every((token) => haystack.includes(token));
+    };
+    return { active, matches };
   }
 
   // src/model/scan-view.js
@@ -2715,6 +2928,7 @@ ${confirmOverwriteText({
   }
   var RELOAD_CONFIRM_TEXT = "确认重新加载？将丢弃未保存的修改";
   var CLOSE_CONFIRM_TEXT = "放弃未保存的改动？";
+  var ENV_MANAGE_HINT = "环境和 SDK 请在设置页的「运行看板」中管理；前往前请先保存当前配置并关闭编辑器。";
   function closeConfirmNode(h, { onConfirm, onCancel }) {
     return h("div", {
       key: "close-confirm",
@@ -3592,7 +3806,7 @@ ${confirmOverwriteText({
     const EnvironmentField = createEnvironmentField(h, hooks);
     const ProjectMappingPanel = createProjectMappingPanel(h, hooks);
     const RunHooks = createRunHooks({ h, hooks: { useState: hooks.useState }, toolIcon: hooks.toolIcon });
-    return function EditorView({ state, busy, onEdit, onSelect, onReorder, onSave, onCancel, onDuplicate, onCreate, onDelete, onClose, onReload, onOverwrite, onReselect, Manager, onProjectMapping, onRefreshCatalog, scan, onScanOpen, onScanRescan, onScanClose, onScanToggle, onScanToggleAll, onScanGroupToggle, onScanFilter, onScanImport }) {
+    return function EditorView({ state, busy, onEdit, onSelect, onReorder, onSave, onCancel, onDuplicate, onCreate, onDelete, onClose, onReload, onOverwrite, onReselect, onProjectMapping, onRefreshCatalog, scan, onScanOpen, onScanRescan, onScanClose, onScanToggle, onScanToggleAll, onScanGroupToggle, onScanFilter, onScanImport }) {
       const useState = hooks.useState;
       if (typeof useState !== "function") throw new Error("EditorView 需要注入 useState");
       const useEffect = hooks.useEffect;
@@ -3606,11 +3820,9 @@ ${confirmOverwriteText({
       const [closeConfirm, setCloseConfirm] = useState(false);
       const [menuOpen, setMenuOpen] = useState(null);
       const [changeType, setChangeType] = useState(null);
-      const [managing, setManaging] = useState(false);
-      const [managerBusy, setManagerBusy] = useState(false);
-      const [refreshing, setRefreshing] = useState(false);
-      const [catalogError, setCatalogError] = useState(false);
+      const [envHint, setEnvHint] = useState(null);
       const [deletion, setDeletion] = useState(null);
+      const [configFilter, setConfigFilter] = useState("");
       const [scanGroupOptions, setScanGroupOptions] = useState({ ...DEFAULT_SCAN_GROUP_OPTIONS });
       const [scanCollapsed, setScanCollapsed] = useState([]);
       const [scanFilterCollapsed, setScanFilterCollapsed] = useState([]);
@@ -3624,34 +3836,9 @@ ${confirmOverwriteText({
         setScanFilterCollapsed((prev) => Array.isArray(prev) && prev.length > 0 ? [] : prev);
       }, [scanOpen]);
       const dialog = hooks.useRef?.(null);
-      const manageButton = hooks.useRef?.(null);
-      const finishManagement = async () => {
-        if (refreshing || managerBusy) return;
-        setRefreshing(true);
-        try {
-          await onRefreshCatalog();
-          setCatalogError(false);
-        } catch {
-          setCatalogError(true);
-        } finally {
-          setRefreshing(false);
-          setManaging(false);
-        }
-      };
-      useEffect?.(() => {
-        if (!managing) return;
-        const button = manageButton?.current;
-        return () => {
-          if (button?.isConnected) button.focus({ preventScroll: true });
-        };
-      }, [managing]);
-      useEffect?.(() => {
-        if (!managing || managerBusy || refreshing) return;
-        const panel = dialog?.current?.querySelector(".rd-editor__manager");
-        if (panel && !panel.contains(panel.ownerDocument.activeElement)) panel.querySelector('[data-role="return-to-draft"]')?.focus();
-      }, [managing, managerBusy, refreshing]);
       useEffect?.(() => {
         setChangeType(null);
+        setEnvHint(null);
       }, [selectedId]);
       const focusMore = () => dialog?.current?.querySelector(menuOpen === "detail" ? '[data-role="editor-more"]' : '[data-role="editor-list-more"]')?.focus();
       const focusSelected = () => {
@@ -3704,7 +3891,7 @@ ${confirmOverwriteText({
         if (!doc?.addEventListener) return void 0;
         const onKey = (event) => {
           if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
-          const root = scanOpen ? dialog?.current?.querySelector(".rd-editor__scan") : managing ? dialog?.current?.querySelector(".rd-editor__manager") : deletion ? dialog?.current?.querySelector(".rd-editor__delete") : dialog?.current;
+          const root = scanOpen ? dialog?.current?.querySelector(".rd-editor__scan") : deletion ? dialog?.current?.querySelector(".rd-editor__delete") : dialog?.current;
           if (event.key === "Tab" && root) {
             const tabbable = [...root.querySelectorAll("button:enabled, input:enabled, select:enabled, textarea:enabled, summary")].filter((node) => node.getClientRects().length && !node.closest("[hidden]"));
             const first = tabbable[0] ?? root;
@@ -3716,6 +3903,13 @@ ${confirmOverwriteText({
             return;
           }
           if (event.key !== "Escape") return;
+          if (event.target?.getAttribute?.("data-role") === "editor-config-filter") {
+            event.preventDefault();
+            event.stopPropagation();
+            if (configFilter !== "") setConfigFilter("");
+            else event.target.blur?.();
+            return;
+          }
           if (scanOpen) {
             event.preventDefault();
             event.stopPropagation();
@@ -3727,13 +3921,8 @@ ${confirmOverwriteText({
             if (!scanBusy) onScanClose?.();
             return;
           }
-          if (managing && root?.querySelector('[role="alertdialog"], [role="dialog"]')) return;
           event.preventDefault();
           event.stopPropagation();
-          if (managing) {
-            void finishManagement();
-            return;
-          }
           if (deletion) {
             if (!busy) dismissDelete();
             return;
@@ -3759,13 +3948,16 @@ ${confirmOverwriteText({
         };
         doc.addEventListener("keydown", onKey, true);
         return () => doc.removeEventListener("keydown", onKey, true);
-      }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, changeType, selectedId, managing, refreshing, managerBusy, onRefreshCatalog, scanOpen, scanBusy, onScanClose, onScanFilter]);
+      }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, changeType, selectedId, configFilter, scanOpen, scanBusy, onScanClose, onScanFilter]);
       const draft = selectedId === null ? void 0 : state.drafts.get(selectedId);
       const disabled = busy === true || state.readOnly === true;
       const rows = [...state.drafts.entries()].map(([id, value]) => {
         const row = rowOf(value);
         return { id, row: { ...row, label: row.label?.trim() || value.command?.trim() || (value.configId == null ? "新建配置" : "未命名配置") } };
       });
+      const configSearch = createListSearch(configFilter);
+      const visibleRows = configSearch.active ? rows.filter(({ id, row }) => configSearch.matches(`${row.label}
+${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const applyEditTo = (patch) => {
         setChangeType(null);
         onEdit(selectedId, patch);
@@ -3853,17 +4045,12 @@ ${confirmOverwriteText({
                 "div",
                 { className: "rd-editor__env-head" },
                 h("label", { className: "rd-editor__field-label", htmlFor: "rd-editor-runtime" }, "运行于"),
-                Manager && onRefreshCatalog ? h("button", {
+                h("button", {
                   type: "button",
-                  ref: manageButton,
                   className: "rd-editor__env-mode",
-                  disabled,
                   "data-role": "manage-environments",
-                  onClick: () => {
-                    setChangeType(null);
-                    setManaging(true);
-                  }
-                }, "管理环境和 SDK") : null
+                  onClick: () => setEnvHint({ selectedId })
+                }, "管理环境和 SDK")
               ),
               // 两级:一级是运行环境(本机/各目标机器),二级是该环境下的 SDK;也可只选环境用它默认的工具链
               h(
@@ -3886,9 +4073,9 @@ ${confirmOverwriteText({
                 ])),
                 draft?.sdkId && !sdkKnown ? h("option", { key: "__stale", disabled: true, value: draft.sdkId }, `实例不可用：${draft.sdkId}（保留待修复）`) : null,
                 draft?.targetId && !draft?.sdkId && !systemTargets.some((item) => item.value === draft.targetId) ? h("option", { key: "__stale-target", value: `__system:${draft.targetId}`, disabled: true }, "目标已不可用，请重选") : null
-              )
+              ),
+              envHint !== null && envHint.selectedId === selectedId ? h("span", { key: "env-hint", className: "rd-editor__field-help", "data-role": "manage-environments-hint", role: "status" }, ENV_MANAGE_HINT) : null
             ));
-            if (catalogError) children.push(h("span", { key: "catalog-error", className: "rd-editor__field-error", role: "alert" }, "未能更新环境和 SDK，草稿已保留。请重新进入管理页后返回重试。"));
             if (target?.type === "ssh" || target?.type === "docker-remote") {
               children.push(h(ProjectMappingPanel, { key: `project:${selectedId}:${target.targetId}`, target, cwd: draft?.cwd ?? "", onChange: onProjectMapping, onRefreshCatalog }));
             }
@@ -4037,7 +4224,10 @@ ${confirmOverwriteText({
             className: "rd-editor__switch",
             value: selectedId ?? "",
             "aria-label": "切换配置",
-            onChange: (event) => onSelect(event.currentTarget.value)
+            onChange: (event) => {
+              setConfigFilter("");
+              onSelect(event.currentTarget.value);
+            }
           }, rows.map(({ id, row }) => h("option", { key: id, value: id }, row.label || "未命名配置"))) : null,
           h("span", { key: "title", className: "rd-editor__title", title: state.workspace?.path ?? "" }, "运行配置"),
           ...listActions.map((action) => h("button", {
@@ -4061,7 +4251,37 @@ ${confirmOverwriteText({
           }, { ...listActions[1], glyph: "trash" }, listActions[3]])
         ])
       ];
-      if (rows.length > 0) {
+      if (rows.length > 1) {
+        leftChildren.push(h("div", {
+          key: "config-search",
+          className: "rd-editor__config-search",
+          "data-role": "editor-config-search",
+          role: "search"
+        }, [
+          h("input", {
+            key: "input",
+            type: "search",
+            className: "rd-editor__input rd-editor__config-search-input",
+            value: configFilter,
+            placeholder: "搜索配置名称、命令或目录",
+            "aria-label": "搜索运行配置",
+            "data-role": "editor-config-filter",
+            autoComplete: "off",
+            spellCheck: false,
+            onChange: (event) => setConfigFilter(event.currentTarget.value)
+          }),
+          configFilter === "" ? null : h("button", {
+            key: "clear",
+            type: "button",
+            className: "rd-editor__config-search-clear",
+            "data-role": "editor-config-filter-clear",
+            title: "清除搜索",
+            "aria-label": "清除搜索",
+            onClick: () => setConfigFilter("")
+          }, icon("close"))
+        ]));
+      }
+      if (state.configs.length === 0) {
         leftChildren.push(h("div", { key: "scan-entry", className: "rd-editor__scan-entry" }, [
           h("button", {
             key: "button",
@@ -4079,26 +4299,48 @@ ${confirmOverwriteText({
           }, scanReason) : null
         ]));
       }
-      for (const { id, row } of rows) {
+      if (configSearch.active && visibleRows.length === 0) {
+        leftChildren.push(h("div", {
+          key: "config-search-empty",
+          className: "rd-editor__config-search-empty",
+          "data-role": "editor-config-search-empty"
+        }, [
+          h("div", { key: "text" }, "没有匹配的运行配置"),
+          h("button", {
+            key: "clear",
+            type: "button",
+            className: "rd-button",
+            "data-role": "editor-config-filter-reset",
+            onClick: () => setConfigFilter("")
+          }, "清除搜索")
+        ]));
+      }
+      for (const { id, row } of visibleRows) {
         leftChildren.push(h(
           "div",
           {
             key: `row-${id}`,
             role: "listitem",
-            draggable: !disabled && state.drafts.get(id).configId != null,
+            draggable: configSearch.active === false && !disabled && state.drafts.get(id).configId != null,
             onContextMenu: (event) => {
               event.preventDefault();
               if (disabled) return;
               if (selectedId !== id) onSelect(id);
               setMenuOpen("list");
             },
-            onDragStart: (event) => event.dataTransfer.setData("application/x-rd-editor-row", id),
+            onDragStart: (event) => {
+              if (configSearch.active) {
+                event.preventDefault();
+                return;
+              }
+              event.dataTransfer.setData("application/x-rd-editor-row", id);
+            },
             onDragOver: (event) => {
-              if (!disabled && state.drafts.get(id).configId != null) event.preventDefault();
+              if (!configSearch.active && !disabled && state.drafts.get(id).configId != null) event.preventDefault();
             },
             onDrop: (event) => {
               event.preventDefault();
-              if (disabled) return;
+              if (disabled || configSearch.active) return;
               const source = event.dataTransfer.getData("application/x-rd-editor-row");
               const rect = event.currentTarget.getBoundingClientRect();
               onReorder?.(source, id, event.clientY >= rect.top + rect.height / 2);
@@ -4248,19 +4490,8 @@ ${confirmOverwriteText({
         onSelectGroup: onScanGroupToggle
       }) : null;
       return h("div", { key: "dialog", ref: dialog, tabIndex: -1, className: "rd-editor", role: "dialog", "aria-modal": true, "aria-label": "配置编辑器" }, [
-        h("div", { key: "left", inert: deletion || managing || scanNode ? true : void 0, className: "rd-editor__left" }, leftChildren),
-        h("div", { key: "right", inert: deletion || managing || scanNode ? true : void 0, className: "rd-editor__right" }, rightChildren),
-        managing ? h(
-          "div",
-          { key: "manager", className: "rd-editor__manager", inert: scanNode ? true : void 0, role: "dialog", "aria-modal": true, "aria-label": "管理环境和 SDK" },
-          h(
-            "div",
-            { className: "rd-editor__detail-head" },
-            h("button", { type: "button", className: "rd-button", "data-role": "return-to-draft", disabled: managerBusy || refreshing, onClick: finishManagement }, refreshing ? "更新中…" : "返回运行配置"),
-            h("span", { className: "rd-editor__detail-title" }, "管理环境和 SDK")
-          ),
-          h("div", { inert: refreshing ? true : void 0 }, h(Manager, { embedded: true, initialType: draft?.sdkProfileId, initialTarget: target?.targetId, onBusy: setManagerBusy }))
-        ) : null,
+        h("div", { key: "left", inert: deletion || scanNode ? true : void 0, className: "rd-editor__left" }, leftChildren),
+        h("div", { key: "right", inert: deletion || scanNode ? true : void 0, className: "rd-editor__right" }, rightChildren),
         deletion ? h(
           "div",
           { key: "delete", className: "rd-editor__shade" },
@@ -4291,6 +4522,17 @@ ${confirmOverwriteText({
         scanNode
       ]);
     };
+  }
+
+  // src/client-log-noise.js
+  var NODE_DEP0190_WARNING = /^\(node:\d+\) \[DEP0190\] DeprecationWarning: /;
+  var NODE_TRACE_HINT = /^\(Use `node --trace-deprecation \.\.\.` to show where the warning was created\)$/;
+  function isLogNoiseText(text3) {
+    const line = String(text3 ?? "").replace(/\r$/u, "");
+    return NODE_DEP0190_WARNING.test(line) === true || NODE_TRACE_HINT.test(line) === true;
+  }
+  function visibleLogLinesOf(lines) {
+    return (lines ?? []).filter((line) => isLogNoiseText(line?.text) === false);
   }
 
   // src/search-match.mjs
@@ -5102,7 +5344,7 @@ ${confirmOverwriteText({
   var isObject2 = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
   var clone = (value) => value === void 0 ? void 0 : JSON.parse(JSON.stringify(value));
   var same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-  var textOf2 = (value) => typeof value === "string" ? value : "";
+  var textOf3 = (value) => typeof value === "string" ? value : "";
   var fieldKey = () => `__field_${Math.random().toString(36).slice(2)}`;
   function argsTextOf(args) {
     if (Array.isArray(args) === false) return "";
@@ -5124,9 +5366,9 @@ ${confirmOverwriteText({
   }
   var fragmentArgsOf = (text3) => parseArgsText(text3).filter((item) => typeof item === "string");
   var optionTextOf = (option) => {
-    const label = textOf2(option?.name) || textOf2(option?.value);
+    const label = textOf3(option?.name) || textOf3(option?.value);
     const args = Array.isArray(option?.args) ? option.args : [];
-    return args.length === 0 ? `${textOf2(option?.value)}|${label}` : `${textOf2(option?.value)}|${label}|${formatArguments(args)}`;
+    return args.length === 0 ? `${textOf3(option?.value)}|${label}` : `${textOf3(option?.value)}|${label}|${formatArguments(args)}`;
   };
   var optionFromText = (text3, previous) => {
     const parts = String(text3 ?? "").split("|");
@@ -5160,8 +5402,8 @@ ${confirmOverwriteText({
     const source = isObject2(field) ? field : {};
     const type = FIELD_TYPES2.some((item) => item.value === source.type) ? source.type : "text";
     const draft = {
-      id: textOf2(source.id),
-      name: textOf2(source.name),
+      id: textOf3(source.id),
+      name: textOf3(source.name),
       type,
       requiredFor: Array.isArray(source.requiredFor) ? [...source.requiredFor] : [],
       optional: source.optional === true,
@@ -5180,8 +5422,8 @@ ${confirmOverwriteText({
     const source = isObject2(profile) ? profile : {};
     return {
       base: clone(source) ?? {},
-      name: textOf2(source.name),
-      id: textOf2(source.id),
+      name: textOf3(source.name),
+      id: textOf3(source.id),
       version: commandOfDraft(source.version),
       run: commandOfDraft(source.run),
       build: commandOfDraft(source.build),
@@ -5221,7 +5463,7 @@ ${confirmOverwriteText({
     next.id = String(draft?.id ?? "").trim();
     for (const stage of COMMAND_STAGES) {
       const command = draft?.[stage] ?? { executable: "", args: "" };
-      const empty = textOf2(command.executable).trim() === "" && textOf2(command.args).trim() === "";
+      const empty = textOf3(command.executable).trim() === "" && textOf3(command.args).trim() === "";
       if (OPTIONAL_COMMANDS.includes(stage) && empty) {
         delete next[stage];
         continue;
@@ -5236,14 +5478,14 @@ ${confirmOverwriteText({
     return next;
   }
   function failureText(reply) {
-    const reason = textOf2(reply?.reason);
-    if (reason === "store/corrupted" || reason === "settings-corrupted" || textOf2(reply?.code) === "store/corrupted") {
+    const reason = textOf3(reply?.reason);
+    if (reason === "store/corrupted" || reason === "settings-corrupted" || textOf3(reply?.code) === "store/corrupted") {
       return "全局设置文件损坏,请修复设置文件后重试";
     }
     return reason === "" ? "保存失败,请重试" : reason;
   }
   function createSdkProfiles({ h, hooks, request, toolIcon }) {
-    const { useState, useEffect, useCallback } = hooks;
+    const { useState, useEffect, useCallback, useRef } = hooks;
     return function SdkProfilesSection({ onProfiles, initialProfiles = null } = {}) {
       const [profiles, setProfiles] = useState(() => Array.isArray(initialProfiles) ? initialProfiles : []);
       const [loaded, setLoaded] = useState(() => Array.isArray(initialProfiles));
@@ -5254,6 +5496,10 @@ ${confirmOverwriteText({
       const [busy, setBusy] = useState(false);
       const [selectedId, setSelectedId] = useState(null);
       const [draft, setDraft] = useState(null);
+      const [editorOpen, setEditorOpen] = useState(false);
+      const [focusTick, setFocusTick] = useState(0);
+      const editorRef = useRef(null);
+      const openerRef = useRef(null);
       const [error, setError] = useState(null);
       const [status, setStatus] = useState(null);
       const [pendingDelete, setPendingDelete] = useState(null);
@@ -5299,14 +5545,20 @@ ${confirmOverwriteText({
         setStatus(null);
         setFieldErrorKey(null);
       };
-      const select = (profile) => {
+      const select = (profile, opener = globalThis.document?.activeElement ?? null) => {
+        openerRef.current = opener;
         setSelectedId(profile.id);
         setDraft(draftFromProfile(profile));
+        setFocusTick((previous) => previous + 1);
+        setEditorOpen(true);
         resetTransient();
       };
-      const addProfile = () => {
+      const addProfile = (opener = globalThis.document?.activeElement ?? null) => {
+        openerRef.current = opener;
         setSelectedId(null);
         setDraft(emptyDraft());
+        setFocusTick((previous) => previous + 1);
+        setEditorOpen(true);
         resetTransient();
       };
       const copyProfile = () => {
@@ -5316,6 +5568,14 @@ ${confirmOverwriteText({
         copy.name = `${draft.name || draft.id} 副本`;
         setSelectedId(null);
         setDraft(copy);
+        setFocusTick((previous) => previous + 1);
+        setEditorOpen(true);
+        resetTransient();
+      };
+      const closeEditor = () => {
+        setSelectedId(null);
+        setDraft(null);
+        setEditorOpen(false);
         resetTransient();
       };
       const save = async () => {
@@ -5366,8 +5626,10 @@ ${confirmOverwriteText({
           if (Array.isArray(reply.sdkProfiles)) setProfiles(reply.sdkProfiles);
           setPendingDelete(null);
           if (selectedId === pendingDelete.id) {
+            openerRef.current = null;
             setSelectedId(null);
             setDraft(null);
+            setEditorOpen(false);
           }
           setError(null);
           setStatus(SUCCESS_TEXT);
@@ -5457,7 +5719,16 @@ ${confirmOverwriteText({
       };
       const builtin = profiles.some((item) => item.id === selectedId && item.builtin);
       const listRows = profiles.length === 0 ? h("div", { key: "empty", className: "rd-empty", "data-settings": "sdk-profiles-empty" }, loaded ? "还没有 SDK 类型定义" : "加载中…") : h("ul", { key: "rows", className: "rd-settings-list", "data-settings": "sdk-profiles-list" }, profiles.map((profile) => h("li", { key: profile.id, className: "rd-settings-item", "data-profile-id": profile.id, "aria-current": profile.id === selectedId ? "true" : void 0 }, [
-        h("button", { key: "pick", type: "button", className: "rd-settings-name rd-sdk-profile-pick", "aria-current": profile.id === selectedId ? "true" : void 0, "data-settings": `sdk-profile-${profile.id}`, onClick: () => select(profile) }, `${profile.name || profile.id} · ${profile.builtin ? "内置" : profile.id}`),
+        h("button", {
+          key: "pick",
+          type: "button",
+          className: "rd-settings-name rd-sdk-profile-pick",
+          "aria-current": profile.id === selectedId ? "true" : void 0,
+          "aria-expanded": editorOpen && selectedId === profile.id ? "true" : "false",
+          "aria-controls": "rd-sdk-profile-editor",
+          "data-settings": `sdk-profile-${profile.id}`,
+          onClick: (event) => select(profile, event.currentTarget)
+        }, `${profile.name || profile.id} · ${profile.builtin ? "内置" : profile.id}`),
         profile.builtin ? null : h("button", { key: "delete", type: "button", className: "rd-button rd-icon-button rd-delete", title: `删除 SDK 类型 ${profile.name || profile.id}`, "aria-label": `删除 SDK 类型 ${profile.name || profile.id}`, disabled: busy, "data-settings": `sdk-profile-delete-${profile.id}`, onClick: () => setPendingDelete(profile) }, toolIcon?.("trash") ?? "删除")
       ])));
       const confirm = pendingDelete === null ? null : h("div", { key: "confirm", className: "rd-confirm", role: "alertdialog", "aria-label": "删除 SDK 类型", "data-settings": "sdk-profile-delete-confirm" }, [
@@ -5467,40 +5738,72 @@ ${confirmOverwriteText({
           h("button", { key: "cancel", type: "button", className: "rd-button", disabled: busy, onClick: () => setPendingDelete(null) }, "取消")
         ])
       ]);
-      const form = draft === null ? h("div", { key: "form-empty", className: "rd-empty" }, "选择类型查看命令，或复制后自定义") : h("fieldset", { key: "form", className: "rd-new-target", disabled: builtin, "data-settings": "sdk-profile-form" }, [
-        builtin ? h("div", { key: "readonly", className: "rd-settings-hint" }, "内置模板只读，点击「复制」可自定义。") : null,
-        h("div", { key: "head", className: "rd-field-row" }, [
-          textField(draft.name, (value) => editDraft2({ name: value }), "名称", "name", "sdk-profile-name", "如 Go"),
-          textField(draft.id, (value) => editDraft2({ id: value }), "稳定 ID", "id", "sdk-profile-id", "如 go")
-        ]),
-        commandRow("version"),
-        commandRow("run"),
-        commandRow("build"),
-        h("div", { key: "fields", className: "rd-sdk-fields", "data-settings": "sdk-profile-fields" }, [
-          ...draft.fields.map((field, index) => fieldRow(field, index)),
-          h("button", { key: "add-field", type: "button", className: "rd-button", "data-settings": "sdk-field-add", onClick: () => editDraft2({ fields: [...draft.fields, { ...clone(DEFAULT_FIELD), key: fieldKey(), source: {}, requiredFor: [] }] }) }, "添加字段")
-        ]),
-        error === null ? null : h("div", { key: "error", className: "rd-warn", role: "alert", "data-settings": "sdk-profile-error", title: fieldErrorKey ?? "" }, error),
-        status === null ? null : h("div", { key: "status", className: "rd-settings-hint", role: "status", "data-settings": "sdk-profile-status" }, status),
-        h("div", { key: "actions", className: "rd-field-row" }, [
-          builtin ? null : h("button", { key: "save", type: "button", className: "rd-button rd-button-primary", disabled: busy, "data-settings": "sdk-profile-save", onClick: () => void save() }, toolIcon?.("save") ?? "保存", "保存类型")
-        ])
+      const editorActions = draft === null ? null : h("div", { key: "actions", className: "rd-field-row rd-settings-editor__actions" }, [
+        h("button", { key: "copy", type: "button", className: "rd-button", disabled: busy || loaded === false, "data-settings": "sdk-profile-copy", onClick: copyProfile }, "复制"),
+        h("button", { key: "delete", type: "button", className: "rd-button rd-delete", disabled: busy || builtin || selectedId === null || loaded === false, "data-settings": "sdk-profile-delete", onClick: () => {
+          const profile = profiles.find((item) => item.id === selectedId);
+          if (profile !== void 0) setPendingDelete(profile);
+        } }, "删除类型"),
+        h("button", { key: "cancel", type: "button", className: "rd-button", disabled: busy, "data-settings": "sdk-profile-cancel", onClick: closeEditor }, "取消"),
+        builtin ? null : h("button", { key: "save", type: "button", className: "rd-button rd-button-primary", disabled: busy, "data-settings": "sdk-profile-save", onClick: () => void save() }, toolIcon?.("save") ?? "保存", "保存类型")
       ]);
+      const form = draft === null ? h("div", { key: "form-empty", className: "rd-empty" }, "选择类型查看命令，或复制后自定义") : h("div", { key: "form-wrap", className: "rd-sdk-profile-form" }, [
+        h("fieldset", { key: "form", className: "rd-new-target", disabled: builtin, "data-settings": "sdk-profile-form" }, [
+          builtin ? h("div", { key: "readonly", className: "rd-settings-hint" }, "内置模板只读，点击「复制」可自定义。") : null,
+          h("div", { key: "head", className: "rd-field-row" }, [
+            textField(draft.name, (value) => editDraft2({ name: value }), "名称", "name", "sdk-profile-name", "如 Go"),
+            textField(draft.id, (value) => editDraft2({ id: value }), "稳定 ID", "id", "sdk-profile-id", "如 go")
+          ]),
+          commandRow("version"),
+          commandRow("run"),
+          commandRow("build"),
+          h("div", { key: "fields", className: "rd-sdk-fields", "data-settings": "sdk-profile-fields" }, [
+            ...draft.fields.map((field, index) => fieldRow(field, index)),
+            h("button", { key: "add-field", type: "button", className: "rd-button", "data-settings": "sdk-field-add", onClick: () => editDraft2({ fields: [...draft.fields, { ...clone(DEFAULT_FIELD), key: fieldKey(), source: {}, requiredFor: [] }] }) }, "添加字段")
+          ]),
+          error === null ? null : h("div", { key: "error", className: "rd-warn", role: "alert", "data-settings": "sdk-profile-error", title: fieldErrorKey ?? "" }, error),
+          status === null ? null : h("div", { key: "status", className: "rd-settings-hint", role: "status", "data-settings": "sdk-profile-status" }, status)
+        ]),
+        editorActions
+      ]);
+      const editorVisible = editorOpen && draft !== null;
+      const editorTitle = builtin ? "查看内置类型" : selectedId === null ? "新建类型" : "编辑类型";
+      useEffect(() => {
+        if (!editorVisible) {
+          const opener = openerRef.current;
+          openerRef.current = null;
+          if (opener?.isConnected) opener.focus();
+          return;
+        }
+        const editor = editorRef.current;
+        if (editor === null) return;
+        const disabled = editor.querySelector("fieldset[disabled]") !== null;
+        const first = disabled ? null : editor.querySelector("input:not([disabled]), select:not([disabled]), textarea:not([disabled])");
+        const title = editor.querySelector(".rd-settings-editor__title");
+        (first ?? title ?? editor).focus();
+      }, [editorVisible, focusTick]);
       return h("div", { className: "rd-sdk-profiles", "data-settings": "sdk-profiles" }, [
         h("div", { key: "intro", className: "rd-settings-hint" }, "类型定义决定新建运行配置时可选的语言与表单字段；修改会立即用于之后的新建与编辑。"),
         loadError === null ? null : h("div", { key: "load-error", className: "rd-warn", role: "alert", "data-settings": "sdk-profile-load-error" }, loadError),
-        h("div", { key: "toolbar", className: "rd-field-row" }, [
-          h("button", { key: "add", type: "button", className: "rd-button", disabled: busy || loaded === false, "data-settings": "sdk-profile-add", onClick: addProfile }, toolIcon?.("add") ?? "+", "新增类型"),
-          h("button", { key: "copy", type: "button", className: "rd-button", disabled: busy || draft === null || loaded === false, "data-settings": "sdk-profile-copy", onClick: copyProfile }, "复制"),
-          h("button", { key: "delete", type: "button", className: "rd-button rd-delete", disabled: busy || builtin || selectedId === null || loaded === false, "data-settings": "sdk-profile-delete", onClick: () => {
-            const profile = profiles.find((item) => item.id === selectedId);
-            if (profile !== void 0) setPendingDelete(profile);
-          } }, "删除类型")
-        ]),
-        confirm,
         h("div", { key: "management", className: "rd-settings-management" }, [
-          h("section", { key: "list", className: "rd-settings-column" }, [h("h3", { key: "title", className: "rd-settings-title" }, "已有类型"), listRows]),
-          h("section", { key: "form", className: "rd-settings-column" }, [h("h3", { key: "title", className: "rd-settings-title" }, "类型定义"), form])
+          h("section", { key: "list", className: "rd-settings-column rd-settings-card", "data-settings": "sdk-profiles-section" }, [
+            h("div", { key: "head", className: "rd-settings-section-head" }, [
+              h("div", { key: "heading", className: "rd-settings-heading" }, [
+                h("h3", { key: "title", className: "rd-settings-title" }, "已有类型"),
+                h("span", { key: "count", className: "rd-settings-count" }, `${profiles.length} 项`)
+              ]),
+              h("button", { key: "add", type: "button", className: editorVisible ? "rd-button" : "rd-button rd-button-primary", disabled: busy || loaded === false, "data-settings": "sdk-profile-add", "aria-expanded": editorVisible ? "true" : "false", "aria-controls": "rd-sdk-profile-editor", onClick: (event) => addProfile(event.currentTarget) }, toolIcon?.("add") ?? "+", "新增类型")
+            ]),
+            listRows,
+            confirm
+          ]),
+          h("section", { key: "form", id: "rd-sdk-profile-editor", ref: editorRef, tabIndex: -1, className: "rd-settings-column rd-settings-editor", "data-settings": "sdk-profile-editor", hidden: editorVisible === false, "aria-label": editorTitle }, [
+            h("div", { key: "head", className: "rd-settings-editor__head" }, [
+              h("h3", { key: "title", tabIndex: -1, className: "rd-settings-editor__title" }, editorTitle),
+              h("button", { key: "cancel", type: "button", className: "rd-icon-button", title: "关闭类型编辑", "aria-label": "关闭类型编辑", disabled: busy, "data-settings": "sdk-profile-editor-close", onClick: closeEditor }, toolIcon?.("close") ?? "关闭")
+            ]),
+            form
+          ])
         ])
       ]);
     };
@@ -5673,7 +5976,7 @@ ${confirmOverwriteText({
     return payload;
   }
   function createDockerServers({ h, hooks, request, toolIcon }) {
-    const { useState, useCallback } = hooks;
+    const { useState, useCallback, useRef } = hooks;
     const field = (key, label, value, onChange, options = {}) => h("label", { key, className: "rd-field", title: options.title ?? "" }, [
       h("span", { key: "label", className: "rd-field-label" }, label),
       h("input", {
@@ -5698,6 +6001,10 @@ ${confirmOverwriteText({
         choices.some((item) => item.serverId === selectedId) ? selectedId : choices[0]?.serverId ?? ""
       );
       const [draft, setDraft] = useState(() => dockerServerDraftOf(initial.find((item) => item.serverId === selected)));
+      const [editorOpen, setEditorOpen] = useState(false);
+      const [focusTick, setFocusTick] = useState(0);
+      const editorRef = useRef(null);
+      const openerRef = useRef(null);
       const [testState, setTestState] = useState(null);
       const [confirmRemove, setConfirmRemove] = useState(false);
       const [busy, setBusy] = useState(false);
@@ -5705,6 +6012,19 @@ ${confirmOverwriteText({
       hooks.useEffect(() => {
         setServers(initial);
       }, [initialServers]);
+      hooks.useEffect(() => {
+        if (editorOpen) {
+          const editor = editorRef.current;
+          if (editor === null) return;
+          const first = editor.querySelector("input:not([disabled]), select:not([disabled]), textarea:not([disabled])");
+          const title = editor.querySelector(".rd-settings-editor__title");
+          (first ?? title ?? editor).focus();
+          return;
+        }
+        const opener = openerRef.current;
+        openerRef.current = null;
+        if (opener?.isConnected) opener.focus();
+      }, [editorOpen, focusTick]);
       const [asEnvironment, setAsEnvironment] = useState(() => direct === true && initial.find((item) => item.serverId === selected)?.asEnvironment === true);
       const builtin = direct === false && selected === "local";
       const locked = builtin || selected !== "";
@@ -5717,9 +6037,25 @@ ${confirmOverwriteText({
         setTestState(null);
         setError(null);
       };
-      const pick = (serverId) => {
+      const pick = (serverId, opener = globalThis.document?.activeElement ?? null) => {
+        openerRef.current = opener;
         reset(serverId);
+        setFocusTick((previous) => previous + 1);
+        setEditorOpen(true);
         if (!direct) onChanged?.(servers, serverId);
+      };
+      const openNew = (opener = globalThis.document?.activeElement ?? null) => {
+        openerRef.current = opener;
+        reset("");
+        setFocusTick((previous) => previous + 1);
+        setEditorOpen(true);
+      };
+      const closeEditor = () => {
+        setConfirmRemove(false);
+        setTestState(null);
+        setError(null);
+        if (direct) reset(selected !== "" ? selected : visible(servers)[0]?.serverId ?? "");
+        setEditorOpen(false);
       };
       const submit = useCallback(async (run) => {
         setBusy(true);
@@ -5822,6 +6158,8 @@ ${confirmOverwriteText({
         setDraft(dockerServerDraftOf(null));
         setTestState(null);
         setError(null);
+        openerRef.current = null;
+        setEditorOpen(false);
         onChanged?.(list2, "");
       }), [request, selected, submit, onChanged]);
       const listed = visible(servers);
@@ -5840,8 +6178,10 @@ ${confirmOverwriteText({
                 className: "rd-server-row",
                 disabled: busy,
                 "data-settings": `docker-server-${item.serverId}`,
-                "aria-current": selected === item.serverId ? "true" : void 0,
-                onClick: () => pick(item.serverId)
+                "aria-current": editorOpen && selected === item.serverId ? "true" : void 0,
+                "aria-expanded": editorOpen && selected === item.serverId ? "true" : "false",
+                "aria-controls": "rd-docker-server-editor",
+                onClick: (event) => pick(item.serverId, event.currentTarget)
               },
               toolIcon?.("console"),
               h("span", { className: "rd-server-name" }, name),
@@ -5895,16 +6235,61 @@ ${confirmOverwriteText({
         h("div", { key: "fingerprint", className: "rd-settings-tag", "data-settings": "docker-server-fingerprint" }, testState.fingerprint),
         h("button", { key: "trust", type: "button", className: "rd-button", disabled: busy, "data-settings": "docker-server-trust", onClick: trustFingerprint }, "信任指纹")
       ]) : testState.stage === "trusted" ? h("div", { key: "test-trusted", className: "rd-settings-hint", "data-settings": "docker-server-trusted" }, `已信任指纹 ${testState.fingerprint}，请再次「测试连接」确认后保存`) : h("div", { key: "test-failed", className: "rd-warn", role: "alert", "data-settings": "docker-server-test-error" }, testState.text);
+      const editorTitle = builtin ? "本机连接" : selected !== "" ? "编辑连接" : "新建连接";
       return h("div", { className: "rd-settings-management", "data-settings": "docker-servers" }, [
-        h("section", { key: "list", className: "rd-settings-column" }, [
-          h("div", { key: "head", className: "rd-server-head" }, [
-            h("h3", { key: "title", className: "rd-settings-title" }, direct === true ? "SSH 连接" : "Docker 服务器"),
-            h("button", { key: "new", type: "button", className: "rd-button", disabled: busy, "data-settings": "docker-server-new", onClick: () => reset("") }, toolIcon?.("add") ?? "+", "新增")
+        h("section", { key: "list", className: "rd-settings-column rd-settings-card" }, [
+          h("div", { key: "head", className: "rd-settings-section-head" }, [
+            h("div", { key: "heading", className: "rd-settings-heading" }, [
+              h("h3", { key: "title", tabIndex: -1, className: "rd-settings-title" }, direct === true ? "SSH 连接" : "Docker 服务器"),
+              h("span", { key: "count", className: "rd-settings-count" }, `${listed.length} 项`)
+            ]),
+            h("div", { key: "actions", className: "rd-settings-toolbar" }, [
+              direct === false ? h("button", {
+                key: "close-manager",
+                type: "button",
+                className: "rd-button",
+                disabled: busy,
+                "data-settings": "docker-manager-close",
+                onClick: () => onClose?.()
+              }, "关闭") : null,
+              h("button", {
+                key: "new",
+                type: "button",
+                className: editorOpen ? "rd-button" : "rd-button rd-button-primary",
+                disabled: busy,
+                "data-settings": "docker-server-new",
+                "aria-expanded": editorOpen ? "true" : "false",
+                "aria-controls": "rd-docker-server-editor",
+                onClick: (event) => openNew(event.currentTarget)
+              }, toolIcon?.("add") ?? "+", direct === true ? "新增连接" : "新增服务器")
+            ])
           ]),
           rows
         ]),
-        h("section", { key: "form", className: "rd-settings-column" }, [
-          h("h3", { key: "title", className: "rd-settings-title" }, builtin ? "本机连接" : selected ? "编辑连接" : "新建连接"),
+        h("section", {
+          key: "form",
+          id: "rd-docker-server-editor",
+          ref: editorRef,
+          tabIndex: -1,
+          className: "rd-settings-column rd-settings-editor",
+          "data-settings": "docker-server-editor",
+          "aria-label": editorTitle,
+          hidden: editorOpen === false
+        }, [
+          h("div", { key: "head", className: "rd-settings-editor__head" }, [
+            h("h3", { key: "title", tabIndex: -1, className: "rd-settings-editor__title" }, editorTitle),
+            h("button", {
+              key: "close",
+              type: "button",
+              className: "rd-icon-button",
+              title: "关闭连接编辑",
+              "aria-label": "关闭连接编辑",
+              disabled: busy,
+              "data-settings": "docker-server-editor-close",
+              "aria-controls": "rd-docker-server-editor",
+              onClick: closeEditor
+            }, toolIcon?.("close") ?? "关闭")
+          ]),
           h("div", { key: "fields", className: "rd-server-fields", "data-auth": draft.auth }, [
             field("name", "名称", draft.name, (value) => edit({ name: value }), { placeholder: "如 研发引擎", disabled: builtin || busy, dataSettings: "docker-server-name" }),
             authSelect,
@@ -5954,7 +6339,7 @@ ${confirmOverwriteText({
           ) : h("div", { key: "actions", className: "rd-server-actions" }, [
             h("button", { key: "remove", type: "button", className: "rd-button rd-delete", hidden: !savedName || builtin, disabled: busy || builtin || !savedName, "data-settings": "docker-server-remove", onClick: () => setConfirmRemove(true) }, toolIcon?.("trash"), "删除"),
             h("button", { key: "test", type: "button", className: "rd-button", disabled: busy || builtin, "data-settings": "docker-server-test", onClick: () => void testConnection() }, "测试连接"),
-            h("button", { key: "cancel", type: "button", className: "rd-button", disabled: busy, "data-settings": "docker-server-close", onClick: () => direct ? reset(selected || listed[0]?.serverId || "") : onClose?.() }, "取消"),
+            h("button", { key: "cancel", type: "button", className: "rd-button", disabled: busy, "data-settings": "docker-server-close", onClick: closeEditor }, "取消"),
             h("button", { key: "save", type: "button", className: "rd-button rd-button-primary", disabled: busy || builtin, "data-settings": "docker-server-save", onClick: () => void save() }, "保存")
           ])
         ])
@@ -5966,6 +6351,7 @@ ${confirmOverwriteText({
   var LOG_MEMORY_KEY = "logMemoryLimitMiB";
   var LOG_MEMORY_TITLE = "日志内存上限";
   var SETTINGS_CORRUPTED_TEXT = "全局设置文件损坏";
+  var OTHER_SETTINGS_TITLE = "其他设置";
   function logMemoryParse(text3, bounds) {
     const raw = String(text3 ?? "").trim();
     if (raw === "") return { ok: false, reason: "empty", text: "请输入日志内存上限" };
@@ -6145,14 +6531,12 @@ ${confirmOverwriteText({
     }
     return list2;
   }
-  function sdkDraftOf(item, previous, binTouched) {
-    const bin = item.bin ?? "";
-    const nextBin = binTouched === true && previous.bin.trim() !== "" ? previous.bin : bin;
+  function sdkDraftOf(item) {
     return {
       id: item.id ?? "",
-      type: previous.type && previous.type !== "generic" ? previous.type : item.type ?? "generic",
+      type: item.type ?? "generic",
       label: item.label ?? item.id ?? "",
-      bin: nextBin,
+      bin: item.bin ?? "",
       targetId: typeof item.targetId === "string" && item.targetId.trim() !== "" ? item.targetId.trim() : ""
     };
   }
@@ -6161,7 +6545,7 @@ ${confirmOverwriteText({
   }
   var ACTION_FAILURE_TEXT = Object.freeze({
     "reason/sdk-not-found": "此 SDK 已不存在，请重新加载列表",
-    "reason/sdk-id-invalid": "SDK 标识不合法，请重新填写后重试",
+    "reason/sdk-id-invalid": "SDK 标识不合法，请重新加载列表后重试",
     "reason/sdk-bin-missing": "请先填写 SDK 的 bin 目录",
     "reason/sdk-bin-invalid": "SDK 的 bin 目录不合法，请填写有效路径后重试",
     "reason/target-not-found": "所选运行环境不存在，请重新加载列表后重试",
@@ -6215,7 +6599,7 @@ ${confirmOverwriteText({
     const supportedTypes = [.../* @__PURE__ */ new Set([...types, ...TARGET_TYPES])].filter((type) => !isContainerType(type) || type === DOCKER_TARGET_TYPE);
     const ProfilesSection = createSdkProfiles({ h, hooks, request, toolIcon });
     const DockerServers = createDockerServers({ h, hooks, request, toolIcon });
-    return function SettingsSection({ embedded = false, initialType, initialTarget, onBusy } = {}) {
+    return function SettingsSection() {
       const [activeTab, setActiveTab] = useState("sdks");
       const [environmentTab, setEnvironmentTab] = useState("remote");
       const [targets, setTargets] = useState([]);
@@ -6235,8 +6619,16 @@ ${confirmOverwriteText({
       const [loadFailed, setLoadFailed] = useState(false);
       const [busy, setBusy] = useState(false);
       const [targetDraft, setTargetDraft] = useState(EMPTY_DRAFT);
+      const [targetEditorOpen, setTargetEditorOpen] = useState(false);
+      const [targetFocusTick, setTargetFocusTick] = useState(0);
       const [highlightedTargetId, setHighlightedTargetId] = useState(null);
-      const [sdkDraft, setSdkDraft] = useState({ id: "", type: initialType || "generic", label: "", bin: "", targetId: initialTarget ?? "" });
+      const [sdkDraft, setSdkDraft] = useState({ id: "", type: "generic", label: "", bin: "", targetId: "" });
+      const [sdkEditorOpen, setSdkEditorOpen] = useState(false);
+      const [sdkFocusTick, setSdkFocusTick] = useState(0);
+      const sdkEditorRef = useRef(null);
+      const sdkOpenerRef = useRef(null);
+      const targetEditorRef = useRef(null);
+      const targetOpenerRef = useRef(null);
       const [sdkBinTouched, setSdkBinTouched] = useState(false);
       const [targetFormError, setTargetFormError] = useState(null);
       const [sdkFormError, setSdkFormError] = useState(null);
@@ -6246,9 +6638,8 @@ ${confirmOverwriteText({
       const [dockerServersBusy, setDockerServersBusy] = useState(false);
       const [dockerServersError, setDockerServersError] = useState(null);
       const [dockerManagerOpen, setDockerManagerOpen] = useState(false);
-      useEffect(() => {
-        onBusy?.(busy || dockerServersBusy);
-      }, [busy, dockerServersBusy, onBusy]);
+      const dockerManagerRef = useRef(null);
+      const dockerManagerOpenerRef = useRef(null);
       const [pendingSdkDelete, setPendingSdkDelete] = useState(null);
       useEffect(() => {
         setTargetFormError(null);
@@ -6257,6 +6648,41 @@ ${confirmOverwriteText({
       useEffect(() => {
         setSdkFormError(null);
       }, [sdkDraft]);
+      useEffect(() => {
+        if (sdkEditorOpen) {
+          const editor = sdkEditorRef.current;
+          if (editor === null) return;
+          const first = editor.querySelector("input:not([disabled]), select:not([disabled]), textarea:not([disabled])");
+          const title = editor.querySelector(".rd-settings-editor__title");
+          (first ?? title ?? editor).focus();
+          return;
+        }
+        const opener = sdkOpenerRef.current;
+        sdkOpenerRef.current = null;
+        if (opener?.isConnected) opener.focus();
+      }, [sdkEditorOpen, sdkFocusTick]);
+      useEffect(() => {
+        if (targetEditorOpen) {
+          const editor = targetEditorRef.current;
+          if (editor === null) return;
+          const first = editor.querySelector("input:not([disabled]), select:not([disabled]), textarea:not([disabled])");
+          const title = editor.querySelector(".rd-settings-editor__title");
+          (first ?? title ?? editor).focus();
+          return;
+        }
+        const opener = targetOpenerRef.current;
+        targetOpenerRef.current = null;
+        if (opener?.isConnected) opener.focus();
+      }, [targetEditorOpen, targetFocusTick]);
+      useEffect(() => {
+        if (dockerManagerOpen) {
+          dockerManagerRef.current?.querySelector(".rd-settings-title")?.focus();
+          return;
+        }
+        const opener = dockerManagerOpenerRef.current;
+        dockerManagerOpenerRef.current = null;
+        if (opener?.isConnected) opener.focus();
+      }, [dockerManagerOpen]);
       useEffect(() => {
         const type = sdkDraft.type;
         if (!type || type === GENERIC_SDK_TYPE) return;
@@ -6439,11 +6865,9 @@ ${confirmOverwriteText({
           setTargetFormError(null);
           setHighlightedTargetId(null);
           setTargetDraft({ ...targetDraft, name: "", image: "" });
-          const createdId = saved?.targetIds?.[0] ?? saved?.target?.targetId;
-          if (embedded && createdId) setSdkDraft((previous) => previous.id || previous.bin || previous.label ? previous : { ...previous, targetId: createdId });
           await reload();
         });
-      }, [submit, request, targetDraft, reload, targets, dockerServersLoaded, dockerServersBusy, dockerServers, loadDockerServers, windowsHost, corrupted, embedded]);
+      }, [submit, request, targetDraft, reload, targets, dockerServersLoaded, dockerServersBusy, dockerServers, loadDockerServers, windowsHost, corrupted]);
       useEffect(() => {
         if (highlightedTargetId === null) return;
         const row = globalThis.document?.querySelector?.('.rd-settings [data-target-id][aria-current="true"]');
@@ -6512,8 +6936,12 @@ ${confirmOverwriteText({
           return;
         }
         setPendingSdkDelete(null);
+        if (sdkDraft.id === sdkId) {
+          sdkOpenerRef.current = null;
+          setSdkEditorOpen(false);
+        }
         await reload();
-      }), [submit, request, reload, corrupted]);
+      }), [submit, request, reload, corrupted, sdkDraft.id]);
       const forceRemoveSdk = useCallback(() => {
         if (pendingSdkDelete === null) return;
         const { sdkId } = pendingSdkDelete;
@@ -6525,9 +6953,13 @@ ${confirmOverwriteText({
           }
           setPendingSdkDelete(null);
           setSdkFormError(null);
+          if (sdkDraft.id === sdkId) {
+            sdkOpenerRef.current = null;
+            setSdkEditorOpen(false);
+          }
           await reload();
         });
-      }, [pendingSdkDelete, submit, request, reload]);
+      }, [pendingSdkDelete, submit, request, reload, sdkDraft.id]);
       const saveLogMemory = useCallback(() => submit(async () => {
         if (corrupted !== null) return;
         const parsed = logMemoryParse(logMemoryText, logMemory);
@@ -6557,10 +6989,6 @@ ${confirmOverwriteText({
         const first = distros.find((item) => typeof item === "string" && item.trim() !== "");
         if (first !== void 0) setTargetDraft((previous) => previous.distro.trim() === "" ? { ...previous, distro: first } : previous);
       }, [environments, targetDraft.distro]);
-      const selectSdkId = (id) => {
-        const found = sdks.find((item) => item.id === id.trim());
-        setSdkDraft(found ? sdkDraftOf(found, sdkDraft, sdkBinTouched) : { ...sdkDraft, id });
-      };
       const textField = (value, onChange, label, key, options = {}) => h("label", { key, className: "rd-field", title: options.title ?? "" }, [
         h("span", { key: "label", className: "rd-field-label" }, label),
         h("input", {
@@ -6589,7 +7017,7 @@ ${confirmOverwriteText({
         ])
       ]);
       const logMemoryRange = logMemory === null || logMemory.min === null || logMemory.max === null ? null : `取值 ${logMemory.min} 到 ${logMemory.max} MiB${logMemory.default === null ? "" : `，默认 ${logMemory.default} MiB`}`;
-      const logMemoryBlock = h("div", { key: "log-memory", className: "rd-settings-block", "data-settings": "log-memory" }, [
+      const logMemoryBlock = h("div", { key: "log-memory", className: "rd-settings-block rd-settings-card", "data-settings": "log-memory" }, [
         h(
           "div",
           { key: "description", className: "rd-settings-column" },
@@ -6657,6 +7085,26 @@ ${confirmOverwriteText({
       const activeGroup = visibleGroups.find((group) => group.id === environmentTab) ?? visibleGroups[0];
       const remoteMode = activeGroup.id === "remote";
       const groupTypeOptions = (group) => targetTypeOptions.filter((type) => group.types.includes(type));
+      const freshTargetDraft = () => {
+        const types2 = groupTypeOptions(activeGroup);
+        const type = types2.includes(targetDraft.type) ? targetDraft.type : types2[0] ?? DOCKER_TARGET_TYPE;
+        const serverId = type === DOCKER_TARGET_TYPE && dockerServers.some((item) => item.serverId === "local") ? "local" : "";
+        return { ...EMPTY_DRAFT, type, serverId };
+      };
+      const openNewTarget = (opener = globalThis.document?.activeElement ?? null) => {
+        targetOpenerRef.current = opener;
+        setTargetDraft(freshTargetDraft());
+        setTargetFormError(null);
+        setHighlightedTargetId(null);
+        setTargetFocusTick((previous) => previous + 1);
+        setTargetEditorOpen(true);
+      };
+      const closeTargetEditor = () => {
+        setTargetEditorOpen(false);
+        setTargetFormError(null);
+        setHighlightedTargetId(null);
+        setTargetDraft(freshTargetDraft());
+      };
       const switchGroup = (group) => {
         setEnvironmentTab(group.id);
         const typesOfGroup = groupTypeOptions(group);
@@ -6666,6 +7114,10 @@ ${confirmOverwriteText({
           setTargetDraft({ ...targetDraft, type: nextType, serverId });
         }
         setHighlightedTargetId(null);
+        setTargetFormError(null);
+        targetOpenerRef.current = null;
+        dockerManagerOpenerRef.current = null;
+        setTargetEditorOpen(false);
         setDockerManagerOpen(false);
       };
       const activeRows = targets.filter((item) => activeGroup.types.includes(item.type));
@@ -6687,7 +7139,6 @@ ${confirmOverwriteText({
           });
         }
       });
-      const prefix = embedded ? "rd-editor" : "rd";
       const groupTabs = h(
         "div",
         { key: "group-tabs", className: "rd-settings-subtabs", role: "tablist", "aria-label": "运行环境分组" },
@@ -6696,8 +7147,8 @@ ${confirmOverwriteText({
           type: "button",
           role: "tab",
           className: "rd-settings-subtab",
-          id: `${prefix}-target-tab-${group.id}`,
-          "aria-controls": `${prefix}-target-group`,
+          id: `rd-target-tab-${group.id}`,
+          "aria-controls": "rd-target-group",
           "aria-selected": group.id === activeGroup.id,
           tabIndex: group.id === activeGroup.id ? 0 : -1,
           "data-settings": `target-tab-${group.id}`,
@@ -6705,7 +7156,7 @@ ${confirmOverwriteText({
           onKeyDown: (event) => navigate(event, index, visibleGroups, switchGroup)
         }, group.title))
       );
-      const targetRows = activeRows.length === 0 ? h("div", { className: "rd-empty" }, `还没有${activeGroup.title}`) : h("ul", { className: "rd-settings-list" }, activeRows.map(targetRow));
+      const targetRows = activeRows.length === 0 ? h("div", { key: "targets-empty", className: "rd-empty" }, `还没有${activeGroup.title}`) : h("ul", { key: "targets", className: "rd-settings-list" }, activeRows.map(targetRow));
       const newTargetForm = h("div", { key: "new-target", className: "rd-new-target" }, [
         h("div", { key: "row-1", className: "rd-field-row" }, [
           textField(targetDraft.name, (value) => {
@@ -6763,7 +7214,10 @@ ${confirmOverwriteText({
                   disabled: dockerServersBusy || !dockerServersLoaded || dockerServersError !== null,
                   "data-settings": "docker-servers-manage",
                   hidden: targetDraft.serverId === "wslc",
-                  onClick: () => setDockerManagerOpen(true)
+                  onClick: (event) => {
+                    dockerManagerOpenerRef.current = event.currentTarget;
+                    setDockerManagerOpen(true);
+                  }
                 }, "管理服务器")
               ]);
             }
@@ -6786,7 +7240,15 @@ ${confirmOverwriteText({
           );
         })(),
         targetFormError === null ? null : h("div", { key: "target-error", className: "rd-warn", role: "alert", "data-settings": "target-form-error" }, targetFormError),
-        h("div", { key: "row-3", className: "rd-field-row" }, [
+        h("div", { key: "row-3", className: "rd-field-row rd-settings-editor__actions" }, [
+          h("button", {
+            key: "cancel",
+            type: "button",
+            className: "rd-button",
+            disabled: busy,
+            "data-settings": "target-cancel",
+            onClick: () => closeTargetEditor()
+          }, "取消"),
           h("button", {
             key: "create",
             type: "button",
@@ -6799,10 +7261,36 @@ ${confirmOverwriteText({
           }, toolIcon("add"), "新建目标")
         ])
       ]);
+      const openNewSdk = (opener = globalThis.document?.activeElement ?? null) => {
+        sdkOpenerRef.current = opener;
+        setSdkBinTouched(false);
+        setSdkDraft((previous) => ({ ...previous, id: "", label: "", bin: "" }));
+        setSdkFormError(null);
+        setSdkFocusTick((previous) => previous + 1);
+        setSdkEditorOpen(true);
+      };
+      const openEditSdk = (item, opener = globalThis.document?.activeElement ?? null) => {
+        sdkOpenerRef.current = opener;
+        setSdkBinTouched(false);
+        setSdkDraft(sdkDraftOf(item));
+        setSdkFormError(null);
+        setSdkFocusTick((previous) => previous + 1);
+        setSdkEditorOpen(true);
+      };
+      const closeSdkEditor = () => {
+        setSdkEditorOpen(false);
+        setSdkFormError(null);
+        setPendingSdkDelete(null);
+        setHighlightedTargetId(null);
+      };
       const sdkRows = sdks.length === 0 ? h("div", { key: "sdks", className: "rd-empty" }, "还没有 SDK 条目") : h(
         "ul",
         { key: "sdks", className: "rd-settings-list" },
-        sdks.map((item) => h("li", { key: item.id, className: "rd-settings-item" }, [
+        sdks.map((item) => h("li", {
+          key: item.id,
+          className: "rd-settings-item",
+          "aria-current": sdkEditorOpen && sdkDraft.id === item.id ? "true" : void 0
+        }, [
           h("span", { key: "label", className: "rd-sdk-instance-name", title: item.id }, item.label || item.id),
           h("span", { key: "name", className: "rd-settings-name", title: item.bin }, sdkRowLabelOf({
             envLabel: sdkEnvironmentLabelOf(item.targetId, targets, dockerServers).label,
@@ -6826,10 +7314,9 @@ ${confirmOverwriteText({
               className: "rd-button",
               disabled: busy || corrupted !== null,
               "aria-label": `编辑 SDK ${item.label}`,
-              onClick: () => {
-                setSdkBinTouched(false);
-                setSdkDraft(sdkDraftOf(item, {}, false));
-              }
+              "aria-expanded": sdkEditorOpen && sdkDraft.id === item.id ? "true" : "false",
+              "aria-controls": "rd-sdk-editor",
+              onClick: (event) => openEditSdk(item, event.currentTarget)
             }, "编辑"),
             item.isDefault ? null : h("button", {
               key: "default-action",
@@ -6887,12 +7374,6 @@ ${confirmOverwriteText({
           ),
           sdkDetect?.type === sdkDraft.type && sdkDetect.pending ? h("span", { key: "detect", className: "rd-settings-hint", role: "status", "data-settings": "sdk-detect" }, "正在探测本机 SDK…") : sdkDetect?.type === sdkDraft.type && sdkDetect.items.length > 0 ? h("span", { key: "detect", className: "rd-settings-hint", role: "status", "data-settings": "sdk-detect" }, `已探测到本机 ${sdkDetect.items.length} 个安装，可下拉选择或手动输入`) : sdkDetect?.type === sdkDraft.type && sdkDraft.type !== GENERIC_SDK_TYPE ? h("span", { key: "detect", className: "rd-settings-hint", role: "status", "data-settings": "sdk-detect" }, "没有探测到本机安装，可手动输入 bin 目录") : null
         ]),
-        h(
-          "details",
-          { key: "id-options" },
-          h("summary", null, "高级选项"),
-          textField(sdkDraft.id, selectSdkId, "条目 ID", "sdk-id", { placeholder: "自动生成", dataSettings: "sdk-id" })
-        ),
         sdkFormError === null ? null : h("div", { key: "sdk-error", className: "rd-warn", role: "alert", "data-settings": "sdk-form-error" }, sdkFormError),
         pendingSdkDelete === null ? null : h(
           "div",
@@ -6935,7 +7416,15 @@ ${confirmOverwriteText({
             }, "取消")
           ])
         ),
-        h("div", { key: "row-3", className: "rd-field-row" }, [
+        h("div", { key: "row-3", className: "rd-field-row rd-settings-editor__actions" }, [
+          h("button", {
+            key: "cancel",
+            type: "button",
+            className: "rd-button",
+            disabled: busy,
+            "data-settings": "sdk-cancel",
+            onClick: closeSdkEditor
+          }, "取消"),
           h("button", {
             key: "save",
             type: "button",
@@ -6945,13 +7434,71 @@ ${confirmOverwriteText({
           }, toolIcon("save"), "保存 SDK")
         ])
       ]);
-      const management = (listTitle, rows, formTitle, form) => h(
+      const management = ({
+        listTitle,
+        listSettings,
+        rows,
+        count,
+        actionLabel,
+        actionSettings,
+        onAction,
+        editorTitle,
+        editorSettings,
+        editorId,
+        editor,
+        editorRef,
+        editorOpen,
+        onCloseEditor
+      }) => h(
         "div",
         { className: "rd-settings-management" },
-        h("section", { className: "rd-settings-column" }, h("h3", { className: "rd-settings-title" }, listTitle), rows),
-        h("section", { className: "rd-settings-column" }, h("h3", { className: "rd-settings-title" }, formTitle), form)
+        h("section", { key: "list", className: "rd-settings-column rd-settings-card", "data-settings": listSettings }, [
+          h("div", { key: "head", className: "rd-settings-section-head" }, [
+            h("div", { key: "heading", className: "rd-settings-heading" }, [
+              h("h3", { key: "title", className: "rd-settings-title" }, listTitle),
+              h("span", { key: "count", className: "rd-settings-count" }, `${count} 项`)
+            ]),
+            h("button", {
+              key: "new",
+              type: "button",
+              className: editorOpen ? "rd-button" : "rd-button rd-button-primary",
+              disabled: busy || corrupted !== null,
+              "data-settings": actionSettings,
+              "aria-expanded": editorOpen ? "true" : "false",
+              "aria-controls": editorId,
+              onClick: (event) => onAction(event.currentTarget)
+            }, toolIcon("add"), actionLabel)
+          ]),
+          rows
+        ]),
+        h("section", {
+          key: "editor",
+          id: editorId,
+          ref: editorRef,
+          tabIndex: -1,
+          className: "rd-settings-column rd-settings-editor",
+          "data-settings": editorSettings,
+          "aria-label": editorTitle,
+          hidden: editorOpen === false
+        }, [
+          h("div", { key: "head", className: "rd-settings-editor__head" }, [
+            h("h3", { key: "title", tabIndex: -1, className: "rd-settings-editor__title" }, editorTitle),
+            h("button", {
+              key: "close",
+              type: "button",
+              className: "rd-icon-button",
+              title: "关闭编辑",
+              "aria-label": "关闭编辑",
+              disabled: busy,
+              "data-settings": `${editorSettings}-close`,
+              "aria-controls": editorId,
+              onClick: onCloseEditor
+            }, toolIcon("close"))
+          ]),
+          editor
+        ])
       );
-      const dockerManager = dockerManagerOpen === true ? h("div", { key: "docker-manager", className: "rd-settings-inline-manager", "data-settings": "docker-manager" }, [
+      const dockerManager = dockerManagerOpen === true ? h("div", { key: "docker-manager", ref: dockerManagerRef, className: "rd-settings-inline-manager", "data-settings": "docker-manager" }, [
         serverManager(false)
       ]) : null;
       const serversStatus = !dockerServersLoaded || dockerServersBusy ? h("div", { className: "rd-settings-hint", role: "status" }, "加载中…") : dockerServersError === null ? null : h(
@@ -6969,12 +7516,27 @@ ${confirmOverwriteText({
           {
             className: "rd-settings-column",
             "data-settings": `target-group-${activeGroup.id}`,
-            id: `${prefix}-target-group`,
+            id: "rd-target-group",
             role: "tabpanel",
-            "aria-labelledby": `${prefix}-target-tab-${activeGroup.id}`
+            "aria-labelledby": `rd-target-tab-${activeGroup.id}`
           },
           activeGroup.id === "wsl" ? null : serversStatus,
-          remoteMode ? serversStatus === null && h("div", { "data-settings": "ssh-connections-page" }, serverManager(true)) : management("运行环境", targetRows, `新建${activeGroup.title}`, newTargetForm)
+          remoteMode ? serversStatus === null && h("div", { "data-settings": "ssh-connections-page" }, serverManager(true)) : management({
+            listTitle: "运行环境",
+            listSettings: "target-list",
+            rows: targetRows,
+            count: activeRows.length,
+            actionLabel: "新建运行环境",
+            actionSettings: "target-new",
+            onAction: openNewTarget,
+            editorTitle: `新建${activeGroup.title}`,
+            editorSettings: "target-editor",
+            editorId: "rd-target-editor",
+            editor: newTargetForm,
+            editorRef: targetEditorRef,
+            editorOpen: targetEditorOpen,
+            onCloseEditor: closeTargetEditor
+          })
         ),
         dockerManager
       );
@@ -6982,18 +7544,35 @@ ${confirmOverwriteText({
         { id: "sdks", label: "SDK", content: h(
           "div",
           { className: "rd-settings-column" },
-          corrupted === null ? management("已配置的 SDK", sdkRows, sdks.some((item) => item.id === sdkDraft.id) ? "编辑 SDK" : "新建 SDK", newSdkForm) : [corrupted, sdkRows].filter(Boolean),
-          h(
-            "details",
-            { "data-settings": "sdk-templates" },
-            h("summary", null, "管理命令模板"),
-            corrupted === null && (activeTab === "sdks" || sdkProfiles !== null) ? h(ProfilesSection, { onProfiles: setSdkProfiles, initialProfiles: sdkProfiles }) : null
-          )
+          corrupted === null ? management({
+            listTitle: "已配置的 SDK",
+            listSettings: "sdk-list",
+            rows: sdkRows,
+            count: sdks.length,
+            actionLabel: "新建 SDK",
+            actionSettings: "sdk-new",
+            onAction: openNewSdk,
+            editorTitle: sdks.some((item) => item.id === sdkDraft.id) ? "编辑 SDK" : "新建 SDK",
+            editorSettings: "sdk-editor",
+            editorId: "rd-sdk-editor",
+            editor: newSdkForm,
+            editorRef: sdkEditorRef,
+            editorOpen: sdkEditorOpen,
+            onCloseEditor: closeSdkEditor
+          }) : [corrupted, sdkRows].filter(Boolean)
         ) },
         { id: "targets", label: "执行目标", content: targetsContent },
-        { id: "memory", label: LOG_MEMORY_TITLE, content: logMemoryBlock }
+        // 类型定义同时供 SDK 类型候选使用，因此挂载即读取；管理入口统一放在其他设置。
+        { id: "other", label: OTHER_SETTINGS_TITLE, content: [
+          logMemoryBlock,
+          h(
+            "details",
+            { key: "sdk-templates", className: "rd-settings-disclosure", "data-settings": "sdk-templates" },
+            h("summary", null, "管理命令模板"),
+            corrupted === null ? h(ProfilesSection, { onProfiles: setSdkProfiles, initialProfiles: sdkProfiles }) : null
+          )
+        ] }
       ];
-      if (embedded) tabs.splice(2);
       const navigate = (event, index, items, activate) => {
         const count = items.length;
         const next = { ArrowRight: (index + 1) % count, ArrowLeft: (index + count - 1) % count, Home: 0, End: count - 1 }[event.key];
@@ -7005,7 +7584,7 @@ ${confirmOverwriteText({
       return h(
         "div",
         { className: "rd-settings" },
-        embedded ? null : h("h2", null, "运行看板"),
+        h("h2", null, "运行看板"),
         h(
           "div",
           { className: "rd-settings-tabs", role: "tablist", "aria-label": "运行看板设置" },
@@ -7013,9 +7592,9 @@ ${confirmOverwriteText({
             key: id,
             type: "button",
             role: "tab",
-            id: `${prefix}-tab-${id}`,
+            id: `rd-tab-${id}`,
             className: "rd-settings-tab",
-            "aria-controls": `${prefix}-panel-${id}`,
+            "aria-controls": `rd-panel-${id}`,
             "aria-selected": id === activeTab,
             tabIndex: id === activeTab ? 0 : -1,
             onClick: () => setActiveTab(id),
@@ -7032,9 +7611,9 @@ ${confirmOverwriteText({
         }) : null,
         tabs.map(({ id, content }) => h("div", {
           key: id,
-          id: `${prefix}-panel-${id}`,
+          id: `rd-panel-${id}`,
           role: "tabpanel",
-          "aria-labelledby": `${prefix}-tab-${id}`,
+          "aria-labelledby": `rd-tab-${id}`,
           className: "rd-settings-panel",
           hidden: activeTab !== id,
           tabIndex: 0
@@ -7042,89 +7621,6 @@ ${confirmOverwriteText({
       );
     };
   }
-
-  // src/lib/state.mjs
-  var NON_TERMINAL_STATES = Object.freeze([
-    "queued",
-    "building",
-    "starting",
-    "running",
-    "stopping",
-    "restarting",
-    "stop-unconfirmed-live",
-    "stop-unconfirmed-cleanup"
-  ]);
-  var TERMINAL_STATES = Object.freeze([
-    "exited",
-    "stopped",
-    "failed-spawn",
-    "failed-beforeRun",
-    "failed-build",
-    "failed-exit"
-  ]);
-  var ALL_STATES = Object.freeze([...NON_TERMINAL_STATES, ...TERMINAL_STATES]);
-  var STATE_SET = new Set(ALL_STATES);
-  var TERMINAL_SET = new Set(TERMINAL_STATES);
-  var isConfirmedTerminal = (state) => TERMINAL_SET.has(state);
-  var UNCONFIRMED_STATES = Object.freeze(["stop-unconfirmed-live", "stop-unconfirmed-cleanup"]);
-  var UNCONFIRMED_SET = new Set(UNCONFIRMED_STATES);
-  var PREPARING_STATES = Object.freeze(["queued", "building", "starting", "restarting"]);
-  var PREPARING_SET = new Set(PREPARING_STATES);
-  var BADGES = Object.freeze({
-    PREPARING: "准备中",
-    RUNNING: "运行中",
-    STOPPED: "已停止"
-  });
-  var BADGE_OF = Object.freeze({
-    queued: BADGES.PREPARING,
-    building: BADGES.PREPARING,
-    starting: BADGES.PREPARING,
-    restarting: BADGES.PREPARING,
-    running: BADGES.RUNNING,
-    stopping: BADGES.RUNNING,
-    "stop-unconfirmed-live": BADGES.RUNNING,
-    "stop-unconfirmed-cleanup": BADGES.STOPPED,
-    exited: BADGES.STOPPED,
-    stopped: BADGES.STOPPED,
-    "failed-spawn": BADGES.STOPPED,
-    "failed-beforeRun": BADGES.STOPPED,
-    "failed-build": BADGES.STOPPED,
-    "failed-exit": BADGES.STOPPED
-  });
-  function badgeOf(state) {
-    const badge = BADGE_OF[state];
-    if (badge === void 0) throw new Error(`未知内部状态: ${state}`);
-    return badge;
-  }
-  var AUX_OF = Object.freeze({
-    stopping: "停止处理中",
-    "stop-unconfirmed-live": "停止未确认",
-    "stop-unconfirmed-cleanup": "停止清理未确认"
-  });
-  function auxiliaryMarkOf(state) {
-    return AUX_OF[state] ?? null;
-  }
-  var FAILED_STATES = Object.freeze(["failed-spawn", "failed-beforeRun", "failed-build", "failed-exit"]);
-  var FAILED_SET = new Set(FAILED_STATES);
-  var hasFailureMark = (state) => FAILED_SET.has(state);
-  var FAILURE_CAUSE = Object.freeze({
-    SPAWN: "failed-spawn",
-    BEFORE_RUN: "failed-beforeRun",
-    BUILD: "failed-build",
-    EXIT: "failed-exit",
-    INTERRUPTED: "interrupted",
-    USER_STOP: "user-stop"
-  });
-  var STOP_PATH_STATES = Object.freeze(["stopping"]);
-  var STOP_PATH_SET = new Set(STOP_PATH_STATES);
-  var INTERRUPTED_FROM_VALUES = Object.freeze(["running", "stopping"]);
-  var INTERRUPTED_FROM_SET = new Set(INTERRUPTED_FROM_VALUES);
-  var PROBE_RESULTS = Object.freeze({
-    RUNNING: "running",
-    EXITED_CARRIER_CLEAN: "exited-carrier-clean",
-    EXITED_CARRIER_DIRTY: "exited-carrier-dirty",
-    FAILED: "probe-failed"
-  });
 
   // src/client-list/format.js
   var IDLE_PREFIX = "idle:";
@@ -7173,6 +7669,9 @@ ${confirmOverwriteText({
       manageGroup: "移到分组",
       moveOutGroup: "移出分组",
       moveToNewGroup: "新建分组…",
+      searchLog: "搜索日志",
+      clearDisplay: "清空显示",
+      restoreDisplay: "恢复显示",
       copyConfigId: "复制 configId",
       copyRunId: "复制 runId"
     }),
@@ -7562,6 +8061,12 @@ ${confirmOverwriteText({
     };
   }
   var TERMINAL = /* @__PURE__ */ new Set(["exited", "stopped", "failed-spawn", "failed-beforeRun", "failed-build", "failed-exit"]);
+  function logMenuOf({ searchable = false, clearLabel = listText.menu.clearDisplay, clearDisabled = true } = {}) {
+    return [
+      { id: "searchLog", text: listText.menu.searchLog, enabled: searchable === true },
+      { id: "clearDisplay", text: clearLabel, enabled: clearDisabled === false }
+    ];
+  }
   var STOPPABLE = /* @__PURE__ */ new Set(["queued", "building", "starting", "running", "stopping", "restarting", "stop-unconfirmed-live"]);
   function buttonTableOf({ state, gray, stopForce = false, cancelRestart = false }) {
     const owned = state !== "idle";
@@ -9254,7 +9759,7 @@ ${confirmOverwriteText({
         more: "M3 8h.5M7.75 8h.5M12.5 8h.5",
         targets: "M2 2h12v9H2zM8 11v3M5 14h6M6 5l3 1.5L6 8z",
         sdks: "M8 1.5 14 5v6l-6 3.5L2 11V5zM2 5l6 3.5L14 5M8 8.5v6M5 3.25l6 3.5",
-        memory: "M3 3h10v10H3zM6 6h4v4H6zM6 1v2m4-2v2M6 13v2m4-2v2M1 6h2m-2 4h2m10-4h2m-2 4h2",
+        other: "M1.5 3.5h13M1.5 8h13M1.5 12.5h13M4.5 2v3M11 6.5v3M6.5 11v3",
         environment: "M1 8h3l2-5 4 10 2-5h3",
         trash: "M2 4h12M6 4V2h4v2M4 4l1 10h6l1-10M7 7v4m2-4v4",
         star: "M8 1.5l2 4.2 4.6.6-3.3 3.3.8 4.6L8 12l-4.1 2.2.8-4.6-3.3-3.3L6 5.7z",
@@ -9266,8 +9771,6 @@ ${confirmOverwriteText({
         visible: "M1 8Q8 -2 15 8 8 18 1 8ZM10 8a2 2 0 1 1-4 0 2 2 0 1 1 4 0",
         save: "M2 2h9l3 3v9H2zM5 2v4h5V2M5 14V9h6v5",
         search: "M11 6.5a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0ZM10 10l4 4",
-        clear: "M2 3h12M2 7h8M2 11h4M9 10l5 5M14 10l-5 5",
-        restore: "M6 2 2 6l4 4M2 6h8a4 4 0 0 1 0 8H7",
         reload: "M14 8a6 6 0 1 1-6-6c1.68 0 3.29.67 4.49 1.83L14 5.33M14 2v3.33h-3.33",
         close: "M3 3l10 10M13 3 3 13"
       };
@@ -9292,6 +9795,7 @@ ${confirmOverwriteText({
       const BALL_SIZE = 44;
       const BALL_SIDE = { LEFT: "left", RIGHT: "right" };
       const VIEWPORT_MARGIN = 16;
+      const BALL_SNAP_THRESHOLD = 10;
       const PANEL_WIDTH = 760;
       const LIST_MIN_WIDTH = 220;
       const LOG_MIN_WIDTH = 340;
@@ -9530,7 +10034,8 @@ ${SCAN_KIND_TONE_RULES}
 .rd-more > summary::-webkit-details-marker { display: none; }
 .rd-more > summary svg { stroke-width: 2.5; }
 .rd-more[open] > summary { color: var(--rd-accent); background: var(--rd-bg-hover); }
-.rd-more > .rd-listbar { position: absolute; inset: calc(100% + 3px) 0 auto auto; z-index: 50; width: max-content; padding: 10px 12px; background: var(--rd-bg-panel); border: 1px solid var(--rd-line); border-radius: var(--dsw-radius-md); }
+.rd-more > .rd-listbar { position: absolute; inset: calc(100% + 3px) 0 auto auto; z-index: 50; width: max-content; padding: 10px 12px; background: var(--rd-bg-panel); border: 1px solid var(--rd-line); border-radius: var(--dsw-radius-md); flex-direction: column; align-items: stretch; gap: 4px; }
+.rd-more__log-actions { display: flex; flex-direction: column; gap: 2px; padding-top: 4px; border-top: 1px solid var(--rd-line-soft); }
 .rd-float-close {
   border: none;
   background: transparent;
@@ -9677,6 +10182,57 @@ ${SCAN_KIND_TONE_RULES}
 }
 /* 列表区顶部一行:只放「显示全部隐藏配置」,与工作区头那一行分开 */
 .rd-listbar { display: flex; align-items: center; gap: 8px; padding: 2px 4px 6px; }
+/* 配置列表搜索:吸在列表区顶部,滚动长列表时仍可马上改词 */
+.rd-list-search {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 4px 6px;
+  margin-bottom: 2px;
+  background: var(--rd-bg-panel);
+  border-bottom: 1px solid var(--rd-line-soft);
+}
+.rd-list-search__row { position: relative; display: flex; align-items: center; }
+.rd-list-search__icon {
+  position: absolute;
+  left: 8px;
+  display: inline-flex;
+  color: var(--rd-text-3);
+  pointer-events: none;
+}
+.rd-list-search__icon svg { display: block; width: 14px; height: 14px; }
+.rd-list-search__input { width: 100%; height: 28px; padding: 0 32px; }
+.rd-list-search__input::-webkit-search-cancel-button { display: none; }
+.rd-list-search__clear {
+  position: absolute;
+  right: 2px;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--rd-text-3);
+  cursor: pointer;
+}
+.rd-list-search__clear:hover { background: var(--rd-bg-hover); color: var(--rd-text); }
+.rd-list-search__clear:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: 0; }
+.rd-list-search__clear svg { display: block; width: 14px; height: 14px; }
+.rd-list-search__summary { color: var(--rd-text-3); font-size: 11px; line-height: 16px; padding-inline: 4px; }
+.rd-list-search-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 8px;
+  color: var(--rd-text-3);
+  font-size: 12px;
+}
 /* 工作区行:32px、12.5px/600 标题、底部 hairline 与列表主体隔开 */
 .rd-workspace {
   display: flex;
@@ -9781,7 +10337,7 @@ ${SCAN_KIND_TONE_RULES}
 }
 /* 运行状态使用通行交通色，不跟随主题的通用状态槽位。 */
 .rd-dot { display: block; width: 8px; height: 8px; flex: none; border-radius: 50%; background: #d74444; }
-.rd-badge--preparing .rd-dot { background: #cf881a; }
+.rd-badge--preparing .rd-dot { background: #228b55; border-radius: 0; }
 .rd-badge--running .rd-dot { background: #228b55; }
 .rd-badge--stopped .rd-dot { background: #d74444; }
 .rd-badge--idle .rd-dot { width: 10px; height: 10px; background: transparent; border: 1.5px solid var(--rd-text-3); }
@@ -10325,6 +10881,7 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-log-pane .rd-log-guide span { color: var(--rd-text-2); line-height: 1.5; }
 /* ---------- 设置页:分区卡片 = subtle 底 + hairline + 8px 圆角 ---------- */
 .rd-settings { container-type: inline-size; display: flex; flex-direction: column; gap: 16px; font-size: 14px; line-height: 22px; padding: 12px; min-width: 0; width: 100%; max-width: 560px; color: var(--rd-text); }
+.rd-settings [hidden] { display: none !important; }
 .rd-settings > h2 { margin: 0; font: inherit; font-size: 18px; font-weight: 600; }
 /* L1 设置类:pill 容器 + 选中 wash 底,与宿主设置页同一语言 */
 .rd-settings-tabs { display: flex; gap: 2px; padding: 4px; border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-module-platform); overflow-x: auto; }
@@ -10373,8 +10930,21 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
   gap: 8px;
 }
 .rd-settings-management, .rd-settings-block { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
+.rd-settings-section-head, .rd-settings-editor__head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.rd-settings-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.rd-settings-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.rd-settings-count { display: inline-flex; align-items: center; min-height: 20px; padding: 0 8px; border: 1px solid var(--rd-line-soft); border-radius: var(--dsw-radius-sm); background: var(--rd-bg-subtle); color: var(--rd-text-2); font-size: 12px; line-height: 18px; white-space: nowrap; }
+.rd-settings-editor__title { margin: 0; font-size: 14px; font-weight: 600; line-height: 22px; color: var(--rd-text); }
+.rd-settings-management > .rd-settings-editor { gap: 12px; background: var(--rd-bg-subtle); border-color: var(--rd-line-soft); }
+.rd-settings-card { gap: 10px; }
+.rd-settings-card > .rd-settings-section-head { padding-bottom: 4px; }
+.rd-settings-editor__actions { padding-top: 12px; border-top: 1px solid var(--rd-line-soft); justify-content: flex-end; }
+.rd-sdk-profile-form { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .rd-settings-column { display: flex; flex-direction: column; min-width: 0; gap: 10px; }
 .rd-settings-column .rd-input { width: 100%; min-width: 0; box-sizing: border-box; }
+.rd-settings-disclosure { border: 1px solid var(--rd-line); border-radius: var(--dsw-radius-md); background: var(--rd-bg-panel); padding: 12px 16px; }
+.rd-settings-disclosure > summary { cursor: pointer; font-weight: 600; color: var(--rd-text); }
+.rd-settings-disclosure[open] > summary { margin-bottom: 8px; }
 .rd-sdk-profiles { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding-top: 12px; }
 .rd-sdk-profiles .rd-settings-list { max-height: min(36vh, 320px); overflow-y: auto; }
 .rd-sdk-profiles .rd-settings-item { padding-block: 0; }
@@ -10649,7 +11219,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 }
 /* 异常/错误输出按 IDEA 控制台的错误色 */
 .rd-log-text--error { color: var(--dsw-alias-state-error-primary); }
-/* 日志视图:上方标题行,下方「查找条 + 控制台」同处一个框内,对齐 IDEA 控制台内嵌查找条 */
+/* 日志视图:「查找条 + 控制台」同处一个框内,对齐 IDEA 控制台内嵌查找条 */
 .rd-logview { position: relative; display: flex; flex-direction: column; gap: 0; min-height: 0; flex: 1 1 auto; }
 .rd-logbox { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); overflow: hidden; }
 .rd-log-pane {
@@ -10661,38 +11231,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
   flex-basis: 0;
   flex-shrink: 1;
 }
-/* 日志标题与动作组保持单行,窄宽度时仅标题截断。 */
-.rd-logbar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: nowrap;
-  height: 28px;
-  padding: 0 4px 0 12px;
-  flex: 0 0 auto;
-  background: var(--dsw-alias-bg-layer-2);
-  color: var(--dsw-alias-label-primary);
-  border-bottom: 1px solid var(--dsw-alias-border-l2);
-}
-.rd-logbar__title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; font-size: 12px; color: var(--dsw-alias-label-primary); letter-spacing: 0.01em; }
-.rd-logbar__actions { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
-/* 日志工具条图标按钮。 */
-.rd-logbar__actions .rd-icon-button {
-  width: 28px;
-  height: 28px;
-  border: none;
-  border-radius: var(--dsw-radius-sm);
-  background: transparent;
-  color: var(--dsw-alias-label-secondary);
-  font-size: 13px;
-  line-height: 1;
-  cursor: pointer;
-  transition: background 80ms ease, color 80ms ease;
-}
-.rd-logbar__actions .rd-icon-button:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
-.rd-logbar__actions .rd-icon-button:active:not(:disabled) { background: var(--dsw-alias-bg-module-platform); }
-.rd-logbar__actions .rd-icon-button:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
-.rd-logbar__actions .rd-icon-button:disabled { opacity: 0.5; cursor: not-allowed; }
 /* 瞬时提示:悬浮不占位、不拦截点击,5 秒自消 */
 .rd-toast {
   position: absolute;
@@ -11246,17 +11784,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const kept = merged.filter((row) => row.text !== "");
         return kept.length > LOG_MAX_LINES ? kept.slice(-LOG_MAX_LINES) : kept;
       }
-      function logTitleOf({ configId, label, cleared, roundSeq, clearedView, readFailed = false }) {
-        const parts = [];
-        const name = typeof label === "string" && label !== "" ? label : configId;
-        if (typeof name === "string" && name !== "") parts.push(name);
-        if (cleared === true) parts.push(`第 ${roundSeq ?? 1} 轮日志`);
-        if (clearedView === true) {
-          parts.push("已清空显示");
-          if (readFailed === true) parts.push("上次读取失败");
-        }
-        return parts.join(" · ");
-      }
       const stripTrailingCr = (text3) => {
         if (typeof text3 !== "string") return "";
         const withoutNewline = text3.replace(/\n$/, "");
@@ -11284,14 +11811,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         cleared: "已清空",
         content: "日志内容"
       };
-      const TOOLBAR_DISPLAYS = /* @__PURE__ */ new Set([LOG_DISPLAY.content, LOG_DISPLAY.cleared]);
+      const LOG_ACTION_DISPLAYS = /* @__PURE__ */ new Set([LOG_DISPLAY.content, LOG_DISPLAY.cleared]);
       const CONFIRMED_TERMINAL = /* @__PURE__ */ new Set(["exited", "stopped", "failed-spawn", "failed-beforeRun", "failed-build", "failed-exit"]);
       const FOLLOW_ON_RESTORE_STATES = /* @__PURE__ */ new Set(["cleared"]);
       const displaysContent = (state) => state?.clearedView !== true && state?.mode !== LOG_DISPLAY.cleared;
       const TRANSIENT_MS = 5 * 1e3;
       const PX_PER_LINE = 18;
       const transientText = {
-        cleared: (round) => `日志已清空，开始第 ${round} 轮日志`,
+        cleared: () => "日志已清空",
         replaced: () => "日志文件已被外部替换",
         ended: () => "日志流已结束",
         residue: (id) => `目标内可能有残留进程，标识 ${id}`
@@ -11310,13 +11837,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }
         return { mode: LOG_DISPLAY.content, missing: null };
       }
-      function logToolbarVisibleOf(displayMode) {
-        return TOOLBAR_DISPLAYS.has(displayMode);
+      function logActionsVisibleOf(displayMode) {
+        return LOG_ACTION_DISPLAYS.has(displayMode);
       }
-      function clearButtonOf(displayMode, clearedView) {
-        if (displayMode === LOG_DISPLAY.cleared) return { label: "恢复显示", disabled: false };
-        if (displayMode === LOG_DISPLAY.content && clearedView !== true) return { label: "清空显示", disabled: false };
-        return { label: "清空显示", disabled: true };
+      function clearDisplayOf(displayMode, clearedView) {
+        if (displayMode === LOG_DISPLAY.cleared) return { label: listText.menu.restoreDisplay, disabled: false };
+        if (displayMode === LOG_DISPLAY.content && clearedView !== true) return { label: listText.menu.clearDisplay, disabled: false };
+        return { label: listText.menu.clearDisplay, disabled: true };
       }
       function nextClearedView(clearedView, action) {
         const current = clearedView === true ? "cleared" : "shown";
@@ -11442,7 +11969,21 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const SearchBar = createSearchBar({ h, hooks: { useState, useRef, useEffect } });
       const DeepSearchModal = createDeepSearchModal({ h, hooks: { useState, useEffect, useRef } });
       const EditorView = createEditorView(h, { useState, useEffect, useRef, toolIcon });
-      const LogView = ({ runId, record, searchState, tail, corrupted, label: displayLabel = null, noRecord = false, onDeepOpen = null, deepOpenRef = null, onGeneration }) => {
+      const LogView = ({
+        runId,
+        generation = null,
+        record,
+        searchState,
+        tail,
+        corrupted,
+        noRecord = false,
+        onDeepOpen = null,
+        deepOpenRef = null,
+        onGeneration,
+        actionsRef = null,
+        onActionsChange = null,
+        onOpenMenu = null
+      }) => {
         const [lines, setLines] = useState([]);
         const [error, setError] = useState(null);
         const [follow, setFollow] = useState(true);
@@ -11688,7 +12229,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                   terminalSeq.current = null;
                   setClearedView(false);
                   clearedRef.current = false;
-                  showTransientRef.current?.("cleared", transientText.cleared(outcome.runSeq));
+                  showTransientRef.current?.("cleared", transientText.cleared());
                 }
                 await reload();
                 return;
@@ -11804,18 +12345,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         };
         const display = displayModeOf(displayState);
         const displayMode = display.mode;
-        const toolbarVisible = logToolbarVisibleOf(displayMode);
-        const clearButton = clearButtonOf(displayMode, clearedView);
+        const logActionsVisible = logActionsVisibleOf(displayMode);
+        const clearDisplay = clearDisplayOf(displayMode, clearedView);
         const showsContent = displaysContent({ clearedView, mode: displayMode });
-        const roundSeq = typeof runSeq === "number" ? runSeq : record?.runSeq ?? 1;
-        const title = displayMode === LOG_DISPLAY.unselected || displayMode === LOG_DISPLAY.noRecord ? displayLabel || "运行日志" : logTitleOf({
-          configId: record?.configId ?? null,
-          label: displayLabel,
-          cleared: displayState.cleared,
-          roundSeq,
-          clearedView,
-          readFailed: error !== null
-        });
+        const visibleLines = useMemo(() => visibleLogLinesOf(lines), [lines]);
+        const visibleLineSet = useMemo(() => new Set(visibleLines), [visibleLines]);
         const showTransient = useCallback((id, text3) => {
           toastQueueRef.current = [pushTransient(toastQueueRef.current[toastQueueRef.current.length - 1], id, text3)];
           setToastQueue(toastQueueRef.current);
@@ -11843,7 +12377,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         showTransientRef.current = showTransient;
         const findOriginRef = useRef(null);
         const openFindHere = useCallback(() => {
-          if (toolbarVisible === false || deepOpenRef?.current === true) return false;
+          if (logActionsVisible === false || deepOpenRef?.current === true) return false;
           if (!searchRef.current.open) {
             const box = logboxRef.current;
             const origin = box?.ownerDocument.activeElement;
@@ -11853,7 +12387,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           setSearchSeq((value) => value + 1);
           setSearchFocusReq((value) => value + 1);
           return true;
-        }, [toolbarVisible, deepOpenRef]);
+        }, [logActionsVisible, deepOpenRef]);
         useEffect(() => {
           if (toast === null) return void 0;
           const wait = Math.max(0, TRANSIENT_MS - (Date.now() - toast.shownAt));
@@ -11957,6 +12491,29 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (box !== null) box.scrollTop = box.scrollHeight;
           setViewBottom(true);
         }, []);
+        useEffect(() => {
+          if (actionsRef === null) return void 0;
+          const actions = {
+            runId,
+            generation,
+            searchable: logActionsVisible,
+            clearLabel: clearDisplay.label,
+            clearDisabled: clearDisplay.disabled,
+            search: openFindHere,
+            clear: onToggleClear
+          };
+          actionsRef.current = actions;
+          onActionsChange?.({
+            runId,
+            generation,
+            searchable: actions.searchable,
+            clearLabel: actions.clearLabel,
+            clearDisabled: actions.clearDisabled
+          });
+          return () => {
+            if (actionsRef.current === actions) actionsRef.current = null;
+          };
+        }, [actionsRef, onActionsChange, runId, generation, logActionsVisible, clearDisplay.label, clearDisplay.disabled, openFindHere, onToggleClear]);
         const handleFrame = useCallback(
           (frame) => {
             if (frame?.runId !== runId) return;
@@ -12120,20 +12677,20 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         useEffect(() => {
           if (searchModeRef.current === displayMode) return;
           searchModeRef.current = displayMode;
-          searchRef.current.recount({ lines: linesRef.current, clearedView });
+          searchRef.current.recount({ lines: visibleLogLinesOf(linesRef.current), clearedView });
           setSearchSeq((value) => value + 1);
         }, [displayMode, clearedView]);
         useEffect(() => {
-          searchRef.current.recount({ lines, clearedView });
+          searchRef.current.recount({ lines: visibleLines, clearedView });
           setSearchSeq((value) => value + 1);
-        }, [lines, clearedView]);
+        }, [visibleLines, clearedView]);
         const onSearchChange = useCallback((patch) => {
           const search = searchRef.current;
           if (typeof patch?.pattern === "string") search.setPattern(patch.pattern);
           for (const key of ["caseSensitive", "wholeWord", "regex"]) {
             if (typeof patch?.[key] === "boolean") search.setOption(key, patch[key]);
           }
-          search.recount({ lines: linesRef.current, clearedView: clearedRef.current });
+          search.recount({ lines: visibleLogLinesOf(linesRef.current), clearedView: clearedRef.current });
           if (patch?.step !== void 0) search.step(patch.step);
           setSearchSeq((value) => value + 1);
         }, []);
@@ -12154,8 +12711,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             h("div", null, "已清空显示"),
             error === null ? null : h("div", { className: "rd-muted" }, "上次读取失败")
           );
-        } else if (display.missing === "zeroLines" && lines.length === 0) body = h("div", { className: "rd-empty" }, "0 行");
-        else if (display.missing === "noOutput" && lines.length === 0) body = h("div", { className: "rd-empty" }, LOG_DISPLAY.noOutput);
+        } else if (display.missing === "zeroLines" && visibleLines.length === 0) body = h("div", { className: "rd-empty" }, "0 行");
+        else if (display.missing === "noOutput" && visibleLines.length === 0) body = h("div", { className: "rd-empty" }, LOG_DISPLAY.noOutput);
         const bars = useMemo(() => gapBarsOf({ lines, upGap: headGap, catchupGap, capGap, holes }), [lines, headGap, catchupGap, capGap, holes]);
         const barRow = (bar) => h("div", { key: bar.key, className: "rd-log-gap" }, bar.text);
         const textRowOf = (line) => {
@@ -12175,6 +12732,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (showsContent) {
           lines.forEach((line, index) => {
             for (const bar of gapBarsBeforeLine(bars, line, index)) rowsWithGaps.push(barRow(bar));
+            if (visibleLineSet.has(line) === false) return;
             const errorRow = line.stream === "stderr";
             rowsWithGaps.push(
               h(
@@ -12209,36 +12767,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         );
         return h(
           "div",
-          { className: "rd-panel rd-logview" },
-          h(
-            "div",
-            { className: "rd-logbar", role: "toolbar", "aria-label": "日志工具栏" },
-            h("div", { className: "rd-logbar__title", title }, title),
-            toolbarVisible ? h(
-              "div",
-              { className: "rd-logbar__actions" },
-              // 左侧标题、右侧搜索和清屏
-              // 一组方形图标按钮(悬停见义);清屏= IDEA 的 clearAll
-              h("button", {
-                type: "button",
-                className: "rd-button rd-icon-button",
-                "aria-label": "搜索",
-                title: "搜索",
-                onClick: openFindHere
-              }, toolIcon("search")),
-              h("button", {
-                type: "button",
-                className: "rd-button rd-icon-button",
-                "aria-label": clearButton.label,
-                "data-role": "clear-display",
-                title: clearButton.label,
-                disabled: clearButton.disabled,
-                onClick: onToggleClear
-              }, toolIcon(displayMode === LOG_DISPLAY.cleared ? "restore" : "clear"))
-            ) : null
-            // 日志标题栏右侧不再放第二个「收起面板」入口:真实收起由浮层面板标题栏的 × 负责,
-            // 原来那枚 × 只把 openLogRunId 置 null,会留下「列表仍选中、日志变未选中」的矛盾形态
-          ),
+          { className: "rd-panel rd-logview", onContextMenu: onOpenMenu ?? void 0 },
           // 查找条与日志区同处一个框内:查找条贴日志区顶部内嵌(IDEA 控制台查找条),
           // 深搜模态框按 rd-panel 定位,盖住整个面板;日志区是它之下的兄弟
           h(
@@ -12252,7 +12781,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               onDeep: (patch) => {
                 if (typeof patch?.pattern === "string" && patch.pattern !== searchRef.current.pattern) {
                   searchRef.current.setPattern(patch.pattern);
-                  searchRef.current.recount({ lines: linesRef.current, clearedView: clearedRef.current });
+                  searchRef.current.recount({ lines: visibleLogLinesOf(linesRef.current), clearedView: clearedRef.current });
                 }
                 onDeepOpen?.(patch?.deep ?? { pattern: searchRef.current.pattern, options: searchRef.current.options });
                 setSearchSeq((value) => value + 1);
@@ -12327,6 +12856,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           // 列表区的页面会话级状态:两个开关、其他工作区分组头的折叠标记、归零顺序与资格
           // (见 createListState)。当前工作区的用户分组折叠另走账本持久化
           list: createListState(),
+          // 当前工作区的配置列表搜索词;切换已加载工作区时清空
+          listQuery: "",
+          listSearchWorkspace: null,
           // 已加载工作区分组折叠写入串行队列:按工作区路径
           groupWriteQueue: /* @__PURE__ */ new Map(),
           // 正在提交的组:键是「工作区路径:组名」,提交期间禁用该组
@@ -12365,8 +12897,37 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const { ShowHiddenToggle, OtherHeader, Row, Menu, Confirm } = createListView({ React });
       const Panel = ({ barProps, dragTitle, closePanel, width, height }) => {
         const [version, bump] = useReducer((value) => value + 1, 0);
+        const [logActions, setLogActions] = useState(null);
+        const logActionsRef = useRef(null);
         const [busy, setBusy] = useState(false);
         const state = pageSession.state;
+        const openLogRun = pageSession.openLogRunId === null ? null : state.runs.find((run) => run.runId === pageSession.openLogRunId) ?? null;
+        const openLogGeneration = pageSession.openLogRunId === null ? null : `${pageSession.openLogRunId}:${openLogRun?.runSeq ?? "idle"}`;
+        const invokeLogAction = useCallback((id) => {
+          const actions = logActionsRef.current;
+          if (actions === null) return;
+          if (id === "searchLog") actions.search?.();
+          else if (id === "clearDisplay") actions.clear?.();
+        }, []);
+        const openLogMenu = useCallback((event) => {
+          if (event.defaultPrevented === true) return;
+          if (event.target?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+          const selection = event.currentTarget?.ownerDocument?.defaultView?.getSelection?.();
+          if (selection !== null && selection !== void 0 && selection.isCollapsed === false && event.currentTarget.contains(selection.anchorNode) === true) return;
+          const actions = logActionsRef.current;
+          if (actions === null || actions.generation !== openLogGeneration) return;
+          const items = logMenuOf(actions);
+          if (items.some((item) => item.enabled === true) === false) return;
+          event.preventDefault();
+          event.stopPropagation();
+          pageSession.menu = {
+            x: event.clientX ?? 0,
+            y: event.clientY ?? 0,
+            target: { kind: "log", runId: actions.runId, generation: actions.generation },
+            items
+          };
+          bump();
+        }, [bump, openLogGeneration]);
         useEffect(() => () => pageSession.rowDrag?.cancel(), []);
         const readFramesRef = useRef(null);
         const reportGeneration = useCallback((runSeq, kind, frame) => {
@@ -12907,7 +13468,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             onScanGroupToggle: toggleGroupEditorScan,
             onScanFilter: filterEditorScan,
             onScanImport: () => void importEditorScan(),
-            Manager: SettingsSection,
             onProjectMapping: (body) => fetchJson("/editor/project", { method: "POST", body: JSON.stringify(body) }, current.boundWorkspace.id),
             onRefreshCatalog: async () => {
               const generation = pageGeneration;
@@ -13620,6 +14180,20 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const rows = loadedRows(state);
         const extra = rows.runs.map((run) => pageSession.displayRows?.get(run.runId)).filter((config) => config && !rows.configs.some((c) => c.configId === config.configId));
         const displayConfigs = rows.configs.concat(extra);
+        const listSearchWorkspace = state.loaded === null ? null : `${state.loaded.id ?? ""}
+${state.loaded.path ?? ""}`;
+        if (pageSession.listSearchWorkspace !== listSearchWorkspace) {
+          pageSession.listSearchWorkspace = listSearchWorkspace;
+          pageSession.listQuery = "";
+        }
+        const listQuery = typeof pageSession.listQuery === "string" ? pageSession.listQuery : "";
+        const setListQuery = (value) => {
+          const next = typeof value === "string" ? value : "";
+          if (pageSession.listQuery === next) return;
+          pageSession.listQuery = next;
+          bump();
+        };
+        const clearListSearch = () => setListQuery("");
         const anomaly = anomalyOf({
           storeCorrupted: state.storeCorrupted,
           loadFailure: state.loadFailure,
@@ -13637,6 +14211,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           list: pageSession.list,
           selected: selectionOf(pageSession)
         });
+        const showListSearch = state.loaded !== null && state.storeCorrupted === false && (displayConfigs.length > 0 || plan.orphans.length > 0);
+        const listSearch = createListSearch(showListSearch ? listQuery : "");
         const workspaceItems = pageSession.workspaces?.list?.getSnapshot?.()?.items ?? [];
         const otherNames = plan.others.map((group) => ({
           path: group.path,
@@ -13755,27 +14331,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         };
         const endPacked = packEndNotices(pageSession.endNotices, { expanded: pageSession.endExpanded === true });
         const endToggle = pageSession.endNotices.length > 0 && (endPacked.expanded === true || endPacked.hiddenCount > 0);
-        const openLogRun = pageSession.openLogRunId === null ? null : state.runs.find((run) => run.runId === pageSession.openLogRunId) ?? null;
-        const needsFailure = hasFailureMark(openLogRun?.state) && !openLogRun.failureStage && !openLogRun.failureDetail && !Number.isInteger(openLogRun.exitCode);
-        useEffect(() => {
-          if (!needsFailure) return;
-          const { runId, runSeq, state: state2 } = openLogRun;
-          const matches = (row) => row.runId === runId && row.runSeq === runSeq && row.state === state2;
-          let active = true;
-          fetchJson("/runs").then((body) => {
-            if (!active) return;
-            const snapshot = readRunsResponse(body).runs?.find(matches);
-            const runs = pageSession.state.runs;
-            if (!snapshot || !runs.some(matches)) return;
-            const { failureStage, failureDetail, exitCode } = snapshot;
-            pageSession.state = { ...pageSession.state, runs: runs.map((row) => matches(row) ? { ...row, failureStage, failureDetail, exitCode } : row) };
-            bump();
-          }, () => {
-          });
-          return () => {
-            active = false;
-          };
-        }, [needsFailure, openLogRun?.runId, openLogRun?.runSeq, openLogRun?.state]);
         const logWorkspace = openLogRun?.workspace ?? pageSession.selectedWorkspacePath;
         const foreignLog = logWorkspace !== null && logWorkspace !== state.loaded?.path;
         const idleLogConfig = isIdleRunId(pageSession.openLogRunId) ? foreignLog ? selectedDisplay() : displayConfigs.find((config) => config.configId === pageSession.selectedConfigId) ?? selectedDisplay() : null;
@@ -13858,7 +14413,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const rowNodeOf = (row) => h(Row, {
           key: row.key ?? `row-${row.record?.runId ?? row.config?.configId}`,
           row: rowModelOf(row),
-          onRowPointerDown,
+          onRowPointerDown: listSearch.active ? null : onRowPointerDown,
           suppressClick,
           onSelect: () => selectRow(row),
           onAction: onRowAction,
@@ -13918,6 +14473,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             return;
           }
           const target = menu.target;
+          if (target?.kind === "log") {
+            if (target.generation === logActionsRef.current?.generation) invokeLogAction(item.id);
+            bump();
+            return;
+          }
           if (target === null || target.kind === "group") {
             if (target?.kind === "group" && item.id === "removeEmptyGroup") {
               const name = target.groupName;
@@ -14080,7 +14640,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           bump();
         };
         const startDrag = (event, dragId) => {
-          if (pageSession.rowDrag || event.button !== 0 || event.isPrimary === false) return;
+          if (listSearch.active || pageSession.rowDrag || event.button !== 0 || event.isPrimary === false) return;
           pageSession.rowClickGuard = false;
           if (!dragId || busy || anomaly !== ANOMALY.NONE || pageSession.editorState || pageSession.editorBusy) return;
           pageSession.rowDrag = beginListDrag(event, dragId, state, (dragged, batch) => {
@@ -14159,6 +14719,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const sequence = reduceSequence({ configs: displayConfigs, groups: state.groups });
         const rowByConfig = new Map(plan.configRows.map((row) => [row.config.configId, row]));
         const groupNames = new Set(state.groups.map((group) => group.name));
+        const listSearchTextOf = (row) => row.kind === "orphan" ? [row.label, row.inGroup ?? "", recordSearchTextOf(row.record)].join("\n") : [row.label ?? "", configSearchTextOf(row.config), recordSearchTextOf(row.record ?? { state: "idle" })].join("\n");
+        const visibleConfigRows = plan.configRows.filter((row) => row.visible === true);
+        const matchedConfigRows = listSearch.active ? new Set(visibleConfigRows.filter((row) => listSearch.matches(listSearchTextOf(row)))) : new Set(visibleConfigRows);
         const orphanRows = plan.orphans.map((orphan) => ({
           kind: "orphan",
           key: `orphan-${orphan.record.runId}`,
@@ -14169,7 +14732,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           temp: false,
           inGroup: groupNames.has(orphan.record.group) ? orphan.record.group : null,
           selected: selectionHit(orphan.record)
-        }));
+        })).filter((row) => listSearch.active === false || listSearch.matches(listSearchTextOf(row)));
+        const searchTotalCount = visibleConfigRows.length + plan.orphans.length;
+        const searchMatchCount = matchedConfigRows.size + orphanRows.length;
         const orphansOfGroup = (name) => orphanRows.filter((row) => row.inGroup === name);
         const flatOrphans = orphansOfGroup(null).map((row) => ({
           kind: "orphan",
@@ -14182,12 +14747,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (unit.kind === "group") {
             const collapsed = collapsedOf(unit);
             const writing = pageSession.groupWriteBusy.has(`${state.loaded?.path}:${unit.group}`);
-            const members = unit.members.map((config) => rowByConfig.get(config.configId)).filter((row2) => row2 !== void 0 && row2.visible === true);
+            const members = unit.members.map((config) => rowByConfig.get(config.configId)).filter((row2) => row2 !== void 0 && matchedConfigRows.has(row2));
             const orphans = orphansOfGroup(unit.group);
+            if (listSearch.active && members.length === 0 && orphans.length === 0) return [];
             const tempInside = members.some((row2) => row2.temp === true);
-            const effectiveCollapsed = collapsed && tempInside === false;
+            const effectiveCollapsed = listSearch.active ? false : collapsed && tempInside === false;
             const toggle = () => {
-              if (writing) return;
+              if (writing || listSearch.active) return;
               void toggleGroup(unit);
             };
             const head = h(
@@ -14200,7 +14766,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 tabIndex: 0,
                 "aria-expanded": effectiveCollapsed === false,
                 "aria-busy": writing === true,
-                title: writing ? "正在保存折叠状态" : effectiveCollapsed ? "展开分组" : "收起分组",
+                title: listSearch.active ? "搜索时自动展开" : writing ? "正在保存折叠状态" : effectiveCollapsed ? "展开分组" : "收起分组",
                 onClick: (event) => {
                   if (pageSession.rowClickGuard === true) {
                     pageSession.rowClickGuard = false;
@@ -14209,7 +14775,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                   }
                   toggle();
                 },
-                onPointerDown: (event) => onGroupPointerDown(event, unit, writing),
+                onPointerDown: listSearch.active ? void 0 : (event) => onGroupPointerDown(event, unit, writing),
                 onContextMenu: (event) => openGroupMenu(event, { groupName: unit.group, members: unit.members.length }),
                 onKeyDown: (event) => {
                   if (event.key !== "Enter" && event.key !== " ") return;
@@ -14219,14 +14785,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               },
               h("span", { className: "rd-group__caret", "aria-hidden": "true" }, effectiveCollapsed ? "▸" : "▾"),
               h("span", { className: "rd-group__title" }, unit.title),
-              h("span", { className: "rd-group__count" }, String(unit.members.length))
+              h("span", { className: "rd-group__count" }, String(listSearch.active ? members.length + orphans.length : unit.members.length))
             );
             if (effectiveCollapsed) return [head];
             const rows2 = [...members, ...orphans].sort((a, b) => (a.config?.order ?? a.record?.order ?? Infinity) - (b.config?.order ?? b.record?.order ?? Infinity));
             return [head, ...rows2.map(rowNodeOf)];
           }
           const row = rowByConfig.get(unit.config.configId);
-          return row === void 0 || row.visible !== true ? [] : [rowNodeOf(row)];
+          return row === void 0 || matchedConfigRows.has(row) === false ? [] : [rowNodeOf(row)];
         });
         const groupNodesOf = (group) => {
           const head = h(OtherHeader, {
@@ -14266,6 +14832,50 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const emptyState = displayConfigs.length === 0 && state.loaded !== null && anomaly !== ANOMALY.CONFIG_CORRUPTED;
         const { newConfig: newBlocked, editConfig: editBlocked } = grayReasonsOf({ anomaly });
         const showHiddenToggle = state.loaded !== null && displayConfigs.length > 0 && state.storeCorrupted === false;
+        const listSearchEmpty = showListSearch && listSearch.active && searchMatchCount === 0;
+        const listSearchBar = showListSearch ? h("div", { className: "rd-list-search", "data-role": "list-search", role: "search" }, [
+          h("div", { key: "row", className: "rd-list-search__row" }, [
+            h("span", { key: "icon", className: "rd-list-search__icon", "aria-hidden": "true" }, toolIcon("search")),
+            h("input", {
+              key: "input",
+              type: "search",
+              className: "rd-input rd-list-search__input",
+              value: listQuery,
+              placeholder: "搜索配置名称、命令、分组或状态",
+              "aria-label": "搜索当前工作区的运行配置",
+              "data-role": "list-search-input",
+              autoComplete: "off",
+              spellCheck: false,
+              onChange: (event) => setListQuery(event.currentTarget.value),
+              onKeyDown: (event) => {
+                if (event.key !== "Escape" || event.isComposing === true || event.nativeEvent?.isComposing === true || event.keyCode === 229) return;
+                event.preventDefault();
+                event.stopPropagation();
+                if (listQuery !== "") setListQuery("");
+                else event.currentTarget.blur();
+              }
+            }),
+            listQuery === "" ? null : h("button", {
+              key: "clear",
+              type: "button",
+              className: "rd-list-search__clear",
+              "data-role": "list-search-clear",
+              title: "清除搜索",
+              "aria-label": "清除搜索",
+              onClick: clearListSearch
+            }, toolIcon("close"))
+          ]),
+          listSearch.active ? h("div", {
+            key: "count",
+            className: "rd-list-search__summary",
+            "data-role": "list-search-count",
+            role: "status"
+          }, `匹配 ${searchMatchCount} / ${searchTotalCount} 项`) : null
+        ]) : null;
+        const currentLogActions = logActions !== null && logActions.generation === openLogGeneration ? logActions : null;
+        const logMenuItems = currentLogActions === null ? [] : logMenuOf(currentLogActions);
+        const logMenuVisible = logMenuItems.some((item) => item.enabled === true);
+        const moreVisible = showHiddenToggle || logMenuVisible;
         const resetLogOpenCountdown = () => {
           const next = openLogResetCountdown(pageSession);
           if (next === pageSession.logOpen) return;
@@ -14340,17 +14950,36 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               "aria-haspopup": "dialog",
               onClick: () => void openEditor("manage", pageSession.selectedWorkspacePath === state.loaded.path ? pageSession.selectedConfigId : null)
             }, toolIcon("configs"), h("span", null, "运行配置")),
-            showHiddenToggle ? h(
+            moreVisible ? h(
               "details",
               { className: "rd-more", ref: moreRef },
               h("summary", { className: "rd-float-reload", title: "更多", "aria-label": "更多" }, toolIcon("more")),
-              h("div", { className: "rd-listbar" }, h(ShowHiddenToggle, {
-                checked: currentList.showHidden === true,
-                onChange: (value) => {
-                  pageSession.list = { ...pageSession.list, showHidden: value };
-                  bump();
-                }
-              }))
+              h(
+                "div",
+                { className: "rd-listbar" },
+                showHiddenToggle ? h(ShowHiddenToggle, {
+                  checked: currentList.showHidden === true,
+                  onChange: (value) => {
+                    pageSession.list = { ...pageSession.list, showHidden: value };
+                    bump();
+                  }
+                }) : null,
+                logMenuVisible ? h(
+                  "div",
+                  { className: "rd-more__log-actions" },
+                  ...logMenuItems.map((item) => h("button", {
+                    key: item.id,
+                    type: "button",
+                    className: "rd-menu__item",
+                    "data-menu-item": item.id,
+                    disabled: item.enabled !== true,
+                    onClick: () => {
+                      if (moreRef.current !== null) moreRef.current.open = false;
+                      invokeLogAction(item.id);
+                    }
+                  }, item.text))
+                ) : null
+              )
             ) : null,
             h("button", { type: "button", className: "rd-float-close", title: "收起", "aria-label": "收起运行看板", onClick: closePanel }, toolIcon("close"))
           )
@@ -14430,6 +15059,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                   bump();
                 }
               }, endPacked.expanded ? endPacked.lessText : endPacked.moreText) : null,
+              listSearchBar,
               h(
                 "div",
                 { className: "rd-list", role: "listbox" },
@@ -14454,8 +15084,18 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                   ])
                 ]) : null,
                 state.loaded === null ? h("div", { className: "rd-empty", "data-role": "no-workspace" }, "打开一个工作区后点重新加载") : null,
-                storeCorrupted ? null : sequenceNodes,
-                emptyState ? h("div", { className: "rd-empty rd-empty--guide", "data-role": "empty-guide" }, [
+                listSearchEmpty ? h("div", { className: "rd-empty rd-list-search-empty", "data-role": "list-search-empty" }, [
+                  h("div", { key: "text" }, "没有匹配的运行配置"),
+                  h("button", {
+                    key: "clear",
+                    type: "button",
+                    className: "rd-button",
+                    "data-role": "list-search-reset",
+                    onClick: clearListSearch
+                  }, "清除搜索")
+                ]) : null,
+                storeCorrupted || listSearchEmpty ? null : sequenceNodes,
+                emptyState && listSearchEmpty !== true ? h("div", { className: "rd-empty rd-empty--guide", "data-role": "empty-guide" }, [
                   storeCorrupted ? null : h("div", { key: "desc", className: "rd-empty__desc" }, [
                     h("strong", { key: "title", className: "rd-empty__desc-title" }, "还没有运行配置。"),
                     "运行配置决定运行看板启动什么命令。可以让看板自动识别当前项目，也可以手动新建。"
@@ -14530,15 +15170,18 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 h("strong", null, "未选中运行记录"),
                 h("span", null, "选择一条运行记录，在这里查看日志")
               ) : h(LogView, {
-                key: `${pageSession.openLogRunId}:${openLogRun?.runSeq ?? "idle"}`,
+                key: openLogGeneration,
                 runId: pageSession.openLogRunId,
+                generation: openLogGeneration,
                 searchState: logSearch,
                 record: openLogRun,
                 tail: logTail,
                 corrupted: storeCorrupted,
                 onGeneration: reportGeneration,
-                label: foreignLog ? [logWorkspace, openLogLabel].filter(Boolean).join(" · ") : openLogLabel,
                 noRecord: idleLogConfig !== null,
+                actionsRef: logActionsRef,
+                onActionsChange: setLogActions,
+                onOpenMenu: openLogMenu,
                 // 深搜模态框在面板这一层渲染:遮罩盖住整个面板,不只是日志区(需求 L709)
                 onDeepOpen: (frozen) => {
                   pageSession.deepFrozen = frozen;
@@ -14631,9 +15274,23 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const y = Math.min(Math.max(0, pos.y), Math.max(0, height - BALL_SIZE));
         return { x, y };
       }
-      function refitBall(pos) {
-        const x = Math.min(Math.max(pos.x, 0), Math.max(0, window.innerWidth - BALL_SIZE));
-        const y = Math.min(Math.max(pos.y, 0), Math.max(0, window.innerHeight - BALL_SIZE));
+      function settleBall(pos, viewport = null) {
+        const width = Math.max(0, viewport === null ? window.innerWidth : viewport.width);
+        const height = Math.max(0, viewport === null ? window.innerHeight : viewport.height);
+        const clamped = clampBall(pos, { width, height });
+        const leftGap = clamped.x;
+        const rightGap = width - (clamped.x + BALL_SIZE);
+        const nearLeft = leftGap <= BALL_SNAP_THRESHOLD;
+        const nearRight = rightGap <= BALL_SNAP_THRESHOLD;
+        if (nearLeft === false && nearRight === false) return { ball: clamped, side: null };
+        const side = nearLeft === true && nearRight === true ? snapSideOf(clamped, { width, height }) : nearLeft === true ? BALL_SIDE.LEFT : BALL_SIDE.RIGHT;
+        return { ball: snapBall(clamped, { width, height }, side), side };
+      }
+      function refitBall(pos, viewport = null) {
+        const width = viewport === null ? window.innerWidth : viewport.width;
+        const height = viewport === null ? window.innerHeight : viewport.height;
+        const x = Math.min(Math.max(pos.x, 0), Math.max(0, width - BALL_SIZE));
+        const y = Math.min(Math.max(pos.y, 0), Math.max(0, height - BALL_SIZE));
         return { x, y };
       }
       function badgeSideOf(ball, width = BADGE_WIDTH) {
@@ -14688,7 +15345,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const ballBadgeOf = (data) => storeCorruptedOf(data) !== null ? { unknown: true, count: 0 } : { unknown: false, count: (Array.isArray(data?.runs) ? data.runs : []).filter((run) => run.state === "running").length };
       const BALL_PHASE = { INITIAL: "initial", PLACED: "placed" };
       function ballOnResize(phase, current, side = BALL_SIDE.RIGHT) {
-        return phase === BALL_PHASE.INITIAL ? defaultBallPosition() : snapBall(current, null, side);
+        if (phase === BALL_PHASE.INITIAL) return defaultBallPosition();
+        return side === null ? refitBall(current) : snapBall(current, null, side);
       }
       function ballOnGesture(phase) {
         return phase === BALL_PHASE.INITIAL ? BALL_PHASE.PLACED : phase;
@@ -14709,7 +15367,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (typeof raw !== "string") return null;
           const saved = JSON.parse(raw);
           if (saved === null || typeof saved !== "object" || Array.isArray(saved)) return null;
-          if (saved.side !== BALL_SIDE.LEFT && saved.side !== BALL_SIDE.RIGHT) return null;
+          if (saved.side !== null && saved.side !== BALL_SIDE.LEFT && saved.side !== BALL_SIDE.RIGHT) return null;
           if (!Number.isFinite(saved.x) || !Number.isFinite(saved.y)) return null;
           return { x: saved.x, y: saved.y, side: saved.side };
         } catch {
@@ -14719,6 +15377,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       function restoreBallPlacement(storage, viewport) {
         const saved = readBallPlacement(storage);
         if (saved === null) return null;
+        if (saved.side === null) return { ball: refitBall(saved, viewport), side: null };
         return { ball: snapBall(saved, viewport, saved.side), side: saved.side };
       }
       function writeBallPlacement(storage, ball, side) {
@@ -14830,6 +15489,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (event?.key !== "Escape") return;
             if (event.defaultPrevented === true || doc.querySelector(".rd-more[open]")) return;
             if (event.isComposing === true || event.keyCode === 229) return;
+            if (event.target?.getAttribute?.("data-role") === "list-search-input") return;
             if (doc.querySelector('[data-role="row-menu"], .rd-editor-overlay, .rd-deep-root')) return;
             if (event.target?.closest?.('dialog[open], [role="dialog"], [role="alertdialog"]:not([data-role="confirm"])')) return;
             const dismiss = doc.querySelector('.rd-float-panel [data-role="confirm-cancel"]') ?? doc.querySelector('.rd-find [data-find="close"]');
@@ -14886,13 +15546,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (!drag.moved) return;
           ballPhaseRef.current = ballOnGesture(ballPhaseRef.current);
           const viewport = { width: window.innerWidth, height: window.innerHeight };
-          const side = snapSideOf(ballRef.current, viewport);
-          ballSideRef.current = side;
-          const settled = snapBall(ballRef.current, viewport, side);
-          ballRef.current = settled;
-          ballCommittedRef.current = settled;
-          setBall(settled);
-          writeBallPlacement(ballStorageOf(), settled, side);
+          const settled = settleBall(ballRef.current, viewport);
+          ballSideRef.current = settled.side;
+          ballRef.current = settled.ball;
+          ballCommittedRef.current = settled.ball;
+          setBall(settled.ball);
+          writeBallPlacement(ballStorageOf(), settled.ball, settled.side);
           suppressClickRef.current = Date.now();
         }, []);
         const onBallClick = useCallback(() => {
@@ -15120,6 +15779,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           clampBall,
           snapSideOf,
           snapBall,
+          settleBall,
           refitBall,
           badgeSideOf,
           badgePlacementOf,
@@ -15132,6 +15792,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           ballOnGesture,
           DRAG_CLICK_MS,
           BALL_SIZE,
+          BALL_SNAP_THRESHOLD,
           VIEWPORT_MARGIN,
           BADGE_WIDTH,
           BADGE_WIDE_WIDTH,
@@ -15157,8 +15818,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           TRANSIENT_MS,
           transientText,
           displayModeOf,
-          logToolbarVisibleOf,
-          clearButtonOf,
+          logActionsVisibleOf,
+          clearDisplayOf,
           nextClearedView,
           enterCleared,
           leaveCleared,
@@ -15173,7 +15834,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           loadingOf,
           displaysContent,
           atStartOf,
-          logTitleOf,
+          visibleLogLinesOf,
           appendLogText,
           applyRunFrame,
           frameSourceOf,

@@ -17,11 +17,16 @@ test('场景10 patch 形态: Given bundle patch Then 仅含插件插入 op,不�
   assert.doesNotMatch(patchText, /0\.0\.0\.0/)
 })
 
-test('场景10 版本底线: manifest 声明最低验证宿主代际为 0.2.0-rc.2(同包覆盖 0.2.0/0.2.1 双线)', () => {
-  assert.equal(manifest.dsh.hostMin, '0.2.0-rc.2')
+test('场景10 版本底线: manifest 声明最低验证宿主代际为 0.3.0-rc.1,peer 无 dsh 上界', () => {
+  assert.equal(manifest.dsh.hostMin, '0.3.0-rc.1')
+  assert.equal(manifest.peerDependencies['@deepseek-ai/schemastery'], '>=3.18.0')
+  assert.deepEqual(
+    Object.keys(manifest.peerDependencies).filter((name) => name.startsWith('@deepseek-ai/dsh')),
+    [],
+  )
 })
 
-test('场景10 兼容登记: 双目标宿主代际均在 dshReleases', () => {
-  assert.equal(manifest.dsh.compatibility.dshReleases['0.2.0-rc.2'], 'compatible')
-  assert.ok(manifest.dsh.compatibility.dshReleases['0.2.1-alpha.2'])
+test('场景10 兼容登记: 0.3 与 0.4.0-alpha.1 宿主代际均在 dshReleases', () => {
+  assert.equal(manifest.dsh.compatibility.dshReleases['0.3.0-rc.2'], 'compatible')
+  assert.equal(manifest.dsh.compatibility.dshReleases['0.4.0-alpha.1'], 'compatible')
 })

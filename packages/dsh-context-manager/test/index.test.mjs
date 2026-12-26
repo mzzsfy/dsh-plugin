@@ -54,8 +54,6 @@ function makeCtx({
   headers,
   agents,
   sessionPersistence,
-  settingsValue,
-  settingsGetError,
   readSessions,
   readSession,
   observeSession,
@@ -66,29 +64,39 @@ function makeCtx({
   listSessionsError,
   attachments,
 }) {
+  // 夹具兼容:旧用例经 locate 给产物路径,统一换成现役 stat 快照接口
+  if (sessionPersistence && typeof sessionPersistence.stat !== 'function'
+    && typeof sessionPersistence.locate === 'function') {
+    const locate = sessionPersistence.locate
+    sessionPersistence = {
+      ...sessionPersistence,
+      stat: async (id) => {
+        const located = locate({ id })
+        return located && typeof located.path === 'string'
+          ? { header: { id }, location: { path: located.path } }
+          : undefined
+      },
+    }
+  }
   const routes = []
   const pendingInjects = []
-  const settingsState = { value: settingsValue }
-  // settingsServiceOverride(0.1.7 形态桩,如仅 update 的 forms 面)优先;
-  // 缺省时构造 legacy 方法面桩(get/register/update 命名空间语义)
+  // settingsServiceOverride 用于精准模拟 settings.configure 形态
   const settingsService = settingsServiceOverride ?? {
-    // settingsGetError 注入读取期故障:验证 respondError 的系统级错误收敛分支
-    get: () => {
-      if (settingsGetError) throw settingsGetError
-      return settingsState.value
-    },
-    register: () => ({ resolved: undefined }),
-    // 宿主 update 为异步串行:合并进微任务队列后生效,读旧值发生在 flush 前
-    update: (ns, patch) => new Promise((resolve) => queueMicrotask(() => {
-      settingsState.value = { ...(settingsState.value || {}), ...patch }
-      resolve()
-    })),
+    configure: () => () => {},
   }
   // readSession 桩:sessionId → 事件数组(工厂形态则调用后抛错);reads 记录实际读取次数供缓存断言
   const readCounts = new Map()
   let listSessionsCalls = 0
   const sessionQuery = {
-    observeSession,
+    observeSession: observeSession ?? (async (sessionId) => {
+      const { events } = await sessionQuery.readSession(sessionId)
+      return {
+        persistedEventCount: events.length,
+        cursor: events.length - 1,
+        data: { readEvents: async (_offset, limit) => events.slice(0, limit) },
+        [Symbol.dispose]() {},
+      }
+    }),
     listSessions: async () => {
       listSessionsCalls += 1
       if (listSessionsError) throw listSessionsError
@@ -117,7 +125,7 @@ function makeCtx({
       if (typeof disposer === 'function') effectDisposers.push(disposer)
     },
     inject: (_deps, fn) => { pendingInjects.push(fn) },
-    // fiber 桩:0.1.7 configure 装配以本条目 fiber 为 owner
+    // fiber 桩:settings.configure 装配以本条目 fiber 为 owner
     fiber: { entry: { options: { id: 'context-manager', name: '@mzzsfy/dsh-context-manager' } } },
     get: (name) => {
       if (name === 'configEditor') return configEditor
@@ -149,7 +157,7 @@ function makeCtx({
       while (pendingInjects.length > 0) {
         pendingInjects.shift()({
           settings: settingsService,
-          // 注入上下文的 effect 桩:0.1.7 分支经它注册 configure 装配
+          // 注入上下文的 effect 桩:经它注册 configure 装配
           effect(fn) {
             const disposer = fn()
             if (typeof disposer === 'function') effectDisposers.push(disposer)
@@ -283,6 +291,19 @@ async function postJson(handlers, routePath, body) {
   req.emit('end')
   await done
   return res
+}
+
+function editableConfig(initial = {}) {
+  const state = { value: initial }
+  return {
+    ref: { get: () => state.value },
+    editor: {
+      async edit(_entry, change) {
+        state.value = change({ ...state.value }, {})
+      },
+    },
+    read: () => state.value,
+  }
 }
 
 // POST 原始体夹具:发非法 JSON / 非 JSON content-type 用
@@ -516,51 +537,42 @@ test('历史输入路由:产物尚未落盘(指纹缺失)退回整工作区对�
   })
 })
 
-test('历史输入路由:巨产物会话首开且工作区缓存缺失时仍建缓存,浮层不停在未对齐', skipMissingDeps, async () => {
-  process.env.DSH_HISTORY_HOST_VERSION = '0.1.2'
-  try {
-    await withHistoryCacheDir(async (cacheDir) => {
-      const dir = await mkdtemp(path.join(tmpdir(), 'cx-hist-oversize-'))
-      const artifactPath = path.join(dir, 'session.jsonl.zstd')
-      // 超过旧宿主巨产物跳过线的产物:聚焦对齐整段跳过,缓存缺失时只有批量对齐能建缓存
-      await writeFile(artifactPath, Buffer.alloc(20 * 1024 * 1024))
-      try {
-        const { handlers } = makeCtx({
-          headers: [
-            { id: 's1', cwd: 'C:\\x', createdAt: 0 },
-            { id: 's2', cwd: 'C:\\x', createdAt: 0 },
-          ],
-          agents: new Map(),
-          sessionPersistence: { locate: (header) => ({ path: header.id === 's1' ? artifactPath : path.join(dir, 's2.jsonl.zstd') }) },
-          readSessions: {
-            s1: [userMessageEvent('巨产物输入', 100)],
-            s2: [userMessageEvent('可对齐输入', 200)],
-          },
-        })
-        const res = await requestUntil(handlers, '?sessionId=s1&scope=session', (body) => body.aligned)
-        assert.equal(res.body.aligned, true, '旧宿主巨产物会话跳过聚焦后仍须经批量对齐落地为已对齐')
-        assert.deepEqual(res.body.inputs, [], '旧宿主巨产物自身不入缓存,列表为空而非报错')
-        const cached = JSON.parse(await readFile(workspaceCacheFile(cacheDir, 'C:\\x'), 'utf8'))
-        assert.ok(cached, '工作区缓存已建立')
-      } finally {
-        await rm(dir, { recursive: true, force: true })
-      }
-    })
-  } finally {
-    delete process.env.DSH_HISTORY_HOST_VERSION
-  }
+test('历史输入路由:巨产物会话首开且工作区缓存缺失时仍建缓存并解出输入', skipMissingDeps, async () => {
+  await withHistoryCacheDir(async (cacheDir) => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'cx-hist-oversize-'))
+    const artifactPath = path.join(dir, 'session.jsonl.zstd')
+    await writeFile(artifactPath, Buffer.alloc(20 * 1024 * 1024))
+    try {
+      const { handlers } = makeCtx({
+        headers: [
+          { id: 's1', cwd: 'C:\\x', createdAt: 0 },
+          { id: 's2', cwd: 'C:\\x', createdAt: 0 },
+        ],
+        agents: new Map(),
+        sessionPersistence: { locate: (header) => ({ path: header.id === 's1' ? artifactPath : path.join(dir, 's2.jsonl.zstd') }) },
+        readSessions: {
+          s1: [userMessageEvent('巨产物输入', 100)],
+          s2: [userMessageEvent('可对齐输入', 200)],
+        },
+      })
+      const res = await requestUntil(handlers, '?sessionId=s1&scope=session', (body) => body.aligned)
+      assert.equal(res.body.aligned, true)
+      assert.deepEqual(res.body.inputs.map((item) => item.text), ['巨产物输入'])
+      const cached = JSON.parse(await readFile(workspaceCacheFile(cacheDir, 'C:\\x'), 'utf8'))
+      assert.ok(cached, '工作区缓存已建立')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 // ── 历史输入路由:范围/对齐/缓存 ──
 
-test('历史输入路由:超线会话已有缓存不再被静默冻结——会话范围刷新陈旧缓存并写入新输入', skipMissingDeps, async () => {
+test('历史输入路由:巨产物会话已有缓存时仍刷新陈旧缓存并写入新输入', skipMissingDeps, async () => {
   await withHistoryCacheDir(async (cacheDir) => {
     const dir = await mkdtemp(path.join(tmpdir(), 'cx-hist-oversize-frozen-'))
     const artifactPath = path.join(dir, 'session.jsonl.zstd')
-    // 超过巨产物跳过线的产物:旧实现聚焦/批量都跳过,会话范围仍报 aligned=true
-    // 且不再刷新,浮层只能永久显示第一次提取的旧缓存(历史不全)
     await writeFile(artifactPath, Buffer.alloc(20 * 1024 * 1024))
-    process.env.DSH_HISTORY_HOST_VERSION = '0.3.0-rc.4'
     try {
       const { stat } = await import('node:fs/promises')
       const info = await stat(artifactPath)
@@ -574,13 +586,12 @@ test('历史输入路由:超线会话已有缓存不再被静默冻结——会�
         sessionPersistence: { locate: () => ({ path: artifactPath }) },
         readSessions: { s1: [userMessageEvent('旧输入', 100), userMessageEvent('新输入', 200)] },
       })
-      assert.equal(info.size > 16 * 1024 * 1024, true, '夹具产物确实超过旧巨产物跳过线')
+      assert.equal(info.size > 16 * 1024 * 1024, true, '夹具产物确实是巨产物')
       const res = await requestUntil(handlers, '?sessionId=s1&scope=session',
         (body) => body.inputs.some((item) => item.text === '新输入'))
       assert.deepEqual(res.body.inputs.map((item) => item.text), ['新输入', '旧输入'])
-      assert.ok(readCounts.get('s1') >= 1, '超线会话仍须能读取提取')
+      assert.ok(readCounts.get('s1') >= 1, '巨产物会话仍须能读取提取')
     } finally {
-      delete process.env.DSH_HISTORY_HOST_VERSION
       await rm(dir, { recursive: true, force: true })
     }
   })
@@ -838,13 +849,13 @@ test('历史输入路由:运行→停止后产物再追加,session 范围不得�
   })
 })
 
-test('历史输入路由:后端无 stat/locate 观测能力时不 400,session 范围逐次重读并自建缓存', skipMissingDeps, async () => {
+test('历史输入路由:后端无 stat 观测能力时不 400,session 范围逐次重读并自建缓存', skipMissingDeps, async () => {
   await withHistoryCacheDir(async (cacheDir) => {
     const readSessions = { s1: [userMessageEvent('第一轮输入', 100)] }
     const { handlers, logger } = makeCtx({
       headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }],
       agents: new Map(),
-      // 第三方后端不提供 stat/locate:旧实现直调 locate 抛 TypeError,请求被打成 400
+      // 不提供 stat 快照:不得把请求打成 400
       sessionPersistence: {},
       readSessions,
     })
@@ -859,19 +870,18 @@ test('历史输入路由:后端无 stat/locate 观测能力时不 400,session �
     await handlers.get('/api/context/inputs')(getRequest('?sessionId=s1&scope=session'), second)
     assert.equal(second.body.aligned, true)
     assert.deepEqual(second.body.inputs.map((item) => item.text), ['第二轮输入', '第一轮输入'])
-    assert.ok(logger.warns.some((line) => line.includes('locate')), '定位降级必须落 warn,不得静默')
+    assert.ok(logger.warns.some((line) => line.includes('stat()')), '定位降级必须落 warn,不得静默')
     const cached = JSON.parse(await readFile(workspaceCacheFile(cacheDir, 'C:\\x'), 'utf8'))
     assert.ok(cached.extracts.s1, '聚焦对齐自建 extracts 记录(无指纹也保留该会话全集)')
   })
 })
 
-test('历史输入路由:locate 抛错按不可定位降级,workspace/session 两路径均不中断', skipMissingDeps, async () => {
+test('历史输入路由:stat 抛错按不可定位降级,workspace/session 两路径均不中断', skipMissingDeps, async () => {
   await withHistoryCacheDir(async () => {
     const { handlers, logger } = makeCtx({
       headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }],
       agents: new Map(),
-      // locate 方法在场但抛错(部分后端按 header 形态抛):私有钩子异常不得打断对齐
-      sessionPersistence: { locate: () => { throw new TypeError('locate is not a function') } },
+      sessionPersistence: { stat: async () => { throw new Error('stat backend unavailable') } },
       readSessions: { s1: [userMessageEvent('无定位输入', 100)] },
     })
     const workspace = await requestUntilAligned(handlers, '?sessionId=s1&scope=workspace')
@@ -881,7 +891,7 @@ test('历史输入路由:locate 抛错按不可定位降级,workspace/session �
     assert.equal(session.status, 200)
     assert.equal(session.body.aligned, true)
     assert.deepEqual(session.body.inputs.map((item) => item.text), ['无定位输入'])
-    assert.ok(logger.warns.some((line) => line.includes('stat/locate')), '观测能力缺失必须可见(warn)')
+    assert.ok(logger.warns.some((line) => line.includes('stat()')), '观测能力缺失必须可见(warn)')
   })
 })
 
@@ -1965,15 +1975,15 @@ test('横切守卫:请求 aborted/close(未 complete)按中止拒绝为 400,毫�
 
 test('横切守卫:带错误码的系统级错误收敛为固定文案并进服务端日志', skipMissingDeps, async () => {
   await withHistoryCacheDir(async () => {
-    const settingsGetError = new Error("EACCES: permission denied, open 'C:\\secrets\\settings.json'")
-    settingsGetError.code = 'EACCES'
+    const writeError = new Error("EACCES: permission denied, open 'C:\\secrets\\settings.json'")
+    writeError.code = 'EACCES'
     const { handlers, logger } = makeCtx({
       headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }],
       agents: new Map(),
-      settingsGetError,
+      configEditor: { edit: async () => { throw writeError } },
+      configRef: { get: () => ({}) },
     })
-    const res = response()
-    await handlers.get('/api/context/history-enabled')(getRequest2('/api/context/history-enabled', 'GET'), res)
+    const res = await postJson(handlers, '/api/context/history-enabled', { enabled: false })
     assert.equal(res.status, 400)
     assert.equal(res.body.error, MESSAGES.systemError, '系统级错误文案必须收敛,不得内嵌绝对路径')
     assert.ok(logger.warns.some((line) => line.includes('EACCES')), '原始错误应仅进服务端日志')
@@ -2011,7 +2021,13 @@ test('常用提示词:client 与 core 的 HISTORY_SCOPES 镜像同序同值,默�
 // ── 启停开关路由(GET/POST;settings 持久)──
 
 test('历史浮层启停:GET 默认启用,POST 切换经 settings 持久,GET 反映新值', skipMissingDeps, async () => {
-  const { handlers } = makeCtx({ headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }], agents: new Map() })
+  const config = editableConfig()
+  const { handlers } = makeCtx({
+    headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }],
+    agents: new Map(),
+    configRef: config.ref,
+    configEditor: config.editor,
+  })
   const initial = response()
   await handlers.get('/api/context/history-enabled')(getRequest2('/api/context/history-enabled', 'GET'), initial)
   assert.equal(initial.body.enabled, true, '默认启用')
@@ -2028,7 +2044,13 @@ test('历史浮层启停:GET 默认启用,POST 切换经 settings 持久,GET 反
 })
 
 test('插话撤回启停:GET 默认启用,POST 切换经 settings 持久,GET 反映新值', skipMissingDeps, async () => {
-  const { handlers } = makeCtx({ headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }], agents: new Map() })
+  const config = editableConfig()
+  const { handlers } = makeCtx({
+    headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }],
+    agents: new Map(),
+    configRef: config.ref,
+    configEditor: config.editor,
+  })
   const off = await postJson(handlers, '/api/context/steer-recall-enabled', { enabled: false })
   assert.equal(off.body.enabled, false)
   const reread = response()
@@ -2041,7 +2063,13 @@ test('插话撤回启停:GET 默认启用,POST 切换经 settings 持久,GET 反
 })
 
 test('fork 启停:GET 默认启用,POST 切换经 settings 持久,GET 反映新值', skipMissingDeps, async () => {
-  const { handlers } = makeCtx({ headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }], agents: new Map() })
+  const config = editableConfig()
+  const { handlers } = makeCtx({
+    headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }],
+    agents: new Map(),
+    configRef: config.ref,
+    configEditor: config.editor,
+  })
   const initial = response()
   await handlers.get('/api/context/fork-enabled')(getRequest2('/api/context/fork-enabled', 'GET'), initial)
   assert.equal(initial.body.enabled, true, '默认启用')
@@ -2057,7 +2085,13 @@ test('fork 启停:GET 默认启用,POST 切换经 settings 持久,GET 反映新�
 })
 
 test('标题栏复制 sessionId 启停:GET 默认启用,POST 切换经 settings 持久,GET 反映新值', skipMissingDeps, async () => {
-  const { handlers } = makeCtx({ headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }], agents: new Map() })
+  const config = editableConfig()
+  const { handlers } = makeCtx({
+    headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }],
+    agents: new Map(),
+    configRef: config.ref,
+    configEditor: config.editor,
+  })
   const initial = response()
   await handlers.get('/api/context/copy-sid-enabled')(getRequest2('/api/context/copy-sid-enabled', 'GET'), initial)
   assert.equal(initial.body.enabled, true, '默认启用')
@@ -2073,7 +2107,13 @@ test('标题栏复制 sessionId 启停:GET 默认启用,POST 切换经 settings 
 })
 
 test('输入框历史按钮启停:GET 默认启用,POST 切换经 settings 持久,GET 反映新值', skipMissingDeps, async () => {
-  const { handlers } = makeCtx({ headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }], agents: new Map() })
+  const config = editableConfig()
+  const { handlers } = makeCtx({
+    headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }],
+    agents: new Map(),
+    configRef: config.ref,
+    configEditor: config.editor,
+  })
   const initial = response()
   await handlers.get('/api/context/history-button-enabled')(getRequest2('/api/context/history-button-enabled', 'GET'), initial)
   assert.equal(initial.body.enabled, true, '默认启用')
@@ -2089,10 +2129,10 @@ test('输入框历史按钮启停:GET 默认启用,POST 切换经 settings 持�
   assert.equal(restored.body.enabled, true)
 })
 
-// --- 0.1.7 settings 面双形适配(maintain a913c2c 同构) ---
+// --- 现役 settings 面契约 ---
 
 test('Config 导出契约:根级 volatile 包装,validate 产整节单 ref,默认值对拍', () => {
-  // Given 静态 Config 导出(0.1.7 节表单事实源)
+  // Given 静态 Config 导出(现役设置节表单事实源)
   assert.ok(indexModule.Config, 'Config 导出必须在场')
   // When 空配置校验
   const resolved = indexModule.Config['~standard'].validate({})
@@ -2106,14 +2146,12 @@ test('Config 导出契约:根级 volatile 包装,validate 产整节单 ref,默�
   assert.equal(section.expandButtonEnabled, true, '提示词扩写图标默认开启')
 })
 
-test('0.1.7 形态:settings 无 get/register 时读回落 config ref 节值', skipMissingDeps, async () => {
-  // Given settingsForms 只有 update(0.1.7 真实方法面)+ config ref 携带用户值
-  const settingsForms = { update: async () => {} }
+test('读取走 config ref 节值', skipMissingDeps, async () => {
+  // Given config ref 携带用户值
   const configRef = { get: () => ({ historyEnabled: false, copySidEnabled: false }) }
   const { handlers } = makeCtx({
     headers: [{ id: 's1', cwd: 'C:/x', createdAt: 0 }],
     agents: new Map(),
-    settingsService: settingsForms,
     configRef,
   })
   // When GET 开关路由
@@ -2123,16 +2161,14 @@ test('0.1.7 形态:settings 无 get/register 时读回落 config ref 节值', sk
   assert.equal(res.body.enabled, false)
 })
 
-test('0.1.7 形态:开关 POST 经 configEditor.edit 落 fiber.entry 并回显新值', skipMissingDeps, async () => {
-  // Given settingsForms 只有 update + configEditor 桩(合并写回 configStore)
-  const settingsForms = { update: async () => {} }
+test('开关 POST 经 configEditor.edit 落 fiber.entry 并回显新值', skipMissingDeps, async () => {
+  // Given configEditor 桩(合并写回 configStore)
   const configStore = {}
   const editCalls = []
   const configRef = { get: () => ({ ...configStore }) }
   const { handlers } = makeCtx({
     headers: [{ id: 's1', cwd: 'C:/x', createdAt: 0 }],
     agents: new Map(),
-    settingsService: settingsForms,
     configRef,
     configEditor: {
       async edit(entry, change) {
@@ -2151,14 +2187,12 @@ test('0.1.7 形态:开关 POST 经 configEditor.edit 落 fiber.entry 并回显�
   assert.equal(configStore.historyEnabled, false)
 })
 
-test('0.1.7 形态:configEditor 缺失即 400 拒写,配置不变', skipMissingDeps, async () => {
-  // Given settingsForms 只有 update 且无 configEditor
-  const settingsForms = { update: async () => {} }
+test('configEditor 缺失即 400 拒写,配置不变', skipMissingDeps, async () => {
+  // Given 无 configEditor
   const configRef = { get: () => ({}) }
   const { handlers } = makeCtx({
     headers: [{ id: 's1', cwd: 'C:/x', createdAt: 0 }],
     agents: new Map(),
-    settingsService: settingsForms,
     configRef,
   })
   // When POST 写开关
@@ -2168,8 +2202,8 @@ test('0.1.7 形态:configEditor 缺失即 400 拒写,配置不变', skipMissingD
   assert.ok(denied.body.error)
 })
 
-test('0.1.7 形态:settings.configure 在场即关闭原生自动页,register 缺失不抛错', skipMissingDeps, () => {
-  // Given settingsForms 带 configure 无 register
+test('settings.configure 关闭原生自动页', skipMissingDeps, () => {
+  // Given settings 服务记录 configure
   const configureCalls = []
   const settingsForms = { configure: (presentation, owner) => { configureCalls.push({ presentation, owner }); return () => {} } }
   const { activateSettings } = makeCtx({

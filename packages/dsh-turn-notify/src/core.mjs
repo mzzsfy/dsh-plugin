@@ -381,6 +381,19 @@ export function validateSoundName(rawName) {
   return { ok: true, name }
 }
 
+// 上传文件初始展示名:取文件名去扩展名,把展示名非法字符折叠为空格并按码点截断;
+// 清理后仍无法通过展示名校验(空名、与内置音色重名)返回 null,由界面回落 id。
+export function initialSoundName(filename) {
+  const base = String(filename ?? '').split(/[\\/]/).pop() ?? ''
+  const stem = base.replace(/\.[^.]+$/, '')
+  const cleaned = stem.replace(new RegExp(SOUND_NAME_FORBIDDEN.source, 'g'), ' ')
+    .replace(/\s+/g, ' ').trim()
+  if (cleaned.length === 0) return null
+  const truncated = Array.from(cleaned).slice(0, SOUND_NAME_MAX_CHARS).join('')
+  const verdict = validateSoundName(truncated)
+  return verdict.ok ? verdict.name : null
+}
+
 export function uploadExt(filename) {
   const match = /\.([^.]+)$/.exec(String(filename || ''))
   return match ? match[1].toLowerCase() : ''

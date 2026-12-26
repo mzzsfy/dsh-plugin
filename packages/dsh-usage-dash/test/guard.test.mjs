@@ -430,7 +430,7 @@ const textOf = (node) => (typeof node === 'string'
   : Array.isArray(node) ? node.map(textOf).join('') : node?.children ? textOf(node.children) : '')
 
 // 迷你渲染器:状态槽 + 单次 effect + 手动重挂载,够验证券商卡片的读写与校验
-function mountGuard({ value, postResult = { ok: true, value: {} }, features = { whatif: false, guard: true, sentinel: false, dock: false } }) {
+function mountGuard({ value, postResult = { ok: true, value: {} }, features = { whatif: false, guard: true, sentinel: false } }) {
   const calls = { got: 0, posted: [] }
   const states = []
   const effects = new Map()
@@ -678,7 +678,7 @@ test('Given 预算端点不可用 When 渲染 Then 只显示错误不渲染表�
 
 test('Given 护栏关闭 When 渲染 Then 状态行只说不拦请求,额度数字照给', async () => {
   const harness = mountGuard({
-    features: { whatif: false, guard: false, sentinel: false, dock: false },
+    features: { whatif: false, guard: false, sentinel: false },
     value: {
       ok: true,
       value: {

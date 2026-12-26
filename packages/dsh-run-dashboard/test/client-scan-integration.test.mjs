@@ -302,7 +302,7 @@ test('真实接线:空态扫描、Esc 关闭、默认勾选与取消、导入后
   assert.match(success.textContent,
     /已添加 1 个运行配置，并已自动保存。关闭此窗口后，在运行看板中选中配置，点击运行按钮即可启动。/)
   assert.equal(doc.activeElement, success, '焦点从关闭的扫描面板移到成功横幅')
-  assert.equal(doc.querySelector('[data-role="editor-scan-entry"]').textContent, '自动识别项目')
+  assert.equal(doc.querySelector('[data-role="editor-scan-entry"]'), null, '已有配置后不再常驻文字入口')
 
   const label = doc.querySelector('.rd-editor [data-field="label"]')
   assert.ok(label !== null)

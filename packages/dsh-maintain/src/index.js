@@ -1,7 +1,6 @@
 // dsh-maintain Host 半区:版本监测 + 一键升级 + 安全重启。
 // 双端模式照 dsh-usage-panel:webServer 具名路由供浏览器半区调用;
-// 配置持久化双形态:legacy 走 settings 命名空间 maintain,0.1.7+ 走 profile
-// 条目 config 节(Config 导出 + volatile 热更),检查结果仅存内存。
+// 配置落 profile 条目 config 节(Config 导出 + volatile 热更),检查结果仅存内存。
 
 import { readFileSync, realpathSync } from 'node:fs'
 import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises'
@@ -57,8 +56,6 @@ export const name = 'dsh-maintain'
 // timer 为软依赖:不进 inject 声明,服务缺失时仅停用自动轮询(状态接口提示),
 // 插件其余能力(状态面板 / 手动检查 / 升级)不受影响,也不因等待服务而阻塞装载
 export const inject = ['webServer']
-
-const NAMESPACE = 'maintain'
 
 const CHECK_TIMEOUT_MS = 20 * 1000
 // 目标版本清单缓存:键含 registry 与版本,切换镜像后不复用旧源结果;上限防长驻进程无界增长
@@ -161,7 +158,7 @@ const audit = (endpoint, outcome, extra) => {
 }
 
 // 活跃工作检测:agents/jobs/terminals 全软依赖方法面守卫,缺失或异常即降级——重启门控
-// fail-open(不因安全网缺失死锁重启),升级门控 fail-closed(检测面缺失拒绝升级)。
+// fail-open(不因安全网缺失死锁重启);升级不再用活跃工作阻断,只统计后由提交窗口停止。
 // 0.2.0 实测:terminals 服务对插件 ctx 根与 agent realm 均不可探,面不可见属宿主常态
 // 不计降级,终端归属 agent、agents 计数覆盖 running 期间终端活动;agent 转 idle 后
 // 存活终端不可计数,属已知盲区(宿主能力边界,非本插件可修);sessions 不作活跃指标;
@@ -169,30 +166,28 @@ const audit = (endpoint, outcome, extra) => {
 // 降级留痕按服务键进程首见一次:status 每拍重检,不限频会刷屏
 const degradedWarned = new Set()
 
-export function collectActiveWork(ctx, pausedAgents) {
+export function collectActiveWork(ctx) {
   const counts = { agents: 0, jobs: 0, terminals: 0 }
   let detectionAvailable = true
   const degraded = {}
-  const isPausedNewTurn = (agent) => pausedAgents instanceof Set && pausedAgents.has(agent?.id)
   const degrade = (key, detail) => {
     detectionAvailable = false
     // 明细恒收集(409/status 透出供定位),控制台留痕按服务键进程首见一次防刷屏
     degraded[key] = singleLine(detail)
     if (degradedWarned.has(key)) return
     degradedWarned.add(key)
-    console.warn('[dsh-maintain] 活跃工作检测降级,升级门拒绝/重启门放行(' + key + '): ' + degraded[key])
+    console.warn('[dsh-maintain] 活跃工作检测降级,重启门放行(' + key + '): ' + degraded[key])
   }
 
   let agentList = []
-  // 升级门统计全量存活:子 agent 会话的 agent/job 同样是升级期进程占用,
+  // 统计全量存活:子 agent 会话的 agent/job 同样计入重启门控与状态概览,
   // 按主会话过滤会漏判,故 agents.list 与 jobs.list 不做归属筛选
   try {
     const agents = ctx.get('agents')
     if (!agents || typeof agents.list !== 'function') throw new Error('agents 服务方法面不可用')
     const rows = agents.list()
     agentList = Array.isArray(rows) ? rows : []
-    // 维护闸门自己挂起的新回合尚未开步:切换时它们由宿主中断恢复原 claim,不算会中断的工作
-    counts.agents = agentList.filter((agent) => agent && agent.status === 'running' && !isPausedNewTurn(agent)).length
+    counts.agents = agentList.filter((agent) => agent && agent.status === 'running').length
   } catch (error) {
     degrade('agents', error && error.message ? error.message : String(error))
   }
@@ -347,20 +342,14 @@ export const DEFAULT_CHANNEL = 'latest'
 export const DEFAULT_POLL_INTERVAL_SEC = 6 * 60 * 60
 export const DEFAULT_REGISTRY_BASE = 'https://registry.npmjs.org'
 
-// 注册即声明 GUI 设置表单,schema 默认值即生效默认值(rs-workflow-config 先例)。
-// 0.1.7 宿主以静态 Config 导出生成节表单;legacy 宿主经 settings.register 注册同名命名空间。
-// volatile 根包装(照 dsh-llm-pi-gateway volatileWrap 同构):0.1.7 下整节为 live 表单,
-// 节写经 loader volatile 快速道原地热更;旧宿主 schemastery 无 volatile 方法,特性检测原样返回
-export const Config = volatileWrap(z.object({
+// 注册即声明 GUI 设置表单,schema 默认值即生效默认值。宿主以静态 Config 导出生成节表单;
+// 根级 volatile 包装让整节为 live 表单,节写经 loader 原地热更。
+export const Config = z.object({
   channel: z.string().default(DEFAULT_CHANNEL).description('追踪通道:npm dist-tag 名(latest/next/alpha 等,以检查返回的通道列表为准)'),
   pollIntervalSec: z.number().default(DEFAULT_POLL_INTERVAL_SEC).description('轮询间隔秒数,仅正数启用周期检查'),
   registryBase: z.string().default(DEFAULT_REGISTRY_BASE).description('npm registry 基地址,官方源不可达时改为镜像地址'),
   safeModeWhitelist: z.array(z.string()).default([]).description('安全模式升级时保留的第三方插件；不豁免兼容检查'),
-}))
-
-function volatileWrap(schema) {
-  return typeof schema.volatile === 'function' ? schema.volatile() : schema
-}
+}).volatile()
 
 function sendJson(res, status, payload, headers = {}) {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', ...headers })
@@ -491,17 +480,14 @@ function requestedSafeModeWhitelist(body, safeMode) {
   return value
 }
 
-// volatile ref 动态解包(get 协议,官方 plainOptions 同构);legacy 宿主 config 为普通对象原样透传。
+// volatile ref 动态解包(get 协议,官方 plainOptions 同构)。
 // Config 为根级 volatile 包装,解析产物是整节单 ref,解包一次即得字段明值
 function unwrapVolatile(value) {
   return typeof value?.get === 'function' ? value.get() : value
 }
 
 function readSettings(ctx, config) {
-  const settings = ctx.get('settings')
-  // 双形态读(照 dsh-llm-pi-gateway,特性检测不硬编码版本):
-  // legacy:settings 命名空间 get;0.1.7+:apply 入参 config 整节解包
-  const value = typeof settings?.get === 'function' ? settings.get(NAMESPACE) : unwrapVolatile(config)
+  const value = unwrapVolatile(config)
   return {
     channel: value && typeof value.channel === 'string' && value.channel.trim().length > 0 ? value.channel.trim() : DEFAULT_CHANNEL,
     pollIntervalSec:
@@ -596,9 +582,9 @@ export function apply(ctx, config, dependencies = {}) {
       if (waiter.owner === waiterOwner) waiter.cancel(error)
     }
   }
-  function waitForMaintenance(signal, next, agentId) {
+  function waitForMaintenance(signal, next) {
     return new Promise((resolve, reject) => {
-      const waiter = { owner: waiterOwner, agentId, resume: null, cancel: null }
+      const waiter = { owner: waiterOwner, resume: null, cancel: null }
       const finish = (error) => {
         if (!pauseWaiters.has(waiter)) return
         pauseWaiters.delete(waiter)
@@ -613,14 +599,6 @@ export function apply(ctx, config, dependencies = {}) {
       signal.addEventListener?.('abort', abort, { once: true })
       if (signal.aborted) abort()
     })
-  }
-  // 仅本进程维护闸门正在挂起的新回合:其 agent 停在 pre-step 等待,无已开始的步骤可保护
-  function pausedAgentIds() {
-    const ids = new Set()
-    for (const waiter of pauseWaiters) {
-      if (typeof waiter.agentId === 'string' && waiter.agentId !== '') ids.add(waiter.agentId)
-    }
-    return ids
   }
   function readSessionPersistence() {
     try {
@@ -646,7 +624,7 @@ export function apply(ctx, config, dependencies = {}) {
   // 载荷缺 step 的宿主无法区分新回合与在跑回合,按新回合处理,维持暂停契约
   const startsTurn = (step) => step === undefined || step <= 1
   ctx.effect(
-    () => ctx.on('agent/pre-step', ({ step, messages, signal, agent }, next) => {
+    () => ctx.on('agent/pre-step', ({ step, messages, signal }, next) => {
       if (!maintenance.active || signal.aborted) return next()
       if (!startsTurn(step) || isGoalRound(messages)) return next()
       // 此时宿主已 claim。拒绝会直接丢弃输入;保持未开步,由宿主在中断恢复时退还原件。
@@ -654,24 +632,16 @@ export function apply(ctx, config, dependencies = {}) {
       if (typeof persistence?.flush === 'function'
           && Array.isArray(messages)
           && messages.some(message => typeof message?.id === 'string' && message.id !== '')) {
-        return waitForMaintenance(signal, next, typeof agent?.id === 'string' ? agent.id : undefined)
+        return waitForMaintenance(signal, next)
       }
       return Promise.resolve({ kind: 'reject', message: PAUSED_MESSAGE })
     }),
     'maintain pause gate',
   )
-  const legacySettingsFace = () => {
-    const settings = ctx.get('settings')
-    return typeof settings?.register === 'function' && typeof settings?.update === 'function'
-  }
-  // 写路径分发。0.1.7:configEditor.edit 的 change 回调返回完整 raw config,
+  // 写路径分发。configEditor.edit 的 change 回调返回完整 raw config,
   // 仅 volatile 字段变化时 loader 原地热更不重启插件,apply 无需重入。
   // 服务面缺失发 500 后返回 false,业务异常抛出由路由统一归一 400
   async function persistPatch(res, patch) {
-    if (legacySettingsFace()) {
-      await ctx.get('settings').update(NAMESPACE, patch)
-      return true
-    }
     const editor = ctx.get('configEditor')
     const entry = ctx.fiber?.entry
     if (!editor || typeof editor.edit !== 'function' || !entry) {
@@ -892,6 +862,7 @@ export function apply(ctx, config, dependencies = {}) {
       finishedAt: reconciled.finishedAt,
       elapsedMs: reconciled.elapsedMs,
       switched: reconciled.landed,
+      stoppedWork: Array.isArray(reconciled.stoppedWork) ? reconciled.stoppedWork : [],
       exitScheduled: null,
       landed: reconciled.landed,
       pending: reconciled.pending,
@@ -1013,12 +984,85 @@ export function apply(ctx, config, dependencies = {}) {
     if (disposed) throw new Error('维护插件已卸载，已停止尚未提交的升级')
   }
 
-  function assertUpgradeCanProceed() {
-    assertUpgradeAttached()
-    const activeWork = collectActiveWork(ctx, pausedAgentIds())
-    if (activeWork.detectionAvailable !== true || activeWork.total > 0) {
-      throw new Error('提交窗口检测到活跃工作或检测不可用(detectionAvailable=' + activeWork.detectionAvailable
-        + ' total=' + activeWork.total + ' agents=' + activeWork.agents + ' jobs=' + activeWork.jobs + ' terminals=' + activeWork.terminals + ')')
+  // 升级不等工作结束:提交切换前直接停掉阻碍项并登记,由新宿主启动后告警
+  function stopBlockingWork(stoppedWork) {
+    maintenance.active = true
+    const record = (kind, id, label) => {
+      if (stoppedWork.some((item) => item.kind === kind && item.id === id)) return
+      stoppedWork.push(label ? { kind, id, label } : { kind, id })
+    }
+    const warn = (detail) => audit('upgrade', 'stop-work-failed', 'detail=' + singleLine(detail))
+    const messageOf = (error) => singleLine(error?.message ?? error)
+    let agents = []
+    try {
+      const service = ctx.get('agents')
+      if (typeof service?.list !== 'function') throw new Error('agents 服务方法面不可用')
+      const rows = service.list()
+      agents = Array.isArray(rows) ? rows : []
+    } catch (error) {
+      warn('agents: ' + messageOf(error))
+    }
+
+    const jobs = ctx.get('jobs')
+    if (typeof jobs?.list === 'function' && typeof jobs?.kill === 'function') {
+      const seen = new Set()
+      for (const caller of [undefined, ...agents.map((agent) => agent?.id).filter((id) => typeof id === 'string')]) {
+        let rows
+        try { rows = jobs.list(caller) } catch (error) { warn('jobs.list: ' + messageOf(error)); continue }
+        for (const job of Array.isArray(rows) ? rows : []) {
+          if (!job || seen.has(job.id)) continue
+          seen.add(job.id)
+          if (job.status !== 'running' && job.status !== 'stopping') continue
+          record('job', String(job.id), typeof job.label === 'string' && job.label !== '' ? job.label : null)
+          try {
+            jobs.kill(job.id, caller, '升级切换中断后台任务')
+          } catch (error) {
+            warn('jobs.kill: ' + messageOf(error))
+          }
+        }
+      }
+    } else if (jobs !== undefined) {
+      warn('jobs: 服务方法面不可用')
+    }
+
+    // 终端:经根级 terminalController(官方对插件可达的公共面,含未挂载终端分配)停止
+    let terminalController = null
+    try { terminalController = ctx.get('terminalController') } catch (error) { warn('terminalController: ' + messageOf(error)) }
+    if (typeof terminalController?.list === 'function' && typeof terminalController?.close === 'function') {
+      for (const agent of agents) {
+        if (!agent || typeof agent.id !== 'string') continue
+        let rows
+        try { rows = terminalController.list(agent.id) } catch (error) { warn('terminalController.list: ' + messageOf(error)); continue }
+        for (const terminal of Array.isArray(rows) ? rows : []) {
+          if (!terminal || terminal.state !== 'running') continue
+          record('terminal', String(terminal.id), typeof terminal.title === 'string' && terminal.title !== '' ? terminal.title : null)
+          try {
+            Promise.resolve(terminalController.close(agent, terminal.id)).catch((error) => {
+              warn('terminalController.close: ' + messageOf(error))
+            })
+          } catch (error) {
+            warn('terminalController.close: ' + messageOf(error))
+          }
+        }
+      }
+    }
+
+    for (const agent of agents) {
+      if (!agent || agent.status !== 'running') continue
+      record('agent', String(agent.id), basename(agent.session?.header?.cwd ?? '') || null)
+      if (typeof agent.cancel !== 'function') {
+        warn('agent.cancel: 方法不可用')
+        continue
+      }
+      try {
+        agent.cancel({ kind: 'user' }, { keepInbox: true })
+      } catch (error) {
+        warn('agent.cancel: ' + messageOf(error))
+      }
+    }
+    if (stoppedWork.length > 0) {
+      const count = (kind) => stoppedWork.filter((item) => item.kind === kind).length
+      audit('upgrade', 'work-stopped', 'total=' + stoppedWork.length + ' agents=' + count('agent') + ' jobs=' + count('job') + ' terminals=' + count('terminal'))
     }
   }
 
@@ -1204,14 +1248,14 @@ export function apply(ctx, config, dependencies = {}) {
       slot: null,
       error: null,
       exitScheduled: false,
+      stoppedWork: [],
     }
     let progress = createProgress(startedAt)
     maintenance.upgrade = { running: true, last, progress, profileId }
     audit('upgrade', 'triggered', 'targetVersion=' + targetVersion)
     try {
       const layout = await getLayout()
-      assertUpgradeCanProceed()
-      maintenance.active = true
+      assertUpgradeAttached()
       const result = await runManagedUpgrade({
         layout,
         runningPackage: managedInstall.runningPackage ?? managedInstall.originalPackage,
@@ -1219,12 +1263,13 @@ export function apply(ctx, config, dependencies = {}) {
         registryBase,
         operationId: last.operationId,
         previousVersion: runningVersion,
+        stoppedWork: last.stoppedWork,
         profileId,
         validate: validateCandidate,
         withSwitchLock: withCommitLock,
-        assertCanSwitch: assertUpgradeCanProceed,
+        assertCanSwitch: assertUpgradeAttached,
         beforeSwitch: async ({ candidatePackage, writeAtomic } = {}) => {
-          assertUpgradeCanProceed()
+          assertUpgradeAttached()
           let scan
           if (candidatePackage) {
             try {
@@ -1239,7 +1284,7 @@ export function apply(ctx, config, dependencies = {}) {
               audit('upgrade', 'plugin-rescan-unavailable', 'detail=' + singleLine(error?.message ?? error))
             }
           }
-          assertUpgradeCanProceed()
+          assertUpgradeAttached()
           if (scan?.available === false) {
             audit('upgrade', 'plugin-rescan-unavailable', 'detail=' + singleLine(scan.reason))
           }
@@ -1252,16 +1297,20 @@ export function apply(ctx, config, dependencies = {}) {
           if (incompatible.length > 0) {
             throw new Error('提交窗口发现插件与目标版本不兼容: ' + incompatible.map((plugin) => plugin.name).join(', '))
           }
-          if (!plan) return
-          if (coldFingerprint(profileId, targetVersion, plan) !== coldFingerprint(profileId, targetVersion, previewPlan)) {
-            throw new Error('插件清单或安全模式保留项已变更，请重新预检')
+          if (plan) {
+            if (coldFingerprint(profileId, targetVersion, plan) !== coldFingerprint(profileId, targetVersion, previewPlan)) {
+              throw new Error('插件清单或安全模式保留项已变更，请重新预检')
+            }
+            const verifyComposition = dependencies.assertColdComposition ?? (await import('./cold-composition.mjs')).assertColdComposition
+            await verifyComposition({
+              candidatePackage, profileDir: profileId, home: ctx.profileContext?.home, overlays: [],
+              before: plan.before, after: plan.after, disabled: plan.disabled,
+            })
           }
-          const verifyComposition = dependencies.assertColdComposition ?? (await import('./cold-composition.mjs')).assertColdComposition
-          await verifyComposition({
-            candidatePackage, profileDir: profileId, home: ctx.profileContext?.home, overlays: [],
-            before: plan.before, after: plan.after, disabled: plan.disabled,
-          })
-          assertUpgradeCanProceed()
+          assertUpgradeAttached()
+          stopBlockingWork(last.stoppedWork)
+          assertUpgradeAttached()
+          if (!plan) return
           if (plan.disabled.length === 0) return commitColdSelection(plan, writeAtomic)
           const record = { kind: 'cold', operationId, profileId, targetVersion, targetPackage: candidatePackage,
             disabled: plan.disabled, before: plan.before, after: plan.after }
@@ -1637,22 +1686,6 @@ export function apply(ctx, config, dependencies = {}) {
         if (managedInstall.error !== null) {
           audit('upgrade', 'rejected', 'reason=managed-unavailable')
           sendJson(res, 409, { error: '受管安装不可用: ' + managedInstall.error })
-          return
-        }
-        // 活跃工作门控(fail-closed):检测面缺失即拒绝,不以放行冒充弱一致窗口;
-        // 切换前编排器 beforeSwitch 还会做最终核验
-        const activeWork = collectActiveWork(ctx)
-        if (activeWork.detectionAvailable !== true || activeWork.total > 0) {
-          // 降级明细随 409 透出:检测面缺失时"哪个面、什么原因"是定位的必要信息
-          const degradedSummary = Object.entries(activeWork.degraded).map(([key, detail]) => key + '(' + detail + ')').join('; ')
-          audit('upgrade', 'rejected', 'reason=active-work total=' + activeWork.total + ' detectionAvailable=' + activeWork.detectionAvailable + (degradedSummary ? ' degraded=' + degradedSummary : ''))
-          sendJson(res, 409, {
-            error: activeWork.detectionAvailable !== true
-              ? '活跃工作检测不可用,为避免中断任务已拒绝升级;降级面: ' + degradedSummary
-              : '存在活跃工作(共 ' + activeWork.total + ' 项:agents ' + activeWork.agents + '/jobs ' + activeWork.jobs + '/terminals ' + activeWork.terminals + '),升级切换会中断它们,请等待完成',
-            items: activeWork,
-            detectionAvailable: activeWork.detectionAvailable,
-          })
           return
         }
         // 服务端环境门:不信任客户端弹窗(直接 POST/预检后环境变化仍须阻断),与 preflight 路由同源
@@ -2125,17 +2158,10 @@ export function apply(ctx, config, dependencies = {}) {
   }
 
   ctx.inject(['settings'], (settingsCtx) => {
-    // 方法面防御对齐 timer 软依赖:settings 服务缺 register 面(0.1.7 已移除)即走
-    // 新形态分支,不在此路径抛错拖垮启动检查
-    if (legacySettingsFace()) {
-      settingsCtx.settings.register(NAMESPACE, Config)
-    } else if (typeof settingsCtx.settings?.configure === 'function') {
-      // 0.1.7 形态:原生自动设置页与本包自定义面板重复,特性检测关闭
-      // (官方 dsh-agent-default-model 同构)
+    // 原生自动设置页与本包自定义面板重复,特性检测关闭(官方 dsh-agent-default-model 同构)
+    if (typeof settingsCtx.settings?.configure === 'function') {
       settingsCtx.effect(() => settingsCtx.settings.configure({ auto: false }, ctx.fiber))
     }
-    // 启动检查在 settings 注册之后:legacy 命名空间未注册时 readSettings 只能拿默认值,
-    // 配置了镜像地址的部署会确定性检查失败
     runCheck().then(scheduleNext, scheduleNext)
   })
 }

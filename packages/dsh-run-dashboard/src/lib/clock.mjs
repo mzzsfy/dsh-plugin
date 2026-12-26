@@ -1,8 +1,8 @@
 // 两份时钟。第 13 节的两份清单的唯一出处。
 //
 // 单调清单(不计系统休眠):三个杀进程步骤的完成上界、准备步骤的默认超时与 build 的
-// timeoutMs、优雅停止时长、强制停止上界、详情区「build 已用时长」。系统休眠期间不流逝,
-// 所以用户睡觉不会把一次构建「睡」成超时。
+// timeoutMs、优雅停止时长、强制停止上界、一次性命令超时与终止确认上界、详情区
+// 「build 已用时长」。系统休眠期间不流逝,所以用户睡觉不会把一次构建「睡」成超时。
 //
 // 墙钟清单(照走):Agent stop 的 60 秒阻塞上界、未确认记录探测的 5 秒上界、log 读取超时、
 // 原始日志入口的 3 秒倒计时、瞬时提示的 5 秒。宿主休眠时 Agent 与用户自己也在睡,
@@ -73,8 +73,9 @@ export function createSleepDetector({ intervalMs = SLEEP_GAP_MS, thresholdMs = S
  * 按单调时钟等一段时间,或者等一个别的信号先到。
  * 返回 { settled:true, value } 表示 signal 先到;{ settled:false } 表示到期。
  * 计时用单调时钟再切段,所以宿主休眠不会让它提前到期,也不会因为墙钟回拨而错乱。
+ * 默认不保持事件循环;阻塞式等待完成后才能返回的调用方传 ref=true。
  */
-export async function raceMonotonic(ms, signal) {
+export async function raceMonotonic(ms, signal, { ref = false } = {}) {
   const deadline = monotonicNow() + Math.max(0, ms)
   // 每段最多睡这么久再对一次表:单调时钟这一侧不需要被唤醒事件提醒
   const SLICE_MS = 50
@@ -95,7 +96,7 @@ export async function raceMonotonic(ms, signal) {
     if (done) return outcome
     const left = deadline - monotonicNow()
     if (left <= 0) return { settled: false }
-    await delay(Math.min(left, SLICE_MS), undefined, { ref: false })
+    await delay(Math.min(left, SLICE_MS), undefined, { ref })
     // 每段结束后再看一眼 signal 有没有先到,不再用 Promise.race 造新链
   }
 }

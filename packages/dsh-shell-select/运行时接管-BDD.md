@@ -1,6 +1,6 @@
 # shell-select 运行时接管 BDD(能正常加载才禁用官方 pwsh 链)
 
-> 状态:已实施,描述当前行为(guard 代挂与运行时禁用链在 src 中;README「接管失败自动回退官方 pwsh 链」即本设计)。验证版本见包 README 与 `兼容性测试.md`。
+> 状态:已实施,描述当前行为(guard 代挂与运行时禁用链在 src 中;README「接管失败自动回退官方 pwsh 链」即本设计)。现行兼容性以 manifest 与 `兼容性测试.md` 为准;文中 0.1.7/0.2.x 宿主样本均为历史实测,现行 `hostMin` 为 0.3.0-rc.1。
 
 背景:原设计以 bundle patch 静态声明 `tool-pwsh: disabled: true` 与
 `pwsh-sandbox: disabled: true`,loader 组合期无条件生效。本包级损伤(import 崩、
@@ -177,5 +177,6 @@ pwsh 链」从组合期静态声明改为「本包 apply 全部落定后的运�
 - **E-3** market 禁主行:接管中禁 → guard 代挂官方;重启后官方行回归
   默认启用,官方原生服务。
 - **E-4** Linux:本包行全停用,官方 tool-bash 链照常,零行为差异。
-- **E-5** 旧宿主(0.1.5-rc.3 / 0.1.2-rc.1):同机制收敛,entry.update 签名
-  兼容已由 gateway E-4 实证。
+- **E-5** 历史观察(旧宿主 0.1.5-rc.3 / 0.1.2-rc.1):当时同机制收敛,entry.update 签名
+  兼容已由 gateway E-4 实证;本包现行 `hostMin` 为 0.3.0-rc.1,旧宿主兼容路径已按裁剪阈值移除,
+  该条不代表现行支持范围。

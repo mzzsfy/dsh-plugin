@@ -1052,12 +1052,12 @@ test('ACC-AGENT-56 深搜翻页时 snapshotId 为 null 由深搜层按 log/inval
   }
 })
 
-test('ACC-AGENT-56 动作表与 help 的 closed 清单一致(14 个动作)', async () => {
+test('ACC-AGENT-56 动作表与 help 的 closed 清单一致(15 个动作)', async () => {
   const fx = await makeFixture()
   try {
     const help = await fx.inv({ action: 'help' })
     assert.deepEqual(help.actions.map((a) => a.name), [...ACTIONS])
-    assert.equal(help.actions.length, 14)
+    assert.equal(help.actions.length, 15)
   } finally {
     await fx.teardown()
   }

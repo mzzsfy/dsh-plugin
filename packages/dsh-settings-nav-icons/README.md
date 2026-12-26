@@ -1,6 +1,6 @@
 # @mzzsfy/dsh-settings-nav-icons
 
-DeepSeek Harness 纯前端插件:设置弹窗左侧导航与 dsh-market 插件市场卡片的图标适配——原版 Shell 只为 `models` / `agent-presets` / `plugins` 三个分区 id 提供专属图标,其余分区(含通用设置)一律回退齿轮;本插件按分区显示文本把齿轮换成专属图形,并为市场卡片头像槽提供插件语义图标。
+DeepSeek Harness 纯前端插件:设置弹窗左侧导航与 dsh-market 插件市场卡片的图标适配——原版 Shell 只为部分官方分区提供专属图标,其余分区(含通用设置)一律回退齿轮;本插件按分区显示文本把齿轮换成专属图形,并为市场卡片头像槽提供插件语义图标。
 
 ## 预览
 
@@ -62,7 +62,7 @@ window.__navicIcons.register({ '消息通知': 'bell' })
 - 声明持久化在 `window.__navicIconDeclarations`:本插件 client 半区热重载会重跑工厂而生产者不重发注册,持久层让重装实例恢复声明,页面刷新随 window 释放。
 - 污染面收敛在 `window.__navicIcons` 单一命名空间,插件卸载时移除 API、取消已排定的重绘、队列恢复数组形态——卸载后生产者按上方「方式二」入队等待下一实例,不再驱动 DOM 改写;重载页面后全部还原为官方图标。
 
-本仓库全部插件包(含本包自画像与仅 host 半区的包)都走此机制显式声明,不依赖关键词/哈希推导;键为「分区 label + 市场短名」双形态:usage-panel(账号余额、dsh-usage-panel → wallet)、usage-dash(使用统计/Usage、dsh-usage-dash → gauge)、turn-notify(消息通知、dsh-turn-notify → bell)、maintain(版本与运维、dsh-maintain → wrench)、session-manager(会话归档、dsh-session-manager → archive)、cron-board(dsh-cron-board → plan)、think-expand(dsh-think-expand → spark)、auto-trust-all(dsh-auto-trust-all → shield)、llm-pi-gateway(dsh-llm-pi-gateway → globe)、settings-nav-icons(dsh-settings-nav-icons → tune)、boss-simulator(公司管理、dsh-boss-simulator → plan)、shell-select(Shell 管理 → term)、tool-gate(工具懒加载 → layers)、tunnel(dsh-tunnel → globe)、context-manager(dsh-context-manager → git)、stock-assistant(股票 → 内联 SVG);仅 host 半区的 auto-trust-all 与 llm-pi-gateway 为声明专设最小 client 半区。注册样板由本包测试做契约锁定(清单自动发现,新增生产者即纳入)。
+本仓库走此机制显式声明的插件包共 17 个(含本包自画像),不依赖关键词/哈希推导;仅插件配置卡(`plugins.bundle.config`)而无导航分区的 dsh-bug-perf、dsh-keep-working 与库 dsh-common-tools 不声明(其市场卡片按关键词/哈希兜底取图)。键为「分区 label + 市场短名」双形态:usage-panel(账号余额、dsh-usage-panel → wallet)、usage-dash(使用统计/Usage、dsh-usage-dash → gauge)、turn-notify(消息通知、dsh-turn-notify → bell)、maintain(版本与运维、dsh-maintain → wrench)、session-manager(会话归档、dsh-session-manager → archive)、cron-board(dsh-cron-board → plan)、think-expand(dsh-think-expand → spark)、auto-trust-all(dsh-auto-trust-all → shield)、llm-pi-gateway(dsh-llm-pi-gateway → globe)、settings-nav-icons(dsh-settings-nav-icons → tune)、boss-simulator(公司管理、dsh-boss-simulator → plan)、shell-select(Shell 管理 → term)、tool-gate(工具懒加载 → layers)、tunnel(dsh-tunnel → globe)、context-manager(dsh-context-manager → git)、stock-assistant(股票 → 内联 SVG)、run-dashboard(运行看板 → 内联 SVG);仅 host 半区的 auto-trust-all 为声明专设最小 client 半区(llm-pi-gateway 的 client 另有指纹检测 UI)。注册样板由本包测试做契约锁定(清单自动发现,新增生产者即纳入)。
 
 ## 内置映射表
 

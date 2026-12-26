@@ -27,6 +27,7 @@ import {
   collectAssistantTail,
   collectSessionEvents,
   createProjection,
+  initialSoundName,
   isSubagent,
   isSubagentWakeTurn,
   isValidImBotId,
@@ -650,9 +651,18 @@ export function apply(ctx, config) {
         const id = soundId(body)
         await serializedSoundWrite(async () => {
           const sounds = await listSounds()
+          const displayName = initialSoundName(filename)
           // 内容寻址幂等:同内容已存在(任意扩展名)直接返回既有 id,不产生双文件;
           // 先于配额校验放行——不新增字节,扩展名差异不改变存储事实
+          // 既有条目缺展示名(历史未记名)时用本次上传文件名补写,已有展示名不覆盖
           if (sounds.some((item) => item.id === id)) {
+            if (displayName !== null) {
+              const index = await readSoundIndex()
+              if (index[id] === undefined) {
+                index[id] = displayName
+                await writeSoundIndex(index)
+              }
+            }
             sendJson(res, 200, { ok: true, id })
             return
           }
@@ -667,6 +677,11 @@ export function apply(ctx, config) {
           }
           await mkdir(SOUNDS_DIR, { recursive: true })
           await writeFile(soundPath(id, verdict.ext), body)
+          if (displayName !== null) {
+            const index = await readSoundIndex()
+            index[id] = displayName
+            await writeSoundIndex(index)
+          }
           sendJson(res, 200, { ok: true, id })
         })
       }),

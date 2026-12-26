@@ -1,6 +1,6 @@
 # 运行时接管 BDD（历史方案，已退役）
 
-> **已退役，不描述当前行为。** 此文档记录 0.1.7 时代的 takeover/disable 实验；当前 gateway 改为装饰官方 adapter，官方 `llm-pi-ai` 持续启用并自服务，详见 [装饰器方案-BDD.md](装饰器方案-BDD.md)。下方场景、实现不变式和实测记录仅供历史追溯，不可作为现行实施规格。
+> **已退役，不描述当前行为。** 此文档记录 0.1.7 时代的 takeover/disable 实验；当前 gateway 改为装饰官方 adapter，官方 `llm-pi-ai` 持续启用并自服务，详见 [装饰器方案-BDD.md](装饰器方案-BDD.md)。下方场景、实现不变式和实测记录仅供历史追溯，不可作为现行实施规格；文中 0.1.x/0.2.0 旧宿主验证仅为历史，本包现行 `hostMin=0.2.2-rc.1`，兼容性以 manifest `dshReleases` 与动态窗口为准。
 
 
 背景:原设计以 bundle patch 静态声明 `llm-pi-ai: disabled: true`,loader 组合期无条件生效。

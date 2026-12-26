@@ -147,6 +147,7 @@ const SAFE_MODE_RESTORE_URL = '/api/maintain/safe-mode/restore'
 const RESTART_URL = '/api/maintain/restart'
 const RELEASE_NOTES_URL = '/api/maintain/release-notes'
 const UPGRADE_RECEIPT_SEEN_KEY = 'dsh-maintain:upgrade-success-seen'
+const STOPPED_WORK_WARNED_KEY = 'dsh-maintain:stopped-work-warned'
 const seenUpgradeReceipts = new Set()
 const UPGRADE_POLL_MS = 2 * 1000
 // 升级提示浮条挂 body,脱离 React 组件树,SPA 切页不消失
@@ -227,6 +228,8 @@ async function api(url, options) {
 // (会话树全量扫描等单请求秒级负载)排队;预取只服务首次挂载,消费即置空,
 // 后续挂载保持现拉,不因复用旧快照而退化
 let statusPrefetch = api(STATUS_URL).catch(() => null)
+// 启动告警与面板首挂共用同一次状态预取,不额外请求
+const startupStatus = statusPrefetch
 
 function post(url, body, signal) {
   return api(url, { method: 'POST', body: body === undefined ? '{}' : JSON.stringify(body), signal })
@@ -434,6 +437,42 @@ function upgradeFinalText(state, inReceipt = false) {
   }
 }
 // LOGIC-END upgradeFinalText
+
+// LOGIC-BEGIN stoppedWorkSummaryLine
+function stoppedWorkSummaryLine(items) {
+  const kinds = [['agent', '会话'], ['job', '后台任务'], ['terminal', '终端']]
+  const known = new Set(kinds.map(([kind]) => kind))
+  const list = Array.isArray(items)
+    ? items.filter((item) => item && known.has(item.kind) && typeof item.id === 'string')
+    : []
+  if (list.length === 0) return null
+  const counts = kinds
+    .map(([kind, label]) => [label, list.filter((item) => item.kind === kind).length])
+    .filter(([, count]) => count > 0)
+    .map(([label, count]) => label + ' ' + count)
+  return '升级中断 ' + list.length + ' 项工作(' + counts.join('/') + ')'
+}
+// LOGIC-END stoppedWorkSummaryLine
+
+// LOGIC-BEGIN stoppedWorkWarningText
+function stoppedWorkWarningText(last) {
+  if (!last || last.receiptSeen === true) return null
+  const line = stoppedWorkSummaryLine(last.stoppedWork)
+  return line ? line + '；请检查被中断的会话、后台任务与终端后继续' : null
+}
+// LOGIC-END stoppedWorkWarningText
+
+function notifyStoppedWorkWarning(last) {
+  const text = stoppedWorkWarningText(last)
+  if (!text) return
+  const key = STOPPED_WORK_WARNED_KEY + ':' + (last.operationId ?? String(last.finishedAt ?? last.startedAt ?? 'unknown'))
+  try {
+    if (window.localStorage.getItem(key) === '1') return
+  } catch {}
+  const shown = toast(text, { kind: 'warn', sticky: true })
+  if (shown === null) return
+  try { window.localStorage.setItem(key, '1') } catch {}
+}
 
 // 安装确认弹窗的版本变更说明:目标=通道最新精确版本;按 未知/重装(含已装将被替换
 // 提示)/升级/无法判定/回退 分支,回退表述不断言方向,判等只用字符串相等
@@ -1064,6 +1103,9 @@ function UpgradeCard(props) {
               : null,
             last.pending === true && resultKind === 'failed'
               ? h('div', { className: 'dm-notice dm-notice--warn' }, '版本链接已切换，需重启宿主以加载目标版本。')
+              : null,
+            stoppedWorkSummaryLine(last.stoppedWork)
+              ? h('div', { className: 'dm-notice dm-notice--warn' }, stoppedWorkSummaryLine(last.stoppedWork) + '，请检查后继续')
               : null,
             pluginUpgrade?.requested === true && (pluginSummary || pluginUpgrade.error)
               ? h('div', { className: pluginUpgradeWarning ? 'dm-notice dm-notice--warn' : 'dm-field__hint' },
@@ -1795,7 +1837,7 @@ function MaintainApp() {
 
   // 升级入口不可用即关闭确认弹窗:渲染时派生,不引入 effect。
   // 仅瞬态门(升级进行中/重启中);版本状态与残留锁全放行(重装/回退场景),
-  // 提交时 host 的互斥/锁/活跃工作门控照常工作,拒绝原因经 toast 提示
+  // 提交时 host 的互斥与锁等门控照常工作,拒绝原因经 toast 提示
   const upgradeUnavailable = restarting
     || (status !== null && status.upgrade && status.upgrade.running === true)
   const upgradeDialogOpenLive = upgradeDialogOpen && !upgradeUnavailable
@@ -1855,6 +1897,7 @@ function MaintainApp() {
     return {
       inject: ['slots'],
       apply(ctx) {
+        void startupStatus.then((status) => notifyStoppedWorkWarning(status?.upgrade?.last))
         ctx.slots.inject('settings.section', () =>
           ctx.slots.register(
             { name: 'settings.section', id: 'maintain', order: 45, label: '版本与运维' },
@@ -1864,4 +1907,3 @@ function MaintainApp() {
     }
   },
 })
-

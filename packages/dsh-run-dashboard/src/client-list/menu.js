@@ -78,6 +78,14 @@ export function grayReasonsOf({ anomaly = ANOMALY.NONE, belongsOther = false } =
 
 const TERMINAL = new Set(['exited', 'stopped', 'failed-spawn', 'failed-beforeRun', 'failed-build', 'failed-exit'])
 const PREPARING = new Set(['queued', 'building', 'starting', 'restarting'])
+
+// 日志页的动作菜单与行菜单分开:它只控制当前日志视图,不改变选择与运行记录。
+export function logMenuOf({ searchable = false, clearLabel = listText.menu.clearDisplay, clearDisabled = true } = {}) {
+  return [
+    { id: 'searchLog', text: listText.menu.searchLog, enabled: searchable === true },
+    { id: 'clearDisplay', text: clearLabel, enabled: clearDisabled === false },
+  ]
+}
 const STOPPABLE = new Set(['queued', 'building', 'starting', 'running', 'stopping', 'restarting', 'stop-unconfirmed-live'])
 
 /**

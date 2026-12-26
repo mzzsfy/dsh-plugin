@@ -28,6 +28,7 @@ import {
   mergeMapping,
   deadCustomIds,
   validateSoundName,
+  initialSoundName,
   SOUND_NAME_MAX_CHARS,
   parseVolume,
   DEFAULT_VOLUME,
@@ -616,6 +617,21 @@ test('音效名校验:合法名通过并归一化,非法名拒绝', () => {
   assert.equal(validateSoundName('a\u0000b').ok, false)
   assert.equal(validateSoundName('长'.repeat(SOUND_NAME_MAX_CHARS + 1)).ok, false)
   assert.equal(validateSoundName('长'.repeat(SOUND_NAME_MAX_CHARS)).ok, true)
+})
+
+test('上传文件初始展示名:去路径与扩展名,非法字符折叠为空格并截断,不合法回落 null', () => {
+  assert.equal(initialSoundName('完成啦.mp3'), '完成啦')
+  assert.equal(initialSoundName('dir/提示.wav'), '提示')
+  assert.equal(initialSoundName('C:\\sounds\\提示.wav'), '提示')
+  assert.equal(initialSoundName('a.b.wav'), 'a b')
+  assert.equal(initialSoundName('  a  b.wav  '), 'a b')
+  assert.equal(initialSoundName('a:b*c.wav'), 'a b c')
+  assert.equal(initialSoundName('长'.repeat(SOUND_NAME_MAX_CHARS + 5) + '.wav').length, SOUND_NAME_MAX_CHARS)
+  assert.equal(initialSoundName('bell.wav'), null)
+  assert.equal(initialSoundName('.wav'), null)
+  assert.equal(initialSoundName('   .wav'), null)
+  assert.equal(initialSoundName(''), null)
+  assert.equal(initialSoundName(null), null)
 })
 
 test('上传校验:扩展名 / 空文件 / 单文件上限 / 总量上限 / 负体拒绝 / 总量恰等放行', () => {

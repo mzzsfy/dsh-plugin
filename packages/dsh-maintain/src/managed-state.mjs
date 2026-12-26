@@ -268,6 +268,7 @@ export function reconcileManagedState({ state, runningVersion, runningPackage, b
     finishedAt: state.finishedAt ?? null,
     elapsedMs,
     error: state.error ?? null,
+    stoppedWork: unownedHistory ? [] : (Array.isArray(state.stoppedWork) ? state.stoppedWork : []),
     receiptSeen: !unownedHistory && result !== null && receiptResult === result,
     receiptResult: unownedHistory ? null : receiptResult,
     receiptLocalOnly: unownedHistory && failed,

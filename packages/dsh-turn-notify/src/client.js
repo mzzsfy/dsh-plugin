@@ -481,16 +481,28 @@ window.__ModuleLoader__.load({
       source.start()
     }
 
-    async function playSound(sound) {
-      if (sound.kind === 'builtin') {
-        const spec = TONES[sound.name]
-        if (spec) playTone(ensureAudioCtx(), spec)
-        return
+    // 内置音实际起播:上下文未放行或音量为零时不能发声,返回是否真的出声
+    function startBuiltinTone(name) {
+      const spec = TONES[name]
+      if (!spec) return false
+      try {
+        const ctx2 = ensureAudioCtx()
+        if (ctx2.state !== 'running' || volume() === 0) return false
+        playTone(ctx2, spec)
+        return true
+      } catch {
+        return false
       }
+    }
+
+    // 返回是否实际出声;未解锁、音量零或加载解码失败都不算
+    async function playSound(sound, signal) {
+      if (sound.kind === 'builtin') return startBuiltinTone(sound.name)
       const ctx2 = ensureAudioCtx()
+      if (ctx2.state !== 'running' || volume() === 0) return false
       let buffer = decodedCache.get(sound.id)
       if (buffer === undefined) {
-        const response = await fetch('/api/turn-notify/sound?id=' + encodeURIComponent(sound.id))
+        const response = await fetch('/api/turn-notify/sound?id=' + encodeURIComponent(sound.id), { signal })
         if (!response.ok) throw new Error('读取音效失败: HTTP ' + response.status)
         const raw = await response.arrayBuffer()
         assertAudioActive(ctx2)
@@ -498,7 +510,31 @@ window.__ModuleLoader__.load({
         assertAudioActive(ctx2)
         decodedCache.set(sound.id, buffer)
       }
+      if (signal?.aborted || ctx2.state !== 'running' || volume() === 0) return false
       playBuffer(ctx2, buffer)
+      return true
+    }
+
+    // 系统通知最多等待提示音起播这么久;未完成或投影被中止均按未起播继续
+    const AUDIO_START_TIMEOUT_MS = 2 * 1000
+    async function playSoundWithin(sound, signal) {
+      if (signal?.aborted) return false
+      const controller = new AbortController()
+      const abort = () => controller.abort()
+      signal?.addEventListener('abort', abort, { once: true })
+      const timer = setTimeout(abort, AUDIO_START_TIMEOUT_MS)
+      try {
+        return await Promise.race([
+          playSound(sound, controller.signal).catch(() => false),
+          new Promise((resolve) => {
+            if (controller.signal.aborted) resolve(false)
+            else controller.signal.addEventListener('abort', () => resolve(false), { once: true })
+          }),
+        ])
+      } finally {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', abort)
+      }
     }
 
     // resume 等待上限:部分环境挂起态的 resume 永不 resolve,超时后按不可播报告
@@ -542,8 +578,8 @@ window.__ModuleLoader__.load({
       if (pre.blocked) return { ok: false, reason: pre.blocked }
       try {
         assertAudioActive(pre.ctx2)
-        await playSound(sound)
-        return { ok: true }
+        const played = await playSound(sound)
+        return played ? { ok: true } : { ok: false, reason: '音频未能播放' }
       } catch (error) {
         return { ok: false, reason: error && error.message ? error.message : String(error) }
       }
@@ -685,16 +721,11 @@ window.__ModuleLoader__.load({
         delivered.push('toast')
       }
       // 页内音与通知音互斥(chooseChannels 已保证),同一条外部提醒至多一声
-      if (channels.pageSound && toast) {
-        playSound({ kind: 'builtin', name: EXTERNAL_TONE }).catch(() => {})
-        delivered.push('pageSound')
-      }
-      if (channels.sound) {
-        playSound({ kind: 'builtin', name: EXTERNAL_TONE }).catch(() => {})
-        delivered.push('sound')
-      }
+      const audioStarted = (channels.pageSound || channels.sound) ? startBuiltinTone(EXTERNAL_TONE) : false
+      if (channels.pageSound) delivered.push('pageSound')
+      if (channels.sound) delivered.push('sound')
       if (channels.system) {
-        notifySystem({ id: key, text: title, summary: body })
+        notifySystem({ id: key, text: title, summary: body }, undefined, channels.systemSilent || audioStarted)
         delivered.push('system')
       } else if (channels.blink && localGet(KEY_DEGRADE_HINT) !== '0') {
         startTitleBlink()
@@ -795,12 +826,21 @@ window.__ModuleLoader__.load({
         }
         // 页内提示音与通知声音互斥(pageSound 已含 !sound),同一通知至多一声;
         // 页内音色按页内场景映射解析:通知生效映射为底,页内显式配置覆盖
-        if (channels.pageSound) {
-          playSound(resolveSound(unit.category, mergeMapping(effectiveMapping(), readPageMapping()), uploadedIds)).catch(() => {})
+        const selectedSound = channels.pageSound
+          ? resolveSound(unit.category, mergeMapping(effectiveMapping(), readPageMapping()), uploadedIds)
+          : channels.sound ? sound : null
+        // 需要系统通知自身发声时才等提示音结果;提示音实际出声才压原生通知,
+        // 未解锁、超时或加载失败按未播放处理,保留系统自身提示音兜底
+        let audioStarted = false
+        if (selectedSound !== null) {
+          if (channels.system && !channels.systemSilent) {
+            audioStarted = await playSoundWithin(selectedSound, requestSignal)
+            if (requestSignal.aborted) return false
+          } else {
+            playSound(selectedSound).catch(() => {})
+          }
         }
-        // 声音关闭只静音自身:system 弹窗与 blink 降级通道独立判断,不因无声 continue 连坐
-        if (channels.sound) playSound(sound).catch(() => {})
-        if (channels.system) notifySystem(unit, undefined, channels.systemSilent)
+        if (channels.system) notifySystem(unit, undefined, channels.systemSilent || audioStarted)
         else if (channels.blink && localGet(KEY_DEGRADE_HINT) !== '0') startTitleBlink()
         // 等待用户动作的事件超时未处理:补发一轮提醒(审批与提问)
         scheduleActionReminder(unit, channels)
@@ -2905,7 +2945,7 @@ window.__ModuleLoader__.load({
       },
       // 测试钩子:供全链路集成测试注入 stub 后取内部函数,生产无消费方;
       // 页内通知的展示结果经 require 桩捕获,不在本包断言
-      __test: { poll, pendingReminders, sessionHighlights, markSessionHandled, pollOnce, storageState, announcedIds, submitCategoryToggle, start, pruneReminders, previewPageNotification, notifyExternal, installNotifyBridge, uninstallNotifyBridge, stopTitleBlink, rootSessionIdOf, folderActivityOwners, get sessionHighlightEnabled() { return sessionHighlightEnabled } },
+      __test: { poll, pendingReminders, sessionHighlights, markSessionHandled, pollOnce, storageState, announcedIds, submitCategoryToggle, start, startAudio, pruneReminders, previewPageNotification, notifyExternal, installNotifyBridge, uninstallNotifyBridge, stopTitleBlink, rootSessionIdOf, folderActivityOwners, get sessionHighlightEnabled() { return sessionHighlightEnabled } },
     }
   },
 })

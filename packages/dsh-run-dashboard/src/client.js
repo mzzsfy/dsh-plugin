@@ -9,6 +9,7 @@
 
 import * as editorHalf from './client-editor.js'
 import { createEditorView } from './client-editor-view.js'
+import { visibleLogLinesOf } from './client-log-noise.js'
 import {
   createDeepSearchModal,
   createSearchBar,
@@ -46,12 +47,11 @@ import {
   undoTextOf,
 } from './client-list/format.js'
 import { nextSelection, rejectOf, selectionOf } from './client-list/state.js'
-import { anomalyOf, buttonTableOf, grayReasonsOf, groupHeaderMenuOf, isRecordLevel, rowMenuOf } from './client-list/menu.js'
+import { anomalyOf, buttonTableOf, grayReasonsOf, groupHeaderMenuOf, isRecordLevel, logMenuOf, rowMenuOf } from './client-list/menu.js'
 import { createListState, listPlanOf, noteLoaded, noteSeen, packNotices, refreshZeroOrder, toggledMap } from './client-list/state.js'
 import { ANOMALY, otherWorkspaceHeaderVisible, splitZeroedGroups, workspaceExpandedOf } from './client-list/visibility.js'
 import { createListView } from './client-list/view.js'
 import { detailLinesOf } from './client-list/detail.js'
-import { hasFailureMark } from './lib/state.mjs'
 import { dropEndNotice, endNoticeOf, packEndNotices, pruneEndNotices, recordEndNotice } from './client-list/end-notice.js'
 import { noticeAreasOf } from './client-list/notices.js'
 import { readFailureOf } from './client-list/read-failure.js'
@@ -59,6 +59,7 @@ import { draggableOf } from './client-list/drop.js'
 import { beginListDrag } from './client-list/drag.js'
 import { applyOrderBatch } from './lib/order.mjs'
 import { applyRunFrame, readRunsResponse, readScanResponse, storeCorruptedOf } from './model/readout.js'
+import { configSearchTextOf, createListSearch, recordSearchTextOf } from './model/list-search.js'
 import {
   applyReadResult,
   createSessionState,
@@ -81,7 +82,7 @@ window.__ModuleLoader__.load({
       more: 'M3 8h.5M7.75 8h.5M12.5 8h.5',
       targets: 'M2 2h12v9H2zM8 11v3M5 14h6M6 5l3 1.5L6 8z',
       sdks: 'M8 1.5 14 5v6l-6 3.5L2 11V5zM2 5l6 3.5L14 5M8 8.5v6M5 3.25l6 3.5',
-      memory: 'M3 3h10v10H3zM6 6h4v4H6zM6 1v2m4-2v2M6 13v2m4-2v2M1 6h2m-2 4h2m10-4h2m-2 4h2',
+      other: 'M1.5 3.5h13M1.5 8h13M1.5 12.5h13M4.5 2v3M11 6.5v3M6.5 11v3',
       environment: 'M1 8h3l2-5 4 10 2-5h3',
       trash: 'M2 4h12M6 4V2h4v2M4 4l1 10h6l1-10M7 7v4m2-4v4',
       star: 'M8 1.5l2 4.2 4.6.6-3.3 3.3.8 4.6L8 12l-4.1 2.2.8-4.6-3.3-3.3L6 5.7z',
@@ -93,8 +94,6 @@ window.__ModuleLoader__.load({
       visible: 'M1 8Q8 -2 15 8 8 18 1 8ZM10 8a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
       save: 'M2 2h9l3 3v9H2zM5 2v4h5V2M5 14V9h6v5',
       search: 'M11 6.5a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0ZM10 10l4 4',
-      clear: 'M2 3h12M2 7h8M2 11h4M9 10l5 5M14 10l-5 5',
-      restore: 'M6 2 2 6l4 4M2 6h8a4 4 0 0 1 0 8H7',
       reload: 'M14 8a6 6 0 1 1-6-6c1.68 0 3.29.67 4.49 1.83L14 5.33M14 2v3.33h-3.33',
       close: 'M3 3l10 10M13 3 3 13',
     }
@@ -116,6 +115,8 @@ window.__ModuleLoader__.load({
     const BALL_SIZE = 44
     const BALL_SIDE = { LEFT: 'left', RIGHT: 'right' }
     const VIEWPORT_MARGIN = 16
+    // 松手落点距左右边缘不超过该距离才自动贴边
+    const BALL_SNAP_THRESHOLD = 10
     const PANEL_WIDTH = 760
     const LIST_MIN_WIDTH = 220
     const LOG_MIN_WIDTH = 340
@@ -391,7 +392,8 @@ ${SCAN_KIND_TONE_RULES}
 .rd-more > summary::-webkit-details-marker { display: none; }
 .rd-more > summary svg { stroke-width: 2.5; }
 .rd-more[open] > summary { color: var(--rd-accent); background: var(--rd-bg-hover); }
-.rd-more > .rd-listbar { position: absolute; inset: calc(100% + 3px) 0 auto auto; z-index: 50; width: max-content; padding: 10px 12px; background: var(--rd-bg-panel); border: 1px solid var(--rd-line); border-radius: var(--dsw-radius-md); }
+.rd-more > .rd-listbar { position: absolute; inset: calc(100% + 3px) 0 auto auto; z-index: 50; width: max-content; padding: 10px 12px; background: var(--rd-bg-panel); border: 1px solid var(--rd-line); border-radius: var(--dsw-radius-md); flex-direction: column; align-items: stretch; gap: 4px; }
+.rd-more__log-actions { display: flex; flex-direction: column; gap: 2px; padding-top: 4px; border-top: 1px solid var(--rd-line-soft); }
 .rd-float-close {
   border: none;
   background: transparent;
@@ -538,6 +540,57 @@ ${SCAN_KIND_TONE_RULES}
 }
 /* 列表区顶部一行:只放「显示全部隐藏配置」,与工作区头那一行分开 */
 .rd-listbar { display: flex; align-items: center; gap: 8px; padding: 2px 4px 6px; }
+/* 配置列表搜索:吸在列表区顶部,滚动长列表时仍可马上改词 */
+.rd-list-search {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 4px 6px;
+  margin-bottom: 2px;
+  background: var(--rd-bg-panel);
+  border-bottom: 1px solid var(--rd-line-soft);
+}
+.rd-list-search__row { position: relative; display: flex; align-items: center; }
+.rd-list-search__icon {
+  position: absolute;
+  left: 8px;
+  display: inline-flex;
+  color: var(--rd-text-3);
+  pointer-events: none;
+}
+.rd-list-search__icon svg { display: block; width: 14px; height: 14px; }
+.rd-list-search__input { width: 100%; height: 28px; padding: 0 32px; }
+.rd-list-search__input::-webkit-search-cancel-button { display: none; }
+.rd-list-search__clear {
+  position: absolute;
+  right: 2px;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--rd-text-3);
+  cursor: pointer;
+}
+.rd-list-search__clear:hover { background: var(--rd-bg-hover); color: var(--rd-text); }
+.rd-list-search__clear:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: 0; }
+.rd-list-search__clear svg { display: block; width: 14px; height: 14px; }
+.rd-list-search__summary { color: var(--rd-text-3); font-size: 11px; line-height: 16px; padding-inline: 4px; }
+.rd-list-search-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 8px;
+  color: var(--rd-text-3);
+  font-size: 12px;
+}
 /* 工作区行:32px、12.5px/600 标题、底部 hairline 与列表主体隔开 */
 .rd-workspace {
   display: flex;
@@ -642,7 +695,7 @@ ${SCAN_KIND_TONE_RULES}
 }
 /* 运行状态使用通行交通色，不跟随主题的通用状态槽位。 */
 .rd-dot { display: block; width: 8px; height: 8px; flex: none; border-radius: 50%; background: #d74444; }
-.rd-badge--preparing .rd-dot { background: #cf881a; }
+.rd-badge--preparing .rd-dot { background: #228b55; border-radius: 0; }
 .rd-badge--running .rd-dot { background: #228b55; }
 .rd-badge--stopped .rd-dot { background: #d74444; }
 .rd-badge--idle .rd-dot { width: 10px; height: 10px; background: transparent; border: 1.5px solid var(--rd-text-3); }
@@ -1186,6 +1239,7 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-log-pane .rd-log-guide span { color: var(--rd-text-2); line-height: 1.5; }
 /* ---------- 设置页:分区卡片 = subtle 底 + hairline + 8px 圆角 ---------- */
 .rd-settings { container-type: inline-size; display: flex; flex-direction: column; gap: 16px; font-size: 14px; line-height: 22px; padding: 12px; min-width: 0; width: 100%; max-width: 560px; color: var(--rd-text); }
+.rd-settings [hidden] { display: none !important; }
 .rd-settings > h2 { margin: 0; font: inherit; font-size: 18px; font-weight: 600; }
 /* L1 设置类:pill 容器 + 选中 wash 底,与宿主设置页同一语言 */
 .rd-settings-tabs { display: flex; gap: 2px; padding: 4px; border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-module-platform); overflow-x: auto; }
@@ -1234,8 +1288,21 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
   gap: 8px;
 }
 .rd-settings-management, .rd-settings-block { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
+.rd-settings-section-head, .rd-settings-editor__head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.rd-settings-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.rd-settings-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.rd-settings-count { display: inline-flex; align-items: center; min-height: 20px; padding: 0 8px; border: 1px solid var(--rd-line-soft); border-radius: var(--dsw-radius-sm); background: var(--rd-bg-subtle); color: var(--rd-text-2); font-size: 12px; line-height: 18px; white-space: nowrap; }
+.rd-settings-editor__title { margin: 0; font-size: 14px; font-weight: 600; line-height: 22px; color: var(--rd-text); }
+.rd-settings-management > .rd-settings-editor { gap: 12px; background: var(--rd-bg-subtle); border-color: var(--rd-line-soft); }
+.rd-settings-card { gap: 10px; }
+.rd-settings-card > .rd-settings-section-head { padding-bottom: 4px; }
+.rd-settings-editor__actions { padding-top: 12px; border-top: 1px solid var(--rd-line-soft); justify-content: flex-end; }
+.rd-sdk-profile-form { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .rd-settings-column { display: flex; flex-direction: column; min-width: 0; gap: 10px; }
 .rd-settings-column .rd-input { width: 100%; min-width: 0; box-sizing: border-box; }
+.rd-settings-disclosure { border: 1px solid var(--rd-line); border-radius: var(--dsw-radius-md); background: var(--rd-bg-panel); padding: 12px 16px; }
+.rd-settings-disclosure > summary { cursor: pointer; font-weight: 600; color: var(--rd-text); }
+.rd-settings-disclosure[open] > summary { margin-bottom: 8px; }
 .rd-sdk-profiles { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding-top: 12px; }
 .rd-sdk-profiles .rd-settings-list { max-height: min(36vh, 320px); overflow-y: auto; }
 .rd-sdk-profiles .rd-settings-item { padding-block: 0; }
@@ -1510,7 +1577,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 }
 /* 异常/错误输出按 IDEA 控制台的错误色 */
 .rd-log-text--error { color: var(--dsw-alias-state-error-primary); }
-/* 日志视图:上方标题行,下方「查找条 + 控制台」同处一个框内,对齐 IDEA 控制台内嵌查找条 */
+/* 日志视图:「查找条 + 控制台」同处一个框内,对齐 IDEA 控制台内嵌查找条 */
 .rd-logview { position: relative; display: flex; flex-direction: column; gap: 0; min-height: 0; flex: 1 1 auto; }
 .rd-logbox { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); overflow: hidden; }
 .rd-log-pane {
@@ -1522,38 +1589,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
   flex-basis: 0;
   flex-shrink: 1;
 }
-/* 日志标题与动作组保持单行,窄宽度时仅标题截断。 */
-.rd-logbar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: nowrap;
-  height: 28px;
-  padding: 0 4px 0 12px;
-  flex: 0 0 auto;
-  background: var(--dsw-alias-bg-layer-2);
-  color: var(--dsw-alias-label-primary);
-  border-bottom: 1px solid var(--dsw-alias-border-l2);
-}
-.rd-logbar__title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; font-size: 12px; color: var(--dsw-alias-label-primary); letter-spacing: 0.01em; }
-.rd-logbar__actions { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
-/* 日志工具条图标按钮。 */
-.rd-logbar__actions .rd-icon-button {
-  width: 28px;
-  height: 28px;
-  border: none;
-  border-radius: var(--dsw-radius-sm);
-  background: transparent;
-  color: var(--dsw-alias-label-secondary);
-  font-size: 13px;
-  line-height: 1;
-  cursor: pointer;
-  transition: background 80ms ease, color 80ms ease;
-}
-.rd-logbar__actions .rd-icon-button:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
-.rd-logbar__actions .rd-icon-button:active:not(:disabled) { background: var(--dsw-alias-bg-module-platform); }
-.rd-logbar__actions .rd-icon-button:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
-.rd-logbar__actions .rd-icon-button:disabled { opacity: 0.5; cursor: not-allowed; }
 /* 瞬时提示:悬浮不占位、不拦截点击,5 秒自消 */
 .rd-toast {
   position: absolute;
@@ -2257,20 +2292,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       return kept.length > LOG_MAX_LINES ? kept.slice(-LOG_MAX_LINES) : kept
     }
 
-    // 标题:工作区、配置名、仅 cleared 为真时出现的「第 N 轮日志」,再挂已清空标记
-    function logTitleOf({ configId, label, cleared, roundSeq, clearedView, readFailed = false }) {
-      const parts = []
-      // r24 L524:标题的配置段用配置显示名,缺省才退回 configId
-      const name = typeof label === 'string' && label !== '' ? label : configId
-      if (typeof name === 'string' && name !== '') parts.push(name)
-      if (cleared === true) parts.push(`第 ${roundSeq ?? 1} 轮日志`)
-      if (clearedView === true) {
-        parts.push('已清空显示')
-        if (readFailed === true) parts.push('上次读取失败')
-      }
-      return parts.join(' · ')
-    }
-
     // ---------- 组件 ----------
 
     // 一行去掉结尾的全部 \r。文本带着行尾换行符,先去掉换行,再去掉换行之前的 \r:
@@ -2310,8 +2331,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       cleared: '已清空',
       content: '日志内容',
     }
-    // 搜索条与日志区工具栏只在两种形态下出现
-    const TOOLBAR_DISPLAYS = new Set([LOG_DISPLAY.content, LOG_DISPLAY.cleared])
+    // 日志动作与搜索条只在两种形态下可用
+    const LOG_ACTION_DISPLAYS = new Set([LOG_DISPLAY.content, LOG_DISPLAY.cleared])
     // 已确认终态:徽章为「已停止」且不是未确认态,日志区据此决定「0 行」还是「尚无输出」
     const CONFIRMED_TERMINAL = new Set(['exited', 'stopped', 'failed-spawn', 'failed-beforeRun', 'failed-build', 'failed-exit'])
     // 记录已在离开已清空态之前落到已确认终态:之后再点「恢复显示」不按正文重置跟随
@@ -2326,7 +2347,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 
     // 瞬时提示文案:全文只有这四条,同时最多一条,后到覆盖先到。标点一律全角
     const transientText = {
-      cleared: (round) => `日志已清空，开始第 ${round} 轮日志`,
+      cleared: () => '日志已清空',
       replaced: () => '日志文件已被外部替换',
       ended: () => '日志流已结束',
       residue: (id) => `目标内可能有残留进程，标识 ${id}`,
@@ -2348,15 +2369,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       return { mode: LOG_DISPLAY.content, missing: null }
     }
 
-    function logToolbarVisibleOf(displayMode) {
-      return TOOLBAR_DISPLAYS.has(displayMode)
+    function logActionsVisibleOf(displayMode) {
+      return LOG_ACTION_DISPLAYS.has(displayMode)
     }
 
-    // 「清空显示 / 恢复显示」按钮:同一位置的同一个按钮;已清空态是同一个按钮的另一种文案
-    function clearButtonOf(displayMode, clearedView) {
-      if (displayMode === LOG_DISPLAY.cleared) return { label: '恢复显示', disabled: false }
-      if (displayMode === LOG_DISPLAY.content && clearedView !== true) return { label: '清空显示', disabled: false }
-      return { label: '清空显示', disabled: true }
+    // 「清空显示 / 恢复显示」菜单项的可用状态;已清空态是同一项的另一种文案
+    function clearDisplayOf(displayMode, clearedView) {
+      if (displayMode === LOG_DISPLAY.cleared) return { label: listText.menu.restoreDisplay, disabled: false }
+      if (displayMode === LOG_DISPLAY.content && clearedView !== true) return { label: listText.menu.clearDisplay, disabled: false }
+      return { label: listText.menu.clearDisplay, disabled: true }
     }
 
     // 已清空态转换:清空入口只在「日志内容」且未清空时打开;恢复与矩阵替换是它的出口。
@@ -2530,7 +2551,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       return page?.atStart === true
     }
 
-    // 日志区。标题行右侧保留搜索和清空显示/恢复显示
+    // 日志区。搜索与清空显示/恢复显示入口由日志页右键菜单和顶栏「更多」菜单提供
     // 正文按显示判定取值;瞬时提示、「已到开头」、「有新输出」各占一层。
     // 浅搜索条与深搜模态框:渲染与手势都在独立文件里,这里只负责挂载与状态持有
     const SearchBar = createSearchBar({ h, hooks: { useState, useRef, useEffect } })
@@ -2539,7 +2560,21 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
     // React 把它当成另一个组件整棵重建,正在输入的字段每敲一个字符就丢焦点
     const EditorView = createEditorView(h, { useState, useEffect, useRef, toolIcon })
 
-    const LogView = ({ runId, record, searchState, tail, corrupted, label: displayLabel = null, noRecord = false, onDeepOpen = null, deepOpenRef = null, onGeneration }) => {
+    const LogView = ({
+      runId,
+      generation = null,
+      record,
+      searchState,
+      tail,
+      corrupted,
+      noRecord = false,
+      onDeepOpen = null,
+      deepOpenRef = null,
+      onGeneration,
+      actionsRef = null,
+      onActionsChange = null,
+      onOpenMenu = null,
+    }) => {
       // 按行存:每行带它自己在文件里的绝对行号,行号不参与复制
       const [lines, setLines] = useState([])
       const [error, setError] = useState(null)
@@ -2833,7 +2868,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 terminalSeq.current = null
                 setClearedView(false)
                 clearedRef.current = false
-                showTransientRef.current?.('cleared', transientText.cleared(outcome.runSeq))
+                showTransientRef.current?.('cleared', transientText.cleared())
               }
               await reload()
               return
@@ -2964,22 +2999,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       }
       const display = displayModeOf(displayState)
       const displayMode = display.mode
-      const toolbarVisible = logToolbarVisibleOf(displayMode)
-      const clearButton = clearButtonOf(displayMode, clearedView)
+      const logActionsVisible = logActionsVisibleOf(displayMode)
+      const clearDisplay = clearDisplayOf(displayMode, clearedView)
       // 正文层与「有新输出」共用同一个显隐判断
       const showsContent = displaysContent({ clearedView, mode: displayMode })
-      const roundSeq = typeof runSeq === 'number' ? runSeq : (record?.runSeq ?? 1)
-      const title =
-        displayMode === LOG_DISPLAY.unselected || displayMode === LOG_DISPLAY.noRecord
-          ? displayLabel || '运行日志'
-          : logTitleOf({
-              configId: record?.configId ?? null,
-              label: displayLabel,
-              cleared: displayState.cleared,
-              roundSeq,
-              clearedView,
-              readFailed: error !== null,
-            })
+      const visibleLines = useMemo(() => visibleLogLinesOf(lines), [lines])
+      const visibleLineSet = useMemo(() => new Set(visibleLines), [visibleLines])
 
       // 瞬时提示入队:后到覆盖先到,浮层里同时只放最后一条;上屏那一刻起算 5 秒
       // 瞬时提示入队:后到覆盖先到,浮层里同时只放最后一条;上屏那一刻起算 5 秒
@@ -3010,7 +3035,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       showTransientRef.current = showTransient
       const findOriginRef = useRef(null)
       const openFindHere = useCallback(() => {
-        if (toolbarVisible === false || deepOpenRef?.current === true) return false
+        if (logActionsVisible === false || deepOpenRef?.current === true) return false
         if (!searchRef.current.open) {
           const box = logboxRef.current
           const origin = box?.ownerDocument.activeElement
@@ -3020,7 +3045,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         setSearchSeq((value) => value + 1)
         setSearchFocusReq((value) => value + 1)
         return true
-      }, [toolbarVisible, deepOpenRef])
+      }, [logActionsVisible, deepOpenRef])
 
 
       // 浮层里那条提示 5 秒后自己消失,不提供手动关闭
@@ -3122,7 +3147,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         setViewBottom(true)
       }, [lines, loaded])
 
-      // 「清空显示 / 恢复显示」:同一个位置的同一个按钮。清空停止跟随;
+      // 「清空显示 / 恢复显示」:同一个菜单项。清空停止跟随;
       // 恢复显示另把视口贴到新底部并重算命中
       const onToggleClear = useCallback(() => {
         const wasCleared = clearedRef.current
@@ -3147,6 +3172,31 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (box !== null) box.scrollTop = box.scrollHeight
         setViewBottom(true)
       }, [])
+
+      // 标题栏已移除:把搜索/清空显示与它们的可用状态交给面板菜单。
+      useEffect(() => {
+        if (actionsRef === null) return undefined
+        const actions = {
+          runId,
+          generation,
+          searchable: logActionsVisible,
+          clearLabel: clearDisplay.label,
+          clearDisabled: clearDisplay.disabled,
+          search: openFindHere,
+          clear: onToggleClear,
+        }
+        actionsRef.current = actions
+        onActionsChange?.({
+          runId,
+          generation,
+          searchable: actions.searchable,
+          clearLabel: actions.clearLabel,
+          clearDisabled: actions.clearDisabled,
+        })
+        return () => {
+          if (actionsRef.current === actions) actionsRef.current = null
+        }
+      }, [actionsRef, onActionsChange, runId, generation, logActionsVisible, clearDisplay.label, clearDisplay.disabled, openFindHere, onToggleClear])
 
       // 帧通道:面板自己订阅 SSE,帧交给下面的分发入口。
       // 第一层先比代次;恢复帧只登记空洞;输出帧在进度空闲时按游标三分支追加,否则暂存。
@@ -3341,15 +3391,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       useEffect(() => {
         if (searchModeRef.current === displayMode) return
         searchModeRef.current = displayMode
-        searchRef.current.recount({ lines: linesRef.current, clearedView })
+        searchRef.current.recount({ lines: visibleLogLinesOf(linesRef.current), clearedView })
         setSearchSeq((value) => value + 1)
       }, [displayMode, clearedView])
 
       // 已加载区间或清空显示一变就重算,重算本身不滚动视口
       useEffect(() => {
-        searchRef.current.recount({ lines, clearedView })
+        searchRef.current.recount({ lines: visibleLines, clearedView })
         setSearchSeq((value) => value + 1)
-      }, [lines, clearedView])
+      }, [visibleLines, clearedView])
 
       // 搜索条一次手势一次回调:先把第 6 项并进去,再在新区间上重算,最后按方向步进
       const onSearchChange = useCallback((patch) => {
@@ -3358,7 +3408,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         for (const key of ['caseSensitive', 'wholeWord', 'regex']) {
           if (typeof patch?.[key] === 'boolean') search.setOption(key, patch[key])
         }
-        search.recount({ lines: linesRef.current, clearedView: clearedRef.current })
+        search.recount({ lines: visibleLogLinesOf(linesRef.current), clearedView: clearedRef.current })
         if (patch?.step !== undefined) search.step(patch.step)
         setSearchSeq((value) => value + 1)
       }, [])
@@ -3378,8 +3428,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         )
       // 已到区间内容:摘要没拉到(record 缺失)时 missing 也会取 zeroLines/noOutput,
       // 但打开日志的响应已经给出 cleared=true 且有行,不能因此盖一层「尚无输出」
-      } else if (display.missing === 'zeroLines' && lines.length === 0) body = h('div', { className: 'rd-empty' }, '0 行')
-      else if (display.missing === 'noOutput' && lines.length === 0) body = h('div', { className: 'rd-empty' }, LOG_DISPLAY.noOutput)
+      } else if (display.missing === 'zeroLines' && visibleLines.length === 0) body = h('div', { className: 'rd-empty' }, '0 行')
+      else if (display.missing === 'noOutput' && visibleLines.length === 0) body = h('div', { className: 'rd-empty' }, LOG_DISPLAY.noOutput)
 
       // 缺口分隔条:区间首尾各一条,按行号定位的空洞插在它前后两行之间。
       // 它属于已加载区间,跟着区间走,不悬浮
@@ -3405,6 +3455,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       if (showsContent) {
         lines.forEach((line, index) => {
           for (const bar of gapBarsBeforeLine(bars, line, index)) rowsWithGaps.push(barRow(bar))
+          if (visibleLineSet.has(line) === false) return
           // 错误输出(stream 为 stderr)上 IDEA 控制台的错误色;没有 stream 的旧响应不上色
           const errorRow = line.stream === 'stderr'
           rowsWithGaps.push(
@@ -3445,38 +3496,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 
       return h(
         'div',
-        { className: 'rd-panel rd-logview' },
-        h(
-          'div',
-          { className: 'rd-logbar', role: 'toolbar', 'aria-label': '日志工具栏' },
-          h('div', { className: 'rd-logbar__title', title }, title),
-          toolbarVisible
-            ? h(
-                'div',
-                { className: 'rd-logbar__actions' },
-                // 左侧标题、右侧搜索和清屏
-                // 一组方形图标按钮(悬停见义);清屏= IDEA 的 clearAll
-                h('button', {
-                  type: 'button',
-                  className: 'rd-button rd-icon-button',
-                  'aria-label': '搜索',
-                  title: '搜索',
-                  onClick: openFindHere,
-                }, toolIcon('search')),
-                h('button', {
-                  type: 'button',
-                  className: 'rd-button rd-icon-button',
-                  'aria-label': clearButton.label,
-                  'data-role': 'clear-display',
-                  title: clearButton.label,
-                  disabled: clearButton.disabled,
-                  onClick: onToggleClear,
-                }, toolIcon(displayMode === LOG_DISPLAY.cleared ? 'restore' : 'clear')),
-              )
-            : null,
-          // 日志标题栏右侧不再放第二个「收起面板」入口:真实收起由浮层面板标题栏的 × 负责,
-          // 原来那枚 × 只把 openLogRunId 置 null,会留下「列表仍选中、日志变未选中」的矛盾形态
-        ),
+        { className: 'rd-panel rd-logview', onContextMenu: onOpenMenu ?? undefined },
         // 查找条与日志区同处一个框内:查找条贴日志区顶部内嵌(IDEA 控制台查找条),
         // 深搜模态框按 rd-panel 定位,盖住整个面板;日志区是它之下的兄弟
         h(
@@ -3491,7 +3511,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 onDeep: (patch) => {
                   if (typeof patch?.pattern === 'string' && patch.pattern !== searchRef.current.pattern) {
                     searchRef.current.setPattern(patch.pattern)
-                    searchRef.current.recount({ lines: linesRef.current, clearedView: clearedRef.current })
+                    searchRef.current.recount({ lines: visibleLogLinesOf(linesRef.current), clearedView: clearedRef.current })
                   }
                   onDeepOpen?.(patch?.deep ?? { pattern: searchRef.current.pattern, options: searchRef.current.options })
                   setSearchSeq((value) => value + 1)
@@ -3575,6 +3595,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         // 列表区的页面会话级状态:两个开关、其他工作区分组头的折叠标记、归零顺序与资格
         // (见 createListState)。当前工作区的用户分组折叠另走账本持久化
         list: createListState(),
+        // 当前工作区的配置列表搜索词;切换已加载工作区时清空
+        listQuery: '',
+        listSearchWorkspace: null,
         // 已加载工作区分组折叠写入串行队列:按工作区路径
         groupWriteQueue: new Map(),
         // 正在提交的组:键是「工作区路径:组名」,提交期间禁用该组
@@ -3618,8 +3641,37 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
     const { ShowHiddenToggle, OtherHeader, Row, Menu, Confirm } = createListView({ React })
     const Panel = ({ barProps, dragTitle, closePanel, width, height }) => {
       const [version, bump] = useReducer((value) => value + 1, 0)
+      const [logActions, setLogActions] = useState(null)
+      const logActionsRef = useRef(null)
       const [busy, setBusy] = useState(false)
       const state = pageSession.state
+      const openLogRun = pageSession.openLogRunId === null ? null : (state.runs.find((run) => run.runId === pageSession.openLogRunId) ?? null)
+      const openLogGeneration = pageSession.openLogRunId === null ? null : `${pageSession.openLogRunId}:${openLogRun?.runSeq ?? 'idle'}`
+      const invokeLogAction = useCallback((id) => {
+        const actions = logActionsRef.current
+        if (actions === null) return
+        if (id === 'searchLog') actions.search?.()
+        else if (id === 'clearDisplay') actions.clear?.()
+      }, [])
+      const openLogMenu = useCallback((event) => {
+        if (event.defaultPrevented === true) return
+        if (event.target?.closest?.('input, textarea, select, [contenteditable="true"]')) return
+        const selection = event.currentTarget?.ownerDocument?.defaultView?.getSelection?.()
+        if (selection !== null && selection !== undefined && selection.isCollapsed === false && event.currentTarget.contains(selection.anchorNode) === true) return
+        const actions = logActionsRef.current
+        if (actions === null || actions.generation !== openLogGeneration) return
+        const items = logMenuOf(actions)
+        if (items.some((item) => item.enabled === true) === false) return
+        event.preventDefault()
+        event.stopPropagation()
+        pageSession.menu = {
+          x: event.clientX ?? 0,
+          y: event.clientY ?? 0,
+          target: { kind: 'log', runId: actions.runId, generation: actions.generation },
+          items,
+        }
+        bump()
+      }, [bump, openLogGeneration])
       useEffect(() => () => pageSession.rowDrag?.cancel(), [])
       const readFramesRef = useRef(null)
       const reportGeneration = useCallback((runSeq, kind, frame) => {
@@ -4182,7 +4234,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           onScanGroupToggle: toggleGroupEditorScan,
           onScanFilter: filterEditorScan,
           onScanImport: () => void importEditorScan(),
-          Manager: SettingsSection,
           onProjectMapping: body => fetchJson('/editor/project', { method: 'POST', body: JSON.stringify(body) }, current.boundWorkspace.id),
           onRefreshCatalog: async () => {
             const generation = pageGeneration
@@ -4929,6 +4980,19 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const extra = rows.runs.map(run => pageSession.displayRows?.get(run.runId))
         .filter(config => config && !rows.configs.some(c => c.configId === config.configId))
       const displayConfigs = rows.configs.concat(extra)
+      const listSearchWorkspace = state.loaded === null ? null : `${state.loaded.id ?? ''}\n${state.loaded.path ?? ''}`
+      if (pageSession.listSearchWorkspace !== listSearchWorkspace) {
+        pageSession.listSearchWorkspace = listSearchWorkspace
+        pageSession.listQuery = ''
+      }
+      const listQuery = typeof pageSession.listQuery === 'string' ? pageSession.listQuery : ''
+      const setListQuery = (value) => {
+        const next = typeof value === 'string' ? value : ''
+        if (pageSession.listQuery === next) return
+        pageSession.listQuery = next
+        bump()
+      }
+      const clearListSearch = () => setListQuery('')
       const anomaly = anomalyOf({
         storeCorrupted: state.storeCorrupted,
         loadFailure: state.loadFailure,
@@ -4949,6 +5013,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         list: pageSession.list,
         selected: selectionOf(pageSession),
       })
+      // 搜索条不可用时不能暗中用旧查询过滤列表
+      const showListSearch = state.loaded !== null
+        && state.storeCorrupted === false
+        && (displayConfigs.length > 0 || plan.orphans.length > 0)
+      const listSearch = createListSearch(showListSearch ? listQuery : '')
       const workspaceItems = pageSession.workspaces?.list?.getSnapshot?.()?.items ?? []
       const otherNames = plan.others.map((group) => ({
         path: group.path,
@@ -5077,25 +5146,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       // 结束提示:位置在列表区顶部那四类提示的最下面,自己的收纳规则单独一套
       const endPacked = packEndNotices(pageSession.endNotices, { expanded: pageSession.endExpanded === true })
       const endToggle = pageSession.endNotices.length > 0 && (endPacked.expanded === true || endPacked.hiddenCount > 0)
-      const openLogRun = pageSession.openLogRunId === null ? null : (state.runs.find((run) => run.runId === pageSession.openLogRunId) ?? null)
-      // 实时帧不带失败详情。只补当前选中的这一轮，不用整份快照覆盖已到达的新帧。
-      const needsFailure = hasFailureMark(openLogRun?.state) && !openLogRun.failureStage && !openLogRun.failureDetail && !Number.isInteger(openLogRun.exitCode)
-      useEffect(() => {
-        if (!needsFailure) return
-        const { runId, runSeq, state } = openLogRun
-        const matches = row => row.runId === runId && row.runSeq === runSeq && row.state === state
-        let active = true
-        fetchJson('/runs').then(body => {
-          if (!active) return
-          const snapshot = readRunsResponse(body).runs?.find(matches)
-          const runs = pageSession.state.runs
-          if (!snapshot || !runs.some(matches)) return
-          const { failureStage, failureDetail, exitCode } = snapshot
-          pageSession.state = { ...pageSession.state, runs: runs.map(row => matches(row) ? { ...row, failureStage, failureDetail, exitCode } : row) }
-          bump()
-        }, () => {})
-        return () => { active = false }
-      }, [needsFailure, openLogRun?.runId, openLogRun?.runSeq, openLogRun?.state])
       const logWorkspace = openLogRun?.workspace ?? pageSession.selectedWorkspacePath
       const foreignLog = logWorkspace !== null && logWorkspace !== state.loaded?.path
       // 空闲配置的详情必须取当前工作区最新完整配置；selectedDisplay 只保留标题摘要，
@@ -5198,7 +5248,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const rowNodeOf = (row) => h(Row, {
         key: row.key ?? `row-${row.record?.runId ?? row.config?.configId}`,
         row: rowModelOf(row),
-        onRowPointerDown,
+        onRowPointerDown: listSearch.active ? null : onRowPointerDown,
         suppressClick,
         onSelect: () => selectRow(row),
         onAction: onRowAction,
@@ -5260,6 +5310,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           return
         }
         const target = menu.target
+        if (target?.kind === 'log') {
+          if (target.generation === logActionsRef.current?.generation) invokeLogAction(item.id)
+          bump()
+          return
+        }
         if (target === null || target.kind === 'group') {
           // 分组头菜单只有「移除空分组」:它改补充文件的 groups 段
           if (target?.kind === 'group' && item.id === 'removeEmptyGroup') {
@@ -5427,7 +5482,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 
       // ---------- 列表行拖动排序 ----------
       const startDrag = (event, dragId) => {
-        if (pageSession.rowDrag || event.button !== 0 || event.isPrimary === false) return
+        if (listSearch.active || pageSession.rowDrag || event.button !== 0 || event.isPrimary === false) return
         pageSession.rowClickGuard = false
         if (!dragId || busy || anomaly !== ANOMALY.NONE || pageSession.editorState || pageSession.editorBusy) return
         pageSession.rowDrag = beginListDrag(event, dragId, state, (dragged, batch) => {
@@ -5506,17 +5561,28 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const sequence = reduceSequence({ configs: displayConfigs, groups: state.groups })
       const rowByConfig = new Map(plan.configRows.map((row) => [row.config.configId, row]))
       const groupNames = new Set(state.groups.map(group => group.name))
-      const orphanRows = plan.orphans.map((orphan) => ({
-        kind: 'orphan',
-        key: `orphan-${orphan.record.runId}`,
-        record: orphan.record,
-        config: null,
-        label: orphanLabelOf(orphan.record),
-        hidden: false,
-        temp: false,
-        inGroup: groupNames.has(orphan.record.group) ? orphan.record.group : null,
-        selected: selectionHit(orphan.record),
-      }))
+      const listSearchTextOf = (row) => row.kind === 'orphan'
+        ? [row.label, row.inGroup ?? '', recordSearchTextOf(row.record)].join('\n')
+        : [row.label ?? '', configSearchTextOf(row.config), recordSearchTextOf(row.record ?? { state: 'idle' })].join('\n')
+      const visibleConfigRows = plan.configRows.filter((row) => row.visible === true)
+      const matchedConfigRows = listSearch.active
+        ? new Set(visibleConfigRows.filter((row) => listSearch.matches(listSearchTextOf(row))))
+        : new Set(visibleConfigRows)
+      const orphanRows = plan.orphans
+        .map((orphan) => ({
+          kind: 'orphan',
+          key: `orphan-${orphan.record.runId}`,
+          record: orphan.record,
+          config: null,
+          label: orphanLabelOf(orphan.record),
+          hidden: false,
+          temp: false,
+          inGroup: groupNames.has(orphan.record.group) ? orphan.record.group : null,
+          selected: selectionHit(orphan.record),
+        }))
+        .filter((row) => listSearch.active === false || listSearch.matches(listSearchTextOf(row)))
+      const searchTotalCount = visibleConfigRows.length + plan.orphans.length
+      const searchMatchCount = matchedConfigRows.size + orphanRows.length
       const orphansOfGroup = (name) => orphanRows.filter((row) => row.inGroup === name)
       // 孤儿只参与展示顺序，不参与分组键、拖动或新配置的序号计算。
       const flatOrphans = orphansOfGroup(null).map(row => ({
@@ -5531,13 +5597,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const writing = pageSession.groupWriteBusy.has(`${state.loaded?.path}:${unit.group}`)
           const members = unit.members
             .map((config) => rowByConfig.get(config.configId))
-            .filter((row) => row !== undefined && row.visible === true)
+            .filter((row) => row !== undefined && matchedConfigRows.has(row))
           const orphans = orphansOfGroup(unit.group)
+          if (listSearch.active && members.length === 0 && orphans.length === 0) return []
           // 组内有被临时显示的记录:显示上的展开,不改补充文件里的折叠状态
           const tempInside = members.some((row) => row.temp === true)
-          const effectiveCollapsed = collapsed && tempInside === false
+          const effectiveCollapsed = listSearch.active ? false : collapsed && tempInside === false
           const toggle = () => {
-            if (writing) return
+            if (writing || listSearch.active) return
             void toggleGroup(unit)
           }
           const head = h(
@@ -5550,7 +5617,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               tabIndex: 0,
               'aria-expanded': effectiveCollapsed === false,
               'aria-busy': writing === true,
-              title: writing ? '正在保存折叠状态' : effectiveCollapsed ? '展开分组' : '收起分组',
+              title: listSearch.active ? '搜索时自动展开' : writing ? '正在保存折叠状态' : effectiveCollapsed ? '展开分组' : '收起分组',
               onClick: (event) => {
                 if (pageSession.rowClickGuard === true) {
                   pageSession.rowClickGuard = false
@@ -5559,7 +5626,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 }
                 toggle()
               },
-              onPointerDown: (event) => onGroupPointerDown(event, unit, writing),
+              onPointerDown: listSearch.active ? undefined : (event) => onGroupPointerDown(event, unit, writing),
               onContextMenu: (event) => openGroupMenu(event, { groupName: unit.group, members: unit.members.length }),
               onKeyDown: (event) => {
                 if (event.key !== 'Enter' && event.key !== ' ') return
@@ -5569,7 +5636,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             },
             h('span', { className: 'rd-group__caret', 'aria-hidden': 'true' }, effectiveCollapsed ? '▸' : '▾'),
             h('span', { className: 'rd-group__title' }, unit.title),
-            h('span', { className: 'rd-group__count' }, String(unit.members.length)),
+            h('span', { className: 'rd-group__count' }, String(listSearch.active ? members.length + orphans.length : unit.members.length)),
           )
           if (effectiveCollapsed) return [head]
           const rows = [...members, ...orphans].sort((a, b) =>
@@ -5577,7 +5644,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           return [head, ...rows.map(rowNodeOf)]
         }
         const row = rowByConfig.get(unit.config.configId)
-        return row === undefined || row.visible !== true ? [] : [rowNodeOf(row)]
+        return row === undefined || matchedConfigRows.has(row) === false ? [] : [rowNodeOf(row)]
       })
       const groupNodesOf = (group) => {
         const head = h(OtherHeader, {
@@ -5627,6 +5694,61 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const emptyState = displayConfigs.length === 0 && state.loaded !== null && anomaly !== ANOMALY.CONFIG_CORRUPTED
       const { newConfig: newBlocked, editConfig: editBlocked } = grayReasonsOf({ anomaly })
       const showHiddenToggle = state.loaded !== null && displayConfigs.length > 0 && state.storeCorrupted === false
+      const listSearchEmpty = showListSearch && listSearch.active && searchMatchCount === 0
+      const listSearchBar = showListSearch
+        ? h('div', { className: 'rd-list-search', 'data-role': 'list-search', role: 'search' }, [
+          h('div', { key: 'row', className: 'rd-list-search__row' }, [
+            h('span', { key: 'icon', className: 'rd-list-search__icon', 'aria-hidden': 'true' }, toolIcon('search')),
+            h('input', {
+              key: 'input',
+              type: 'search',
+              className: 'rd-input rd-list-search__input',
+              value: listQuery,
+              placeholder: '搜索配置名称、命令、分组或状态',
+              'aria-label': '搜索当前工作区的运行配置',
+              'data-role': 'list-search-input',
+              autoComplete: 'off',
+              spellCheck: false,
+              onChange: (event) => setListQuery(event.currentTarget.value),
+              onKeyDown: (event) => {
+                if (
+                  event.key !== 'Escape'
+                  || event.isComposing === true
+                  || event.nativeEvent?.isComposing === true
+                  || event.keyCode === 229
+                ) return
+                event.preventDefault()
+                event.stopPropagation()
+                if (listQuery !== '') setListQuery('')
+                else event.currentTarget.blur()
+              },
+            }),
+            listQuery === ''
+              ? null
+              : h('button', {
+                key: 'clear',
+                type: 'button',
+                className: 'rd-list-search__clear',
+                'data-role': 'list-search-clear',
+                title: '清除搜索',
+                'aria-label': '清除搜索',
+                onClick: clearListSearch,
+              }, toolIcon('close')),
+          ]),
+          listSearch.active
+            ? h('div', {
+              key: 'count',
+              className: 'rd-list-search__summary',
+              'data-role': 'list-search-count',
+              role: 'status',
+            }, `匹配 ${searchMatchCount} / ${searchTotalCount} 项`)
+            : null,
+        ])
+        : null
+      const currentLogActions = logActions !== null && logActions.generation === openLogGeneration ? logActions : null
+      const logMenuItems = currentLogActions === null ? [] : logMenuOf(currentLogActions)
+      const logMenuVisible = logMenuItems.some((item) => item.enabled === true)
+      const moreVisible = showHiddenToggle || logMenuVisible
       const resetLogOpenCountdown = () => {
         // 复位事件:失焦、移出面板、打开模态框只复位倒计时,不清失败原因
         const next = openLogResetCountdown(pageSession)
@@ -5692,15 +5814,28 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             disabled: busy || editBlocked !== null, title: editBlocked ?? '运行配置', 'aria-label': '运行配置', 'aria-haspopup': 'dialog',
             onClick: () => void openEditor('manage', pageSession.selectedWorkspacePath === state.loaded.path ? pageSession.selectedConfigId : null),
           }, toolIcon('configs'), h('span', null, '运行配置')),
-          showHiddenToggle ? h('details', { className: 'rd-more', ref: moreRef },
+          moreVisible ? h('details', { className: 'rd-more', ref: moreRef },
             h('summary', { className: 'rd-float-reload', title: '更多', 'aria-label': '更多' }, toolIcon('more')),
-            h('div', { className: 'rd-listbar' }, h(ShowHiddenToggle, {
-              checked: currentList.showHidden === true,
-              onChange: value => {
-                pageSession.list = { ...pageSession.list, showHidden: value }
-                bump()
-              },
-            }))) : null,
+            h('div', { className: 'rd-listbar' },
+              showHiddenToggle ? h(ShowHiddenToggle, {
+                checked: currentList.showHidden === true,
+                onChange: value => {
+                  pageSession.list = { ...pageSession.list, showHidden: value }
+                  bump()
+                },
+              }) : null,
+              logMenuVisible ? h('div', { className: 'rd-more__log-actions' },
+                ...logMenuItems.map((item) => h('button', {
+                  key: item.id,
+                  type: 'button',
+                  className: 'rd-menu__item',
+                  'data-menu-item': item.id,
+                  disabled: item.enabled !== true,
+                  onClick: () => {
+                    if (moreRef.current !== null) moreRef.current.open = false
+                    invokeLogAction(item.id)
+                  },
+                }, item.text))) : null)) : null,
           h('button', { type: 'button', className: 'rd-float-close', title: '收起', 'aria-label': '收起运行看板', onClick: closePanel }, toolIcon('close'))))
       return h(React.Fragment, null, header, h('div', { className: 'rd-float-body' }, h(
         'div',
@@ -5781,6 +5916,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               },
             }, endPacked.expanded ? endPacked.lessText : endPacked.moreText)
             : null,
+            listSearchBar,
             h(
               'div',
               { className: 'rd-list', role: 'listbox' },
@@ -5811,8 +5947,20 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             state.loaded === null
               ? h('div', { className: 'rd-empty', 'data-role': 'no-workspace' }, '打开一个工作区后点重新加载')
               : null,
-            storeCorrupted ? null : sequenceNodes,
-            emptyState
+            listSearchEmpty
+              ? h('div', { className: 'rd-empty rd-list-search-empty', 'data-role': 'list-search-empty' }, [
+                h('div', { key: 'text' }, '没有匹配的运行配置'),
+                h('button', {
+                  key: 'clear',
+                  type: 'button',
+                  className: 'rd-button',
+                  'data-role': 'list-search-reset',
+                  onClick: clearListSearch,
+                }, '清除搜索'),
+              ])
+              : null,
+            storeCorrupted || listSearchEmpty ? null : sequenceNodes,
+            emptyState && listSearchEmpty !== true
               ? h('div', { className: 'rd-empty rd-empty--guide', 'data-role': 'empty-guide' }, [
                 storeCorrupted ? null : h('div', { key: 'desc', className: 'rd-empty__desc' }, [
                   h('strong', { key: 'title', className: 'rd-empty__desc-title' }, '还没有运行配置。'),
@@ -5890,15 +6038,18 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 h('strong', null, '未选中运行记录'),
                 h('span', null, '选择一条运行记录，在这里查看日志'))
             : h(LogView, {
-              key: `${pageSession.openLogRunId}:${openLogRun?.runSeq ?? 'idle'}`,
+              key: openLogGeneration,
               runId: pageSession.openLogRunId,
+              generation: openLogGeneration,
               searchState: logSearch,
               record: openLogRun,
               tail: logTail,
               corrupted: storeCorrupted,
               onGeneration: reportGeneration,
-              label: foreignLog ? [logWorkspace, openLogLabel].filter(Boolean).join(' · ') : openLogLabel,
               noRecord: idleLogConfig !== null,
+              actionsRef: logActionsRef,
+              onActionsChange: setLogActions,
+              onOpenMenu: openLogMenu,
               // 深搜模态框在面板这一层渲染:遮罩盖住整个面板,不只是日志区(需求 L709)
               onDeepOpen: (frozen) => {
                 pageSession.deepFrozen = frozen
@@ -5997,9 +6148,25 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const y = Math.min(Math.max(0, pos.y), Math.max(0, height - BALL_SIZE))
       return { x, y }
     }
-    function refitBall(pos) {
-      const x = Math.min(Math.max(pos.x, 0), Math.max(0, window.innerWidth - BALL_SIZE))
-      const y = Math.min(Math.max(pos.y, 0), Math.max(0, window.innerHeight - BALL_SIZE))
+    function settleBall(pos, viewport = null) {
+      const width = Math.max(0, viewport === null ? window.innerWidth : viewport.width)
+      const height = Math.max(0, viewport === null ? window.innerHeight : viewport.height)
+      const clamped = clampBall(pos, { width, height })
+      const leftGap = clamped.x
+      const rightGap = width - (clamped.x + BALL_SIZE)
+      const nearLeft = leftGap <= BALL_SNAP_THRESHOLD
+      const nearRight = rightGap <= BALL_SNAP_THRESHOLD
+      if (nearLeft === false && nearRight === false) return { ball: clamped, side: null }
+      const side = nearLeft === true && nearRight === true
+        ? snapSideOf(clamped, { width, height })
+        : nearLeft === true ? BALL_SIDE.LEFT : BALL_SIDE.RIGHT
+      return { ball: snapBall(clamped, { width, height }, side), side }
+    }
+    function refitBall(pos, viewport = null) {
+      const width = viewport === null ? window.innerWidth : viewport.width
+      const height = viewport === null ? window.innerHeight : viewport.height
+      const x = Math.min(Math.max(pos.x, 0), Math.max(0, width - BALL_SIZE))
+      const y = Math.min(Math.max(pos.y, 0), Math.max(0, height - BALL_SIZE))
       return { x, y }
     }
     function badgeSideOf(ball, width = BADGE_WIDTH) {
@@ -6059,7 +6226,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       : { unknown: false, count: (Array.isArray(data?.runs) ? data.runs : []).filter((run) => run.state === 'running').length })
     const BALL_PHASE = { INITIAL: 'initial', PLACED: 'placed' }
     function ballOnResize(phase, current, side = BALL_SIDE.RIGHT) {
-      return phase === BALL_PHASE.INITIAL ? defaultBallPosition() : snapBall(current, null, side)
+      if (phase === BALL_PHASE.INITIAL) return defaultBallPosition()
+      return side === null ? refitBall(current) : snapBall(current, null, side)
     }
     function ballOnGesture(phase) {
       return phase === BALL_PHASE.INITIAL ? BALL_PHASE.PLACED : phase
@@ -6080,7 +6248,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (typeof raw !== 'string') return null
         const saved = JSON.parse(raw)
         if (saved === null || typeof saved !== 'object' || Array.isArray(saved)) return null
-        if (saved.side !== BALL_SIDE.LEFT && saved.side !== BALL_SIDE.RIGHT) return null
+        if (saved.side !== null && saved.side !== BALL_SIDE.LEFT && saved.side !== BALL_SIDE.RIGHT) return null
         if (!Number.isFinite(saved.x) || !Number.isFinite(saved.y)) return null
         return { x: saved.x, y: saved.y, side: saved.side }
       } catch {
@@ -6090,6 +6258,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
     function restoreBallPlacement(storage, viewport) {
       const saved = readBallPlacement(storage)
       if (saved === null) return null
+      if (saved.side === null) return { ball: refitBall(saved, viewport), side: null }
       return { ball: snapBall(saved, viewport, saved.side), side: saved.side }
     }
     function writeBallPlacement(storage, ball, side) {
@@ -6208,6 +6377,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (event?.key !== 'Escape') return
           if (event.defaultPrevented === true || doc.querySelector('.rd-more[open]')) return
           if (event.isComposing === true || event.keyCode === 229) return
+          // 列表搜索框的 Esc 由输入框自己的 keydown 清空/失焦,文档捕获层不能抢着收起面板
+          if (event.target?.getAttribute?.('data-role') === 'list-search-input') return
           if (doc.querySelector('[data-role="row-menu"], .rd-editor-overlay, .rd-deep-root')) return
           if (event.target?.closest?.('dialog[open], [role="dialog"], [role="alertdialog"]:not([data-role="confirm"])')) return
           const dismiss = doc.querySelector('.rd-float-panel [data-role="confirm-cancel"]') ?? doc.querySelector('.rd-find [data-find="close"]')
@@ -6264,13 +6435,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (!drag.moved) return
         ballPhaseRef.current = ballOnGesture(ballPhaseRef.current)
         const viewport = { width: window.innerWidth, height: window.innerHeight }
-        const side = snapSideOf(ballRef.current, viewport)
-        ballSideRef.current = side
-        const settled = snapBall(ballRef.current, viewport, side)
-        ballRef.current = settled
-        ballCommittedRef.current = settled
-        setBall(settled)
-        writeBallPlacement(ballStorageOf(), settled, side)
+        const settled = settleBall(ballRef.current, viewport)
+        ballSideRef.current = settled.side
+        ballRef.current = settled.ball
+        ballCommittedRef.current = settled.ball
+        setBall(settled.ball)
+        writeBallPlacement(ballStorageOf(), settled.ball, settled.side)
         suppressClickRef.current = Date.now()
       }, [])
       const onBallClick = useCallback(() => {
@@ -6498,6 +6668,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         clampBall,
         snapSideOf,
         snapBall,
+        settleBall,
         refitBall,
         badgeSideOf,
         badgePlacementOf,
@@ -6510,6 +6681,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         ballOnGesture,
         DRAG_CLICK_MS,
         BALL_SIZE,
+        BALL_SNAP_THRESHOLD,
         VIEWPORT_MARGIN,
         BADGE_WIDTH,
         BADGE_WIDE_WIDTH,
@@ -6535,8 +6707,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         TRANSIENT_MS,
         transientText,
         displayModeOf,
-        logToolbarVisibleOf,
-        clearButtonOf,
+        logActionsVisibleOf,
+        clearDisplayOf,
         nextClearedView,
         enterCleared,
         leaveCleared,
@@ -6549,7 +6721,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         loadingOf,
         displaysContent,
         atStartOf,
-        logTitleOf,
+        visibleLogLinesOf,
         appendLogText,
         applyRunFrame,
         frameSourceOf,

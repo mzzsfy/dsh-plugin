@@ -40,7 +40,7 @@ export const RECORD_FIELDS = Object.freeze([
   // 历史提示:上一次运行遗留的承载残留等,详情区第 4 项从它读;随记录落盘,
   // 不进 Agent list 与状态帧(十八字段封闭),面板 /runs 快照照常带出
   'history',
-  // 详情区第 3 项的两栏(失败阶段、退出码)。也只在面板详情区显示,不进 Agent 接口
+  // 详情区第 3 项的两栏(失败阶段、退出码)。随面板状态帧与 /runs 快照给面板,不进 Agent 接口
   'failureStage',
   'failureDetail',
   'exitCode',
@@ -208,8 +208,8 @@ export function recordSummary(record, { logPath }) {
   return { ...recordToDisk(record), logPath }
 }
 
-// 帧与 scan.runs 共用的减集:去掉 interruptedFrom 与只用于列表展示配置名的 configLabel,
-// 以及只给面板详情区的 history(Agent 的十八字段封闭)
+// Agent list 与 scan.runs 的减集:去掉只给面板的展示字段(配置名、分组/排序、history 与失败详情);
+// scan.runs 另按 SUMMARY_OMIT_FIELDS 去掉中断前状态 interruptedFrom;状态帧另用 FRAME_OMIT_FIELDS
 export const LIST_OMIT_FIELDS = Object.freeze(['configLabel', 'group', 'order', 'history', 'failureStage', 'failureDetail', 'exitCode'])
 export const SUMMARY_OMIT_FIELDS = Object.freeze(['interruptedFrom', ...LIST_OMIT_FIELDS])
 
@@ -219,11 +219,20 @@ export function recordForSummary(record, { logPath }) {
   return out
 }
 
-// 状态帧用:状态帧不带 logPath,也不带 interruptedFrom
-export const FRAME_OMIT_FIELDS = Object.freeze(['logPath', 'revision', 'interruptedFrom', 'createdAt'])
+// 状态帧用:面板需要的失败详情随帧带出;只落盘/其它展示字段与内部字段不进帧
+export const FRAME_OMIT_FIELDS = Object.freeze([
+  'logPath',
+  'revision',
+  'interruptedFrom',
+  'createdAt',
+  'configLabel',
+  'group',
+  'order',
+  'history',
+])
 
 export function recordForFrame(record) {
-  const out = recordForSummary(record, { logPath: null })
+  const out = recordSummary(record, { logPath: null })
   for (const field of FRAME_OMIT_FIELDS) delete out[field]
   return out
 }

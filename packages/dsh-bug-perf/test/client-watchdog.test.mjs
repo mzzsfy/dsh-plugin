@@ -32,8 +32,8 @@ function fakeTimers() {
   }
 }
 
-function fakeView({ writable = false, phase = 'connected', revision = 1, pendingRender, hasStream = true } = {}) {
-  const snapshot = { phase, writable }
+function fakeView({ writable = false, phase = 'connected', revision = 1, pendingRender, hasStream = true, state = 'running' } = {}) {
+  const snapshot = { phase, writable, info: { state } }
   return {
     sessionId: 'session-a',
     id: 'term-a',
@@ -136,6 +136,20 @@ test('看门狗_未连接_不触发', () => {
   plugin.__test.watchdogTick({ view, state, options: OPTIONS, now: 1000, visible: true })
   view.snapshot.writable = false
   assert.equal(plugin.__test.watchdogTick({ view, state, options: OPTIONS, now: 20000, visible: true }), 'not-connected')
+})
+
+// Given 终端进程已退出但视图仍是 connected, When 长时间无新 revision, Then 不触发重连
+test('看门狗_终端已退出_不触发', () => {
+  const plugin = loadPlugin()
+  const view = fakeView({ writable: true })
+  const state = stateFor(view)
+  assert.equal(plugin.__test.watchdogTick({ view, state, options: OPTIONS, now: 1000, visible: true }), 'progress')
+  view.snapshot.writable = false
+  view.snapshot.info.state = 'exited'
+  assert.equal(plugin.__test.watchdogTick({ view, state, options: OPTIONS, now: 5000, visible: true }), 'inactive')
+  assert.equal(plugin.__test.watchdogTick({ view, state, options: OPTIONS, now: 30000, visible: true }), 'inactive')
+  assert.equal(view.connects, 0)
+  assert.equal(state.armed, true)
 })
 
 // Given 新视图由官方服务创建, When 看门狗安装后推进到停滞阈值, Then 自动调用 connect 恢复输出

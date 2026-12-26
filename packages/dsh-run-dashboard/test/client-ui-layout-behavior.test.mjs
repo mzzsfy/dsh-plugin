@@ -116,18 +116,17 @@ test('面板展开时宿主其他区域的 Ctrl+F 保留默认行为', async (t)
   assert.equal(plugin.document.querySelector('.rd-find'), null)
 })
 
-test('日志区不接管 Ctrl+F；点击搜索打开，再点全选关键词，Esc 只关查找条', async (t) => {
+test('日志区不接管 Ctrl+F；日志菜单搜索打开，再次搜索全选关键词，Esc 只关查找条', async (t) => {
   const plugin = await panelFixture(t)
   const log = plugin.document.querySelector('.rd-log')
   const event = await findKey(plugin, log)
   assert.equal(event.defaultPrevented, false)
   assert.equal(plugin.document.querySelector('.rd-find'), null)
-  const search = plugin.document.querySelector('.rd-logbar [aria-label="搜索"]')
-  await plugin.click(search)
+  await plugin.logMenuAction('searchLog')
   const input = plugin.document.querySelector('[data-find="input"]')
   assert.ok(input)
   await plugin.typeInto(input, 'hello')
-  await plugin.click(search)
+  await plugin.logMenuAction('searchLog')
   assert.equal(plugin.document.activeElement, input)
   assert.equal(input.selectionStart, 0)
   assert.equal(input.selectionEnd, 5)
@@ -144,9 +143,10 @@ test('尚无输出时 Ctrl+F 不吞默认行为、不打开搜索', async (t) =>
   assert.equal(plugin.document.querySelector('.rd-find'), null)
 })
 
-test('日志标题栏没有使已选中项丢失日志的独立关闭入口', async (t) => {
+test('日志区没有标题栏和使已选中项丢失日志的独立关闭入口', async (t) => {
   const plugin = await panelFixture(t)
-  const close = plugin.document.querySelector('.rd-logbar .rd-float-close')
+  assert.equal(plugin.document.querySelector('.rd-logbar'), null, '日志标题栏已移除')
+  const close = plugin.document.querySelector('.rd-log-pane .rd-float-close')
   assert.equal(close, null, '关闭入口应从 DOM 移除，不能仅以 CSS 隐藏')
   assert.equal(plugin.document.querySelector('.rd-row[aria-selected="true"]')?.getAttribute('data-config-id'), 'c1')
   assert.ok(plugin.document.querySelector('.rd-log'))

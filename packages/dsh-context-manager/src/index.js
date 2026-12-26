@@ -9,6 +9,7 @@ import { stat, readdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 
 import schemastery from '@deepseek-ai/schemastery'
 
@@ -38,14 +39,12 @@ import {
   aggregateInputs,
   extractUserInputs,
   isSessionRunning,
-  maxArtifactBytesForHost,
   promptsToInputs,
   renamePromptItem,
   trimPrompts,
   reorderPrompts,
 } from './core.mjs'
 import { ensureCacheDir, listWorkspaceCachesCached, readPrompts, readWorkspaceCache, updatePrompts, updateWorkspaceCache } from './history-cache.mjs'
-import { createRequire } from 'node:module'
 import { withRouteGate } from './route-gate.mjs'
 import {
   DEFAULT_EXPAND_PROMPT,
@@ -63,8 +62,6 @@ export const name = 'dsh-context-manager'
 
 
 export const inject = ['webServer', 'agents', 'sessionQuery', 'sessionPersistence', 'sessions']
-
-const NAMESPACE = 'context'
 
 // 克隆并发拒绝文案:导出供测试断言
 export const CLONE_BUSY_MESSAGE = '已有克隆任务进行中,请等待完成'
@@ -130,17 +127,10 @@ const SETTINGS_SCHEMA = schemastery.object({
     .description('扩写模型 id,留空使用目标会话当前模型'),
 })
 
-// 0.1.7 宿主以静态 Config 导出生成设置节表单(maintain 同构);legacy 宿主经
-// settings.register 注册命名空间。根级 volatile 包装:0.1.7 下整节为 live 表单,
-// 节写经 loader 原地热更;旧宿主 schemastery 无 volatile 方法,特性检测原样返回
-export const Config = volatileWrap(SETTINGS_SCHEMA)
+// 静态 Config 导出生成设置节表单;整节 volatile,节写经 loader 原地热更
+export const Config = SETTINGS_SCHEMA.volatile()
 
-function volatileWrap(schema) {
-  return typeof schema.volatile === 'function' ? schema.volatile() : schema
-}
-
-// volatile ref 动态解包(get 协议):0.1.7 下 apply 入参 config 为整节单 ref;
-// legacy 宿主 config 为普通对象原样透传
+// volatile ref 动态解包(get 协议):apply 入参 config 可为整节单 ref 或普通对象
 function unwrapVolatile(value) {
   return typeof value?.get === 'function' ? value.get() : value
 }
@@ -168,21 +158,8 @@ function respondError(ctx, res, error) {
   sendJson(res, payload.status, { error: payload.message })
 }
 
-// 流式事件逐行 JSON:写完一行即推进;连接已关闭或已结束则静默丢弃
-function sendExpandEvent(res, event, abort) {
-  if (abort.signal.aborted || res.writableEnded || res.destroyed) return
-  try {
-    res.write(JSON.stringify(event) + '\n')
-  } catch {
-    abort.abort()
-  }
-}
-
 function readSettings(ctx, config) {
-  const settings = ctx.get('settings')
-  // 双形读(maintain 同构):legacy settings 命名空间 get;0.1.7+ apply 入参
-  // config 整节解包。方法面守卫兼防:服务在但缺 get 时回落默认值,防路由 handler 抛错
-  const value = settings && typeof settings.get === 'function' ? settings.get(NAMESPACE) : unwrapVolatile(config)
+  const value = unwrapVolatile(config)
   return {
     historyEnabled: !value || value.historyEnabled !== false,
     historyButtonEnabled: !value || value.historyButtonEnabled !== false,
@@ -201,16 +178,9 @@ function readSettings(ctx, config) {
   }
 }
 
-// 双形写(maintain 同构,判定延迟到使用点):legacy 方法面以 register 为准
-// (0.1.7 的 settings.update 名义在场但按命名空间找条目必败,不可作判据);
-// 0.1.7+ 走 configEditor.edit 落 profile 条目(fiber.entry,与命名空间解耦),
+// configEditor.edit 落 profile 条目(fiber.entry,与命名空间解耦),
 // 仅 volatile 字段变化时 loader 原地热更不重启。await 保证持久化完成后再读回
 async function persistToggle(ctx, patch) {
-  const settings = ctx.get('settings')
-  if (typeof settings?.register === 'function' && typeof settings?.update === 'function') {
-    await settings.update(NAMESPACE, patch)
-    return
-  }
   const editor = ctx.get('configEditor')
   const entry = ctx.fiber?.entry
   if (!editor || typeof editor.edit !== 'function' || !entry) throw new Error('宿主设置服务不可用')
@@ -220,8 +190,65 @@ async function persistToggle(ctx, patch) {
 const BODY_MAX_BYTES = 64 * 1024
 const EXPAND_PROMPT_MAX_CHARS = 16 * 1000
 const EXPAND_MODEL_FIELD_MAX_CHARS = 200
+// 扩写任务独立于连接存活,允许切会话/刷新后重连;任务超时与结果保留窗口
+export const EXPAND_JOB_TIMEOUT_MS = 30 * 60 * 1000
+export const EXPAND_JOB_RETENTION_MS = 10 * 60 * 1000
+// 页面关闭后宿主按客户端同一倒计时提交结果;宽限确保页面仍打开时客户端优先认领
+export const EXPAND_AUTO_SEND_DELAY_MS = 10 * 1000
+export const EXPAND_AUTO_SEND_GRACE_MS = 2 * 1000
+const EXPAND_AUTO_SEND_TIMEOUT_MS = 60 * 1000
+const EXPAND_AUTO_SEND_REQUEST_PREFIX = 'context-expand-auto-send:'
+const EXPAND_JOB_ID_RE = /^[A-Za-z0-9_-]{8,80}$/
 // 请求体读取时限:半开连接不得永久占住 handler(克隆单飞行由此泄漏)
 export const BODY_READ_TIMEOUT_MS = 30 * 1000
+
+function expandAutoSendRequestId(jobId) {
+  return EXPAND_AUTO_SEND_REQUEST_PREFIX + jobId
+}
+
+function normalizeExpandAutoSendReferences(value) {
+  if (!Array.isArray(value)) return []
+  return value.filter((item) => typeof item === 'string' && item !== '')
+}
+
+function buildHostAutoSendText(text, references) {
+  let result = typeof text === 'string' ? text : ''
+  const list = Array.isArray(references) ? references : []
+  if (list.length === 0) return result
+  const occupied = []
+  for (const item of list) {
+    if (typeof item !== 'string' || item === '') continue
+    let offset = result.indexOf(item)
+    while (offset >= 0 && occupied.some((range) => (
+      offset < range.end && offset + item.length > range.start
+    ))) {
+      offset = result.indexOf(item, offset + 1)
+    }
+    if (offset < 0) {
+      result += (result === '' ? '' : '\n') + item
+      offset = result.length - item.length
+    }
+    occupied.push({ start: offset, end: offset + item.length })
+  }
+  return result
+}
+
+function expandAutoSendRecorded(events, jobId) {
+  const requestId = expandAutoSendRequestId(jobId)
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!event || typeof event !== 'object') continue
+    const messages = event.type === 'user/message'
+      ? [event.data]
+      : event.type === 'agent/inbox/spliced' && Array.isArray(event.data?.inserted)
+        ? event.data.inserted
+        : []
+    for (const message of messages) {
+      const source = message && message.source
+      if ((source?.kind === 'user' || source?.kind === 'retry') && source.rpcId === requestId) return true
+    }
+  }
+  return false
+}
 
 function requestAbortedError() {
   const error = new Error('请求已中止')
@@ -308,33 +335,6 @@ export function apply(ctx, config) {
   // 缺省从宿主 home 派生(DSH_HOME 即 .dsh 根,rs-workflow 同构)
   const cacheDir = process.env.DSH_HISTORY_CACHE_DIR
     || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'historyPrompt')
-  // 巨产物跳过线按宿主版本黑名单取值:0.1.1/0.1.2 解压实现无周期让出从严 8MiB,
-  // 其余宿主不设线(解压有周期让出,跳过会让超大会话历史永久冻结)。运行宿主
-  // 清单经 require 链解析(插件随宿主树部署时经 import.meta.url 命中,profile
-  // junction 部署时改从 process.execPath 解析),探测失败按黑名单保守回退旧线。
-  // 激活时求值一次即冻结,热路径只读值;宿主热升级后重启生效
-  const maxArtifactBytes = resolveMaxArtifactBytes()
-  function resolveMaxArtifactBytes() {
-    // 测试经 env 注入宿主版本,与 DSH_HISTORY_CACHE_DIR 同构
-    let version = process.env.DSH_HISTORY_HOST_VERSION || null
-    if (!version) {
-      try {
-        version = createRequire(import.meta.url)('@deepseek-ai/dsh/package.json').version
-      } catch {
-        version = null
-      }
-    }
-    if (!version) {
-      // 插件经 profile junction 部署到仓库包时,import.meta.url 是仓库真实路径,
-      // 向上找不到宿主 dsh;从运行 Node 入口的目录解析可命中宿主的 @deepseek-ai/dsh
-      try {
-        version = createRequire(process.execPath)('@deepseek-ai/dsh/package.json').version
-      } catch {
-        version = null
-      }
-    }
-    return maxArtifactBytesForHost(version)
-  }
   const alignThrottle = new Map()
   const runtimeExtracts = new Map()
   const headerCache = new Map()
@@ -378,11 +378,9 @@ export function apply(ctx, config) {
 
   // 产物定位:真源是公共 SessionPersistence 契约的 stat()/list() 快照——快照的
   // location 由后端按实际选中的代解析,旧代产物(formatStatus=migration-required)
-  // 指向真实历史文件。locate() 是 JSONL 后端的私有诊断钩子,按当前代编码拼路径,
-  // 旧代时会指向不存在的当前代文件,只能给没有 stat/list 的旧宿主兜底。
-  // 两者都缺失或抛错按「不可定位」降级(无指纹路径),不得把请求打成 400;
-  // 降级事实落一次 warn 保持可观测(逐请求刷日志会淹没日志)
-  let locateFallbackWarned = false
+  // 指向真实历史文件。stat() 失败按「不可定位」降级(无指纹路径),不得把请求
+  // 打成 400;降级事实落一次 warn 保持可观测(逐请求刷日志会淹没日志)
+  let artifactWarned = false
   function artifactFromSnapshot(snapshot) {
     const location = snapshot && snapshot.location
     if (!location || typeof location.path !== 'string') return undefined
@@ -400,34 +398,20 @@ export function apply(ctx, config) {
     return { path: location.path, sizeBytes: Number.isFinite(recordItem.sizeBytes) ? recordItem.sizeBytes : undefined }
   }
   async function statArtifact(persistence, header) {
-    if (persistence && typeof persistence.stat === 'function') {
-      try {
-        const snapshot = await persistence.stat(header.id)
-        if (snapshot === undefined) return { status: 'missing', path: null }
-        const artifact = artifactFromSnapshot(snapshot)
-        return artifact === undefined
-          ? { status: 'missing', path: null }
-          : { status: 'ready', ...artifact }
-      } catch (error) {
-        if (!locateFallbackWarned) {
-          locateFallbackWarned = true
-          if (ctx.logger) ctx.logger.warn('context-manager 持久化 stat() 失败,尝试 locate 兜底: ' + String(error && error.stack || error))
-        }
+    try {
+      const snapshot = await persistence.stat(header.id)
+      if (snapshot === undefined) return { status: 'missing', path: null }
+      const artifact = artifactFromSnapshot(snapshot)
+      return artifact === undefined
+        ? { status: 'missing', path: null }
+        : { status: 'ready', ...artifact }
+    } catch (error) {
+      if (!artifactWarned) {
+        artifactWarned = true
+        if (ctx.logger) ctx.logger.warn('context-manager 持久化 stat() 失败: ' + String(error && error.stack || error))
       }
+      return undefined
     }
-    if (persistence && typeof persistence.locate === 'function') {
-      try {
-        const located = persistence.locate(header)
-        if (located && typeof located.path === 'string') return { status: 'ready', path: located.path }
-      } catch {
-        // 落入下方统一告警
-      }
-    }
-    if (!locateFallbackWarned) {
-      locateFallbackWarned = true
-      if (ctx.logger) ctx.logger.warn('context-manager 持久化后端不提供 stat/locate 产物观测:历史输入对齐退化为逐次读取,不落指纹缓存')
-    }
-    return undefined
   }
   // 批量车道一次 list() 拿全部快照,避免逐会话 stat 的代际扫描开销;
   // list 不可用/失败返回 undefined,由调用方逐会话 statArtifact 兜底
@@ -436,8 +420,6 @@ export function apply(ctx, config) {
     try {
       const snapshots = await persistence.list()
       if (!Array.isArray(snapshots)) return undefined
-      // 旧宿主 list() 返回裸 header(无 header 字段):不能当快照用,退回逐会话观测
-      if (snapshots.length > 0 && snapshots.every((snapshot) => !snapshot || !snapshot.header)) return undefined
       const map = new Map()
       for (const snapshot of Array.isArray(snapshots) ? snapshots : []) {
         const id = snapshot && snapshot.header ? String(snapshot.header.id) : undefined
@@ -446,8 +428,8 @@ export function apply(ctx, config) {
       }
       return map
     } catch (error) {
-      if (!locateFallbackWarned) {
-        locateFallbackWarned = true
+      if (!artifactWarned) {
+        artifactWarned = true
         if (ctx.logger) ctx.logger.warn('context-manager 持久化 list() 失败,退回逐会话 stat: ' + String(error && error.stack || error))
       }
       return undefined
@@ -457,7 +439,6 @@ export function apply(ctx, config) {
   // 单会话观察不做全库预检。冷会话不读内存补尾,活会话不越过观察切点。
   async function readSessionEvents(sessionId) {
     const query = ctx.sessionQuery
-    if (typeof query.observeSession !== 'function') return (await query.readSession(sessionId)).events
     const observation = await query.observeSession(sessionId, { projectionMode: 'none' })
     try {
       const limit = observation.persistedEventCount ?? observation.cursor + 1
@@ -490,8 +471,7 @@ export function apply(ctx, config) {
 
   // 批量对齐执行体:列出范围会话,逐个按指纹增量提取(磁盘 extracts 复用),
   // 与缓存合并后原子写回,extracts 裁剪到完整扫描窗口。经批量队列入队。
-  // 旧宿主超 LEGACY_MAX_ARTIFACT 的巨产物直接跳过;现代宿主不设线,解压让出
-  // 由宿主逐帧周期让出与对齐 SLICE/YIELD 承担
+  // 解压让出由宿主逐帧周期让出与对齐 SLICE/YIELD 承担
   async function runWorkspaceAlign(cwd, mainRecords, batch) {
     const agents = ctx.get('agents')
     const persistence = ctx.get('sessionPersistence')
@@ -517,7 +497,6 @@ export function apply(ctx, config) {
         artifact = resolved && resolved.status === 'ready' ? resolved : null
       }
       const fingerprint = artifact && artifact.path ? await safeStat(artifact.path) : null
-      if (fingerprint !== null && fingerprint.size > maxArtifactBytes) continue
       try {
         const entries = await extractSession(recordItem, fingerprint, extracts, isRunning)
         fresh.push(...entries.map((entry) => ({ ...entry, sid: recordItem.header.id })))
@@ -630,7 +609,6 @@ export function apply(ctx, config) {
         const sessionId = header.id
         const resolved = await statArtifact(ctx.get('sessionPersistence'), header)
         const fingerprint = resolved && resolved.status === 'ready' && resolved.path ? await safeStat(resolved.path) : null
-        if (fingerprint !== null && fingerprint.size > maxArtifactBytes) return
         const isRunning = isSessionRunning({ agents: ctx.get('agents'), sessionId })
         const cached = await readWorkspaceCache(cacheDir, cwd)
         const extracts = cached && cached.extracts ? { ...cached.extracts } : {}
@@ -735,7 +713,7 @@ export function apply(ctx, config) {
       // 只解该会话并写回。提取器版本不符同判 stale(升级后旧格式条目在首请求
       // 内经聚焦对齐补齐,不等后台批量)。路由有界等待本次对齐(首条 <3s 预算):
       // 正常会话单次请求内直接拿到新数据;超时返回既有数据 aligned=false,
-      // 后续轮询流式补齐。旧宿主超跳过线的巨产物跳过聚焦,维持 aligned=true。
+      // 后续轮询流式补齐。
       // 产物真源是公共 stat/list 快照(旧代产物也能拿到真实历史文件路径);后端
       // 两者都没有时才按不可定位处理——每次请求都聚焦重读该会话(不落指纹),
       // 不退回整工作区对齐(当前会话请求不为邻居付费)
@@ -750,17 +728,16 @@ export function apply(ctx, config) {
           // 只能退回整工作区对齐取数
           unmaterialized: resolved !== undefined && (resolved.status !== 'ready' || fingerprint === null),
           stale: fingerprint !== null && !(known && known.v === HISTORY_EXTRACT_VERSION && known.mtimeMs === fingerprint.mtimeMs && known.size === fingerprint.size),
-          oversize: fingerprint !== null && fingerprint.size > maxArtifactBytes,
         }
       }
       let { cached, mine } = await read()
       let state = await check(cached)
       // 整工作区对齐是重活(全量清单扫描 + 扫描窗口内全部会话解压):只在聚焦对齐
       // 覆盖不到的分界兜底——产物未落盘(无指纹无从判断新鲜度)与工作区缓存缺失
-      // (旧宿主巨产物会话跳过聚焦,没有它首开将无人建缓存,浮层永久停在未对齐)。
+      // (没有它首开将无人建缓存,浮层永久停在未对齐)。
       // 不可定位后端由聚焦对齐自建缓存,不为邻居会话付费
       if (!state.unlocatable && (state.unmaterialized || cached === null)) alignWorkspaceBatch([cwd])
-      if (state.unlocatable || (state.stale && !state.oversize)) {
+      if (state.unlocatable || state.stale) {
         let focus = pendingFocus.get(sessionId)
         if (!focus) {
           focus = alignSessionFocus(cwd, header).finally(() => pendingFocus.delete(sessionId))
@@ -787,6 +764,363 @@ export function apply(ctx, config) {
     if (cwd !== undefined) alignWorkspaceBatch([cwd])
     return { inputs: aggregateInputs(cached ? cached.entries : [], aggregateOptions), aligned: cached !== null }
   }
+
+  // 扩写任务:生成不受 HTTP 连接存活影响,刷新/切会话后按任务 id 重新接入。
+  // 只保留文本与状态,不落盘;宿主进程重启后由客户端重新发起。
+  const expandJobs = new Map()
+
+  function beginExpandStream(res) {
+    res.writeHead(200, {
+      'content-type': 'application/x-ndjson; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      'x-accel-buffering': 'no',
+    })
+    res.flushHeaders?.()
+  }
+
+  function clearExpandAutoSendTimer(job) {
+    const autoSend = job && job.autoSend
+    if (!autoSend || autoSend.timer === null) return
+    clearTimeout(autoSend.timer)
+    autoSend.timer = null
+  }
+
+  function releaseExpandAutoSend(job) {
+    const autoSend = job && job.autoSend
+    if (!autoSend) return
+    clearExpandAutoSendTimer(job)
+    if (autoSend.abortTimer !== null) {
+      clearTimeout(autoSend.abortTimer)
+      autoSend.abortTimer = null
+    }
+    if (autoSend.abort !== null) {
+      try { autoSend.abort.abort() } catch { /* 提交已结算 */ }
+      autoSend.abort = null
+    }
+  }
+
+  async function cancelExpandAutoSend(job) {
+    const autoSend = job && job.autoSend
+    if (!autoSend) return 'missing'
+    if (autoSend.state === 'sent' || autoSend.state === 'client'
+      || autoSend.state === 'failed' || autoSend.state === 'canceled') {
+      return autoSend.state
+    }
+    if (autoSend.state === 'sending') {
+      autoSend.canceled = true
+      if (autoSend.abort !== null) {
+        try { autoSend.abort.abort(new Error('扩写自动发送已取消')) } catch { /* 提交已结算 */ }
+      }
+      if (autoSend.promise !== null) await autoSend.promise
+      return autoSend.state === 'sent' ? 'sent' : 'canceled'
+    }
+    autoSend.canceled = true
+    clearExpandAutoSendTimer(job)
+    autoSend.state = 'canceled'
+    return 'canceled'
+  }
+
+  async function runExpandAutoSend(job) {
+    const autoSend = job.autoSend
+    if (!autoSend || job.status !== 'done') return
+    if (autoSend.canceled) {
+      autoSend.state = 'canceled'
+      return
+    }
+    if (!autoSend.allowed) {
+      autoSend.state = 'disabled'
+      return
+    }
+    const sessionController = ctx.get('sessionController')
+    if (!sessionController || typeof sessionController.prompt !== 'function') {
+      autoSend.state = 'unsupported'
+      autoSend.error = '会话提交服务不可用'
+      return
+    }
+    autoSend.state = 'sending'
+    autoSend.error = ''
+    const abort = new AbortController()
+    autoSend.abort = abort
+    let submission
+    try {
+      submission = sessionController.prompt({
+        requestId: expandAutoSendRequestId(job.id),
+        sessionId: job.sessionId,
+        mode: 'queue',
+        content: [{ type: 'text', text: buildHostAutoSendText(job.text, autoSend.references) }],
+      }, abort.signal)
+    } catch (error) {
+      submission = Promise.reject(error)
+    }
+    const timeoutTimer = setTimeout(() => {
+      abort.abort(new Error('扩写自动发送超时'))
+    }, EXPAND_AUTO_SEND_TIMEOUT_MS)
+    timeoutTimer.unref?.()
+    autoSend.abortTimer = timeoutTimer
+    const promise = Promise.resolve(submission)
+      .then((result) => {
+        if (!result || result.accepted !== true) throw new Error('宿主未接受扩写结果')
+        autoSend.state = 'sent'
+      })
+      .catch((error) => {
+        if (autoSend.canceled) {
+          autoSend.state = 'canceled'
+          return
+        }
+        if (autoSend.state === 'sending') {
+          autoSend.state = 'failed'
+          autoSend.error = errorPayload(ctx, error).message
+        }
+      })
+      .finally(() => {
+        if (autoSend.promise === promise) autoSend.promise = null
+        autoSend.abort = null
+        if (autoSend.abortTimer !== null) {
+          clearTimeout(autoSend.abortTimer)
+          autoSend.abortTimer = null
+        }
+      })
+    autoSend.promise = promise
+    await promise
+  }
+
+  function scheduleExpandAutoSend(job) {
+    const autoSend = job && job.autoSend
+    if (!autoSend) return
+    if (autoSend.canceled) {
+      autoSend.state = 'canceled'
+      return
+    }
+    if (!autoSend.allowed) {
+      autoSend.state = 'disabled'
+      return
+    }
+    if (typeof job.text !== 'string' || job.text.trim() === '') {
+      autoSend.state = 'disabled'
+      return
+    }
+    autoSend.state = 'pending'
+    const timer = setTimeout(() => {
+      if (autoSend.timer !== timer) return
+      autoSend.timer = null
+      void runExpandAutoSend(job)
+    }, EXPAND_AUTO_SEND_DELAY_MS + EXPAND_AUTO_SEND_GRACE_MS)
+    autoSend.timer = timer
+    timer.unref?.()
+  }
+
+  async function historyHasExpandAutoSend(sessionId, jobId) {
+    try {
+      return expandAutoSendRecorded(await readSessionEvents(sessionId), jobId)
+    } catch {
+      return null
+    }
+  }
+
+  async function claimExpandAutoSend(jobId, sessionId) {
+    const job = expandJobs.get(jobId)
+    if (job === undefined) {
+      const recorded = await historyHasExpandAutoSend(sessionId, jobId)
+      if (recorded === null) return { owner: 'none', state: 'unknown' }
+      return recorded
+        ? { owner: 'host', state: 'sent' }
+        : { owner: 'client', state: 'missing' }
+    }
+    const autoSend = job.autoSend
+    if (autoSend.state === 'sending' && autoSend.promise !== null) await autoSend.promise
+    if (autoSend.state === 'sent') return { owner: 'host', state: 'sent' }
+    if (autoSend.state === 'client') return { owner: 'none', state: 'client' }
+    if (autoSend.canceled || autoSend.state === 'canceled') return { owner: 'none', state: 'canceled' }
+    if (!autoSend.allowed) return { owner: 'client', state: 'disabled' }
+    if (autoSend.state === 'unsupported') return { owner: 'client', state: 'unsupported' }
+    if (autoSend.state === 'failed') {
+      const recorded = await historyHasExpandAutoSend(sessionId, jobId)
+      if (recorded === null) return { owner: 'none', state: 'unknown' }
+      if (recorded) {
+        autoSend.state = 'sent'
+        return { owner: 'host', state: 'sent' }
+      }
+      autoSend.state = 'client'
+      return { owner: 'client', state: 'failed' }
+    }
+    if (job.status === 'failed' || job.status === 'stopped') {
+      return { owner: 'none', state: job.status }
+    }
+    if (autoSend.state === 'pending') {
+      clearExpandAutoSendTimer(job)
+      autoSend.state = 'client'
+      return { owner: 'client', state: 'client' }
+    }
+    if (autoSend.state === 'idle') autoSend.canceled = true
+    autoSend.state = 'client'
+    return { owner: 'client', state: 'client' }
+  }
+
+  // 只读查询宿主待发送状态,不改变归属也不取消倒计时
+  async function peekExpandAutoSend(jobId, sessionId) {
+    const job = expandJobs.get(jobId)
+    if (job === undefined) {
+      const recorded = await historyHasExpandAutoSend(sessionId, jobId)
+      if (recorded === null) return { owner: 'none', state: 'unknown' }
+      return recorded
+        ? { owner: 'host', state: 'sent' }
+        : { owner: 'client', state: 'missing' }
+    }
+    const autoSend = job.autoSend
+    if (autoSend.state === 'sending' && autoSend.promise !== null) await autoSend.promise
+    if (autoSend.state === 'sent') return { owner: 'host', state: 'sent' }
+    if (autoSend.state === 'sending') return { owner: 'host', state: 'sending' }
+    if (autoSend.state === 'client') return { owner: 'none', state: 'client' }
+    if (autoSend.canceled || autoSend.state === 'canceled') return { owner: 'none', state: 'canceled' }
+    if (!autoSend.allowed) return { owner: 'client', state: 'disabled' }
+    if (autoSend.state === 'unsupported') return { owner: 'client', state: 'unsupported' }
+    if (autoSend.state === 'failed') {
+      const recorded = await historyHasExpandAutoSend(sessionId, jobId)
+      if (recorded === null) return { owner: 'none', state: 'unknown' }
+      return recorded
+        ? { owner: 'host', state: 'sent' }
+        : { owner: 'client', state: 'failed' }
+    }
+    if (job.status === 'failed' || job.status === 'stopped') {
+      return { owner: 'none', state: job.status }
+    }
+    if (autoSend.state === 'pending' || autoSend.state === 'idle') {
+      return { owner: 'host', state: 'pending' }
+    }
+    return { owner: 'host', state: autoSend.state }
+  }
+
+  function normalizeExpandJobId(value) {
+    return typeof value === 'string' && EXPAND_JOB_ID_RE.test(value) ? value : ''
+  }
+
+  function writeExpandJobEvent(res, event) {
+    if (!res || res.writableEnded || res.destroyed) return false
+    try {
+      res.write(JSON.stringify(event) + '\n')
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  function broadcastExpandJob(job, event) {
+    for (const [res, onClose] of job.subscribers) {
+      if (!writeExpandJobEvent(res, event)) {
+        job.subscribers.delete(res)
+        res.off?.('close', onClose)
+      }
+    }
+  }
+
+  function finishExpandJob(job, status, text, error) {
+    if (job.status !== 'running') return
+    job.status = status
+    job.finishedAt = Date.now()
+    if (typeof text === 'string') job.text = text
+    if (typeof error === 'string') job.error = error
+    if (job.timeoutTimer !== null) {
+      clearTimeout(job.timeoutTimer)
+      job.timeoutTimer = null
+    }
+    const event = status === 'done'
+      ? { type: 'done', text: job.text, finishedAt: job.finishedAt }
+      : status === 'stopped'
+        ? { type: 'stopped', text: job.text }
+        : { type: 'error', error: job.error }
+    for (const [res, onClose] of job.subscribers) {
+      writeExpandJobEvent(res, event)
+      if (!res.writableEnded) res.end()
+      res.off?.('close', onClose)
+    }
+    job.subscribers.clear()
+    job.resolveFinished()
+    job.cleanupTimer = setTimeout(() => {
+      if (expandJobs.get(job.id) !== job) return
+      releaseExpandAutoSend(job)
+      expandJobs.delete(job.id)
+    }, EXPAND_JOB_RETENTION_MS)
+    job.cleanupTimer.unref?.()
+    if (status === 'done') scheduleExpandAutoSend(job)
+  }
+
+  async function attachExpandJob(res, job) {
+    const autoSend = job.autoSend
+    if (autoSend && autoSend.state === 'sending' && autoSend.promise !== null) {
+      await autoSend.promise
+    }
+    if (res.destroyed) return
+    if (autoSend && autoSend.state === 'sent') {
+      beginExpandStream(res)
+      writeExpandJobEvent(res, { type: 'auto-sent' })
+      if (!res.writableEnded) res.end()
+      return
+    }
+    beginExpandStream(res)
+    writeExpandJobEvent(res, { type: 'start', jobId: job.id })
+    if (job.text !== '') writeExpandJobEvent(res, { type: 'delta', text: job.text })
+    if (job.status === 'running') {
+      const onClose = () => { job.subscribers.delete(res) }
+      job.subscribers.set(res, onClose)
+      res.once('close', onClose)
+      return job.finished
+    }
+    const terminal = job.status === 'done'
+      ? { type: 'done', text: job.text, finishedAt: job.finishedAt }
+      : job.status === 'stopped'
+        ? { type: 'stopped', text: job.text }
+        : { type: 'error', error: job.error }
+    writeExpandJobEvent(res, terminal)
+    if (!res.writableEnded) res.end()
+  }
+
+  async function runExpandJob(job, prepared, options) {
+    let timedOut = false
+    job.timeoutTimer = setTimeout(() => {
+      timedOut = true
+      job.abort.abort()
+    }, EXPAND_JOB_TIMEOUT_MS)
+    job.timeoutTimer.unref?.()
+    try {
+      const text = await consumeExpandStream(prepared.stream({
+        ...prepared.config,
+        system: options.system,
+        messages: options.messages,
+        signal: job.abort.signal,
+        purpose: 'prompt-expand',
+      }), (delta) => {
+        job.text += delta
+        broadcastExpandJob(job, { type: 'delta', text: delta })
+      })
+      if (job.cancelRequested) {
+        finishExpandJob(job, 'stopped', job.text)
+        return
+      }
+      finishExpandJob(job, 'done', text)
+    } catch (error) {
+      if (job.cancelRequested) {
+        finishExpandJob(job, 'stopped', job.text)
+      } else if (timedOut) {
+        finishExpandJob(job, 'failed', job.text, '扩写超时')
+      } else {
+        finishExpandJob(job, 'failed', job.text, errorPayload(ctx, error).message)
+      }
+    }
+  }
+
+  ctx.effect(() => () => {
+    for (const job of [...expandJobs.values()]) {
+      releaseExpandAutoSend(job)
+      job.cancelRequested = true
+      job.abort.abort()
+      finishExpandJob(job, 'stopped', job.text)
+      if (job.cleanupTimer !== null) {
+        clearTimeout(job.cleanupTimer)
+        job.cleanupTimer = null
+      }
+    }
+    expandJobs.clear()
+  }, 'context-manager expand jobs')
 
   const routes = [
     {
@@ -845,7 +1179,7 @@ export function apply(ctx, config) {
       },
     },
     {
-      // 克隆仓库按钮启停:与历史浮层开关同构,读走 settings,写经 settings.update
+      // 克隆仓库按钮启停:与历史浮层开关同构,读走 settings,写经 configEditor
       path: '/api/context/clone-enabled',
       handler: async (req, res) => {
         try {
@@ -967,7 +1301,7 @@ export function apply(ctx, config) {
     },
     {
       // 历史浮层启停:读走 settings(原生设置页与本分区开关同一存储),
-      // 写经 settings.update,原生设置页与本分区即时同值
+      // 写经 configEditor,原生设置页与本分区即时同值
       path: '/api/context/history-enabled',
       handler: async (req, res) => {
         try {
@@ -985,7 +1319,7 @@ export function apply(ctx, config) {
       },
     },
     {
-      // 输入框历史按钮启停:与历史浮层开关同构,读走 settings,写经 settings.update
+      // 输入框历史按钮启停:与历史浮层开关同构,读走 settings,写经 configEditor
       path: '/api/context/history-button-enabled',
       handler: async (req, res) => {
         try {
@@ -1003,7 +1337,7 @@ export function apply(ctx, config) {
       },
     },
     {
-      // 插话撤回启停:与历史浮层开关同构,读走 settings,写经 settings.update
+      // 插话撤回启停:与历史浮层开关同构,读走 settings,写经 configEditor
       path: '/api/context/steer-recall-enabled',
       handler: async (req, res) => {
         try {
@@ -1084,7 +1418,7 @@ export function apply(ctx, config) {
       },
     },
     {
-      // 对话 fork 启停:与历史浮层开关同构,读走 settings,写经 settings.update
+      // 对话 fork 启停:与历史浮层开关同构,读走 settings,写经 configEditor
       path: '/api/context/fork-enabled',
       handler: async (req, res) => {
         try {
@@ -1102,7 +1436,7 @@ export function apply(ctx, config) {
       },
     },
     {
-      // 分叉后自动重发启停:默认关(仅回填供编辑);读走 settings,写经 settings.update
+      // 分叉后自动重发启停:默认关(仅回填供编辑);读走 settings,写经 configEditor
       path: '/api/context/fork-auto-resend-enabled',
       handler: async (req, res) => {
         try {
@@ -1120,7 +1454,7 @@ export function apply(ctx, config) {
       },
     },
     {
-      // 标题栏复制 sessionId 启停:与历史浮层开关同构,读走 settings,写经 settings.update
+      // 标题栏复制 sessionId 启停:与历史浮层开关同构,读走 settings,写经 configEditor
       path: '/api/context/copy-sid-enabled',
       handler: async (req, res) => {
         try {
@@ -1138,7 +1472,7 @@ export function apply(ctx, config) {
       },
     },
     {
-      // 扩写配置:总开关、图标开关、扩写提示词与可选模型路由,读走 settings,写经 settings.update
+      // 扩写配置:总开关、图标开关、扩写提示词与可选模型路由,读走 settings,写经 configEditor
       path: '/api/context/expand-config',
       handler: async (req, res) => {
         const current = () => {
@@ -1198,27 +1532,39 @@ export function apply(ctx, config) {
       },
     },
     {
-      // 扩写:读目标会话最近事件抽上下文,调宿主 LLM,以逐行 JSON 增量返回文本
+      // 扩写:任务由宿主后台运行,连接断开不中止;同一 jobId 重新接入可续收结果
       path: '/api/context/expand',
       handler: async (req, res) => {
         if (!rejectMethod(req, res, 'POST')) return
-        const abort = new AbortController()
         let headersSent = false
-        const onClose = () => {
-          if (!res.writableEnded) abort.abort()
-        }
-        res.once('close', onClose)
         try {
           const body = (await readJsonBody(req)) || {}
           const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
           const original = typeof body.original === 'string' ? body.original.trim() : ''
           const style = normalizeExpandStyle(body.style)
+          const requestedJobId = normalizeExpandJobId(body.jobId)
+          const hostAutoSend = body.hostAutoSend === true
+          const autoSendReferences = normalizeExpandAutoSendReferences(body.references)
           if (sessionId === '') throw new Error('sessionId 不能为空')
           if (original === '') throw new Error('请输入原文')
+          const existing = requestedJobId === '' ? undefined : expandJobs.get(requestedJobId)
+          if (existing !== undefined) {
+            if (existing.sessionId !== sessionId) throw new Error('扩写任务不存在')
+            headersSent = true
+            await attachExpandJob(res, existing)
+            return
+          }
           const header = await findHeader(ctx, sessionId, headerCache)
           if (header === undefined) throw new Error(MESSAGES.unknownSession)
           if (isDerivedSessionHeader(header)) throw new Error('子会话不支持扩写')
           const events = await readSessionEvents(sessionId)
+          if (requestedJobId !== '' && expandAutoSendRecorded(events, requestedJobId)) {
+            headersSent = true
+            beginExpandStream(res)
+            writeExpandJobEvent(res, { type: 'auto-sent' })
+            if (!res.writableEnded) res.end()
+            return
+          }
           const settings = readSettings(ctx, config)
           const agents = ctx.get('agents')
           const items = selectExpandContext(events)
@@ -1227,39 +1573,113 @@ export function apply(ctx, config) {
           if (route === undefined) throw new Error('无法确定扩写模型,请在扩写悬浮窗选择模型')
           const llm = ctx.get('llm')
           if (!llm || typeof llm.prepareCall !== 'function') throw new Error('模型服务不可用')
+          const abort = new AbortController()
           const prepared = await llm.prepareCall({ provider: route.provider, model: route.model }, abort.signal)
-          if (abort.signal.aborted) return
-          res.writeHead(200, {
-            'content-type': 'application/x-ndjson; charset=utf-8',
-            'cache-control': 'no-cache, no-transform',
-            'x-accel-buffering': 'no',
-          })
+          const jobId = requestedJobId === '' ? randomUUID() : requestedJobId
+          let resolveFinished
+          const finished = new Promise((resolvePromise) => { resolveFinished = resolvePromise })
+          const job = {
+            id: jobId,
+            sessionId,
+            abort,
+            status: 'running',
+            text: '',
+            error: '',
+            subscribers: new Map(),
+            timeoutTimer: null,
+            cleanupTimer: null,
+            cancelRequested: false,
+            finished,
+            resolveFinished,
+            autoSend: {
+              allowed: hostAutoSend,
+              canceled: false,
+              state: hostAutoSend ? 'idle' : 'disabled',
+              error: '',
+              references: autoSendReferences,
+              timer: null,
+              abortTimer: null,
+              abort: null,
+              promise: null,
+            },
+          }
+          expandJobs.set(jobId, job)
           headersSent = true
-          res.flushHeaders?.()
-          try {
-            const text = await consumeExpandStream(prepared.stream({
-              ...prepared.config,
-              system: buildExpandSystemPrompt(settings.expandPrompt, style),
-              messages: [{ role: 'user', content: [{ type: 'text', text: input }] }],
-              signal: abort.signal,
-              purpose: 'prompt-expand',
-            }), (delta) => {
-              sendExpandEvent(res, { type: 'delta', text: delta }, abort)
-            })
-            if (abort.signal.aborted) return
-            sendExpandEvent(res, { type: 'done', text }, abort)
-          } catch (error) {
-            if (abort.signal.aborted) return
-            sendExpandEvent(res, { type: 'error', error: errorPayload(ctx, error).message }, abort)
-          }
+          const streamDone = attachExpandJob(res, job)
+          void runExpandJob(job, prepared, {
+            system: buildExpandSystemPrompt(settings.expandPrompt, style),
+            messages: [{ role: 'user', content: [{ type: 'text', text: input }] }],
+          })
+          await streamDone
         } catch (error) {
-          if (!abort.signal.aborted) {
-            if (!headersSent) respondError(ctx, res, error)
-            else sendExpandEvent(res, { type: 'error', error: errorPayload(ctx, error).message }, abort)
+          if (!headersSent) respondError(ctx, res, error)
+        }
+      },
+    },
+    {
+      // 停止扩写任务:中止模型调用,保留已到达的半截结果供重连接续
+      path: '/api/context/expand-cancel',
+      handler: async (req, res) => {
+        if (!rejectMethod(req, res, 'POST')) return
+        try {
+          const body = (await readJsonBody(req)) || {}
+          const jobId = normalizeExpandJobId(body.jobId)
+          const job = jobId === '' ? undefined : expandJobs.get(jobId)
+          if (job !== undefined && job.status === 'running') {
+            job.cancelRequested = true
+            job.abort.abort()
+          } else if (job !== undefined) {
+            await cancelExpandAutoSend(job)
           }
-        } finally {
-          if (headersSent && !res.writableEnded) res.end()
-          res.off('close', onClose)
+          sendJson(res, 200, { ok: job !== undefined, status: job === undefined ? 'missing' : job.status })
+        } catch (error) {
+          respondError(ctx, res, error)
+        }
+      },
+    },
+    {
+      // 页面自动发送到期先认领;宿主只在无人认领时提交
+      path: '/api/context/expand-auto-send/claim',
+      handler: async (req, res) => {
+        if (!rejectMethod(req, res, 'POST')) return
+        try {
+          const body = (await readJsonBody(req)) || {}
+          const jobId = normalizeExpandJobId(body.jobId)
+          const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
+          if (jobId === '') throw new Error('jobId 不合法')
+          if (sessionId === '') throw new Error('sessionId 不能为空')
+          const job = expandJobs.get(jobId)
+          if (job !== undefined && job.sessionId !== sessionId) throw new Error('扩写任务不存在')
+          if (body.peek === true) {
+            sendJson(res, 200, await peekExpandAutoSend(jobId, sessionId))
+            return
+          }
+          sendJson(res, 200, await claimExpandAutoSend(jobId, sessionId))
+        } catch (error) {
+          respondError(ctx, res, error)
+        }
+      },
+    },
+    {
+      // 取消或关闭悬浮窗时释放宿主待发送结果
+      path: '/api/context/expand-auto-send/cancel',
+      handler: async (req, res) => {
+        if (!rejectMethod(req, res, 'POST')) return
+        try {
+          const body = (await readJsonBody(req)) || {}
+          const jobId = normalizeExpandJobId(body.jobId)
+          const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
+          if (jobId === '') throw new Error('jobId 不合法')
+          if (sessionId === '') throw new Error('sessionId 不能为空')
+          const job = expandJobs.get(jobId)
+          if (job !== undefined && job.sessionId !== sessionId) throw new Error('扩写任务不存在')
+          if (job === undefined) {
+            sendJson(res, 200, { ok: false, state: 'missing' })
+            return
+          }
+          sendJson(res, 200, { ok: true, state: await cancelExpandAutoSend(job) })
+        } catch (error) {
+          respondError(ctx, res, error)
         }
       },
     },
@@ -1271,15 +1691,8 @@ export function apply(ctx, config) {
   }
 
   ctx.inject(['settings'], (settingsCtx) => {
-    // 方法面守卫:settings 服务缺 register 面(0.1.7 已移除)即走新形态分支;
-    // 0.1.7 关闭原生自动设置页,设置面由本包自带分区承担(maintain 同构)
-    if (typeof settingsCtx.settings.register !== 'function') {
-      if (typeof settingsCtx.settings?.configure === 'function') {
-        settingsCtx.effect(() => settingsCtx.settings.configure({ auto: false }, ctx.fiber))
-      }
-      return
-    }
-    settingsCtx.settings.register(NAMESPACE, SETTINGS_SCHEMA, { base: config })
+    // 关闭原生自动设置页,设置面由本包自带分区承担
+    settingsCtx.effect(() => settingsCtx.settings.configure({ auto: false }, ctx.fiber))
   })
 }
 
