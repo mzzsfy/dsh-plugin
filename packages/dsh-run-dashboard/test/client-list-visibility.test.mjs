@@ -454,6 +454,11 @@ test('右键菜单:配置行没有「重启」可点、没有「清理」、没�
   assert.equal(items.has('openLogDir'), false)
 })
 
+test('右键菜单:进程内一次性任务只保留复制配置 id，不提供任何写盘或运行操作', () => {
+  const items = rowMenuOf({ kind: 'config', state: 'idle', ephemeral: true })
+  assert.deepEqual(items.map(item => `${item.group}:${item.id}`), ['ids:copyConfigId'])
+})
+
 test('右键菜单:隐藏配置的行(开关开着)「隐藏」不出现', () => {
   const items = menuById(rowMenuOf({ kind: 'record', state: 'running', hidden: true, anomaly: ANOMALY.NONE }))
   assert.equal(items.has('hide'), false)

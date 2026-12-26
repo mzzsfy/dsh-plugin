@@ -38,6 +38,7 @@ export function idleRowOf(config) {
 export const listText = Object.freeze({
   showHidden: '显示全部隐藏配置',
   showStopped: '显示已停止',
+  ephemeral: '临时',
   stoppedGroups: (count) => `还有 ${count} 个工作区已全部停止`,
   clearDeletedUnavailable: '已删除配置的记录尚未确认结束，暂无可清理记录',
   // 收纳条展开之后它自己变成「收起」

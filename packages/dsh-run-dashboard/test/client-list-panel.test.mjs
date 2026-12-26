@@ -1418,6 +1418,59 @@ test('列表区:右键「新建分组并移入」先建分组再移入,名称取
   assert.equal(JSON.parse(writes[1].body).expectedRevision, 10, '用创建分组时提交的版本，不用陈旧的扫描值')
 })
 
+test('列表区:进程内一次性任务只读展示，临时分组仅本地折叠，不提供运行或写盘操作', async (t) => {
+  const normal = config('normal', 1000, { label: '常驻任务', group: 'byAi' })
+  const ephemeral = config('ai-once', 2000, {
+    label: '一次性任务', group: 'byAiOnce', ephemeral: true, command: process.execPath,
+  })
+  const groups = [
+    { name: 'byAi', collapsed: false, lastOrder: null, createdSeq: 1 },
+    { name: 'byAiOnce', collapsed: false, lastOrder: null, createdSeq: 2, ephemeral: true },
+  ]
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: makeRoutes({
+      configs: [normal, ephemeral],
+      runs: [],
+      extra: ({ path }) => path === '/scan' ? scanOf('/work/a', [normal, ephemeral], groups, []) : undefined,
+    }),
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  const row = () => [...plugin.document.querySelectorAll('.rd-row')]
+    .find((node) => node.getAttribute('data-config-id') === 'ai-once')
+  const head = () => plugin.document.querySelector('.rd-group[data-group-name="byAiOnce"]')
+  const writes = () => plugin.calls.filter((call) => call.method !== undefined && call.method !== 'GET'
+    && (call.path.startsWith('/configs') || call.path.startsWith('/groups')))
+  assert.ok(head() !== null, '临时分组头在')
+  assert.ok(row() !== null, '临时任务行在')
+  assert.match(row().textContent, /一次性任务/)
+  assert.match(row().textContent, /临时/, '临时任务行带只读标记')
+  const writeCount = writes().length
+
+  await plugin.click(row())
+  assert.equal(row().getAttribute('aria-selected'), 'true')
+  assert.ok(row().querySelector('.rd-detail__actions') !== null)
+  assert.equal(row().querySelector('.rd-detail__actions .rd-button'), null, '临时任务不显示运行/停止按钮')
+
+  await plugin.click(head())
+  assert.equal(head().getAttribute('aria-expanded'), 'false')
+  assert.equal(row(), undefined, '临时分组可本地收起')
+  await plugin.click(head())
+  assert.equal(head().getAttribute('aria-expanded'), 'true')
+  assert.ok(row() !== null)
+  assert.equal(writes().length, writeCount, '选中与折叠不发写请求')
+
+  await plugin.contextMenu(row())
+  const menu = plugin.document.querySelector('[data-role="row-menu"]')
+  assert.deepEqual(
+    [...menu.querySelectorAll('[data-menu-item]')].map((node) => node.getAttribute('data-menu-item')),
+    ['copyConfigId'],
+  )
+})
+
 test('列表区:窄屏移到分组 Esc 和返回只退一层，点已有分组只改右键目标，不创建也不改顺序', async (t) => {
   const configs = [config('c1', 1000), config('c2', 2000)]
   const plugin = await loadPlugin({

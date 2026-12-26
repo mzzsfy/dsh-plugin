@@ -393,6 +393,8 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
           return
         }
         const service = await getService()
+        const agentTasks = service.withAgentTasks?.(resolved.workspace, loaded.configs, loaded.groups)
+          ?? { configs: loaded.configs, groups: loaded.groups }
         // 只有面板显式要求时才探测。目标不可达不能阻断工作区读取。
         if (url.searchParams.get('probe') === '1') {
           await service.probeWorkspace(resolved.workspace).catch(() => {})
@@ -404,8 +406,8 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
           ok: true,
           workspace: resolved.workspace,
           revision: loaded.revision,
-          configs: loaded.configs,
-          groups: loaded.groups,
+          configs: agentTasks.configs,
+          groups: agentTasks.groups,
           runs,
           writable: writable !== false,
           // 对账提示与未归属任务:详情区第 5 项要显示「命令已被修改」「任务类型被改回」

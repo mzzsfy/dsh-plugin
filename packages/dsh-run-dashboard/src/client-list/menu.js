@@ -148,7 +148,10 @@ export function buttonTableOf({ state, gray, stopForce = false, cancelRestart = 
  * 返回 [{ id, text, enabled, title, confirm, level, group }];group 是分组键,
  * 视图按它画分隔线(IDEA 菜单按操作类别分组)
  */
-export function rowMenuOf({ kind, state, hidden = false, anomaly = ANOMALY.NONE, belongsOther = false, temp = false, cancelRestart = false }) {
+export function rowMenuOf({ kind, state, hidden = false, anomaly = ANOMALY.NONE, belongsOther = false, temp = false, cancelRestart = false, ephemeral = false }) {
+  if (ephemeral === true) {
+    return [{ id: 'copyConfigId', text: listText.menu.copyConfigId, enabled: true, title: null, level: 'record', confirm: null, group: 'ids' }]
+  }
   const gray = grayReasonsOf({ anomaly, belongsOther })
   const owned = state !== 'idle'
   const terminal = TERMINAL.has(state) === true

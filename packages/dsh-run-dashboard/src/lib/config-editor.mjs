@@ -18,7 +18,7 @@ import { resolveConfigTarget, resolveTarget } from './targets.mjs'
 import { sdkToolsAvailable } from './sdk-runtime.mjs'
 import { serverIdOf } from './docker-servers.mjs'
 import { environmentTargetsOf } from './settings.mjs'
-import { digestOfTask, emptyLedger, normalizeConfig, readSupplement, retiredIdsOf, storageWritableOf, SUPPLEMENT_VERSION, validateConfigId, writeSupplement, WRITE_PERMISSION_CODES } from './ledger.mjs'
+import { digestOfTask, emptyLedger, normalizeConfig, readSupplement, retiredIdsOf, storageWritableOf, SUPPLEMENT_VERSION, validateConfigId, withGroupMetadata, writeSupplement, WRITE_PERMISSION_CODES } from './ledger.mjs'
 import { defaultOrderFor } from './order.mjs'
 import { validateBuildShape } from './prepare.mjs'
 import { TASKS_FILE, VSCODE_DIR, parseTasksText } from './jsonc.mjs'
@@ -819,7 +819,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
    *   tasksText       覆盖时的候选任务文件文本
    *   expectedRevision 显式传了就必须等于磁盘上的 txn.seq
    */
-  async function saveConfiguration({ configuration, mode = 'update', base, overwrite = false, expectedRevision, workspace: requested, missingConfigId, orders }) {
+  async function saveConfiguration({ configuration, mode = 'update', base, overwrite = false, expectedRevision, workspace: requested, missingConfigId, orders, ensureGroup = null }) {
     const ws = await workspaceOfCall(requested)
     if (ws === null) return { ok: false, code: ERR.WORKSPACE_UNAVAILABLE, reason: 'no-workspace' }
     return withLock(ws, async (loaded, storeCommit) => {
@@ -944,7 +944,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       // 新建时调用方可以自带 configId(适配器要按退役集与孤儿记录判它能不能用);
       // 「没有这条记录」的新建也照此处理,只有另存为与复制一律由适配器生成
       const requestedId = (mode === 'create' || explicit === false) && typeof rawId === 'string' ? rawId : null
-      return buildAndCommit({ ws, loaded, settingsLoaded, configuration: draft, mode: updating ? 'update' : 'create', existing: updating ? existing : null, configId, requestedId, overwrite, expectedRevision, storeCommit, orders: orderPlan.wanted })
+      return buildAndCommit({ ws, loaded, settingsLoaded, configuration: draft, mode: updating ? 'update' : 'create', existing: updating ? existing : null, configId, requestedId, overwrite, expectedRevision, storeCommit, orders: orderPlan.wanted, ensureGroup })
     })
   }
 
@@ -1081,7 +1081,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     return { ok: true, committed, finalConfigs, selfConfig, renameFrom }
   }
 
-  async function buildAndCommit({ ws, loaded, settingsLoaded, configuration, mode, existing, configId, requestedId, overwrite, expectedRevision, storeCommit = null, orders = null }) {
+  async function buildAndCommit({ ws, loaded, settingsLoaded, configuration, mode, existing, configId, requestedId, overwrite, expectedRevision, storeCommit = null, orders = null, ensureGroup = null }) {
     const planned = planCommittedConfiguration({ loaded, configuration, mode, existing, configId, requestedId, overwrite, expectedRevision, orders })
     if (planned.ok === false) return planned
     const { committed, finalConfigs, selfConfig, renameFrom } = planned
@@ -1099,10 +1099,13 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     const rewritten = tasksPlan ?? rewritePlan({ loaded, committed, existing, renameFrom })
     if (rewritten.ok === false) return { ok: false, code: rewritten.code ?? ERR.INTERNAL, reason: rewritten.reason }
 
+    const nextGroups = existing === null && typeof ensureGroup === 'string'
+      ? withGroupMetadata(loaded.ledger.groups ?? [], ensureGroup)
+      : loaded.ledger.groups ?? []
     const ledgerNext = ledgerNextOf({
       ledger: loaded.ledger,
       configs: finalConfigs,
-      groups: loaded.ledger.groups ?? [],
+      groups: nextGroups,
       retiredIds: retiredIdsOf(loaded.ledger),
       seq: seq.seq,
       tasksText: rewritten.text,
@@ -1245,7 +1248,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
 
   // ---------- 复制 ----------
 
-  async function duplicateConfiguration({ configId, label, expectedRevision, workspace: requested }) {
+  async function duplicateConfiguration({ configId, label, expectedRevision, workspace: requested, group: groupOverride, ensureGroup = null }) {
     const ws = await workspaceOfCall(requested)
     if (ws === null) return { ok: false, code: ERR.WORKSPACE_UNAVAILABLE, reason: 'no-workspace' }
     return withLock(ws, async (loaded, storeCommit) => {
@@ -1318,6 +1321,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
         task: { ...(source.task ?? {}), taskLabel: decided.label },
         // dirty 复制的派生命令落在 task 副本里:normalizeConfig 只从副本收任务字段
         ...(dirtySdk !== null ? { ...dirtySdk, task: { ...(source.task ?? {}), taskLabel: decided.label, command: dirtySdk.command, args: Array.isArray(dirtySdk.args) ? [...dirtySdk.args] : [] } } : {}),
+        ...(typeof groupOverride === 'string' ? { group: groupOverride } : {}),
         configId: id.configId,
         label: decided.label,
         taskLabel: decided.label,
@@ -1348,10 +1352,13 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
           pending: [{ label: copy.label, task: taskOfConfig(copy) }, ...rebuildPendingsOf({ loaded, skip: new Set() })],
         })
       if (rewritten.ok === false) return { ok: false, code: rewritten.code ?? ERR.INTERNAL, reason: rewritten.reason }
+      const nextGroups = typeof ensureGroup === 'string'
+        ? withGroupMetadata(loaded.ledger.groups ?? [], ensureGroup)
+        : loaded.ledger.groups ?? []
       const ledgerNext = ledgerNextOf({
         ledger: loaded.ledger,
         configs: nextConfigs,
-        groups: loaded.ledger.groups ?? [],
+        groups: nextGroups,
         retiredIds: retiredIdsOf(loaded.ledger),
         seq: seq.seq,
         tasksText: rewritten.text,

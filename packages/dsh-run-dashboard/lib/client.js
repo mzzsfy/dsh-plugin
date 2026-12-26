@@ -7647,6 +7647,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   var listText = Object.freeze({
     showHidden: "显示全部隐藏配置",
     showStopped: "显示已停止",
+    ephemeral: "临时",
     stoppedGroups: (count) => `还有 ${count} 个工作区已全部停止`,
     clearDeletedUnavailable: "已删除配置的记录尚未确认结束，暂无可清理记录",
     // 收纳条展开之后它自己变成「收起」
@@ -7880,6 +7881,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       showHidden: false,
       // 其他工作区的「显示已停止」,按工作区路径各自独立
       showStopped: /* @__PURE__ */ new Map(),
+      // 进程内一次性任务分组的本地折叠;不写入账本
+      ephemeralCollapsed: /* @__PURE__ */ new Set(),
       // 其他工作区分组头的「已收起」标记,按工作区路径记;初值是没有标记(展开)
       collapsed: /* @__PURE__ */ new Map(),
       // 已加载工作区的用户分组折叠:只兜住「列表里出现的其他工作区」的分组,
@@ -8130,7 +8133,10 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       }
     ];
   }
-  function rowMenuOf({ kind, state, hidden = false, anomaly = ANOMALY.NONE, belongsOther = false, temp = false, cancelRestart = false }) {
+  function rowMenuOf({ kind, state, hidden = false, anomaly = ANOMALY.NONE, belongsOther = false, temp = false, cancelRestart = false, ephemeral = false }) {
+    if (ephemeral === true) {
+      return [{ id: "copyConfigId", text: listText.menu.copyConfigId, enabled: true, title: null, level: "record", confirm: null, group: "ids" }];
+    }
     const gray = grayReasonsOf({ anomaly, belongsOther });
     const owned = state !== "idle";
     const terminal = TERMINAL.has(state) === true;
@@ -13230,6 +13236,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const hostSwitched = hostSwitchNotice({ state, hostWorkspace: pageSession.hostWorkspace }) !== null;
         const refreshHint = hostSwitched || pageSession.hostWorkspace?.staleRefresh === true;
         const collapsedOf = (unit) => {
+          if (unit.meta?.ephemeral === true) return pageSession.list.ephemeralCollapsed.has(unit.group);
           const workspace = unit.meta?.workspace ?? null;
           if (workspace !== null && workspace !== state.loaded?.path) {
             return pageSession.list.wsCollapsed.get(workspace)?.has(unit.group) === true;
@@ -13239,6 +13246,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const toggleGroup = async (unit) => {
           const workspace = unit.meta?.workspace ?? state.loaded?.path ?? null;
           const next = collapsedOf(unit) === false;
+          if (unit.meta?.ephemeral === true) {
+            const ephemeralCollapsed = new Set(pageSession.list.ephemeralCollapsed);
+            if (next) ephemeralCollapsed.add(unit.group);
+            else ephemeralCollapsed.delete(unit.group);
+            pageSession.list = { ...pageSession.list, ephemeralCollapsed };
+            bump();
+            return;
+          }
           if (workspace !== state.loaded?.path) {
             const set = new Set(pageSession.list.wsCollapsed.get(workspace) ?? []);
             if (next) set.add(unit.group);
@@ -14320,7 +14335,11 @@ ${state.loaded.path ?? ""}`;
         if (pageSession.listSearchWorkspace !== listSearchWorkspace) {
           pageSession.listSearchWorkspace = listSearchWorkspace;
           pageSession.listQuery = "";
-          if (pageSession.list.showHidden === true) pageSession.list = { ...pageSession.list, showHidden: false };
+          pageSession.list = {
+            ...pageSession.list,
+            showHidden: false,
+            ephemeralCollapsed: /* @__PURE__ */ new Set()
+          };
         }
         const listQuery = typeof pageSession.listQuery === "string" ? pageSession.listQuery : "";
         const setListQuery = (value) => {
@@ -14487,8 +14506,9 @@ ${state.loaded.path ?? ""}`;
         };
         const rowModelOf = (row) => {
           const state3 = row.record?.state ?? "idle";
+          const ephemeral = row.config?.ephemeral === true;
           const gray = grayReasonsOf({ anomaly, belongsOther: row.kind === "other" });
-          const buttons = buttonTableOf({
+          const buttons = ephemeral ? [] : buttonTableOf({
             state: state3,
             gray,
             // 「强制停止（重试）」= 已经强制停止过一次仍未确认(停止未确认态)
@@ -14525,7 +14545,7 @@ ${state.loaded.path ?? ""}`;
             badgeClass: badgeClassOfRun(state3),
             // 辅助标记并进徽章文字之后,行上不再单列一格
             badge: true,
-            aux: null,
+            aux: ephemeral ? listText.ephemeral : null,
             failureTitle: failureTitleOf(state3),
             queued: row.record?.queued === true,
             logWriteFailed: row.record?.logWriteFailed === true,
@@ -14549,7 +14569,7 @@ ${state.loaded.path ?? ""}`;
         const rowNodeOf = (row) => h(Row, {
           key: row.key ?? `row-${row.record?.runId ?? row.config?.configId}`,
           row: rowModelOf(row),
-          onRowPointerDown: listSearch.active ? null : onRowPointerDown,
+          onRowPointerDown: listSearch.active || row.config?.ephemeral === true ? null : onRowPointerDown,
           suppressClick,
           onSelect: () => selectRow(row),
           onAction: onRowAction,
@@ -14566,9 +14586,10 @@ ${state.loaded.path ?? ""}`;
                 anomaly,
                 belongsOther: row.kind === "other",
                 temp: row.temp === true,
-                cancelRestart: row.record?.state === "stopping" && row.record?.restartTransaction === "stopping"
+                cancelRestart: row.record?.state === "stopping" && row.record?.restartTransaction === "stopping",
+                ephemeral: row.config?.ephemeral === true
               }),
-              groups: sequence.filter((unit) => unit.kind === "group").map((unit) => unit.meta),
+              groups: sequence.filter((unit) => unit.kind === "group" && unit.meta?.ephemeral !== true).map((unit) => unit.meta),
               target: row
             };
             if (row.record?.logOriginUnknown) void resolveMenuLog(pageSession.menu);
@@ -14780,7 +14801,12 @@ ${state.loaded.path ?? ""}`;
           if (listSearch.active || pageSession.rowDrag || event.button !== 0 || event.isPrimary === false) return;
           pageSession.rowClickGuard = false;
           if (!dragId || busy || anomaly !== ANOMALY.NONE || pageSession.editorState || pageSession.editorBusy) return;
-          pageSession.rowDrag = beginListDrag(event, dragId, state, (dragged, batch) => {
+          const dragState = {
+            ...state,
+            configs: state.configs.filter((item) => item.ephemeral !== true),
+            groups: state.groups.filter((group) => group.ephemeral !== true)
+          };
+          pageSession.rowDrag = beginListDrag(event, dragId, dragState, (dragged, batch) => {
             pageSession.rowDrag = null;
             pageSession.rowClickGuard = dragged;
             const current = pageSession.state;
@@ -14793,7 +14819,10 @@ ${state.loaded.path ?? ""}`;
           const allowed = draggableOf({ ...row, kind: row.kind === "config" && row.record ? "record" : row.kind });
           startDrag(event, allowed.draggable && state.configs.some((item) => item.configId === configId) ? { kind: "config", configId } : null);
         };
-        const onGroupPointerDown = (event, unit, writing) => startDrag(event, writing ? null : { kind: "group", name: unit.group });
+        const onGroupPointerDown = (event, unit, writing) => {
+          if (unit.meta?.ephemeral === true) return;
+          startDrag(event, writing ? null : { kind: "group", name: unit.group });
+        };
         const suppressClick = (event) => {
           const suppress = pageSession.rowClickGuard && event.type === "click";
           pageSession.rowClickGuard = false;
@@ -14913,7 +14942,7 @@ ${state.loaded.path ?? ""}`;
                   toggle();
                 },
                 onPointerDown: listSearch.active ? void 0 : (event) => onGroupPointerDown(event, unit, writing),
-                onContextMenu: (event) => openGroupMenu(event, { groupName: unit.group, members: unit.members.length }),
+                onContextMenu: unit.meta?.ephemeral === true ? void 0 : (event) => openGroupMenu(event, { groupName: unit.group, members: unit.members.length }),
                 onKeyDown: (event) => {
                   if (event.key !== "Enter" && event.key !== " ") return;
                   event.preventDefault();

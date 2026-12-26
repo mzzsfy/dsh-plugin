@@ -3955,6 +3955,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const hostSwitched = hostSwitchNotice({ state, hostWorkspace: pageSession.hostWorkspace }) !== null
       const refreshHint = hostSwitched || pageSession.hostWorkspace?.staleRefresh === true
       const collapsedOf = (unit) => {
+        if (unit.meta?.ephemeral === true) return pageSession.list.ephemeralCollapsed.has(unit.group)
         const workspace = unit.meta?.workspace ?? null
         if (workspace !== null && workspace !== state.loaded?.path) {
           return pageSession.list.wsCollapsed.get(workspace)?.has(unit.group) === true
@@ -3964,6 +3965,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const toggleGroup = async (unit) => {
         const workspace = unit.meta?.workspace ?? state.loaded?.path ?? null
         const next = collapsedOf(unit) === false
+        if (unit.meta?.ephemeral === true) {
+          const ephemeralCollapsed = new Set(pageSession.list.ephemeralCollapsed)
+          if (next) ephemeralCollapsed.add(unit.group)
+          else ephemeralCollapsed.delete(unit.group)
+          pageSession.list = { ...pageSession.list, ephemeralCollapsed }
+          bump()
+          return
+        }
         if (workspace !== state.loaded?.path) {
           const set = new Set(pageSession.list.wsCollapsed.get(workspace) ?? [])
           if (next) set.add(unit.group)
@@ -5092,7 +5101,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       if (pageSession.listSearchWorkspace !== listSearchWorkspace) {
         pageSession.listSearchWorkspace = listSearchWorkspace
         pageSession.listQuery = ''
-        if (pageSession.list.showHidden === true) pageSession.list = { ...pageSession.list, showHidden: false }
+        pageSession.list = {
+          ...pageSession.list,
+          showHidden: false,
+          ephemeralCollapsed: new Set(),
+        }
       }
       const listQuery = typeof pageSession.listQuery === 'string' ? pageSession.listQuery : ''
       const setListQuery = (value) => {
@@ -5289,8 +5302,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       // 行的展示:标签、徽章、辅助标记、三个按钮、是否带原始日志图标
       const rowModelOf = (row) => {
         const state3 = row.record?.state ?? 'idle'
+        const ephemeral = row.config?.ephemeral === true
         const gray = grayReasonsOf({ anomaly, belongsOther: row.kind === 'other' })
-        const buttons = buttonTableOf({
+        const buttons = ephemeral ? [] : buttonTableOf({
           state: state3,
           gray,
           // 「强制停止（重试）」= 已经强制停止过一次仍未确认(停止未确认态)
@@ -5327,7 +5341,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           badgeClass: badgeClassOfRun(state3),
           // 辅助标记并进徽章文字之后,行上不再单列一格
           badge: true,
-          aux: null,
+          aux: ephemeral ? listText.ephemeral : null,
           failureTitle: failureTitleOf(state3),
           queued: row.record?.queued === true,
           logWriteFailed: row.record?.logWriteFailed === true,
@@ -5357,7 +5371,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const rowNodeOf = (row) => h(Row, {
         key: row.key ?? `row-${row.record?.runId ?? row.config?.configId}`,
         row: rowModelOf(row),
-        onRowPointerDown: listSearch.active ? null : onRowPointerDown,
+        onRowPointerDown: listSearch.active || row.config?.ephemeral === true ? null : onRowPointerDown,
         suppressClick,
         onSelect: () => selectRow(row),
         onAction: onRowAction,
@@ -5376,8 +5390,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               belongsOther: row.kind === 'other',
               temp: row.temp === true,
               cancelRestart: row.record?.state === 'stopping' && row.record?.restartTransaction === 'stopping',
+              ephemeral: row.config?.ephemeral === true,
             }),
-            groups: sequence.filter(unit => unit.kind === 'group').map(unit => unit.meta),
+            groups: sequence.filter(unit => unit.kind === 'group' && unit.meta?.ephemeral !== true).map(unit => unit.meta),
             target: row,
           }
           if (row.record?.logOriginUnknown) void resolveMenuLog(pageSession.menu)
@@ -5595,7 +5610,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (listSearch.active || pageSession.rowDrag || event.button !== 0 || event.isPrimary === false) return
         pageSession.rowClickGuard = false
         if (!dragId || busy || anomaly !== ANOMALY.NONE || pageSession.editorState || pageSession.editorBusy) return
-        pageSession.rowDrag = beginListDrag(event, dragId, state, (dragged, batch) => {
+        const dragState = {
+          ...state,
+          configs: state.configs.filter((item) => item.ephemeral !== true),
+          groups: state.groups.filter((group) => group.ephemeral !== true),
+        }
+        pageSession.rowDrag = beginListDrag(event, dragId, dragState, (dragged, batch) => {
           pageSession.rowDrag = null
           pageSession.rowClickGuard = dragged
           const current = pageSession.state
@@ -5609,7 +5629,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const allowed = draggableOf({ ...row, kind: row.kind === 'config' && row.record ? 'record' : row.kind })
         startDrag(event, allowed.draggable && state.configs.some(item => item.configId === configId) ? { kind: 'config', configId } : null)
       }
-      const onGroupPointerDown = (event, unit, writing) => startDrag(event, writing ? null : { kind: 'group', name: unit.group })
+      const onGroupPointerDown = (event, unit, writing) => {
+        if (unit.meta?.ephemeral === true) return
+        startDrag(event, writing ? null : { kind: 'group', name: unit.group })
+      }
       const suppressClick = event => {
         const suppress = pageSession.rowClickGuard && event.type === 'click'
         pageSession.rowClickGuard = false
@@ -5737,7 +5760,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 toggle()
               },
               onPointerDown: listSearch.active ? undefined : (event) => onGroupPointerDown(event, unit, writing),
-              onContextMenu: (event) => openGroupMenu(event, { groupName: unit.group, members: unit.members.length }),
+              onContextMenu: unit.meta?.ephemeral === true
+                ? undefined
+                : (event) => openGroupMenu(event, { groupName: unit.group, members: unit.members.length }),
               onKeyDown: (event) => {
                 if (event.key !== 'Enter' && event.key !== ' ') return
                 event.preventDefault()

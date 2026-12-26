@@ -14,6 +14,8 @@ export function createListState() {
     showHidden: false,
     // 其他工作区的「显示已停止」,按工作区路径各自独立
     showStopped: new Map(),
+    // 进程内一次性任务分组的本地折叠;不写入账本
+    ephemeralCollapsed: new Set(),
     // 其他工作区分组头的「已收起」标记,按工作区路径记;初值是没有标记(展开)
     collapsed: new Map(),
     // 已加载工作区的用户分组折叠:只兜住「列表里出现的其他工作区」的分组,

@@ -57,7 +57,7 @@ test('ACC-AGENT-01/08/14 隐藏配置保存与复制：摘要逐字段保留命�
   assert.ok(duplicate?.configId && duplicate.configId !== source.configId)
   assert.ok(Number.isInteger(duplicate.order) && duplicate.order > source.order)
   assert.deepEqual(copy.config, {
-    ...source, configId: duplicate.configId, label: '预览 副本', hidden: false, order: duplicate.order,
+    ...source, configId: duplicate.configId, label: '预览 副本', group: 'byAi', hidden: false, order: duplicate.order,
   })
 })
 

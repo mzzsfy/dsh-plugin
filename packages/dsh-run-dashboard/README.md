@@ -144,9 +144,10 @@
   填运行记录 id,`config.delete`/`config.duplicate` 填配置 id;其他动作不接受 `id`.
 - `query` 是 URL 查询串(`URLSearchParams` 解析,`key=value&key2=value2`),只允许动作白名单字段:
   未知字段、重复字段、格式错误与类型/取值错误都会在业务层之前拒绝.
-- `runner_run` 的 `data` 是 `object`,只允许 `exec`(一次性命令对象:必填非空 `command`,可选 `args` 字符串数组、`options.cwd`/`options.env`、`timeoutMs` 正整数);其他运行动作不接受 `data`. `exec` 在本机发起并以当前工作区为默认目录;`options.cwd` 与配置一致可用相对或绝对路径,不是文件系统沙箱.
+- `runner_run` 的 `data` 是 `object`,只允许 `exec`(一次性命令对象:必填非空 `command`,可选 `args` 字符串数组、`options.cwd`/`options.env`、`timeoutMs` 正整数);其他运行动作不接受 `data`. `exec` 在本机发起并以当前工作区为默认目录;`options.cwd` 与配置一致可用相对或绝对路径,不是文件系统沙箱. `exec` 成功不写配置文件、任务文件或运行记录,只在当前进程内看板的 `byAiOnce` 分组留下只读临时任务,重启宿主不恢复.
 - `runner_config` 的 `data` 是 `object`,只允许 `config.save`(配置内容对象,必填,至少含非空 `label` 与 `command`,参数放 `args` 字符串数组;可带 `options.cwd`/`options.env`)与
   `config.duplicate`(可选 `{ "label": "新名字" }`);其他配置动作不接受 `data`. `help` 的 `parameters.data.fields` 列出字段与必填性.
+- **AI 默认分组**:`runner_config` 的 `config.save` 新建配置且未显式提供 `group` 时默认归入 `byAi` 并补建分组元数据;更新已有配置时保留原分组,显式提供 `group` 时按提供值保存. `config.duplicate` 的副本默认归入 `byAi`. 面板保存与复制不套用 AI 默认分组.
 - 不再接受 `params`、`configId`、`runId`、`force`、`confirm`、`expectedRevision`、`label`、
   `target`、`options`、`configuration`、`url` 等旧顶层字段.
 - **help 携带动作**:`{ "action": "help" }` 默认等价于 `target=all`,返回本工具全部动作的完整说明;
@@ -158,7 +159,7 @@
   无工作区时 `list`、`scan`、`start`、`exec`、`stop`、`restart`、`log`、`run.clear`、`run.abandon` 与配置动作都返回
   `workspace/unavailable`;`help`、`sdks`、`environments` 不依赖工作区.
 - **长期任务优先 `runner_run`**:长期或常驻任务优先用 `runner_config` 的 `config.save` 保存配置,再由 `runner_run` 的 `start` 启动并用 `log` 读日志;不要用 shell 工具的 `run_in_background` 后台运行参数代替. 一次性命令仍用 `exec`(只执行一次但耗时较长时也适用).
-- **添加后运行常驻配置**:先用 `runner_config` 的 `config.save` 保存配置(`data` 至少 `{ label, command }`,参数放 `args`),从返回的 `config.configId` 取 id,再用 `runner_run` 的 `start` 启动,之后把 `start` 返回的 `runId` 作为 id 用 `log` 读日志;只想临时执行一次且不保存配置时用 `runner_run` 的 `exec`,它以当前工作区为默认目录在本机阻塞执行,返回退出码与 `stdout`/`stderr`,不产生运行记录.
+- **添加后运行常驻配置**:先用 `runner_config` 的 `config.save` 保存配置(`data` 至少 `{ label, command }`,参数放 `args`),从返回的 `config.configId` 取 id,再用 `runner_run` 的 `start` 启动,之后把 `start` 返回的 `runId` 作为 id 用 `log` 读日志;只想临时执行一次且不保存配置时用 `runner_run` 的 `exec`,它以当前工作区为默认目录在本机阻塞执行,返回退出码与 `stdout`/`stderr`,不产生运行记录,当前进程内看板在 `byAiOnce` 分组显示只读临时任务.
 - **exec 边界**:`exec` 输出按每条流各自的命名常量上限保留末尾并置 `stdoutTruncated`/`stderrTruncated`;超时后请求宿主终止托管进程范围并等待确认,确认成功返回 `timedOut:true`,确认失败返回 `ok:false` + `code=internal`(`reason=stop-unconfirmed` 或 `exit-unconfirmed`)并保留已收集输出.
 - 常用调用示例:
   - `{ "action": "config.save", "data": { "configId": "svc", "label": "svc", "command": "npm", "args": ["run", "dev"] } }`(随后用返回的 `config.configId` 调 `{ "action": "start", "id": "svc" }`;省略 `configId` 时同样取返回的 `config.configId`)
@@ -179,7 +180,7 @@
 | `help` | `query.target` 可选:动作名或 `all`;省略等价于 `all` |
 | `list` | `query`:可选 `state`、`configId`、`lang`、`limit`(1..100,默认 20)、`offset`(默认 0). `lang` 按配置 `sdkProfileId` 匹配. 返回 `runs,total,offset,limit,truncated,nextOffset`;探测预算为 5 秒,轮询间隔建议至少 10 秒. |
 | `start` | `id`=配置 id(来自 `runner_config.config.save` 返回的 `config.configId`) |
-| `exec` | `data`=一次性命令对象(必填):`command` 必填非空字符串、`args` 字符串数组、`options.cwd`/`options.env`、`timeoutMs` 正整数(省略使用默认超时);在本机以当前工作区为默认目录执行(`options.cwd` 可覆盖,不构成文件系统沙箱),不保存配置、不产生运行记录. 返回 `command,args,exitCode,signal,timedOut,elapsedMs,stdout,stderr,stdoutBytes,stderrBytes,stdoutTruncated,stderrTruncated`;非零退出仍返回成功结果并给 `exitCode`,超时后等待宿主确认终止托管范围,成功返回 `timedOut:true`,确认失败返回 `internal`(`stop-unconfirmed`/`exit-unconfirmed`)并保留已收集输出 |
+| `exec` | `data`=一次性命令对象(必填):`command` 必填非空字符串、`args` 字符串数组、`options.cwd`/`options.env`、`timeoutMs` 正整数(省略使用默认超时);在本机以当前工作区为默认目录执行(`options.cwd` 可覆盖,不构成文件系统沙箱),不保存配置、不产生运行记录;当前进程内看板在 `byAiOnce` 分组显示只读临时任务,不写盘且重启不恢复. 返回 `command,args,exitCode,signal,timedOut,elapsedMs,stdout,stderr,stdoutBytes,stderrBytes,stdoutTruncated,stderrTruncated`;非零退出仍返回成功结果并给 `exitCode`,超时后等待宿主确认终止托管范围,成功返回 `timedOut:true`,确认失败返回 `internal`(`stop-unconfirmed`/`exit-unconfirmed`)并保留已收集输出 |
 | `stop` | `id`=运行记录 id;`query.force` 可选 `true/false` |
 | `restart` | `id`=运行记录 id |
 | `log` | `id`=运行记录 id;`query` 可选 `afterByte` `beforeLine` `limitLines` `runSeq`(整数) |
@@ -197,12 +198,12 @@
 | `scan` | 与 `runner_run.scan` 相同的分段、筛选与分页约定 |
 | `sdks` | 与 `runner_run.sdks` 相同的筛选与分页约定 |
 | `environments` | 与 `runner_run.environments` 相同的 section/分页约定 |
-| `config.save` | `data`=配置内容对象(必填,至少含非空 `label` 与 `command`,参数放 `args` 字符串数组),`query.expectedRevision` 可选(非负整数);返回的 `config.configId` 用作 `runner_run.start` 的 `id` |
+| `config.save` | `data`=配置内容对象(必填,至少含非空 `label` 与 `command`,参数放 `args` 字符串数组;新建且未提供 `group` 时默认归 `byAi` 并补建分组,更新已有配置时不改 `group`),`query.expectedRevision` 可选(非负整数);返回的 `config.configId` 用作 `runner_run.start` 的 `id` |
 | `config.delete` | `id`=配置 id,`query.expectedRevision` 可选 |
-| `config.duplicate` | `id`=配置 id,`data` 可选且只允许 `{ "label": "..." }`,`query.expectedRevision` 可选 |
+| `config.duplicate` | `id`=配置 id,`data` 可选且只允许 `{ "label": "..." }`,副本默认归 `byAi`,`query.expectedRevision` 可选 |
 
 工作区由工具从当前会话自动获取,不接受显式 `workspace` 或 URL 目标地址参数;工具的记录与资源范围限于当前工作区,`exec`/配置的 `options.cwd` 可指定工作区外的工作目录(不构成文件系统沙箱).
-被拒绝的请求不产生 `runId`、不改变徽章、不触碰日志文件;`exec` 的被拒请求不启动进程,成功执行也不保存配置、不产生运行记录.
+被拒绝的请求不产生 `runId`、不改变徽章、不触碰日志文件;`exec` 的被拒请求不启动进程,成功执行也不保存配置、不产生运行记录,只在当前进程内看板的 `byAiOnce` 分组显示只读临时任务(重启不恢复,不参与拖动、运行或写盘操作,分组折叠仅本地生效).
 `log` 不接受 `pattern` 参数:按内容搜索走面板的搜索条与深度搜索,不是 Agent 动作。
 
 ## HTTP 路由

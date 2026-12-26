@@ -12,7 +12,7 @@
 
 import { createQueue } from './queue.mjs'
 import { createProcessManager, timingsFor } from './process.mjs'
-import { createOnceRunner } from './once.mjs'
+import { createOnceRunner, validateOnceConfiguration } from './once.mjs'
 import { rangeCleared } from './process-output.mjs'
 import { createRunStore } from './run-store.mjs'
 import { runsPathOf } from './runs-store.mjs'
@@ -43,12 +43,13 @@ import { rewriteTasks } from './config-projection.mjs'
 import { taskLabelOf, taskOfConfig } from './config-task.mjs'
 import { legacyPathOf } from './migration.mjs'
 import { snapshotOf } from './workspace.mjs'
-import { applyOrderBatch, buildUnits, unitsAreSpaced } from './order.mjs'
+import { applyOrderBatch, buildUnits, defaultOrderFor, unitsAreSpaced } from './order.mjs'
 import { LIST_OMIT_FIELDS, recordForSummary, recordSummary } from './record.mjs'
 import { TASKS_FILE, VSCODE_DIR, detectFormat, parseTasksText } from './jsonc.mjs'
 import { appendTask, generateTasksFile, removeTaskByLabel, taskTextOf } from './tasks-writer.mjs'
 import { helpPayload, okResult, errorResult, validateArgs } from './toolface.mjs'
-import { createConfigEditor } from './config-editor.mjs'
+import { createConfigEditor, generateConfigId } from './config-editor.mjs'
+import { AI_GROUP, AI_ONCE_GROUP, createOnceTaskStore, onceTaskLabelOf } from './agent-tasks.mjs'
 import { reconcile } from './reconcile.mjs'
 import { expandVars, expandVarsDeep } from './vars.mjs'
 import { createLogWriter } from './log-writer.mjs'
@@ -641,6 +642,44 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     materializeInvocation: processes.materializeInvocation,
     dropScriptFile: processes.dropScriptFile,
   })
+  const onceTasks = createOnceTaskStore()
+
+  async function rememberOnceTask({ workspace, configuration }) {
+    const validated = validateOnceConfiguration(configuration)
+    if (validated.error !== undefined) return null
+    const value = validated.value
+    let persisted = null
+    try {
+      persisted = await loadWorkspace(workspace)
+    } catch {
+      persisted = null
+    }
+    const diskConfigs = persisted?.ok === true ? persisted.configs ?? [] : []
+    const diskGroups = persisted?.ok === true ? persisted.groups ?? [] : []
+    const existing = onceTasks.listOf(workspace)
+    const taken = new Set([...diskConfigs.map((item) => item.configId), ...existing.map((item) => item.configId)])
+    const generated = generateConfigId('ai-once', { taken })
+    if (generated.ok !== true) return null
+    const label = onceTaskLabelOf(value)
+    const order = defaultOrderFor({ configs: [...diskConfigs, ...existing], groups: diskGroups }) ?? 0
+    return onceTasks.add(workspace, {
+      configId: generated.configId,
+      label,
+      taskLabel: label,
+      command: value.command,
+      args: [...value.args],
+      options: { cwd: value.options.cwd ?? null, env: { ...value.options.env } },
+      targetId: null,
+      group: AI_ONCE_GROUP,
+      order,
+      hidden: false,
+      build: null,
+      beforeRun: [],
+      runnable: false,
+      reason: 'once-only',
+      ephemeral: true,
+    })
+  }
 
   // 准备阶段占位原因:runId → { phase, startedAt(单调), occupier }
   const preparing = new Map()
@@ -2212,6 +2251,9 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     logWindows,
     // 这一轮记录的日志路径:容器类目标按冻结标志给持有机固定目录(深搜等外部读取口共用)
     logPathOf: logPathForRecord,
+    withAgentTasks(workspace, configs, groups) {
+      return onceTasks.overlay(workspace, configs, groups)
+    },
 
     // ---- 配置编辑器(第 3 节,面板内部的调用) ----
     listDockerServers: () => settingsStore.listDockerServers(),
@@ -2758,9 +2800,9 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     },
 
     // 复制一条配置:新 configId 由适配器生成,新 label 按「原名 副本」系列取同文件内唯一
-    async duplicateConfig({ workspace, configId, label, expectedRevision }) {
+    async duplicateConfig({ workspace, configId, label, expectedRevision, group, ensureGroup = null }) {
       if (store.isCorrupted()) return { ok: false, code: ERR.STORE_CORRUPTED, store: 'runs', path: runsPathOf(dataDir) }
-      const result = await editor.duplicateConfiguration({ workspace, configId, label, expectedRevision })
+      const result = await editor.duplicateConfiguration({ workspace, configId, label, expectedRevision, group, ensureGroup })
       if (result.ok === false) return withCode(result, ERR.CONFIG_CORRUPTED)
       return { ok: true, config: summaryDetailOf(result.config), revision: result.revision }
     },
@@ -2807,7 +2849,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     },
 
     // 保存一条配置:写账本 + 更新 tasks.json 的任务块。校验顺序按第 12 节那条链路
-    async saveConfig({ workspace, configuration, expectedRevision }) {
+    async saveConfig({ workspace, configuration, expectedRevision, defaultGroupForCreate = null }) {
       if (store.isCorrupted()) return { ok: false, code: ERR.STORE_CORRUPTED, store: 'runs', path: runsPathOf(dataDir) }
       const idOf = configuration?.configId
       const current = await loadWorkspace(workspace)
@@ -2816,11 +2858,16 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         return { ok: false, code: ERR.WORKSPACE_UNAVAILABLE, reason: current.reason ?? 'directory-unreadable' }
       }
       const exists = current.ok === true && typeof idOf === 'string' && current.configs.some((item) => item.configId === idOf)
+      const plainConfiguration = configuration !== null && typeof configuration === 'object' && Array.isArray(configuration) === false
+      const defaulted = exists === false && plainConfiguration && configuration.group === undefined
+        && typeof defaultGroupForCreate === 'string'
+      const nextConfiguration = defaulted ? { ...configuration, group: defaultGroupForCreate } : configuration
       const result = await editor.saveConfiguration({
         workspace,
-        configuration,
+        configuration: nextConfiguration,
         mode: exists ? 'update' : 'create',
         expectedRevision,
+        ensureGroup: defaulted ? defaultGroupForCreate : null,
       })
       if (result.ok === false) return withCode(result, ERR.CONFIG_CORRUPTED)
       return { ok: true, config: summaryDetailOf(result.config), revision: result.revision }
@@ -2962,6 +3009,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     // 卸载先落中断态并尽力强停。等待期间允许保存本地退出回执，终态只在回灌时判定。
     async shutdown() {
       shuttingDown = true
+      onceTasks.clear()
       onceRunner.interruptAll()
       probeLifetime.abort()
       sleepDetector.stop()
@@ -3100,7 +3148,10 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           // Agent 面的读取不进锁:由宿主注入的 scanWorkspace 做「两组读取 + 双指纹」(
           // 第 8 节 L698),一次拿齐配置、分组、未归属任务、迁移状态与损坏原因。
           // 装配方没接这个来源时,退回锁内读取,形状与 Agent 面一致
-          const snapshot = await scanWorkspace(workspace)
+          const scanned = await scanWorkspace(workspace)
+          const snapshot = scanned?.ok === true
+            ? { ...scanned, ...onceTasks.overlay(workspace, scanned.configs ?? [], scanned.groups ?? []) }
+            : scanned
           const runs = store.byWorkspace(workspace).map((record) => {
             // scan.runs 与 list 的单条记录同构,但不含 interruptedFrom(它只在 list 里给),
             // 也不带只属于 list 的派生字段 logPath(r24 L760、L900)
@@ -3200,7 +3251,16 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           const workspace = workspaceOf()
           if (workspace === null) return workspaceError()
           if (shuttingDown) return errorResult(ERR.INTERNAL, { reason: 'shutting-down' })
-          return onceRunner.run({ workspace, configuration: args.configuration })
+          const task = await rememberOnceTask({ workspace, configuration: args.configuration })
+          let result
+          try {
+            result = await onceRunner.run({ workspace, configuration: args.configuration })
+          } catch (error) {
+            if (task !== null) onceTasks.remove(workspace, task.configId)
+            throw error
+          }
+          if (result.ok !== true && task !== null) onceTasks.remove(workspace, task.configId)
+          return result
         }
         case 'stop': {
           if (store.isCorrupted()) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
@@ -3284,6 +3344,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
             workspace,
             configuration: args.configuration,
             expectedRevision: args.expectedRevision,
+            defaultGroupForCreate: AI_GROUP,
           })
           if (result.ok === false) {
             const extra = {
@@ -3323,6 +3384,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
             configId: args.configId,
             label: args.label,
             expectedRevision: args.expectedRevision,
+            group: AI_GROUP,
+            ensureGroup: AI_GROUP,
           })
           if (result.ok === false) {
             const extra = {

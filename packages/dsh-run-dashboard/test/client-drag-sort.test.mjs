@@ -394,3 +394,41 @@ test('整组拖动:拖分组头把整组平移到落点区间,组内间隔保持
   assert.equal(unitsAreSpaced(units), true)
   assert.deepEqual(units.map((unit) => (unit.kind === 'config' ? unit.config.configId : `group:${unit.name}`)), ['c', 'group:G', 'd'], '整组排到 c 与 d 之间')
 })
+
+test('临时任务行与临时分组不参与拖动，也不作为排序落点', async (t) => {
+  const { routes } = makeDragRoutes({
+    configs: [
+      config('c1', 1000),
+      config('once', 2000, { group: 'byAiOnce', ephemeral: true }),
+    ],
+    groups: [{ name: 'byAiOnce', collapsed: false, lastOrder: null, createdSeq: 1, ephemeral: true }],
+  })
+  const plugin = await loadPlugin({ sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A, WS_B), routes })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  const once = rowOf(plugin, 'once')
+  const head = plugin.document.querySelector('.rd-group[data-group-name="byAiOnce"]')
+  assert.ok(once !== null, '临时任务行在')
+  assert.ok(head !== null, '临时分组头在')
+  withRects(plugin, new Map([
+    ['c1', { top: 0, bottom: 20 }],
+    ['group:byAiOnce', { top: 20, bottom: 40 }],
+    ['once', { top: 40, bottom: 60 }],
+    ['rd-list', { top: 0, bottom: 1000 }],
+  ]), t)
+
+  await dragRow(plugin, once, { from: 50, moves: [56, 25], to: 25 })
+  assert.equal(writes(plugin).length, 0, '临时任务行不可拖动')
+  assert.equal(plugin.document.querySelector('.rd-row--dragging'), null)
+
+  await dragRow(plugin, head, { from: 30, moves: [36, 60], to: 60 })
+  assert.equal(writes(plugin).length, 0, '临时分组头不可拖动')
+  assert.equal(plugin.document.querySelector('.rd-row--dragging'), null)
+
+  await dragRow(plugin, rowOf(plugin, 'c1'), { from: 10, moves: [16, 30], to: 30, target: head })
+  assert.equal(writes(plugin).length, 0, '临时分组不作为其他配置的落点')
+  assert.equal(plugin.document.querySelector('.rd-row--drop-before'), null)
+  assert.equal(plugin.document.querySelector('.rd-row--drop-after'), null)
+  assert.equal(plugin.document.querySelector('.rd-row--drop-into'), null)
+})

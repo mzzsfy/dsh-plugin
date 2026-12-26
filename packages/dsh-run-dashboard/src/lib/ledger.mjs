@@ -140,6 +140,22 @@ export function validateGroupName(rawName) {
   return { ok: true, name }
 }
 
+// 补一条分组元数据:已存在则原样返回,不覆盖折叠态与创建顺序。
+export function withGroupMetadata(groups, name, { ephemeral = false } = {}) {
+  const items = Array.isArray(groups) ? groups : []
+  if (items.some((item) => item?.name === name)) return items
+  const maxSeq = items.reduce((max, item) => (
+    Number.isInteger(item?.createdSeq) ? Math.max(max, item.createdSeq) : max
+  ), 0)
+  return [...items, {
+    name,
+    collapsed: false,
+    lastOrder: null,
+    createdSeq: maxSeq + 1,
+    ...(ephemeral === true ? { ephemeral: true } : {}),
+  }]
+}
+
 // configId 的形状:小写字母、数字、连字符;1 到 64;不以连字符开头或结尾
 const CONFIG_ID_RE = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/
 const WINDOWS_RESERVED = new Set([
