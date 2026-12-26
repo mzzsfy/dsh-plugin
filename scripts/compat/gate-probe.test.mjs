@@ -1,22 +1,20 @@
 // 闸门探针自身:目标表覆盖全部有路由的包,且判定口径是"无 cookie 401/403 + 带 cookie 放行"
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readdirSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { GATE_TARGETS, probeHostGate } from './gate-probe.mjs'
+import { expectedBundles } from './compat-criteria.mjs'
+import { selectBundles } from './profile.mjs'
+import { scanPackages } from '../../tests/route-gate-scan.mjs'
 
 const PACKAGES = fileURLToPath(new URL('../../packages', import.meta.url))
 
 function routeGatePackages() {
-  return readdirSync(PACKAGES, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
-    .filter((entry) => existsSync(join(PACKAGES, entry.name, 'lib/route-gate.mjs'))
-      || existsSync(join(PACKAGES, entry.name, 'src/route-gate.mjs')))
-    .map((entry) => entry.name)
-    .sort()
+  return [...scanPackages(PACKAGES)]
+    .filter(([, pkg]) => pkg.registrations.some(route => route.kind === 'route'))
+    .map(([name]) => name)
 }
 
 function serve(handler) {
@@ -33,7 +31,32 @@ test('目标表每条都是 /api/ 下的绝对路径,包名唯一且覆盖全部
     assert.equal(names.has(name), false, `重复包名 ${name}`)
     names.add(name)
   }
-  assert.deepEqual([...names].sort(), routeGatePackages(), 'GATE_TARGETS 必须与带 route-gate.mjs 的包集合一致')
+  assert.deepEqual([...names].sort(), routeGatePackages(), 'GATE_TARGETS 必须与注册 HTTP 路由的包集合一致')
+})
+
+test('与装载检查共用平台和范围，支持完整包名、附加网关和显式空集', async () => {
+  const { server, base } = await serve((req, res) => {
+    res.writeHead(!req.headers.cookie ? 401 : req.url.includes('/shell-select/') ? 404 : 200)
+    res.end()
+  })
+  try {
+    const options = { base, cookie: 'session=good' }
+    const bundles = GATE_TARGETS.map(([name]) => `@mzzsfy/${name}`)
+    const linux = await probeHostGate({ ...options, packages: expectedBundles(bundles, 'linux') })
+    assert.equal(linux.ok, true)
+    assert.equal(linux.rows.length, GATE_TARGETS.length - 1)
+    const only = ['@mzzsfy/dsh-shell-select']
+    const windows = await probeHostGate({ ...options, packages: expectedBundles(only, 'win32') })
+    assert.equal(windows.rows.length, 1)
+    assert.equal(windows.ok, false)
+    const empty = await probeHostGate({ ...options, packages: expectedBundles(only, 'linux') })
+    assert.deepEqual(empty.rows, [])
+    const seeded = selectBundles({ bundles, only, seedGateway: true })
+    const gateway = await probeHostGate({ ...options, packages: expectedBundles(seeded, 'linux') })
+    assert.deepEqual(gateway.rows.map(row => row.name), ['dsh-llm-pi-gateway'])
+  } finally {
+    server.close()
+  }
 })
 
 test('无 cookie 401 且带 cookie 200 判通过', async () => {
@@ -50,19 +73,36 @@ test('无 cookie 401 且带 cookie 200 判通过', async () => {
   }
 })
 
-test('运行看板探测实际健康路由，带 cookie 时空路由和服务异常不能算通过', async () => {
+test('所有只读探针都要求授权后正常响应，网络失败、重定向、路由缺失和服务异常不得误报成功', async () => {
   let status = 200
   const { server, base } = await serve((req, res) => {
-    res.writeHead(!req.headers.cookie ? 401 : req.url === '/api/dsh-run-dashboard/health' ? status : 404)
+    if (req.headers.cookie && status === 0) return req.socket.destroy()
+    res.writeHead(!req.headers.cookie ? 401 : status)
     res.end()
   })
   try {
-    for (const code of [200, 404, 500]) {
+    for (const code of [200, 0, 302, 400, 404, 405, 500, 503]) {
       status = code
-      const result = await probeHostGate({ base, cookie: 'session=good', packages: ['dsh-run-dashboard'] })
+      const result = await probeHostGate({ base, cookie: 'session=good', packages: ['dsh-bug-perf'] })
       assert.equal(result.rows[0].auth, code)
-      assert.equal(result.ok, code === 200)
+      assert.equal(result.ok, code === 200, `响应 ${code}`)
     }
+  } finally {
+    server.close()
+  }
+})
+
+test('探测不要求会话参数、写方法或模型调用的实际 GET 路由', async () => {
+  const paths = new Set(['/api/context/clone-enabled', '/api/usage-dash/features', '/api/dsh-run-dashboard/health', '/api/dsh-llm-pi-gateway/fingerprint'])
+  const { server, base } = await serve((req, res) => {
+    res.writeHead(req.method !== 'GET' || !paths.has(req.url) ? 404 : req.headers.cookie ? 200 : 401)
+    res.end()
+  })
+  try {
+    const packages = ['dsh-context-manager', 'dsh-usage-dash', 'dsh-run-dashboard', 'dsh-llm-pi-gateway']
+    const result = await probeHostGate({ base, cookie: 'session=good', packages })
+    assert.deepEqual(new Set(result.rows.map(row => row.path)), paths)
+    assert.equal(result.ok, true)
   } finally {
     server.close()
   }
@@ -96,7 +136,7 @@ test('带 cookie 也被拒同样判失败(闸门打死业务)', async () => {
   }
 })
 
-test('未装载的包(404)不参与判定', async () => {
+test('按包过滤只对选中的代表路由发请求', async () => {
   const { server, base } = await serve((req, res) => {
     res.writeHead(req.headers.cookie === 'session=good' ? 200 : 401)
     res.end()
@@ -110,7 +150,7 @@ test('未装载的包(404)不参与判定', async () => {
   }
 })
 
-test('live 包路由 404 判失败(装载成功但路由未注册)', async () => {
+test('期望装载的包路由 404 判失败，不因未实际启用而漏报', async () => {
   const { server, base } = await serve((req, res) => {
     res.writeHead(404)
     res.end()
@@ -120,30 +160,10 @@ test('live 包路由 404 判失败(装载成功但路由未注册)', async () =>
       base,
       cookie: 'session=good',
       packages: ['dsh-tunnel'],
-      livePackages: new Set(['dsh-tunnel']),
     })
     assert.equal(result.ok, false)
     assert.equal(result.rows[0].anon, 404)
     assert.equal(result.rows[0].ok, false)
-  } finally {
-    server.close()
-  }
-})
-
-test('非 live 包路由 404 跳过(--only 子集)', async () => {
-  const { server, base } = await serve((req, res) => {
-    res.writeHead(404)
-    res.end()
-  })
-  try {
-    const result = await probeHostGate({
-      base,
-      cookie: 'session=good',
-      packages: ['dsh-tunnel'],
-      livePackages: new Set(),
-    })
-    assert.equal(result.ok, true)
-    assert.equal(result.rows[0].ok, true)
   } finally {
     server.close()
   }

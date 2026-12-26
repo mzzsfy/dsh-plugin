@@ -10,7 +10,8 @@
 //   { name, assert: {selector, count?, minCount?, exists?, text?, ...} } DOM 断言
 //   { name, click: '<css 选择器>' }     真实鼠标点击(触发 React 合成事件)
 //   { name, type: {selector, text} }    聚焦并逐键输入(contenteditable/输入框)
-//   { name, press: '<键名>' }           键盘按键(如 Enter)
+//   { name, insert: {selector, text} }  在空白编辑区一次插入整段对话文本
+//   { name, press: '<键名>', requireComposer?: {selector, text} } 按键前可核对焦点和全文
 //   { name, http: {path, method?, body?, headers?, expectedStatus?, expect?} } 页面内同源 fetch
 //   { name, curl: {path, host, origin?, referer?, expect?} } 伪造 Host 的 curl 探针(Node 侧)
 //   { name, log: {file, includes?, regex?, tail?} } 宿主日志断言(读文件)
@@ -19,22 +20,18 @@
 import { spawnSync } from 'node:child_process'
 import { writeFileSync, readFileSync } from 'node:fs'
 import { judgeAssert, judgeEval, judgeHttp, judgeLog } from './l3-assert.mjs'
+import { launchBrowser } from './probe-browser.mjs'
 
 const RENDER_TIMEOUT_MS = 25 * 1000
 const CURL_TIMEOUT_MS = 15 * 1000
 const CURL_MAX_TIME_S = 10
 
-async function launchBrowser(playwright) {
-  const attempts = [{}, { channel: 'chrome' }, { channel: 'msedge' }]
-  const errors = []
-  for (const options of attempts) {
-    try {
-      return await playwright.chromium.launch({ headless: true, ...options })
-    } catch (error) {
-      errors.push(String(error.message).split('\n')[0])
-    }
-  }
-  throw new Error(`chromium 启动失败(已尝试 内置/chrome/msedge):\n${errors.join('\n')}`)
+// 固定本次输入的节点，不能把会话切换后恢复的同文草稿视作本次输入。
+async function requireComposer(node, { selector, text }) {
+  const ready = await node.evaluate((el, expected) => el.isConnected && el.isContentEditable
+    && document.querySelector(expected.selector) === el && document.activeElement === el
+    && el.textContent === expected.text, { selector, text })
+  if (!ready) throw new Error('对话输入框、焦点或内容不符合预期，取消本次键盘操作')
 }
 
 // DOM 断言采集:把选择器命中数、文本、属性与计算样式一次性序列化回 Node 侧判定
@@ -89,8 +86,7 @@ async function main() {
     ? readFileSync(0, 'utf8')
     : arg.startsWith('@') ? readFileSync(arg.slice(1), 'utf8') : arg
   const { url, out, steps } = JSON.parse(payload)
-  const playwright = await import('playwright')
-  const browser = await launchBrowser(playwright)
+  const browser = await launchBrowser()
   const results = []
   const consoleErrors = []
   // 文本与来源同时留档:console 归因按 URL 剔除宿主噪声(如未登录页 /login 404),不能只看文本
@@ -130,6 +126,7 @@ async function main() {
       results.push({ name: 'baseline-render', ok: false, error: '工作区文案未出现' })
     }
 
+    let pendingComposer
     for (const step of steps) {
       const entry = { name: step.name }
       try {
@@ -155,7 +152,25 @@ async function main() {
           }
           await page.type(step.type.selector, step.type.text, { delay: 20 })
           entry.ok = true
+        } else if (step.insert !== undefined) {
+          pendingComposer = undefined
+          const { selector, text } = step.insert
+          const node = await page.locator(selector).first().elementHandle({ timeout: 10 * 1000 })
+          await node.click({ timeout: 10 * 1000 })
+          await requireComposer(node, { selector, text: '' })
+          await page.keyboard.insertText(text)
+          await requireComposer(node, step.insert)
+          pendingComposer = { node, selector, text }
+          entry.ok = true
         } else if (step.press !== undefined) {
+          if (step.requireComposer) {
+            const inserted = pendingComposer
+            pendingComposer = undefined
+            if (!inserted || inserted.text !== step.requireComposer.text || inserted.selector !== step.requireComposer.selector) {
+              throw new Error('没有本次成功写入的对话内容，取消发送')
+            }
+            await requireComposer(inserted.node, inserted)
+          }
           await page.keyboard.press(step.press)
           entry.ok = true
         } else if (step.wait !== undefined) {
