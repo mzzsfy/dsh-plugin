@@ -10,8 +10,6 @@ import assert from 'node:assert/strict'
 
 import {
   filterHistoryInputs as coreFilterHistoryInputs,
-  forkFailureText as coreForkFailureText,
-  forkRetryText as coreForkRetryText,
   HISTORY_SCOPES,
 } from '../src/core.mjs'
 
@@ -19,7 +17,6 @@ const PKG_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const CLIENT_SRC = readFileSync(join(PKG_ROOT, 'src', 'client.js'), 'utf8')
 const INDEX_SRC = readFileSync(join(PKG_ROOT, 'src', 'index.js'), 'utf8')
 
-// 切片:filterHistoryInputs 与 forkFailureText 均为无外部依赖纯函数,
 // 以「历史范围常量声明」为起点、「历史浮层组件声明」为终点
 const MIRROR_START = CLIENT_SRC.indexOf('const HISTORY_SCOPES = ')
 const MIRROR_END = CLIENT_SRC.indexOf('function HistoryDock(')
@@ -27,7 +24,7 @@ assert.ok(MIRROR_START >= 0 && MIRROR_END > MIRROR_START, 'client.js 镜像函�
 
 const mirror = new Function(
   CLIENT_SRC.slice(MIRROR_START, MIRROR_END)
-  + '; return { filterHistoryInputs: filterHistoryInputs, forkFailureText: forkFailureText, forkRetryText: forkRetryText, HISTORY_SCOPES: HISTORY_SCOPES }',
+  + '; return { filterHistoryInputs, HISTORY_SCOPES }',
 )()
 
 test('parity 历史搜索:子串/空白/空查询/非数组同输入同输出', () => {
@@ -41,27 +38,6 @@ test('parity 历史搜索:子串/空白/空查询/非数组同输入同输出', 
     assert.deepEqual(mirror.filterHistoryInputs(rows, query), coreFilterHistoryInputs(rows, query))
   }
   assert.deepEqual(mirror.filterHistoryInputs(undefined, 'a'), coreFilterHistoryInputs(undefined, 'a'))
-})
-
-test('parity fork 错误文案:未知码/挂载失败/未完成轮同输入同输出', () => {
-  for (const code of ['session/fork-unavailable', 'session/workspace-attach-failed', 'gateway/internal', undefined, '']) {
-    assert.equal(mirror.forkFailureText(code), coreForkFailureText(code))
-  }
-})
-
-test('parity fork 重试文本:用户/插件注入/空白/纯图/畸形同输入同输出', () => {
-  const samples = [
-    undefined,
-    {},
-    { source: { kind: 'user' }, content: [{ type: 'text', text: '第一行' }, { type: 'text', text: '第二行' }] },
-    { source: { kind: 'user' }, content: [{ type: 'image', attachment: {} }] },
-    { source: { kind: 'user' }, content: [{ type: 'text', text: '  ' }] },
-    { source: { kind: 'plugin', plugin: 'x' }, content: [{ type: 'text', text: '注入' }] },
-    { source: { kind: 'user' } },
-  ]
-  for (const data of samples) {
-    assert.equal(mirror.forkRetryText(data), coreForkRetryText(data), JSON.stringify(data)?.slice(0, 40))
-  }
 })
 
 test('parity 历史范围:client 与 core 的 HISTORY_SCOPES 同序同值', () => {

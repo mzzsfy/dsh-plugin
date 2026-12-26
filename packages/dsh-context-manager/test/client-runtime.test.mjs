@@ -127,13 +127,16 @@ test('运行时:每个插槽组件均可求值(跨组件作用域错误在此暴
   }
 })
 
-// 宿主侧无远程服务面时各入口的注册是「干净禁用」路径:插槽注册不得因缺面而中断
-test('运行时:缺 remote.session 时仍完成全部插槽注册', () => {
+test('运行时:宿主支持分叉时，插件仍只提供历史与撤回，不注入重写或复制会话标识', () => {
   const { plugin, slots, ctx } = loadPlugin()
-  assert.equal(ctx.remote, undefined)
+  ctx.get = (name) => name === 'sessions' ? { fork() {}, open() {} } : undefined
+  ctx.remote = { session: { follow() {}, prompt() {} } }
   plugin.apply(ctx)
-  const names = slots.map(({ definition }) => definition.name)
-  assert.ok(names.includes('conversation.input.dock'), '输入框 dock 是 fork/历史/撤回三入口的载体')
+  const ids = slots.map(({ definition }) => definition.id)
+  assert.ok(ids.includes('context-manager-steer'))
+  assert.ok(ids.includes('context-manager-history'))
+  assert.ok(!ids.includes('context-manager-fork'))
+  assert.ok(!ids.includes('context-manager-copy-sid'))
 })
 
 test('运行时:插件卡注册进插件管理页配置槽且组件可渲染', () => {

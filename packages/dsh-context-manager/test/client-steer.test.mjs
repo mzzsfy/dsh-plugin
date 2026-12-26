@@ -554,10 +554,10 @@ test('SteerRecallDock 渲染:依赖齐备时零占位宿主(注入面由 Mutatio
   assert.equal(host.props.className, 'cx-steer-host', '应渲染零占位宿主')
 })
 
-// 撤回图标 svg:DOM 形态(注入按钮走 DOM 路径,与 forkSvg 同构)
+// 撤回图标 svg:DOM 形态
 test('steerRecallSvg:DOM 元素形态,16px viewBox 双路径 stroke 描边', () => {
   const SVG_START = CLIENT_SRC.indexOf('function steerRecallSvg(')
-  const SVG_END = CLIENT_SRC.indexOf('function forkSvg(')
+  const SVG_END = CLIENT_SRC.indexOf('const STEER_BTN_FLAG =', SVG_START)
   assert.ok(SVG_START > 0 && SVG_END > SVG_START, 'steerRecallSvg 切片定位失败')
   const created = []
   const el = () => {
@@ -574,14 +574,14 @@ test('steerRecallSvg:DOM 元素形态,16px viewBox 双路径 stroke 描边', () 
   assert.equal(svg.children.length, 2, 'undo 弯箭头应由两条 stroke 路径构成')
 })
 
-// 注入契约(源码级守卫,与 client-fork.test.mjs 的 fork 契约同构):
+// 注入契约(源码级守卫):
 // 显隐由 inbox 投影行集驱动——行在注入、行不在摘除,投影订阅保证应用后即时消失。
 // pending 与 durable 双路径:pending 气泡(data-pending-steering,含双标记 echo
 // 形态)按文档序与投影序对齐,durable 气泡按 node-key messageId 匹配。
 // 锚定 SteerRecallDock 函数体切片:防止常量定义行/注释文本满足 grep 造成守卫空转
 test('SteerRecallDock 注入契约:双路径气泡锚点、投影驱动显隐、官方类克隆与清理齐备', () => {
   const DOCK_START = CLIENT_SRC.indexOf('function SteerRecallDock(')
-  const DOCK_END = CLIENT_SRC.indexOf('// 对话 fork:')
+  const DOCK_END = CLIENT_SRC.indexOf('const HISTORY_SWITCH_TITLE =', DOCK_START)
   assert.ok(DOCK_START > 0 && DOCK_END > DOCK_START, 'SteerRecallDock 切片定位失败')
   const dock = CLIENT_SRC.slice(DOCK_START, DOCK_END)
   assert.ok(dock.includes("querySelectorAll('[' + FLOW_KIND_ATTR + '=\"steering\"]')"), '应扫描 durable steering 气泡(node-key 匹配路径)')

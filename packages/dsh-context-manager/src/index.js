@@ -1,8 +1,7 @@
 // dsh-context-manager Host 半区:历史输入工作区缓存对齐 + 启停/数据路由
 // (inputs / prompts/toggle 与各功能启停、扩写配置及模型信息)。
 // 浮层请求直接读缓存文件立即返回;对齐在后台解压范围内会话产物与缓存合并写回,
-// 运行中会话也参与(实时追加其新输入)。fork 分叉动作走 client 服务面,
-// host 侧只有其启停路由。
+// 运行中会话也参与(实时追加其新输入)。
 // 插话撤回启停与历史浮层启停读走 settings(原生设置页与本分区开关同一存储)。
 
 import { stat, readdir } from 'node:fs/promises'
@@ -107,14 +106,8 @@ const SETTINGS_SCHEMA = schemastery.object({
     .description('输入框工具排的历史输入按钮,点击开关浮层,与 Alt+↑ 等效;关闭仅隐藏按钮,快捷键与浮层不受影响;变更刷新页面生效'),
   steerRecallEnabled: schemastery.boolean().default(true)
     .description('插话撤回图标,低频功能,关闭后撤回图标整体不渲染;变更刷新页面生效'),
-  forkEnabled: schemastery.boolean().default(true)
-    .description('消息气泡操作排的分叉按钮,关闭后按钮整体不渲染;变更刷新页面生效'),
-  forkAutoResendEnabled: schemastery.boolean().default(false)
-    .description('分叉成功后自动把该轮原输入发送到子会话(重生成语义);关闭时仅回填子会话输入框供编辑重发'),
-  copySidEnabled: schemastery.boolean().default(true)
-    .description('会话标题栏的复制 sessionId 按钮,平时隐藏,鼠标悬停标题栏时显示,点击复制当前会话 id;关闭后按钮整体不渲染;变更刷新页面生效'),
   cloneEnabled: schemastery.boolean().default(true)
-    .description('官方「添加工作区」浏览目录弹窗内的「克隆仓库」按钮,输入远程仓库地址克隆到所选目录并自动打开为新工作区;关闭后按钮不再注入,刷新页面生效'),
+    .description('在「添加工作区」的目录选择窗口或工作区列表显示克隆入口。输入远程 Git 地址和宿主上的完整目标路径。父目录须已存在，目标目录须为空或尚不存在。克隆成功后自动打开新工作区。开关变更刷新页面后生效。'),
   expandEnabled: schemastery.boolean().default(true)
     .description('输入框工具栏的提示词扩写按钮,默认开启;关闭后快捷键与按钮整体停用,变更刷新页面生效'),
   expandButtonEnabled: schemastery.boolean().default(true)
@@ -164,9 +157,6 @@ function readSettings(ctx, config) {
     historyEnabled: !value || value.historyEnabled !== false,
     historyButtonEnabled: !value || value.historyButtonEnabled !== false,
     steerRecallEnabled: !value || value.steerRecallEnabled !== false,
-    forkEnabled: !value || value.forkEnabled !== false,
-    forkAutoResendEnabled: Boolean(value && value.forkAutoResendEnabled === true),
-    copySidEnabled: !value || value.copySidEnabled !== false,
     cloneEnabled: !value || value.cloneEnabled !== false,
     expandEnabled: !value || value.expandEnabled !== false,
     expandButtonEnabled: !value || value.expandButtonEnabled !== false,
@@ -1413,60 +1403,6 @@ export function apply(ctx, config) {
           }
         } catch (error) {
           if (res.headersSent) { res.destroy(error); return }
-          respondError(ctx, res, error)
-        }
-      },
-    },
-    {
-      // 对话 fork 启停:与历史浮层开关同构,读走 settings,写经 configEditor
-      path: '/api/context/fork-enabled',
-      handler: async (req, res) => {
-        try {
-          if (req.method === 'GET') {
-            sendJson(res, 200, { enabled: readSettings(ctx, config).forkEnabled })
-            return
-          }
-          if (!rejectMethod(req, res, 'POST')) return
-          const body = await readJsonBody(req)
-          await persistToggle(ctx, { forkEnabled: Boolean(body && body.enabled) })
-          sendJson(res, 200, { enabled: readSettings(ctx, config).forkEnabled })
-        } catch (error) {
-          respondError(ctx, res, error)
-        }
-      },
-    },
-    {
-      // 分叉后自动重发启停:默认关(仅回填供编辑);读走 settings,写经 configEditor
-      path: '/api/context/fork-auto-resend-enabled',
-      handler: async (req, res) => {
-        try {
-          if (req.method === 'GET') {
-            sendJson(res, 200, { enabled: readSettings(ctx, config).forkAutoResendEnabled })
-            return
-          }
-          if (!rejectMethod(req, res, 'POST')) return
-          const body = await readJsonBody(req)
-          await persistToggle(ctx, { forkAutoResendEnabled: Boolean(body && body.enabled) })
-          sendJson(res, 200, { enabled: readSettings(ctx, config).forkAutoResendEnabled })
-        } catch (error) {
-          respondError(ctx, res, error)
-        }
-      },
-    },
-    {
-      // 标题栏复制 sessionId 启停:与历史浮层开关同构,读走 settings,写经 configEditor
-      path: '/api/context/copy-sid-enabled',
-      handler: async (req, res) => {
-        try {
-          if (req.method === 'GET') {
-            sendJson(res, 200, { enabled: readSettings(ctx, config).copySidEnabled })
-            return
-          }
-          if (!rejectMethod(req, res, 'POST')) return
-          const body = await readJsonBody(req)
-          await persistToggle(ctx, { copySidEnabled: Boolean(body && body.enabled) })
-          sendJson(res, 200, { enabled: readSettings(ctx, config).copySidEnabled })
-        } catch (error) {
           respondError(ctx, res, error)
         }
       },

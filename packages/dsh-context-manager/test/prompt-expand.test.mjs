@@ -2547,7 +2547,7 @@ test('源码契约:风格行只提供档位选择,不显示下次生成生效', 
 })
 
 test('源码契约:扩写按钮与悬浮窗根带 --cx-* token 作用域', () => {
-  const line = CLIENT_SRC.split('\n').find((item) => item.includes('.cx-hist, .cx-clone-overlay, .cx-card, .cx-sid'))
+  const line = CLIENT_SRC.split('\n').find((item) => item.includes('.cx-hist, .cx-clone-overlay, .cx-card,'))
   assert.ok(line, '未找到 token 定义选择器')
   assert.ok(line.includes('.cx-expand'))
   assert.ok(line.includes('.cx-expand-btn'))

@@ -1739,13 +1739,14 @@ test('常用提示词:自定义顺序下新收藏仍插最前,既有相对顺序
 
 // ── 路由层横切守卫:方法白名单 / JSON 体 / 系统级错误收敛 / 非字符串 text ──
 
-test('横切守卫:13 条路由方法白名单,白名单外一律 405', skipMissingDeps, async () => {
+test('横切守卫:历史、撤回与克隆路由在方法白名单外一律 405', skipMissingDeps, async () => {
   await withHistoryCacheDir(async () => {
     const { handlers } = makeCtx({ headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }], agents: new Map() })
     const getOnly = '/api/context/inputs'
     const postOnly = ['/api/context/prompts/toggle', '/api/context/prompts/rename', '/api/context/prompts/reorder', '/api/context/git-clone', '/api/context/read-attachment']
-    const dualMethods = ['/api/context/history-enabled', '/api/context/history-button-enabled', '/api/context/steer-recall-enabled', '/api/context/fork-enabled', '/api/context/fork-auto-resend-enabled', '/api/context/copy-sid-enabled', '/api/context/clone-enabled']
-    assert.equal(1 + postOnly.length + dualMethods.length, 13, '路由总数须与实现一致')
+    const dualMethods = ['/api/context/history-enabled', '/api/context/history-button-enabled', '/api/context/steer-recall-enabled', '/api/context/clone-enabled']
+    assert.deepEqual([...handlers.keys()].filter(path => !path.startsWith('/api/context/expand')).sort(),
+      [getOnly, ...postOnly, ...dualMethods].sort())
     // GET-only 路由:POST 拒绝
     const inputsPost = response()
     await handlers.get(getOnly)(request('s1'), inputsPost)
@@ -1864,11 +1865,10 @@ test('read-attachment:声明字节超上限回 400,不打开读取流', skipMiss
   })
 })
 
-test('横切守卫:12 条 POST 路由的非法 JSON 请求体统一 400(badJsonBody)', skipMissingDeps, async () => {
+test('横切守卫:历史、撤回与克隆路由的非法 JSON 请求体统一 400(badJsonBody)', skipMissingDeps, async () => {
   await withHistoryCacheDir(async () => {
     const { handlers } = makeCtx({ headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }], agents: new Map() })
-    const postPaths = ['/api/context/prompts/toggle', '/api/context/prompts/rename', '/api/context/prompts/reorder', '/api/context/history-enabled', '/api/context/history-button-enabled', '/api/context/steer-recall-enabled', '/api/context/fork-enabled', '/api/context/fork-auto-resend-enabled', '/api/context/copy-sid-enabled', '/api/context/clone-enabled', '/api/context/git-clone', '/api/context/read-attachment']
-    assert.equal(postPaths.length, 12, 'POST 路由数须与实现一致')
+    const postPaths = ['/api/context/prompts/toggle', '/api/context/prompts/rename', '/api/context/prompts/reorder', '/api/context/history-enabled', '/api/context/history-button-enabled', '/api/context/steer-recall-enabled', '/api/context/clone-enabled', '/api/context/git-clone', '/api/context/read-attachment']
     for (const routePath of postPaths) {
       const res = await postRaw(handlers, routePath, '{oops')
       assert.equal(res.status, 400, routePath + ' 非法 JSON 应回 400')
@@ -2061,48 +2061,16 @@ test('插话撤回启停:GET 默认启用,POST 切换经 settings 持久,GET 反
   assert.equal(restored.body.enabled, true)
 })
 
-test('fork 启停:GET 默认启用,POST 切换经 settings 持久,GET 反映新值', skipMissingDeps, async () => {
-  const config = editableConfig()
+test('旧配置打开分叉、重发和复制时也不再注册这些路由', skipMissingDeps, () => {
   const { handlers } = makeCtx({
-    headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }],
-    agents: new Map(),
-    configRef: config.ref,
-    configEditor: config.editor,
+    headers: [], agents: new Map(),
+    configRef: { get: () => ({ forkEnabled: true, forkAutoResendEnabled: true, copySidEnabled: true }) },
   })
-  const initial = response()
-  await handlers.get('/api/context/fork-enabled')(getRequest2('/api/context/fork-enabled', 'GET'), initial)
-  assert.equal(initial.body.enabled, true, '默认启用')
-  const off = await postJson(handlers, '/api/context/fork-enabled', { enabled: false })
-  assert.equal(off.body.enabled, false)
-  const reread = response()
-  await handlers.get('/api/context/fork-enabled')(getRequest2('/api/context/fork-enabled', 'GET'), reread)
-  assert.equal(reread.body.enabled, false, 'settings 持久化关闭态')
-  await postJson(handlers, '/api/context/fork-enabled', { enabled: true })
-  const restored = response()
-  await handlers.get('/api/context/fork-enabled')(getRequest2('/api/context/fork-enabled', 'GET'), restored)
-  assert.equal(restored.body.enabled, true)
-})
-
-test('标题栏复制 sessionId 启停:GET 默认启用,POST 切换经 settings 持久,GET 反映新值', skipMissingDeps, async () => {
-  const config = editableConfig()
-  const { handlers } = makeCtx({
-    headers: [{ id: 's1', cwd: 'C:\\x', createdAt: 0 }],
-    agents: new Map(),
-    configRef: config.ref,
-    configEditor: config.editor,
-  })
-  const initial = response()
-  await handlers.get('/api/context/copy-sid-enabled')(getRequest2('/api/context/copy-sid-enabled', 'GET'), initial)
-  assert.equal(initial.body.enabled, true, '默认启用')
-  const off = await postJson(handlers, '/api/context/copy-sid-enabled', { enabled: false })
-  assert.equal(off.body.enabled, false)
-  const reread = response()
-  await handlers.get('/api/context/copy-sid-enabled')(getRequest2('/api/context/copy-sid-enabled', 'GET'), reread)
-  assert.equal(reread.body.enabled, false, 'settings 持久化关闭态')
-  await postJson(handlers, '/api/context/copy-sid-enabled', { enabled: true })
-  const restored = response()
-  await handlers.get('/api/context/copy-sid-enabled')(getRequest2('/api/context/copy-sid-enabled', 'GET'), restored)
-  assert.equal(restored.body.enabled, true)
+  assert.ok(handlers.has('/api/context/steer-recall-enabled'))
+  assert.ok(handlers.has('/api/context/clone-enabled'))
+  for (const name of ['fork', 'fork-auto-resend', 'copy-sid']) {
+    assert.equal(handlers.has(`/api/context/${name}-enabled`), false, name)
+  }
 })
 
 test('输入框历史按钮启停:GET 默认启用,POST 切换经 settings 持久,GET 反映新值', skipMissingDeps, async () => {
@@ -2135,19 +2103,22 @@ test('Config 导出契约:根级 volatile 包装,validate 产整节单 ref,默�
   assert.ok(indexModule.Config, 'Config 导出必须在场')
   // When 空配置校验
   const resolved = indexModule.Config['~standard'].validate({})
-  // Then 产整节单 ref(get 协议),布尔开关默认全开(forkAutoResend 除外)
+  // Then 产整节单 ref(get 协议),布尔开关默认全开
   assert.equal(resolved.issues, undefined)
   const section = resolved.value.get()
   assert.equal(section.historyEnabled, true)
-  assert.equal(section.forkAutoResendEnabled, false)
-  assert.equal(section.copySidEnabled, true)
+  assert.equal(section.steerRecallEnabled, true)
+  assert.equal(section.cloneEnabled, true)
+  for (const key of ['forkEnabled', 'forkAutoResendEnabled', 'copySidEnabled']) {
+    assert.equal(Object.hasOwn(section, key), false, key)
+  }
   assert.equal(section.expandEnabled, true, '提示词扩写默认开启')
   assert.equal(section.expandButtonEnabled, true, '提示词扩写图标默认开启')
 })
 
 test('读取走 config ref 节值', skipMissingDeps, async () => {
   // Given config ref 携带用户值
-  const configRef = { get: () => ({ historyEnabled: false, copySidEnabled: false }) }
+  const configRef = { get: () => ({ historyEnabled: false }) }
   const { handlers } = makeCtx({
     headers: [{ id: 's1', cwd: 'C:/x', createdAt: 0 }],
     agents: new Map(),

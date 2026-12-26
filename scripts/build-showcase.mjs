@@ -29,7 +29,7 @@ const DESC = {
   'dsh-stock-assistant': '股票工作台:八市场自选/搜索/K线/悬浮盯盘,免注册数据源',
   'dsh-cron-board': '定时任务看板:cron 调度脚本与会话任务,环境变量集中管理',
   'dsh-common-tools': '公共依赖库:WS 总线与 toast(非插件)',
-  'dsh-context-manager': '对话增强:历史输入浮层、插话撤回、对话分叉',
+  'dsh-context-manager': '对话增强:历史输入浮层、插话撤回、克隆仓库、提示词扩写',
   'dsh-boss-simulator': '公司管理模拟器:派任务给自治部门,只接受汇报',
   'dsh-shell-select': 'Windows Shell 接管:多客户端可配置,deny 黑名单',
   'dsh-tool-gate': '全局工具白名单延迟加载',

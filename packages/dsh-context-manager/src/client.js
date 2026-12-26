@@ -1,19 +1,12 @@
-// dsh-context-manager Client 半区:「插件」设置页可配置卡片(八启停开关)
+// dsh-context-manager Client 半区:「插件」设置页可配置卡片
 // + 历史输入浮层(Alt+↑ 或输入框工具排按钮唤起,范围导航/搜索/收藏回填)
-// + 插话撤回 + 对话 fork
-// + 标题栏复制 sessionId(悬停显隐)
+// + 插话撤回
 // + 克隆仓库打开工作区(官方浏览目录弹窗注入按钮,git clone 后自动打开新工作区)。
 // + 提示词扩写(读取输入框草稿、流式展示、原文/结果双区编辑、生成后倒计时自动发送)。
 // 历史输入挂官方 conversation.input.dock 插槽(渲染为零高度锚点),回填走宿主公共
-// 契约 inputActions.setDraft;插话撤回为投影驱动的自绘撤回行(订阅 inbox face);
-// fork 注入消息气泡操作排,分叉到该轮之前并把该轮用户输入回填子会话输入框(重试
-// 语义),RPC 走宿主 sessions 服务面(fork+open),锚点经 remote.session.follow
-// 开场帧建立轮号→{ 结束 seq, 首问文本 } 映射;回填前经官方 input 快照(useInput)
-// 探测输入框占用,已被用户输入则不覆盖(权限高于回填);复制 sessionId 挂官方
-// conversation.session.header.actions 插槽。浏览器半区经 webServer 路由
-// ('/api/context/*')访问 Host。打包为单文件自包含格式,无法跨文件 require;
-// 与 src/core.mjs 镜像的纯函数(filterHistoryInputs/forkFailureText/forkRetryText)
-// 修改需两处同步。
+// 契约 inputActions.setDraft;插话撤回订阅 inbox 投影,在未应用插话气泡操作排注入按钮。
+// 浏览器半区经 webServer 路由('/api/context/*')访问 Host。打包为单文件自包含格式,
+// 无法跨文件 require;与 src/core.mjs 镜像的 filterHistoryInputs 修改需两处同步。
 
 window.__ModuleLoader__.load({
   id: '@mzzsfy/dsh-context-manager',
@@ -35,8 +28,8 @@ window.__ModuleLoader__.load({
     // cordis.patch.yml 自带,模块表缺失即 factory 抛错,由装载层判定失败
     const toast = require('@mzzsfy/dsh-common-tools/client').toast.show
 
-    // 全文档 MutationObserver 统一为单个共享观察器:四个注入面(历史按钮/撤回/fork/
-    // 克隆)都在流式输出热路径上,逐观察器按变异条数重跑全量选择器查询会持续卡顿。
+    // 全文档 MutationObserver 统一为单个共享观察器:历史按钮、撤回、克隆和扩写
+    // 都在流式输出热路径上,逐观察器按变异条数重跑全量选择器查询会持续卡顿。
     // 回调按动画帧合并,同帧多来源只跑一次扫描;已注入节点由各自 isConnected 短路。
     const mutationScans = new Set()
     let documentObserver = null
@@ -82,8 +75,8 @@ window.__ModuleLoader__.load({
 
 const CSS = [
   // 包局部视觉 token(plugin-ui-design 契约):值只引用宿主语义别名,不写字面 fallback。
-  // 各 UI 岛(历史浮层/克隆弹窗/设置卡/标题栏按钮/扩写按钮/扩写悬浮窗)各自是根,同一规则挂 token 供内部继承
-  '.cx-hist, .cx-clone-overlay, .cx-card, .cx-sid, .cx-expand, .cx-expand-btn {',
+  // 各 UI 岛(历史浮层/克隆弹窗/设置卡/扩写按钮/扩写悬浮窗)各自是根,同一规则挂 token 供内部继承
+  '.cx-hist, .cx-clone-overlay, .cx-card, .cx-expand, .cx-expand-btn {',
   '  --cx-accent:var(--dsw-alias-brand-primary); --cx-accent-deep:var(--dsw-alias-button-primary-hover);',
   '  --cx-accent-wash:color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent);',
   '  --cx-ok:var(--dsw-alias-state-success-primary); --cx-warn:var(--dsw-alias-state-warn-primary);',
@@ -137,7 +130,7 @@ const CSS = [
   '.cx-group__title { margin:0; color:var(--cx-text); font-size:14px; font-weight:600; line-height:20px; }',
   '.cx-group__rows { display:flex; flex-direction:column; margin-top:2px; }',
   '.cx-group__rows > .cx-switch { min-height:0; padding:8px 0; }',
-  '.cx-group__rows > .cx-switch + .cx-switch { border-top:.5px solid var(--cx-border); }',
+  '.cx-group__help { margin:0 0 8px; color:var(--cx-text-sub); font-size:13px; line-height:20px; }',
   '.cx-group__children { display:flex; flex-direction:column; margin:0 0 8px; padding-left:12px; border-left:2px solid var(--cx-border); }',
   '.cx-group__children > .cx-switch { min-height:0; padding:8px 0; }',
   // 历史输入:零高度锚点容器 + 浮层(Alt+↑ 唤起);浮层与输入框同宽对齐,不透明实底 + 宿主弹层投影
@@ -229,19 +222,6 @@ const CSS = [
   // 插话撤回 dock:DOM 注入形态(steering 气泡操作排克隆官方按钮类),本体零占位;
   // 按钮样式全部来自克隆的官方 action 类,无自有样式
   '.cx-steer-host { display:none; }',
-  '.cx-fork-host { display:none; }',
-  // 标题栏复制 sessionId:尺寸对齐官方 header 图标按钮,默认隐藏(opacity 保占位,
-  // 隐形盒自身仍可悬停/聚焦),悬停标题栏任一位置或按钮自身/键盘聚焦时显示;
-  // 宿主 CSS module 类名带哈希前缀但名称后缀稳定,子串选择器跨构建匹配,
-  // :has 不可用时自身悬停兜底
-  '.cx-sid { appearance:none; flex:none; display:inline-flex; align-items:center; justify-content:center;',
-  '  width:24px; height:24px; padding:0; border:0; border-radius:var(--cx-radius-sm); background:transparent;',
-  '  color:var(--cx-text-dim); cursor:pointer;',
-  '  opacity:0; transition:opacity .15s, color .15s; }',
-  '.cx-sid:hover, .cx-sid:focus-visible { opacity:1; color:var(--cx-text); }',
-  '.cx-sid:focus-visible { outline:2px solid var(--cx-focus); outline-offset:2px; }',
-  '[class*="_header"]:has(.cx-sid):hover .cx-sid, [class*="_header"]:has(.cx-sid):focus-within .cx-sid { opacity:1; }',
-  '@media (prefers-reduced-motion: reduce) { .cx-sid { transition:none; } }',
   // 克隆仓库弹窗:官方浏览目录弹窗之上的自绘覆盖层(L1 表单形态)
   '.cx-clone-overlay { position:fixed; inset:0; z-index:10000; display:flex; align-items:center; justify-content:center;',
   '  background:var(--cx-mask); }',
@@ -363,9 +343,6 @@ const PROMPTS_REORDER_URL = '/api/context/prompts/reorder'
 const HISTORY_ENABLED_URL = '/api/context/history-enabled'
 const HISTORY_BUTTON_ENABLED_URL = '/api/context/history-button-enabled'
 const STEER_ENABLED_URL = '/api/context/steer-recall-enabled'
-const FORK_ENABLED_URL = '/api/context/fork-enabled'
-const FORK_AUTO_RESEND_URL = '/api/context/fork-auto-resend-enabled'
-const COPY_SID_ENABLED_URL = '/api/context/copy-sid-enabled'
 const CLONE_ENABLED_URL = '/api/context/clone-enabled'
 const CLONE_API_URL = '/api/context/git-clone'
 const READ_ATTACHMENT_URL = '/api/context/read-attachment'
@@ -499,25 +476,6 @@ function moveByInsert(entryList, from, insert) {
 function keyboardInsert(key, index, length) {
   const insert = key === 'ArrowUp' ? index - 1 : index + 2
   return insert < 0 || insert > length ? -1 : insert
-}
-
-// fork 错误文案映射镜像(与 core.mjs forkFailureText 同步维护)
-function forkFailureText(code) {
-  if (code === 'session/fork-unavailable') return '该轮尚未完成,不可分叉'
-  if (code === 'session/workspace-attach-failed') return '分叉成功,但挂载到工作区失败'
-  return '分叉失败: ' + String(code ?? '未知错误')
-}
-
-// fork 重试文本提取镜像(与 core.mjs forkRetryText 同步维护):
-// 仅用户本人消息,文本块按行拼接;空白/纯图返回 null——无法重试的轮不注入按钮
-function forkRetryText(data) {
-  const message = data && typeof data === 'object' ? data : {}
-  if (!message.source || message.source.kind !== 'user') return null
-  const text = (Array.isArray(message.content) ? message.content : [])
-    .filter((block) => block && block.type === 'text' && block.text !== '')
-    .map((block) => block.text)
-    .join('\n')
-  return text.trim() === '' ? null : text
 }
 
 // ── 输入框历史按钮:注入官方输入工具排,点击开关浮层(与 Alt+↑ 等效)──
@@ -1547,8 +1505,7 @@ function steerAttachmentFileName(attachment) {
   return 'image.' + extension
 }
 
-// 撤回图标 svg(undo 弯箭头):DOM 形态(注入按钮走 DOM 路径,与 forkSvg 同构),
-// stroke 继承按钮色,尺寸 width/height 与官方操作排图标一致
+// 撤回图标 svg(undo 弯箭头):stroke 继承按钮色,尺寸与官方操作排图标一致
 function steerRecallSvg() {
   const namespace = 'http://www.w3.org/2000/svg'
   const svg = document.createElementNS(namespace, 'svg')
@@ -1572,37 +1529,14 @@ function steerRecallSvg() {
   return svg
 }
 
-// fork 图标 svg:与官方分支按钮(IconBranchOutline16)同源,fill 细路径形态;
-// path 数据采自官方运行时 DOM,官方图标升级时需同步
-function forkSvg() {
-  const namespace = 'http://www.w3.org/2000/svg'
-  const svg = document.createElementNS(namespace, 'svg')
-  svg.setAttribute('width', '16')
-  svg.setAttribute('height', '16')
-  svg.setAttribute('viewBox', '0 0 16 16')
-  svg.setAttribute('fill', 'none')
-  svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
-  svg.setAttribute('aria-hidden', 'true')
-  const path = document.createElementNS(namespace, 'path')
-  path.setAttribute('fill-rule', 'evenodd')
-  path.setAttribute('clip-rule', 'evenodd')
-  path.setAttribute('fill', 'currentColor')
-  path.setAttribute('d', 'M13.0762 1.37207C14.0846 1.37228 14.9021 2.19077 14.9023 3.19922C14.9022 4.20772 14.0847 5.02518 13.0762 5.02539C12.2967 5.02539 11.6325 4.53691 11.3701 3.84961H4.35547C4.79397 4.26458 5.15861 4.7644 5.41699 5.33496L7.10645 9.06738C7.88526 10.7875 9.55104 11.9228 11.4189 12.0371C11.7085 11.4109 12.3411 10.9756 13.0762 10.9756C14.0843 10.9759 14.9023 11.7936 14.9023 12.8018C14.9023 13.81 14.0843 14.6277 13.0762 14.6279C12.2534 14.6279 11.5574 14.0832 11.3291 13.335C8.9868 13.1879 6.89981 11.7612 5.92285 9.60352L4.23242 5.87109C3.67503 4.64033 2.44878 3.84961 1.09766 3.84961V2.54883C1.10665 2.54883 1.11601 2.54975 1.125 2.5498L11.3701 2.54883C11.6326 1.86151 12.2969 1.37207 13.0762 1.37207ZM13.0762 12.2764C12.7858 12.2764 12.5508 12.5114 12.5508 12.8018C12.5508 13.0921 12.7858 13.3281 13.0762 13.3281C13.3664 13.3279 13.6025 13.092 13.6025 12.8018C13.6025 12.5115 13.3664 12.2766 13.0762 12.2764ZM13.0762 2.67285C12.7855 2.67285 12.55 2.90861 12.5498 3.19922C12.5499 3.48987 12.7855 3.72559 13.0762 3.72559C13.3667 3.72538 13.6024 3.48975 13.6025 3.19922C13.6023 2.90874 13.3666 2.67306 13.0762 2.67285Z')
-  svg.appendChild(path)
-  return svg
-}
-
-// fork 注入按钮标记:识别自家节点与官方按钮,防止重复注入与误删官方节点
-const FORK_BTN_FLAG = 'data-cx-fork'
-// 撤回注入按钮标记:语义同 FORK_BTN_FLAG,作用于 steering 气泡操作排
+// 撤回注入按钮标记:防止重复注入与误删官方节点
 const STEER_BTN_FLAG = 'data-cx-steer-recall'
-// 宿主消息气泡操作图标排的 CSS module 类名后缀(哈希前缀随构建漂移,后缀稳定),
-// fork 注入按它定位官方按钮排
+// 宿主消息气泡操作图标排的 CSS module 类名后缀(哈希前缀随构建漂移,后缀稳定)
 const BUBBLE_ACTIONS_SUFFIX = '[class$="_actions"]'
 // 气泡 node-key 的 messageId 提取:形如 {seq}:input-message{messageId},
 // 后缀与 inbox next-step 投影行 id 同源(官方两侧同用 String(event.data.id))
 const STEER_NODE_KEY_RE = /input-message(.+)$/
-// 气泡 node-key 属性名(与 TURN_ATTR/FLOW_KIND_ATTR 同族的官方流标记)
+// 气泡 node-key 属性名
 const NODE_KEY_ATTR = 'data-chat-node-key'
 // 宿主插话气泡标记(0.2.1-rc.2 源码形态,ChatFlow.pendingInputs):
 // 发送会话内投影行被本地 submission 替换渲染,气泡 = data-pending-steering +
@@ -1614,189 +1548,11 @@ const STEER_PENDING_ATTR = 'data-pending-steering'
 const INBOX_STEER_KEY = 'inbox'
 const INBOX_STEER_QUEUE = 'next-step'
 const STEER_PREVIEW_MAX = 40
-// 消息节点的轮号标记(fork 锚点输入)
-const TURN_ATTR = 'data-chat-turn'
-// 官方消息流气泡的语义类型标记:user=用户输入气泡(turn-tail=官方轮尾,官方分支按钮驻留处)
+// 官方消息流气泡的语义类型标记,用于定位已进入消息流的插话
 const FLOW_KIND_ATTR = 'data-chat-flow-kind'
-// fork 锚点分页:首屏只取最近一页覆盖近轮,更早的轮由扫描发现缺失时按需回溯,
-// 不再一次性拉 2000 条消息(工具密集会话可达十几 MB)
-const FORK_PAGE_MAX_MESSAGES = 100
-// 单次回溯的页数由扫描驱动逐页推进,这里只限制会话级总页数,避免病态会话无限翻页
-const FORK_PAGE_LIMIT = 40
-
-// 重试草稿通道:分叉成功后子会话尚未挂载,原输入先按子会话 id 暂存,
-// 子会话的 dock 挂载(inputActions 就绪)时消费回填并清除
-const pendingForkDrafts = new Map()
-// 已消费会话:effect 依赖(inputActions 身份)变化会重跑,重跑时草稿已被 delete,
-// 若不做标记会落入「无草稿」路径并对输入框产生二次写入(空写即清空)
-const consumedForkDrafts = new Set()
-// 草稿消费重查:覆盖 open 切换期间「挂载先于登记」的窗口(单次即可,上限留裕量)
-const FORK_DRAFT_POLL_MS = 400
-const FORK_DRAFT_POLLS = 3
-
-// 取 follow 开场帧(最近一页事件快照,自带 seq)后立即断开:
-// for-await break 触发 iterator.return,流即关闭,不消费 live 帧
-async function followOpening(remote, sessionId) {
-  const frames = remote.follow({ address: { kind: 'session', sessionId }, maxMessages: FORK_PAGE_MAX_MESSAGES })
-  for await (const frame of frames) {
-    if (frame && frame.type === 'snapshot') return Array.isArray(frame.records) ? frame.records : []
-    return []
-  }
-  return []
-}
-
-// 取更早一页锚点记录:unary page 返回 Result 包裹,失败按异常上抛由调用侧降级
-async function readOlderAnchors(remote, sessionId, beforeSeq) {
-  if (typeof remote.page !== 'function') throw new Error('宿主不支持 history 分页')
-  const result = await remote.page({ address: { kind: 'session', sessionId }, beforeSeq, maxMessages: FORK_PAGE_MAX_MESSAGES })
-  if (result === null || typeof result !== 'object' || result.ok !== true) {
-    const error = result && result.error
-    throw new Error(error ? `${error.code ?? 'gateway/internal'}: ${error.message ?? 'fork 锚点分页失败'}` : 'fork 锚点分页失败')
-  }
-  const records = result.value && result.value.records
-  return Array.isArray(records) ? records : []
-}
-
-function firstEventSeq(records) {
-  for (const record of records) {
-    const seq = record && record.event && record.event.seq
-    if (typeof seq === 'number') return seq
-  }
-  return undefined
-}
-
-function lastEventSeq(records) {
-  for (let index = records.length - 1; index >= 0; index -= 1) {
-    const seq = records[index] && records[index].event && records[index].event.seq
-    if (typeof seq === 'number') return seq
-  }
-  return undefined
-}
-
-// 前向快照与历史页合并:按事件 seq 去重(新快照覆盖同 seq 旧记录),保持升序
-function mergeAnchorRecords(existing, incoming) {
-  const bySeq = new Map()
-  const extras = []
-  for (const record of existing) {
-    const seq = record && record.event ? record.event.seq : undefined
-    if (typeof seq !== 'number') {
-      extras.push(record)
-      continue
-    }
-    bySeq.set(seq, record)
-  }
-  for (const record of incoming) {
-    const seq = record && record.event ? record.event.seq : undefined
-    if (typeof seq !== 'number') {
-      extras.push(record)
-      continue
-    }
-    bySeq.set(seq, record)
-  }
-  return Array.from(bySeq.keys())
-    .sort((left, right) => left - right)
-    .map((seq) => bySeq.get(seq))
-    .concat(extras)
-}
-
-// 同一缺失轮的前向补拉上限:流式期间 DOM 每帧都可能报同一缺失轮,不能按帧补拉
-const FORK_FORWARD_RETRY_LIMIT = 2
-// 宿主轮号从 1 起(agent loop 每轮 turn = 上一轮 + 1):首轮无更早的 turn/end,
-// 分叉边界不可表达。首轮气泡必须在补拉分支之前短路——否则每次 DOM 变异都会
-// 为它翻一页更早锚点,40 页预算耗尽后真正需要的更早页反而补不到
-const FIRST_CHAT_TURN = 1
-// 会话级加载器缓存上限:切走会话不淘汰会按会话数无界增长(每会话最多 40 页记录)
-const FORK_ANCHOR_LOADER_MAX = 16
-
-// 会话级锚点加载器:首次取最近一页;向更早用 beforeSeq 分页;缺失轮号大于已知
-// 最大轮号时重新 followOpening 前向补快照(挂载后新增轮只出现在新快照里)。
-// 同一缺失轮最多补拉 K 次,且仅在事件游标推进后重试。
-function createTurnAnchorLoader(remote, sessionId) {
-  const state = {
-    records: [],
-    beforeSeq: undefined,
-    lastSeq: undefined,
-    exhausted: false,
-    pages: 0,
-    forwardTurn: undefined,
-    forwardAttempts: 0,
-    forwardLastSeq: undefined,
-  }
-  async function loadForward(turn) {
-    if (state.forwardTurn !== turn) {
-      state.forwardTurn = turn
-      state.forwardAttempts = 0
-      state.forwardLastSeq = state.lastSeq
-    }
-    if (state.forwardAttempts >= FORK_FORWARD_RETRY_LIMIT) return state.records
-    // 上次补拉后事件游标未推进:快照内容不可能变化,不重复请求
-    if (state.forwardAttempts > 0 && state.lastSeq === state.forwardLastSeq) return state.records
-    state.forwardAttempts += 1
-    const incoming = await followOpening(remote, sessionId)
-    if (incoming.length > 0) {
-      state.records = mergeAnchorRecords(state.records, incoming)
-      state.beforeSeq = firstEventSeq(state.records)
-      state.lastSeq = lastEventSeq(state.records)
-    }
-    return state.records
-  }
-  return async function load(options = {}) {
-    if (options && options.forward === true) return loadForward(options.turn)
-    if (state.pages === 0) {
-      // pages 只在快照成功后推进:首拉失败保持 0,下次重试仍是首拉方向
-      const records = await followOpening(remote, sessionId)
-      state.records = records
-      state.pages = 1
-      state.beforeSeq = firstEventSeq(records)
-      state.lastSeq = lastEventSeq(records)
-      if (records.length === 0 || state.beforeSeq === undefined) state.exhausted = true
-      return state.records
-    }
-    if (state.exhausted || state.pages >= FORK_PAGE_LIMIT) return state.records
-    const older = await readOlderAnchors(remote, sessionId, state.beforeSeq)
-    state.pages += 1
-    if (older.length === 0) {
-      state.exhausted = true
-      return state.records
-    }
-    state.records = older.concat(state.records)
-    state.beforeSeq = firstEventSeq(older) ?? state.beforeSeq
-    return state.records
-  }
-}
-
-// 按会话复用加载器:inject 回调每次渲染都会新建 props,状态必须跨渲染保留;
-// LRU 上限防会话数量无界积累
-const forkAnchorLoaders = new Map()
-
-function forkAnchorLoaderFor(remote, sessionId) {
-  const cached = forkAnchorLoaders.get(sessionId)
-  if (cached !== undefined && cached.remote === remote) {
-    forkAnchorLoaders.delete(sessionId)
-    forkAnchorLoaders.set(sessionId, cached)
-    return cached.load
-  }
-  const load = createTurnAnchorLoader(remote, sessionId)
-  forkAnchorLoaders.set(sessionId, { remote, load })
-  while (forkAnchorLoaders.size > FORK_ANCHOR_LOADER_MAX) {
-    forkAnchorLoaders.delete(forkAnchorLoaders.keys().next().value)
-  }
-  return load
-}
-
-// 轮号映射结构签名:loadTurnEnds 每次新建 Map,引用比较恒假,补拉基线必须比内容。
-// 按轮号升序取 seq/text/open,缺失字段归一为 null,JSON 保序即稳定签名
-function turnEndsSignature(map) {
-  const summary = []
-  for (const turn of Array.from(map.keys()).sort((left, right) => left - right)) {
-    const entry = map.get(turn) || {}
-    summary.push([turn, entry.seq ?? null, entry.text ?? null, entry.open === true])
-  }
-  return JSON.stringify(summary)
-}
 
 // 插话撤回:未应用插话气泡(消息流 steering 项,永久驻留)的操作排注入撤回图标,
-// 与 fork 注入同机制。显隐由 inbox 投影行集驱动(行在=未应用):scan 时行在注入、
+// 显隐由 inbox 投影行集驱动(行在=未应用):scan 时行在注入、
 // 行不在摘除,投影订阅驱动重扫,应用后按钮即时消失;点击与投影更新之间的竞态窗口
 // 由「行不在降级提示 / remove 失败提示」兜底(旧'行消失即摘按钮'的实时性由订阅保证)。
 function SteerRecallDock({ useSession, inputActions, updateQueue, inboxFace, createDrafts, releaseDrafts, readAttachmentFile }) {
@@ -1809,7 +1565,7 @@ function SteerRecallDock({ useSession, inputActions, updateQueue, inboxFace, cre
       .catch(() => {})
   }, [])
   // 条件 return 之前同步全部依赖:scan 门控与点击处理器都要看到最新值(会话切换
-  // 后旧 face 的快照不得继续服务新 DOM,与 ForkDock 的 ref 同步纪律同构)
+  // 后旧 face 的快照不得继续服务新 DOM)
   const depsRef = useRef(null)
   const enabledRef = useRef(true)
   depsRef.current = {
@@ -1943,360 +1699,15 @@ function SteerRecallDock({ useSession, inputActions, updateQueue, inboxFace, cre
   return h('div', { className: 'cx-steer-host' })
 }
 
-// 对话 fork:重写式分叉——从消息气泡处分叉到该轮之前(该轮不带入子会话消息流),
-// 该轮用户输入回填子会话输入框供编辑重发(与插话撤回同构,作用于 fork 场景,不动原会话)。
-// 锚点通道:消息气泡 DOM 携带官方轮号标记 data-chat-turn,轮号 → { 结束 seq, 首问文本 }
-// 映射经 remote.session.follow 开场帧一次拉取(点分门控,旧宿主缺失即整体不注册);
-// 轮号无映射 = 该轮未完成,首问无文本(纯图等)= 无法重试,均不注入;
-// 首轮无前锚(宿主 fork 边界必须落在 turn/end 上,复制零事件不可表达),也不注入。
-// 分叉动作经宿主 sessions 服务面 fork+open(与官方 chat 同构),成功 toast 并切换
-function ForkDockWithBootstrap({ session, inputActions, useInput, forkSession, cancelSession, submitPrompt, loadTurnEnds }) {
-  // 依赖键 = 会话 id:session 快照身份随每次投影更新漂移,不能作 effect 依赖;
-  // loadTurnEnds 闭包身份同样不稳定,经 ref 取用
-  const sessionId = session && session.sessionId
-  // 子会话没有可用的 fork 锚点:宿主 follow/page 对 kind:'session' 的子会话地址
-  // 抛 session/agent-busy,注入按钮只会落 console.warn 且永不可点
-  const isSubagentSession = Boolean(session && session.subagent)
-  const loadRef = useRef(loadTurnEnds)
-  loadRef.current = loadTurnEnds
-  // 自动重发通道:宿主 prompt 调用经 apply 闭包注入(与 forkSession 同构),ref 取用
-  const submitRef = useRef(null)
-  submitRef.current = submitPrompt
-  const [turnEnds, setTurnEnds] = useState(null)
-  // 映射基线:重拉结果与基线比对,相同则不 setState——setState 会触发重渲染并再次
-  // 触发扫描,新轮在映射中缺失时形成 拉取→setState→扫描→拉取 的无限循环
-  const turnEndsRef = useRef(null)
-  // 会话代际:在途补拉的写回必须同时匹配 sessionId 与代际,切会话/卸载后的迟到响应
-  // 直接丢弃(轮号跨会话重叠,旧 seq 写回会让分叉锚点错位);门控随代际复位
-  const generationRef = useRef(0)
-  const sessionIdRef = useRef(sessionId)
-  sessionIdRef.current = sessionId
-  // 映射属于哪个会话:新会话渲染首帧旧 state 尚未清空时不得服务新 DOM
-  const turnEndsSessionRef = useRef(undefined)
-  const currentTurnEnds = turnEnds !== null && turnEndsSessionRef.current === sessionId ? turnEnds : null
-  turnEndsSessionRef.current = sessionId
-  turnEndsRef.current = currentTurnEnds
-  // 在途门控:共享变异观察器在流式输出期间高频触发,无门控会造成请求风暴
-  const refreshPendingRef = useRef(false)
-  // 重拉入口装配到 ref 供扫描调用:新轮 turn/end 落在拉取窗口之后时映射里没有该轮,
-  // 注入资格判空即跳过,按钮永不出现(实测:必须刷新页面才恢复)。门控保证同时在途
-  // 最多一次;结果与基线相同则不 setState(但快照本身已经重新拉取)
-  const refreshRef = useRef(null)
-  refreshRef.current = (options) => {
-    if (refreshPendingRef.current) return
-    const generation = generationRef.current
-    const requestSessionId = sessionId
-    refreshPendingRef.current = true
-    Promise.resolve(loadRef.current(options))
-      .then((map) => {
-        if (generation !== generationRef.current || requestSessionId !== sessionIdRef.current) return
-        refreshPendingRef.current = false
-        // 同内容签名只抑制 setState:否则 setState→扫描→补拉形成无界循环
-        if (turnEndsRef.current !== null
-          && turnEndsSignature(turnEndsRef.current) === turnEndsSignature(map)) return
-        turnEndsRef.current = map
-        setTurnEnds(map)
-      })
-      .catch(() => {
-        if (generation !== generationRef.current || requestSessionId !== sessionIdRef.current) return
-        refreshPendingRef.current = false
-      })
-  }
-  useEffect(() => {
-    if (sessionId === undefined || isSubagentSession) return undefined
-    let disposed = false
-    generationRef.current += 1
-    refreshPendingRef.current = false
-    // 拉取前置空:会话切换后旧会话的映射不得继续服务新会话——轮号跨会话重叠,
-    // 旧 seq 会让分叉锚点错位;置空期间 ForkDock 以 null 短路,不注入按钮
-    setTurnEnds(null)
-    turnEndsRef.current = null
-    loadRef.current()
-      .then((map) => {
-        if (disposed || sessionIdRef.current !== sessionId) return
-        turnEndsRef.current = map
-        setTurnEnds(map)
-      })
-      .catch((error) => {
-        // 映射拉取失败(网络/宿主繁忙):fork 无锚点可用,保持禁用不注入;
-        // 刷新页面重试,不做自动重试风暴
-        console.warn('[context-manager] fork 轮号映射拉取失败', error)
-      })
-    return () => {
-      disposed = true
-      generationRef.current += 1
-      refreshPendingRef.current = false
-    }
-  }, [sessionId, isSubagentSession])
-  // 重试草稿消费:open 切到子会话后本 dock 随之挂载,inputActions 绑定子会话,
-  // 暂存文本此刻回填;消费即清除。open 失败时暂存保留,用户手动打开子会话仍兑现。
-  // 宿主 open 可能先于点击处登记草稿完成子会话 dock 挂载(实测 ~400ms 切换),
-  // 挂载时草稿未到即空跑一次且依赖不再变化——安排有限次延迟重查兜底。
-  // 自动重发(开关开):草稿带 autoSubmit 标记,setDraft 后经 remote.session.prompt
-  // 立即提交原文(重生成语义);prompt 失败仅 toast——文本已在输入框,可手动发送
-  const [draftPollTick, setDraftPollTick] = useState(0)
-  // 回填前探测输入框当前草稿:宿主输入快照(useInput)只在快照面可用,
-  // 缺失时按空草稿处理(旧宿主降级为原行为)
-  const liveDraft = typeof useInput === 'function' ? useInput((state) => state.draft) : ''
-  const liveDraftRef = useRef('')
-  liveDraftRef.current = typeof liveDraft === 'string' ? liveDraft : ''
-  useEffect(() => {
-    if (sessionId === undefined || !inputActions || typeof inputActions.setDraft !== 'function') return undefined
-    if (consumedForkDrafts.has(sessionId)) return undefined
-    const draft = pendingForkDrafts.get(sessionId)
-    if (draft === undefined) {
-      if (draftPollTick >= FORK_DRAFT_POLLS) return undefined
-      const timer = setTimeout(() => setDraftPollTick(draftPollTick + 1), FORK_DRAFT_POLL_MS)
-      return () => clearTimeout(timer)
-    }
-    pendingForkDrafts.delete(sessionId)
-    consumedForkDrafts.add(sessionId)
-    const text = draft && typeof draft === 'object' ? draft.text : draft
-    const autoSubmit = Boolean(draft && typeof draft === 'object' && draft.autoSubmit === true)
-    // 用户已开始输入:回填是破坏性整体替换(setDraft 清根重建),优先级低于用户输入;
-    // 放弃回填并提示,避免吞掉用户在 dock 挂载窗口内的击键
-    const draftOccupied = liveDraftRef.current.trim() !== ''
-    if (autoSubmit && submitRef.current) {
-      // 提交即无草稿(官方发送语义):原文已发出,输入框不得残留,否则用户再发即重复消息;
-      // 提交失败才回填文本,供手动重发
-      if (draftOccupied) {
-        toast('子会话已有输入,原输入未自动发送')
-        return undefined
-      }
-      Promise.resolve(submitRef.current({ sessionId, text })).catch((error) => {
-        if (typeof inputActions.setDraft === 'function') inputActions.setDraft(text)
-        toast('自动重发失败,文本已回填输入框可手动发送: ' + String(error && error.message || error), { kind: 'error' })
-      })
-    } else if (draftOccupied) {
-      toast('子会话已有输入,原输入未回填')
-    } else {
-      inputActions.setDraft(text)
-    }
-    return undefined
-  }, [sessionId, inputActions, draftPollTick])
-  if (isSubagentSession) return null
-  return h(ForkDock, { session, forkSession, cancelSession, turnEnds: currentTurnEnds, refreshRef })
-}
-
-function ForkDock({ session, forkSession, cancelSession, turnEnds, refreshRef }) {
-  const [enabled, setEnabled] = useState(true)
-  const [autoResend, setAutoResend] = useState(false)
-  const turnEndsRef = useRef(null)
-  const forkRef = useRef(null)
-  const cancelRef = useRef(null)
-  const sessionRef = useRef(null)
-  const enabledRef = useRef(true)
-  const autoResendRef = useRef(false)
-  useEffect(() => {
-    api(FORK_ENABLED_URL)
-      .then((payload) => setEnabled(payload ? payload.enabled !== false : true))
-      .catch(() => {})
-    api(FORK_AUTO_RESEND_URL)
-      .then((payload) => setAutoResend(Boolean(payload && payload.enabled === true)))
-      .catch(() => {})
-  }, [])
-  // 条件 return 之前同步全部 ref:停用与映射置空窗口内 scan 门控也要看到最新值,
-  // 否则旧会话的映射会继续服务新 DOM(轮号跨会话重叠,锚点错位)
-  enabledRef.current = enabled
-  autoResendRef.current = autoResend
-  turnEndsRef.current = turnEnds
-  forkRef.current = forkSession
-  cancelRef.current = cancelSession
-  sessionRef.current = session
-  useEffect(() => {
-    function removeAll() {
-      document.querySelectorAll('[' + FORK_BTN_FLAG + ']').forEach((button) => button.remove())
-    }
-    function scan() {
-      // 停用即不注入并移除已注入按钮(开关可在挂载后才到达停用值)
-      if (!enabledRef.current) {
-        removeAll()
-        return
-      }
-      if (turnEndsRef.current === null) return
-      const turnEndsMap = turnEndsRef.current
-      const knownTurns = Array.from(turnEndsMap.keys())
-      const floor = knownTurns.length > 0 ? Math.min(...knownTurns) : Number.POSITIVE_INFINITY
-      const maxKnown = knownTurns.length > 0 ? Math.max(...knownTurns) : Number.NEGATIVE_INFINITY
-      const bubbles = document.querySelectorAll('[' + TURN_ATTR + ']')
-      bubbles.forEach((bubble) => {
-        // 只注入用户输入气泡:重写该轮改的是该轮的输入;官方分支按钮已驻留在
-        // 轮尾操作排(含该轮的完整分叉),两者语义互补,位置也不重叠
-        if (bubble.getAttribute(FLOW_KIND_ATTR) !== 'user') return
-        const actionsRow = bubble.querySelector(BUBBLE_ACTIONS_SUFFIX)
-        if (!actionsRow) return
-        const existingForkButton = actionsRow.querySelector('[' + FORK_BTN_FLAG + ']')
-        if (existingForkButton && existingForkButton.isConnected !== false) return
-        if (existingForkButton) existingForkButton.remove()
-        // 空属性串 Number('') = 0,会把无轮号气泡误判为第 0 轮,先判空
-        const rawTurn = bubble.getAttribute(TURN_ATTR)
-        if (rawTurn === null || rawTurn.trim() === '') return
-        const turn = Number(rawTurn)
-        if (!Number.isInteger(turn)) return
-        // 首轮无更早上下文可继承:宿主 fork 边界必须落在 turn/end 上,复制零事件
-        // 不可表达——既无可注入锚点,也没有「补一页就能补到」的前一轮。必须在
-        // 补拉分支之前短路,否则每次 DOM 变异都会为非前向补拉翻页,最终耗尽
-        // 整个锚点分页预算,真正需要更早页的轮反而补不到。
-        // 宿主轮号从 1 起(agent loop 每轮 turn = 上一轮 + 1);映射里已有更小轮号时
-        // 按映射自身判断(0 起轮号的映射夹具/旧数据同样不误伤第 2 轮)
-        if (turn <= FIRST_CHAT_TURN && turn <= floor) return
-        // 重试资格三查:映射缺失的轮(超窗口/新轮)不可分叉;首轮无前锚(宿主
-        // fork 边界必须落在 turn/end,复制零事件不可表达);无首问文本(纯图等)
-        // 回填无从谈起。open=true 的进行中轮 turn/end 未落账,同样可分叉——
-        // 锚点取其前一个闭合轮,该轮未完成的回复分叉后停掉(见点击处理器)。
-        // 按钮在场即暗示可用,禁用态文案无法区分成因,不注入即误导
-        const entry = turnEndsMap.get(turn)
-        if (entry === undefined) {
-          if (!refreshRef.current) return
-          // 缺失轮号大于已知最大轮号 = 挂载后新增的轮:只有重新 followOpening
-          // 才能拿到新快照(向更早分页永远补不到);同一缺失轮的重复补拉由
-          // 加载器按代际限次,且仅在事件游标推进后重试
-          if (turn > maxKnown) {
-            refreshRef.current({ forward: true, turn })
-            return
-          }
-          // 前一轮比映射里最早的轮还早:更早的锚点页尚未取到,补拉一页再由重扫决定;
-          // 前一轮本来就在映射里却不可用(进行中轮无 seq 等)补页也无解,不空翻
-          if (turn - 1 < floor) refreshRef.current()
-          return
-        }
-        if (entry.text === null) return
-        let previous = null
-        for (const key of turnEndsMap.keys()) {
-          const candidate = turnEndsMap.get(key)
-          if (key < turn && candidate && candidate.seq !== null && (previous === null || key > previous)) previous = key
-        }
-        if (previous === null) {
-          // 前一轮比映射里最早的轮还早:更早的锚点页尚未取到,补拉一页再由重扫决定;
-          // 前一轮本来就在映射里却不可用(进行中轮无 seq 等)补页也无解,不空翻
-          if (turn - 1 < floor && refreshRef.current) refreshRef.current()
-          return
-        }
-        const anchor = turnEndsMap.get(previous)
-        const official = actionsRow.querySelector('button:not([' + FORK_BTN_FLAG + '])')
-        if (!official) return
-        const button = document.createElement('button')
-        button.type = 'button'
-        button.setAttribute(FORK_BTN_FLAG, '')
-        // 克隆官方按钮类名:尺寸/hover/悬停显隐(reveal)全部原生
-        button.className = official.className
-        button.title = entry.open
-          ? '重写该轮(进行中):分叉到该轮之前,原输入回填输入框重新编辑;分叉后停止本会话该轮未完成的回复'
-          : '重写该轮:分叉到该轮之前,原输入回填输入框重新编辑(官方「在新对话中分支」含该轮,两者互补)'
-        button.addEventListener('click', () => {
-          const forkSessionFn = forkRef.current
-          const cancelSessionFn = cancelRef.current
-          const autoResendOn = autoResendRef.current
-          const current = sessionRef.current
-          const currentEntry = turnEndsRef.current === null ? undefined : turnEndsRef.current.get(turn)
-          const previousEntry = turnEndsRef.current === null || previous === null ? undefined : turnEndsRef.current.get(previous)
-          if (!forkSessionFn || !currentEntry || !previousEntry || !current) {
-            toast('该轮不可分叉', { kind: 'error' })
-            return
-          }
-          forkSessionFn({ sessionId: current.sessionId, atSeq: previousEntry.seq, increaseTitle: true })
-            .then((childId) => {
-              // 暂存先于 toast:open 的子会话挂载可能紧随 resolve,回填承诺必须先就位;
-              // open 失败时暂存保留,用户手动打开子会话仍兑现;
-              // 自动重发开关开:登记带标记草稿,子会话消费时直接提交(不留草稿)
-              if (typeof childId === 'string' && childId !== '') {
-                pendingForkDrafts.set(childId, { text: currentEntry.text, autoSubmit: autoResendOn })
-                consumedForkDrafts.delete(childId)
-              }
-              // 进行中轮分叉后原会话该轮无人再读,停掉止损;失败不影响分叉成功事实
-              if (currentEntry.open === true && typeof cancelSessionFn === 'function') {
-                Promise.resolve(cancelSessionFn({ sessionId: current.sessionId })).catch((error) => {
-                  console.warn('[context-manager] 分叉后停止原会话进行中回复失败', error)
-                })
-              }
-              toast(autoResendOn ? '已分叉,原输入已自动发送到子会话' : '已分叉,原输入已填入子会话输入框')
-              return childId
-            })
-            .catch((error) => {
-              const code = error && error.code
-              toast(forkFailureText(code ?? (error && error.message)), { kind: 'error', sticky: true })
-            })
-        })
-        button.appendChild(forkSvg())
-        actionsRow.appendChild(button)
-      })
-    }
-    const unsubscribeScan = subscribeMutationScan(scan)
-    scan()
-    return () => {
-      unsubscribeScan()
-      removeAll()
-    }
-  }, [turnEnds])
-  if (session === undefined || turnEnds === null) return null
-  if (!enabled) return null
-  return h('div', { className: 'cx-fork-host' })
-}
-
 // 面板设置项悬停说明:原生 title(设置侧栏为滚动容器,CSS 气泡会被 overflow
 // 裁剪,JS 定位复杂度不成比例);文案与功能行为同源维护,由源码契约测试锁定
 const HISTORY_SWITCH_TITLE = '在输入框按 Alt+↑ 唤起历史输入浮层,浏览并回填历史输入;浮层内 ←/→ 切换范围,点击顶栏范围标签展开选择(常用 / 当前会话 / 本工作区 / 全部工作区),顶部搜索框过滤条目,行悬停星标可收藏常用提示词。停用后快捷键与浮层整体关闭,刷新页面生效。'
 const HISTORY_BUTTON_SWITCH_TITLE = '输入框下方工具排显示历史输入按钮,点击打开浮层,再点关闭,与 Alt+↑ 等效;停用仅隐藏按钮,快捷键与浮层不受影响;刷新页面生效。'
 const STEER_SWITCH_TITLE = '未应用插话气泡的操作排显示撤回图标(与复制按钮同排),点击撤回并把原文填回输入框(覆盖输入框现有草稿);图标覆盖插话的 pending 阶段(刚发出、尚未进入对话流)与 durable 阶段(已进入对话流未应用),被应用后随队列投影摘除;点击瞬间恰好被应用的仅提示不可撤回;含附件的插话同样可撤,文本回填输入框、图片与文件附件重建为草稿附件,单个附件恢复失败不阻断撤回并提示重新添加;停用即移除已注入图标,刷新页面生效。'
-const FORK_SWITCH_TITLE = '消息气泡操作排显示分叉按钮,点击分叉出新会话到该轮之前(该轮不带入子会话),该轮的用户输入自动回填子会话输入框供编辑重发,子会话自动打开且标题尾号递增;进行中的轮(回复尚未完成)同样可分叉,分叉后自动停止本会话该轮未完成的回复;首轮(无更早上下文可继承,新建会话即为同义操作)与无文本输入的轮(纯图等,无从重发)不注入;停用即不再注入,刷新页面生效。'
-const FORK_AUTO_RESEND_SWITCH_TITLE = '分叉成功后自动把该轮原输入发送到子会话立即开跑(重生成语义,相当于原输入重跑一遍);关闭时分叉仅把原输入回填子会话输入框,由你编辑后再手动发送。'
-const COPY_SID_SWITCH_TITLE = '会话标题栏显示复制 sessionId 按钮,平时隐藏,鼠标移到标题栏任意位置时显示,点击复制当前会话 id 到剪贴板(便于粘贴给他人排查或脚本引用);关闭后按钮整体不渲染,刷新页面生效。'
-const CLONE_SWITCH_TITLE = '官方「添加工作区」浏览目录弹窗内显示「克隆仓库…」按钮:输入远程仓库地址,克隆到弹窗当前所选目录(或记忆/手填的父目录)并自动打开为新工作区,空会话立即可发消息;私有仓库使用 git 自身凭据;关闭后按钮不再注入,刷新页面生效。'
-
-// 复制动作(纯函数,剪贴板与文档依赖注入):clipboard.writeText 优先,缺失或
-// 抛错(LAN http 非安全上下文无 navigator.clipboard)回退隐藏文本域 execCommand;
-// 全部失败返回 false,由调用方 toast 反馈
-async function copySidText(text, clipboard, doc) {
-  if (clipboard && typeof clipboard.writeText === 'function') {
-    try {
-      await clipboard.writeText(text)
-      return true
-    } catch {
-      // 非安全上下文拒绝等,落回退路径
-    }
-  }
-  try {
-    const area = doc.createElement('textarea')
-    area.value = text
-    area.setAttribute('readonly', '')
-    area.style.position = 'fixed'
-    area.style.opacity = '0'
-    doc.body.appendChild(area)
-    try {
-      area.select()
-      return doc.execCommand('copy') === true
-    } finally {
-      // 含会话 id 的临时节点必须无条件清理,异常路径不得残留 DOM
-      area.remove()
-    }
-  } catch {
-    return false
-  }
-}
-
-// 标题栏复制 sessionId 按钮:挂官方 conversation.session.header.actions 插槽
-// (标准模式标签右侧,sessionId 由插槽 standardProps 下发),开关停用即整体
-// 不渲染;启停读取失败按启用兜底(与 HistoryDock/switchRow 一致)
-function CopySidButton({ sessionId }) {
-  const [enabled, setEnabled] = useState(true)
-  useEffect(() => {
-    api(COPY_SID_ENABLED_URL)
-      .then((payload) => setEnabled(payload ? payload.enabled !== false : true))
-      .catch(() => {})
-  }, [])
-  if (!sessionId || !enabled) return null
-  // copySidText 为 async 函数(内部全路径吞异常),必 resolve,失败以 false 表达
-  const copy = () => {
-    copySidText(sessionId, navigator.clipboard, document)
-      .then((ok) => toast(ok ? '已复制 sessionId' : '复制失败', ok ? undefined : { kind: 'error' }))
-  }
-  return h('button', { type: 'button', className: 'cx-sid', title: '复制 sessionId', 'aria-label': '复制 sessionId', onClick: copy },
-    h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true' },
-      h('rect', { x: 5.75, y: 5.75, width: 7.5, height: 7.5, rx: 1.5, stroke: 'currentColor', 'stroke-width': '1.2' }),
-      h('path', { d: 'M10.25 3.25H4.25a1.5 1.5 0 0 0-1.5 1.5v6', stroke: 'currentColor', 'stroke-width': '1.2', 'stroke-linecap': 'round' }),
-    ),
-  )
-}
+const CLONE_SWITCH_TITLE = '关闭后隐藏克隆入口，不影响已有仓库和工作区。私有仓库使用运行 DSH 的机器上配置的 Git 凭据。'
+const CLONE_HELP = '在「添加工作区」中选择父目录，点「克隆仓库…」；也可点工作区列表中的克隆图标。'
+  + '粘贴远程 Git 地址，确认或填写 DSH 所在机器上的完整路径。父目录须已存在，目标目录须为空或尚不存在。'
+  + '勾选「浅克隆」只下载最新提交。点击「克隆」，成功后自动打开新工作区。'
 
 // ── 克隆仓库打开工作区:官方「添加工作区」浏览目录弹窗内注入「克隆仓库…」按钮 ──
 // IDEA "Get from VCS" 同构:按钮点击读取弹窗当前目录为父目录,自绘弹窗收集
@@ -2719,7 +2130,7 @@ function parentOfClient(targetPath) {
   return cut <= 0 ? trimmed : trimmed.slice(0, cut)
 }
 
-// 全局注入循环:MutationObserver(childList,与 steer/fork dock 同构)跟踪官方
+// 全局注入循环:MutationObserver(childList,与 steer dock 同构)跟踪官方
 // 弹窗出现,rescan 幂等;弹窗不在场或开关关闭时摘除自家按钮。变异风暴熔断:
 // 计数对象是「自家写入」——注入/摘除/条件写各计一次,窗口内超限即断开观察器
 // 并摘除自家节点。页面水合期的高频自身变异零自家写入,不会误伤;而
@@ -5994,7 +5405,7 @@ function ExpandOverlay({ controller, useDocumentPortal }) {
 // 启停开关行工厂:同一结构(受控 checkbox + cx-switch 形态),值存宿主 settings,
 // 切换经本插件路由中转,变更刷新页面生效;field 指定接口字段,默认 enabled
 function switchRow(url, label, title, okText, field = 'enabled') {
-  function Row() {
+  function Row({ describedBy }) {
     const [enabled, setEnabled] = useState(null)
     useEffect(() => {
       api(url)
@@ -6016,7 +5427,7 @@ function switchRow(url, label, title, okText, field = 'enabled') {
         })
     }
     return h('label', { className: 'cx-switch', title },
-      h('input', { type: 'checkbox', checked: enabled !== false, onChange: flip }),
+      h('input', { type: 'checkbox', checked: enabled !== false, onChange: flip, 'aria-describedby': describedBy }),
       h('span', { className: 'cx-switch__track' }, h('span', { className: 'cx-switch__thumb' })),
       h('span', { className: 'cx-switch__label', onClick: (event) => event.preventDefault() }, label),
     )
@@ -6027,9 +5438,6 @@ function switchRow(url, label, title, okText, field = 'enabled') {
 const HistorySwitchRow = switchRow(HISTORY_ENABLED_URL, '历史输入浮层(Alt+↑)', HISTORY_SWITCH_TITLE, '历史输入浮层')
 const HistoryButtonSwitchRow = switchRow(HISTORY_BUTTON_ENABLED_URL, '输入框历史按钮', HISTORY_BUTTON_SWITCH_TITLE, '输入框历史按钮')
 const SteerSwitchRow = switchRow(STEER_ENABLED_URL, '插话撤回', STEER_SWITCH_TITLE, '插话撤回')
-const ForkSwitchRow = switchRow(FORK_ENABLED_URL, '对话 fork', FORK_SWITCH_TITLE, '对话 fork')
-const ForkAutoResendSwitchRow = switchRow(FORK_AUTO_RESEND_URL, '分叉后自动重发', FORK_AUTO_RESEND_SWITCH_TITLE, '分叉后自动重发')
-const CopySidSwitchRow = switchRow(COPY_SID_ENABLED_URL, '标题栏复制 sessionId', COPY_SID_SWITCH_TITLE, '标题栏复制 sessionId')
 const CloneSwitchRow = switchRow(CLONE_ENABLED_URL, '克隆仓库按钮', CLONE_SWITCH_TITLE, '克隆仓库按钮')
 const EXPAND_SWITCH_TITLE = '在输入框按 Alt+: 唤起提示词扩写悬浮窗(:; 键,Shift 与否均可),或点击输入框工具排历史按钮旁的扩写图标按钮;打开时读取输入框当前草稿,生成完成后自动发送,倒计时 ' + EXPAND_AUTO_SEND_SECONDS + ' 秒内可点「修改」取消并编辑结果;子会话不显示入口。停用后快捷键与按钮整体关闭;图标显示可在下方单独开关,刷新页面生效。'
 const EXPAND_BUTTON_SWITCH_TITLE = '输入框工具排历史按钮旁的提示词扩写图标按钮;关闭仅隐藏图标,Alt+: 快捷键与悬浮窗不受影响;变更刷新页面生效。'
@@ -6040,11 +5448,12 @@ const ExpandButtonSwitchRow = switchRow(EXPAND_CONFIG_URL, '输入框扩写图�
 // 采用 L1 卡形制(layer-1 底 + 0.5px 描边 + radius-md),不镜像官方卡的固定像素值
 function ContextPanel() {
   const [open, setOpen] = useState(false)
+  const cloneHelpId = React.useId()
   return h('div', { className: 'cx-card' + (open ? ' cx-card--open' : '') },
     h('button', { type: 'button', className: 'cx-card__header', 'aria-expanded': open, onClick: () => setOpen(!open) },
       h('span', { className: 'cx-card__head-text' },
         h('span', { className: 'cx-card__name' }, '对话增强'),
-        h('span', { className: 'cx-card__description' }, '历史输入、对话操作、会话与工作区、提示词扩写的启停'),
+        h('span', { className: 'cx-card__description' }, '历史输入、插话撤回、克隆仓库和提示词扩写'),
       ),
       h('span', { className: 'cx-card__chevron', 'aria-hidden': 'true' },
         h('svg', { width: 14, height: 14, viewBox: '0 0 14 14', fill: 'none' },
@@ -6061,12 +5470,12 @@ function ContextPanel() {
       ),
       h('div', { className: 'cx-group' },
         h('h4', { className: 'cx-group__title' }, '对话操作'),
-        h('div', { className: 'cx-group__rows' }, h(SteerSwitchRow), h(ForkSwitchRow)),
-        h('div', { className: 'cx-group__children' }, h(ForkAutoResendSwitchRow)),
+        h('div', { className: 'cx-group__rows' }, h(SteerSwitchRow)),
       ),
       h('div', { className: 'cx-group' },
-        h('h4', { className: 'cx-group__title' }, '会话与工作区'),
-        h('div', { className: 'cx-group__rows' }, h(CopySidSwitchRow), h(CloneSwitchRow)),
+        h('h4', { className: 'cx-group__title' }, '工作区'),
+        h('div', { className: 'cx-group__rows' }, h(CloneSwitchRow, { describedBy: cloneHelpId })),
+        h('p', { id: cloneHelpId, className: 'cx-group__help' }, CLONE_HELP),
       ),
       h('div', { className: 'cx-group' },
         h('h4', { className: 'cx-group__title' }, '提示词扩写'),
@@ -6078,9 +5487,7 @@ function ContextPanel() {
 }
 
     return {
-      // 主 inject 只声明历史/撤回/设置卡/克隆/扩写共用的服务面;fork 的
-      // remote.session、模型目录的 remote + remote.models 放进 apply 内独立的
-      // ctx.inject 子面——旧宿主缺对应 namespace 时只有对应能力降级,其余照常工作
+      // 模型目录在 apply 内独立注入,旧宿主缺少该服务时不影响其他功能
       inject: ['slots', 'sessions', 'workspaces', 'uiWorkspace'],
       apply(ctx) {
         const uiWorkspace = ctx.get('uiWorkspace')
@@ -6163,24 +5570,6 @@ function ContextPanel() {
         ctx.inject(['conversation'], () => {
           expandManager.reattachAll()
         })
-        // 分叉动作通道:分叉本体只依赖 sessions.fork;open 仅是分叉成功后打开
-        // 子会话的收尾动作(失败单独吞掉,警告日志),缺失时条件执行——各代宿主
-        // client 面均无 sessions.open(FIND-020-2:双函数在场探测致 fork dock
-        // 整体静默缺失),放宽探测为只要求 fork。
-        const forkService = (sessions && typeof sessions.fork === 'function')
-          ? (opts) => sessions.fork(opts).then((childId) => {
-            if (typeof sessions.open === 'function') {
-              try {
-                Promise.resolve(sessions.open(childId)).catch((error) => {
-                  console.warn('[context-manager] 分叉子会话已创建,但打开失败', error)
-                })
-              } catch (error) {
-                console.warn('[context-manager] 分叉子会话已创建,但打开失败', error)
-              }
-            }
-            return childId
-          })
-          : null
 
         // 样式挂载在宿主文档级:设置页未打开时面板不存在,
         // 样式若随面板注入则面板裸样式渲染
@@ -6283,84 +5672,6 @@ function ContextPanel() {
           console.warn('[context-manager] 插话撤回入口未注册(宿主无 conversation.input.dock 插槽)', error)
         }
 
-        // 对话 fork 入口:锚点映射经 remote.session.follow 开场帧一次拉取
-        // (开场帧自带回溯窗口内的全部事件与 seq,取到即断开订阅,不做 live 消费),
-        // 分叉动作经 sessions 服务面;分叉服务面缺失即整体不注册(干净禁用)。
-        // inputActions 由插槽宿主按会话绑定注入,子会话挂载时消费重试草稿。
-        // remote.session 单独点分注入:namespace 异步 $mount,旧宿主缺失时只停 fork。
-        // 插槽注册必须挂在 inject 子 fiber(scopeCtx)上:remote.session 服务重启会让
-        // 注入回调重跑,挂外层 ctx.slots 的注册不随子 fiber 回收,重跑一次就多一份
-        // fork 入口(重复按钮)
-        const registerFork = (scopeCtx, remoteSession) => {
-          if (!forkService) return
-          // 自动重发通道:开启开关时分叉后以该轮原输入 prompt 子会话;
-          // remote.session 缺 prompt(旧宿主/部分 stub)时返回 null,降级为仅回填;
-          // 请求形态与官方 client face 同源:content 为 text 分段数组(宿主
-          // hasPromptContent 校验),mode=queue(无进行中轮即直接开跑)
-          const submitPrompt = typeof remoteSession.prompt === 'function'
-            ? ({ sessionId: targetId, text }) => remoteSession.prompt({
-                requestId: (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now()),
-                sessionId: targetId,
-                mode: 'queue',
-                content: [{ type: 'text', text }],
-                clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-              })
-            : null
-          try {
-            scopeCtx.slots.inject('conversation.input.dock', () =>
-              scopeCtx.slots.register(
-                {
-                  name: 'conversation.input.dock',
-                  id: 'context-manager-fork',
-                  order: 24,
-                  inject: (sessionId) => ({
-                    forkSession: forkService,
-                    cancelSession: (typeof remoteSession.cancel === 'function')
-                      ? (opts) => remoteSession.cancel(opts)
-                      : null,
-                    submitPrompt,
-                    loadTurnEnds: (options) => forkAnchorLoaderFor(remoteSession, sessionId)(options).then((records) => {
-                      // 轮号 → { 结束 seq, 该轮首问文本, open }:上个 turn/end 之后首条
-                      // 携带非空文本的 user 本人消息即该轮首问(轮内纯图消息跳过,
-                      // 后续文本插话可补位);turn/end 落账并重置;
-                      // 流末尾文本已累积而无 turn/end 的轮是进行中轮:seq=null +
-                      // open=true 登记(分叉锚点取其前一个闭合轮,分叉后可停原会话);
-                      // data 缺 turn 号时按出现顺序计数
-                      const map = new Map()
-                      let ordered = 0
-                      let turnText = null
-                      for (const record of records) {
-                        const event = record && record.event
-                        if (!event) continue
-                        if (event.type === 'user/message') {
-                          if (turnText === null) turnText = forkRetryText(event.data)
-                          continue
-                        }
-                        if (event.type !== 'turn/end') continue
-                        const turn = event.data && Number.isInteger(event.data.turn) ? event.data.turn : ordered
-                        map.set(turn, { seq: event.seq, text: turnText, open: false })
-                        turnText = null
-                        ordered += 1
-                      }
-                      if (turnText !== null) {
-                        const turn = map.size > 0 ? Math.max(...map.keys()) + 1 : 0
-                        map.set(turn, { seq: null, text: turnText, open: true })
-                      }
-                      return map
-                    }),
-                  }),
-                },
-                ForkDockWithBootstrap,
-              ))
-          } catch (error) {
-            console.warn('[context-manager] 对话 fork 入口未注册(宿主无 conversation.input.dock 插槽)', error)
-          }
-        }
-        ctx.inject(['remote.session'], (sessionCtx) => {
-          const remoteSession = sessionCtx && sessionCtx.remote ? sessionCtx.remote.session : undefined
-          if (remoteSession) registerFork(sessionCtx, remoteSession)
-        })
-
         // 扩写模型目录:宿主模型选择器的权威目录;remote.models 缺失或未挂载时,
         // 悬浮窗保留跟随会话与既有覆盖,不阻断其余扩写能力
         ctx.inject(['remote', 'remote.models'], (modelsCtx) => {
@@ -6377,20 +5688,6 @@ function ContextPanel() {
           }
           expandManager.activateActive?.()
         })
-
-        // 标题栏复制 sessionId 入口:官方 conversation.session.header.actions 插槽
-        // (list,order -9 紧随官方 agent-preset 标签 -10,即「标准模式」右侧);
-        // sessionId 由该插槽 standardProps 自动下发(与官方 agent-preset 标签同源),
-        // 组件缺失时自行判空不渲染。宿主缺该插槽时仅禁用本功能,不阻塞其余能力
-        try {
-          ctx.slots.inject('conversation.session.header.actions', () =>
-            ctx.slots.register(
-              { name: 'conversation.session.header.actions', id: 'context-manager-copy-sid', order: -9 },
-              CopySidButton,
-            ))
-        } catch (error) {
-          console.warn('[context-manager] 复制 sessionId 入口未注册(宿主无 conversation.session.header.actions 插槽)', error)
-        }
 
         // 提示词扩写:左侧插槽只承载会话状态桥,可见入口由组件注入历史按钮旁
         // (官方左侧槽渲染在模式控件之后,无法满足紧邻),悬浮窗挂帧级 overlay
@@ -6423,8 +5720,8 @@ function ContextPanel() {
         }
 
         // 克隆仓库入口:全局 DOM 注入官方「添加工作区」浏览目录弹窗(非插槽,该洞
-        // 为 single 已被目录选择 flow 占用)。开关读取失败按启用兜底(与 CopySidButton
-        // 一致);uiWorkspace 走 inject 声明(services 与 slots/sessions 同代际,
+        // 为 single 已被目录选择 flow 占用)。开关读取失败按启用兜底;
+        // uiWorkspace 走 inject 声明(services 与 slots/sessions 同代际,
         // 实测 ctx.get 懒取不可用,服务面缺声明不可达),克隆成功后 startSession
         // 直接落入新工作区空会话
         const openCloneWorkspaceDeps = { workspaces, uiWorkspace, toast }
