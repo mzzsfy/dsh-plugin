@@ -437,15 +437,17 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       const rowKey = entry => `${entry.provider}/${entry.id}`
       const currentFirst = providerId => (a, b) => Number(b.provider === providerId) - Number(a.provider === providerId)
 
-      function ProviderGroup({ provider, providerId, count, children }) {
+      function ProviderGroup({ provider, providerId, count, selection, children }) {
         const h = React.createElement
         const current = provider === providerId
         const [open, setOpen] = React.useState(current || providerId === undefined)
         return h('section', { style: UI.group, 'aria-label': provider },
-          h(Button, { style: UI.groupHead, 'aria-expanded': open, onClick: () => setOpen(!open) },
-            h('span', { 'aria-hidden': true }, open ? '▾' : '▸'), h('strong', null, provider),
-            current && h('span', { style: UI.detail }, '当前供应商'),
-            h('span', { style: { ...UI.detail, marginLeft: 'auto' } }, count)),
+          h('div', { style: { display: 'flex', alignItems: 'center', background: MODAL_BG } },
+            h(Button, { style: { ...UI.groupHead, minWidth: 0 }, 'aria-expanded': open, onClick: () => setOpen(!open) },
+              h('span', { 'aria-hidden': true }, open ? '▾' : '▸'), h('strong', null, provider),
+              current && h('span', { style: UI.detail }, '当前供应商'),
+              h('span', { style: { ...UI.detail, marginLeft: 'auto' } }, count)),
+            selection),
           open && children)
       }
 
@@ -634,59 +636,67 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           state.loading ? h('p', { style: UI.sub }, '正在读取模型目录…')
             : !models.length ? h('p', { style: UI.sub }, '未发现可检测的官方模型路由。')
             : !count ? h('p', { style: UI.sub }, `没有匹配「${query.trim()}」的模型。`)
-              : visible.map(({ provider, models }) => h(ProviderGroup, {
-                key: provider, provider, providerId, count: `${models.length} 个模型`,
-              }, h(ModelTable, {
-                visible: models, monitor, byRoute, narrow, selected, running, state, onToggle, onToggleAll, onIdentify,
-              }))),
+              : visible.map(({ provider, models }) => {
+                const keys = models.map(rowKey).filter(key => !running.has(key))
+                const picked = keys.filter(key => selected.has(key)).length
+                const all = keys.length > 0 && picked === keys.length
+                const filtered = Boolean(normalizeModelQuery(query))
+                return h(ProviderGroup, {
+                  key: provider, provider, providerId,
+                  count: picked ? `已选 ${picked}/${keys.length}` : `${models.length} 个模型`,
+                  selection: h(ModelSelection, {
+                    checked: all, mixed: picked > 0 && !all, disabled: !keys.length,
+                    'aria-label': `全选 ${provider} ${filtered ? '匹配的模型' : '全部模型'}`,
+                    onChange: () => onToggleAll?.(keys, !all),
+                  }, filtered ? '全选匹配项' : '全选'),
+                }, h(ModelTable, { visible: models, monitor, byRoute, narrow, selected, running, state, onToggle, onIdentify }))
+              }),
           h('div', { style: UI.controls },
             h(Button, { style: UI.btnSmall, onClick: onRefresh, disabled: state.busy }, '刷新路由'),
             h('span', { style: UI.detail }, `参考库：${state.builtAt ?? '未知'}`),
             h(Button, { style: UI.btnSmall, onClick: onUpdateLibrary, disabled: state.busy }, '更新参考库')))
       }
 
-      function ModelSelection({ checked, disabled, ...props }) {
+      function ModelSelection({ checked, mixed = false, disabled, children, ...props }) {
         const h = React.createElement
         const [focus, setFocus] = React.useState(false)
-        return h('label', { className: 'lpg-switch', style: { position: 'relative', display: 'inline-flex', opacity: disabled ? 0.5 : 1 } },
+        const active = checked || mixed
+        const accent = 'var(--dsw-alias-brand-primary)'
+        return h('label', { style: {
+          position: 'relative', display: 'inline-flex', flexShrink: 0, alignItems: 'center', justifyContent: 'center',
+          minWidth: 28, minHeight: 28, gap: 6, marginRight: children ? 12 : 0, verticalAlign: 'middle',
+          fontSize: 13, whiteSpace: 'nowrap', color: TEXT, opacity: disabled ? 0.5 : 1,
+        } },
           h('input', {
             ...props, type: 'checkbox', checked, disabled, onFocus: () => setFocus(true), onBlur: () => setFocus(false),
+            ref: node => { if (node) node.indeterminate = mixed },
             style: { position: 'absolute', inset: 0, opacity: 0, width: '100%', height: '100%', margin: 0, cursor: disabled ? 'not-allowed' : 'pointer' },
           }),
-          h('span', { className: 'lpg-switch__track', 'aria-hidden': true, style: {
-            width: 34, height: 19, borderRadius: 999, display: 'flex', alignItems: 'center', pointerEvents: 'none',
-            background: checked ? 'var(--dsw-alias-brand-primary)' : MODULE_BG,
-            outline: focus ? '2px solid var(--dsw-alias-state-business-primary)' : undefined,
-          } }, h('span', { className: 'lpg-switch__thumb', style: {
-            width: 13, height: 13, borderRadius: '50%', background: checked ? 'var(--dsw-alias-bg-base)' : TEXT_SUB,
-            transform: `translateX(${checked ? 18 : 3}px)`, transition: 'transform 0.15s ease',
-          } })))
+          h('span', { 'aria-hidden': true, style: {
+            width: 16, height: 16, boxSizing: 'border-box', borderRadius: 4, display: 'grid', placeItems: 'center',
+            border: `1px solid ${active ? accent : TEXT_SUB}`, background: active ? accent : CARD_BG,
+            color: 'var(--dsw-alias-bg-base)', outline: focus ? `2px solid ${accent}` : undefined, outlineOffset: 2,
+          } }, active && h('svg', { width: 14, height: 14, viewBox: '0 0 14 14', fill: 'none' },
+            h('path', { d: mixed ? 'M3 7h8' : 'M3 7l3 3 5-6', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' }))),
+          children)
       }
 
-      function ModelTable({ visible, monitor, byRoute, narrow, selected, running, state, onToggle, onToggleAll, onIdentify }) {
+      function ModelTable({ visible, monitor, byRoute, narrow, selected, running, state, onToggle, onIdentify }) {
         const h = React.createElement
         const rowStyle = narrow ? {
           display: 'grid', gridTemplateColumns: 'auto minmax(0, 1fr) auto', alignItems: 'center',
           gap: 8, padding: '8px 0', borderBottom: `1px solid ${CARD_BORDER}`,
         } : undefined
         const cell = narrow ? { minWidth: 0, textAlign: 'left' } : UI.cell
-        const selectable = visible.filter((entry) => !running.has(rowKey(entry)))
-        const allChecked = selectable.length > 0 && selectable.every(entry => selected.has(rowKey(entry)))
         return h('div', { style: { overflowX: 'auto', padding: narrow ? '0 12px' : 0 } },
           h('table', { style: { ...UI.table, display: narrow ? 'block' : 'table' } },
-              h('thead', { style: narrow ? { display: 'block' } : undefined }, h('tr', { style: rowStyle },
-                h('th', { style: narrow ? cell : UI.th },
-                  h(ModelSelection, {
-                    checked: allChecked,
-                    disabled: selectable.length === 0,
-                    'aria-label': `全选 ${visible[0].provider} 当前模型`,
-                    onChange: () => onToggleAll?.(selectable.map(rowKey), !allChecked),
-                  })),
-                h('th', { style: narrow ? { ...cell, fontWeight: 400 } : UI.th }, narrow ? '全选当前模型' : '模型'),
-                !narrow && h('th', { style: UI.th }, '上次识别'),
-                !narrow && h('th', { style: UI.th }, '时间'),
-                !narrow && monitor && h('th', { style: UI.th }, '后台巡检'),
-                !narrow && h('th', { style: UI.th }, '操作'))),
+              !narrow && h('thead', null, h('tr', null,
+                h('th', { style: { ...UI.th, width: 28, whiteSpace: 'nowrap' } }, '选择'),
+                h('th', { style: UI.th }, '模型'),
+                h('th', { style: UI.th }, '上次识别'),
+                h('th', { style: UI.th }, '时间'),
+                monitor && h('th', { style: UI.th }, '后台巡检'),
+                h('th', { style: UI.th }, '操作'))),
               h('tbody', { style: narrow ? { display: 'block' } : undefined }, visible.map((entry) => h('tr', { key: rowKey(entry), style: rowStyle },
                 h('td', { style: cell },
                   h(ModelSelection, {

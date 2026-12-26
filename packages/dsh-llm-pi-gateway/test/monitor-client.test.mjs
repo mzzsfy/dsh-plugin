@@ -356,7 +356,7 @@ test('模型检测按供应商折叠：当前排首，仅展开当前；跨站�
   assert.match(f.dialog().textContent, /旧匹配/)
   await change(f.dialog().querySelector('input[type="search"]'), 'alpha')
   assert.equal(f.dialog().querySelectorAll('tbody tr').length, 2)
-  for (const box of f.dialog().querySelectorAll('thead input[type="checkbox"]')) await click(box)
+  for (const box of f.dialog().querySelectorAll('input[aria-label^="全选 "]')) await click(box)
   const start = button(f.dialog(), /识别所选/)
   assert.match(start.textContent, /2/)
   assert.match(f.dialog().textContent, /6 条挑战/)
@@ -366,6 +366,33 @@ test('模型检测按供应商折叠：当前排首，仅展开当前；跨站�
     { ...target, stream: true, reasoningEffort: 'off' },
     { ...target, provider: 'other', stream: true, reasoningEffort: 'off' },
   ])
+})
+
+test('渠道全选独立于折叠按钮，支持半选、补全与取消，不影响其他渠道的同名模型', async t => {
+  const f = await mount(t)
+  await f.open()
+  const group = provider => f.dialog().querySelector(`section[aria-label="${provider}"]`)
+  const all = provider => group(provider).querySelector('input[aria-label^="全选 "]')
+  const other = group('other').querySelector('button[aria-expanded]')
+  const selected = () => button(f.dialog(), /识别所选/).textContent
+  assert.ok(all('other'), '折叠时也能全选此渠道')
+  assert.equal(all('other').closest('button'), null)
+  await click(all('other'))
+  assert.equal(other.getAttribute('aria-expanded'), 'false')
+  assert.equal(selected(), '识别所选（2）')
+  assert.equal(all('echo').checked, false)
+  await click(f.row().querySelector('input[type="checkbox"]'))
+  assert.equal(all('echo').indeterminate, true)
+  assert.match(group('echo').textContent, /已选 1\/2/)
+  await click(all('echo'))
+  assert.equal(all('echo').indeterminate, false)
+  assert.equal(all('echo').checked, true)
+  assert.equal(selected(), '识别所选（4）')
+  await click(all('echo'))
+  assert.equal(selected(), '识别所选（2）')
+  await click(other)
+  assert.deepEqual([...group('other').querySelectorAll('tbody input[type="checkbox"]')].map(box => box.checked), [true, true])
+  assert.deepEqual(f.posts(), [])
 })
 
 test('总线未就绪只补读一次，首个读取超时后显示状态未知，可手动恢复；从空状态刷新失败亦可见', async t => {
@@ -422,7 +449,7 @@ test('模型行操作可按完整路由区分，输入错误关联到对应间�
   await f.open()
   assert.match(button(f.row(), /开启巡检/).getAttribute('aria-label') ?? '', /echo\/org\/alpha/)
   const box = f.row().querySelector('input[type="checkbox"]')
-  assert.ok(box.nextElementSibling?.querySelector('span'))
+  assert.equal(box.closest('.lpg-switch'), null, '选择模型不用滑动开关')
   await click(box)
   assert.ok(box.checked)
   const minutes = f.row().querySelector('input[type="number"]')

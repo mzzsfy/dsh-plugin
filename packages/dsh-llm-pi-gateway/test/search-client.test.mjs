@@ -221,8 +221,8 @@ test('过滤后全选只作用于可见行,选中状态跨过滤保留', async (
       await React.act(async () => { reactPropsOf(search()).onChange({ target: { value } }) })
       await settleOnce(React)
     }
-    const headBox = container.querySelector('thead input[type="checkbox"]')
-    await React.act(async () => { reactPropsOf(headBox).onChange({ target: { checked: true } }) })
+    const all = () => container.querySelector('input[aria-label^="全选 echo-openai"]')
+    await React.act(async () => { all().click() })
     await settleOnce(React)
     assert.deepEqual(toggledAll.at(-1), {
       keys: MODELS.map((model) => `echo-openai/${model.id}`),
@@ -232,9 +232,8 @@ test('过滤后全选只作用于可见行,选中状态跨过滤保留', async (
     await type('deepseek')
     const visibleKeys = rows().map((row) => row.querySelector('td:nth-child(2)').textContent)
     assert.deepEqual(visibleKeys, ['deepseek-v3', 'DeepSeek-R1'])
-    const filteredHeadBox = container.querySelector('thead input[type="checkbox"]')
-    assert.equal(filteredHeadBox.checked, true, '过滤后可见行均已选中')
-    await React.act(async () => { reactPropsOf(filteredHeadBox).onChange({ target: { checked: true } }) })
+    assert.equal(all().checked, true, '过滤后可见行均已选中')
+    await React.act(async () => { all().click() })
     await settleOnce(React)
     assert.deepEqual(toggledAll.at(-1), {
       keys: ['echo-openai/deepseek-v3', 'echo-openai/DeepSeek-R1'],
@@ -245,6 +244,7 @@ test('过滤后全选只作用于可见行,选中状态跨过滤保留', async (
     assert.equal(rows().length, MODELS.length)
     const checks = rows().map((row) => row.querySelector('input[type="checkbox"]').checked)
     assert.deepEqual(checks, [false, false, true, true], '过滤外的选中状态保留,只影响可见行')
+    assert.equal(all().indeterminate, true, '重新显示全部模型时标出半选')
     await React.act(async () => { root.unmount() })
   } finally {
     dom.restore()
