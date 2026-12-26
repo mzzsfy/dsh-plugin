@@ -5,7 +5,7 @@
 import test, { mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdtemp, writeFile, utimes, mkdir, rm, readFile, access } from 'node:fs/promises'
+import { mkdtemp, writeFile, utimes, mkdir, rm, readFile, access, rename, symlink } from 'node:fs/promises'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
@@ -22,18 +22,24 @@ const indexModule = await import('../src/index.js').catch((error) => {
 const apply = indexModule.apply
 const declaredInject = Array.isArray(indexModule.inject) ? indexModule.inject : []
 const dependencyReady = typeof apply === 'function'
+if (dependencyReady) indexModule.executor.trashPath = async () => assert.fail('路由测试必须注入回收执行器')
 const skipMissingDeps = { skip: dependencyReady ? false : 'peer 依赖未安装,路由层测试跳过' }
 const MESSAGES = indexModule.MESSAGES
 const { DELETE_MESSAGES, DEFAULT_AUTO_ARCHIVE_DAYS, DEFAULT_AUTO_ARCHIVE_INTERVAL_HOURS, UNARCHIVE_GRACE_MS } = await import('../src/core.mjs').catch(() => ({ DELETE_MESSAGES: {} }))
 
 // 回收区目录统一隔离:删除降级路径把产物搬进该目录,防泄漏真实用户目录
 const sharedQuarantineDir = mkdtempSync(path.join(tmpdir(), 'sm-quarantine-shared-'))
-process.env.DSH_QUARANTINE_DIR = sharedQuarantineDir
+process.env.DSH_QUARANTINE_DIR = path.join(sharedQuarantineDir, 'held')
+process.env.DSH_HOME = path.join(sharedQuarantineDir, 'home')
+const sessionsRoot = path.join(process.env.DSH_HOME, 'sessions')
+await mkdir(sessionsRoot, { recursive: true })
 test.after(() => {
   rmSync(sharedQuarantineDir, { recursive: true, force: true })
 })
-// 台账/重挂载夹具路径仅作数据,不落盘;形态与实现一致(会话目录)
-const LEDGER_FIXTURE_PATH = 'C:\\store\\s1'
+const LEDGER_FIXTURE_PATH = path.join(sessionsRoot, 'project', 's1')
+await mkdir(LEDGER_FIXTURE_PATH, { recursive: true })
+await writeFile(path.join(LEDGER_FIXTURE_PATH, 'session.jsonl'), 'restored')
+const restoredPersistence = { stat: async () => ({ header: HEADER, location: { kind: 'jsonl', path: path.join(LEDGER_FIXTURE_PATH, 'session.jsonl') } }) }
 // 幽灵产物夹具:tmpdir 下未创建的路径,跨平台 stat 必 ENOENT
 // (POSIX 对纯反斜杠 Windows 字面量取 dirname 会落回 '.',stat 成功使幽灵分支不可达)
 const GHOST_DIR = path.join(tmpdir(), 'sm-ghost-fixture', 's1')
@@ -169,7 +175,10 @@ function makeCtx({
     sessionQuery,
     storageDomain: {
       get: (name) => name === 'workspace' ? (domain || undefined) : undefined,
-      open: openRejected ? () => Promise.reject(openRejected) : async () => ledgerDomain,
+      open: openRejected ? () => Promise.reject(openRejected) : async spec => {
+        ledgerDomain.schema = spec.global.schema
+        return ledgerDomain
+      },
     },
   }
   const base = {
@@ -281,6 +290,37 @@ function response() {
   state.writeHead = (status) => { state.status = status }
   state.end = (text) => { state.body = JSON.parse(text) }
   return state
+}
+
+async function post(handlers, path, body) {
+  const res = response()
+  await handlers.get('/api/session-manager/' + path)(requestJson(body), res)
+  return res
+}
+
+function preview(handlers, sessionId) {
+  return post(handlers, 'info', { sessionId, preview: true })
+}
+
+async function deletedGroup(handlers, sessionId) {
+  const res = response()
+  await handlers.get('/api/session-manager/deleted')(request(sessionId, 'GET'), res)
+  return res.body.deleted?.find(item => item.sessionId === sessionId)
+}
+
+async function groupAction(handlers, action, sessionId, res = response()) {
+  const entry = await deletedGroup(handlers, sessionId)
+  await handlers.get('/api/session-manager/' + action)(requestJson({ sessionId, revision: entry?.revision }), res)
+  return res
+}
+
+async function confirmedDelete(handlers, sessionId, res) {
+  const read = await preview(handlers, sessionId)
+  if (read.status !== 200) {
+    Object.assign(res, { body: read.body, status: read.status })
+    return
+  }
+  await handlers.get('/api/session-manager/delete')(requestJson({ sessionId, revision: read.body.revision }), res)
 }
 
 // 现代宿主持久层契约:stat(id) 返回带 location 的公共快照,夹具只声明路径映射
@@ -428,14 +468,10 @@ test('并发删除:台账串行化不丢条目', skipMissingDeps, async () => {
     })
     const resA = response()
     const resB = response()
-    await Promise.all([
-      withTrashStub(async () => {}, async () => {
-        await handlers.get('/api/session-manager/delete')(request('a'), resA)
-      }),
-      withTrashStub(async () => {}, async () => {
-        await handlers.get('/api/session-manager/delete')(request('b'), resB)
-      }),
-    ])
+    await withTrashStub(async () => {}, () => Promise.all([
+      confirmedDelete(handlers, 'a', resA),
+      confirmedDelete(handlers, 'b', resB),
+    ]))
     assert.equal(resA.status, 200)
     assert.equal(resB.status, 200)
     // 串行化后两条台账都在;丢失更新会让后写者只剩自己的条目
@@ -449,7 +485,8 @@ test('并发删除:台账串行化不丢条目', skipMissingDeps, async () => {
 test('同 id 并发删除:第二个请求收到 in-flight 提示', skipMissingDeps, async () => {
   const artifact = await makeLocatedArtifact()
   try {
-    let releaseTrash
+    let releaseTrash, enteredTrash
+    const entered = new Promise(resolve => { enteredTrash = resolve })
     const trashGate = new Promise((resolve) => { releaseTrash = resolve })
     const workspace = makeWorkspace('C:\\x', ['s1'])
     const { handlers } = makeCtx({
@@ -461,17 +498,19 @@ test('同 id 并发删除:第二个请求收到 in-flight 提示', skipMissingDe
       workspaces: [workspace],
     })
     const first = response()
-    const firstDone = withTrashStub(async () => { await trashGate }, async () => {
-      await handlers.get('/api/session-manager/delete')(request('s1'), first)
+    const firstDone = withTrashStub(async () => { enteredTrash(); await trashGate }, async () => {
+      await confirmedDelete(handlers, 's1', first)
     })
-    // 等 trash 进入挂起后再发第二发
-    await new Promise((resolve) => setTimeout(resolve, 20))
-    const second = response()
-    await handlers.get('/api/session-manager/delete')(request('s1'), second)
-    assert.equal(second.status, 400)
-    assert.equal(second.body.error, '该会话正在删除中,请稍后重试')
-    releaseTrash()
-    await firstDone
+    await Promise.race([entered, firstDone])
+    try {
+      const second = response()
+      await handlers.get('/api/session-manager/delete')(request('s1'), second)
+      assert.equal(second.status, 400)
+      assert.equal(second.body.error, MESSAGES.inFlight)
+    } finally {
+      releaseTrash()
+      await firstDone
+    }
   } finally {
     await artifact.cleanup()
   }
@@ -492,7 +531,7 @@ test('多工作区 detach:首个失败不终止后续,全部失败进日志', sk
     })
     const res = response()
     await withTrashStub(async () => {}, async () => {
-      await handlers.get('/api/session-manager/delete')(request('s1'), res)
+      await confirmedDelete(handlers, 's1', res)
     })
     assert.equal(res.status, 200)
     assert.equal(res.body.partial, true)
@@ -530,7 +569,7 @@ test('台账 deletedAt 为删除时刻的数值(面板排序依据)', skipMissin
     })
     const res = response()
     await withTrashStub(async () => {}, async () => {
-      await handlers.get('/api/session-manager/delete')(request('s1'), res)
+      await confirmedDelete(handlers, 's1', res)
     })
     assert.equal(res.status, 200)
     const deletedAt = ledger.state.deleted[0].deletedAt
@@ -623,9 +662,10 @@ test('取消归档宽限:宿主外部恢复事件也记账(不经插件路由)',
 // Given 自动归档后的会话经删除清理路径 unarchive, When 同轮评估再次触发,
 // Then 清理不得写宽限(宽限只服务用户恢复),超期产物照常重新归档
 test('删除清理触发的 unarchive 不写宽限:删除后评估照常归档', skipMissingDeps, async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'sm-grace-cleanup-'))
+  const dir = await mkdtemp(path.join(sessionsRoot, 'sm-grace-cleanup-'))
   try {
-    const artifact = path.join(dir, 's1.jsonl')
+    await mkdir(path.join(dir, 's1'))
+    const artifact = path.join(dir, 's1', 'session.jsonl')
     await writeFile(artifact, '{"header":1}\n{"event":0}\n')
     const stale = Date.now() - 30 * 24 * 60 * 60 * 1000
     await utimes(artifact, stale / 1000, stale / 1000)
@@ -645,7 +685,7 @@ test('删除清理触发的 unarchive 不写宽限:删除后评估照常归档',
     // 删除清理:trash 桩不移动产物,保留可再次评估的产物;清理的 unarchive 不得记宽限
     const res = response()
     await withTrashStub(async () => {}, async () => {
-      await handlers.get('/api/session-manager/delete')(request('s1'), res)
+      await confirmedDelete(handlers, 's1', res)
     })
     assert.equal(res.status, 200)
     assert.deepEqual(registry.state.archivedSessionIds, [])
@@ -846,7 +886,7 @@ test('删除路由:未归档且空闲的会话拒绝', skipMissingDeps, async ()
       sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined),
     })
     const res = response()
-    await handlers.get('/api/session-manager/delete')(request('s1'), res)
+    await confirmedDelete(handlers, 's1', res)
     assert.equal(res.status, 400)
     assert.equal(res.body.error, '仅已归档会话可删除')
   } finally {
@@ -1778,7 +1818,7 @@ const IDLE_S1 = new Map([['s1', { status: 'idle' }]])
 
 // 快照契约实证:location 返回会话目录下的日志文件;stat 为真实 fs,产物以临时文件承载
 async function makeLocatedArtifact(sessionId = 's1') {
-  const root = await mkdtemp(path.join(tmpdir(), 'sm-del-'))
+  const root = await mkdtemp(path.join(sessionsRoot, 'sm-del-'))
   const locatedDir = path.join(root, sessionId)
   const locatedPath = path.join(locatedDir, 'session.jsonl.zstd')
   await mkdir(locatedDir, { recursive: true })
@@ -1806,7 +1846,7 @@ test('删除成功:trash 目标为会话目录,台账记录目录路径', skipMi
     const trashed = []
     const res = response()
     await withTrashStub(async (p) => { trashed.push(p) }, async () => {
-      await handlers.get('/api/session-manager/delete')(request('s1'), res)
+      await confirmedDelete(handlers, 's1', res)
     })
     assert.equal(res.status, 200)
     assert.deepEqual(res.body, { ok: true, mode: 'os' })
@@ -1838,7 +1878,7 @@ test('删除成功:同 id 残留台账被替换,无重复条目', skipMissingDep
     })
     const res = response()
     await withTrashStub(async () => {}, async () => {
-      await handlers.get('/api/session-manager/delete')(request('s1'), res)
+      await confirmedDelete(handlers, 's1', res)
     })
     assert.equal(res.status, 200)
     assert.deepEqual(res.body, { ok: true, mode: 'os' })
@@ -1863,7 +1903,7 @@ test('删除:系统回收站不可用时降级搬入插件回收区,台账记录
     })
     const res = response()
     await withExecutorStub({ trashPath: async () => { throw new Error('gio: not found') } }, async () => {
-      await handlers.get('/api/session-manager/delete')(request('s1'), res)
+      await confirmedDelete(handlers, 's1', res)
     })
     assert.equal(res.status, 200)
     assert.equal(res.body.ok, true)
@@ -1900,7 +1940,7 @@ test('删除:回收站命令 spawn ENOENT 走回收区降级,不按产物缺失'
     })
     const res = response()
     await withTrashStub(async () => { throw spawnError }, async () => {
-      await handlers.get('/api/session-manager/delete')(request('s1'), res)
+      await confirmedDelete(handlers, 's1', res)
     })
     assert.equal(res.status, 200)
     assert.equal(res.body.ok, true)
@@ -1916,8 +1956,7 @@ test('删除:回收站命令 spawn ENOENT 走回收区降级,不按产物缺失'
   }
 })
 
-// Given 回收站与回收区均不可用, When 删除, Then 400 且台账不写(会话未被删除)
-test('删除:回收站与回收区均失败时拒绝且台账不写', skipMissingDeps, async () => {
+test('删除:回收站与回收区均失败时拒绝且撤回预登记', skipMissingDeps, async () => {
   const artifact = await makeLocatedArtifact()
   try {
     const { handlers, ledger } = makeCtx({
@@ -1932,7 +1971,7 @@ test('删除:回收站与回收区均失败时拒绝且台账不写', skipMissin
       trashPath: async () => { throw new Error('gio: not found') },
       moveToQuarantine: async () => { throw new Error('read-only volume') },
     }, async () => {
-      await handlers.get('/api/session-manager/delete')(request('s1'), res)
+      await confirmedDelete(handlers, 's1', res)
     })
     assert.equal(res.status, 400)
     assert.ok(res.body.error.startsWith(MESSAGES.trashFailed) && res.body.error.includes('均不可用'), '双失败文案区分两级')
@@ -1944,12 +1983,10 @@ test('删除:回收站与回收区均失败时拒绝且台账不写', skipMissin
   }
 })
 
-test('删除:产物已缺失时跳过 trash 与台账,完成列表清理(同 id 重删场景)', skipMissingDeps, async () => {
+test('删除:未归档的幽灵不能仅凭残留台账解绑', skipMissingDeps, async () => {
   const domain = makeDomain([])
   const workspace = makeWorkspace('C:\\x', ['s1'])
   const { handlers, ledger, emitted } = makeCtx({
-    // 幽灵会话已不在归档集合:残留清理不要求归档资格,但要求台账有记录
-    // (首删已记录,重删走幽灵收尾)
     archivedIds: [],
     headers: [HEADER],
     agents: IDLE_S1,
@@ -1961,21 +1998,18 @@ test('删除:产物已缺失时跳过 trash 与台账,完成列表清理(同 id 
   const trashed = []
   const res = response()
   await withTrashStub(async (p) => { trashed.push(p) }, async () => {
-    await handlers.get('/api/session-manager/delete')(request('s1'), res)
+    await confirmedDelete(handlers, 's1', res)
   })
-  assert.equal(res.status, 200)
-  assert.deepEqual(res.body, { ok: true, message: MESSAGES.ghostCleanup })
+  assert.equal(res.status, 400)
+  assert.deepEqual(res.body, { error: MESSAGES.notArchived })
   assert.deepEqual(trashed, [])
   assert.equal(ledger.writes, 0)
-  // 残留清理仍解除工作区关联与归档集合(幂等)
-  assert.deepEqual(workspace.sessionIds, [])
+  assert.deepEqual(workspace.sessionIds, ['s1'])
   assert.deepEqual(domain.state.archivedSessionIds, [])
-  assert.deepEqual(emitted.filter((item) => item.event === 'api-session/removed').map((item) => item.args), [['s1']])
+  assert.deepEqual(emitted, [])
 })
 
-// Given 探测时目录仍在、处置时产物已消失(trash 非零退出后回收区 rename ENOENT),
-// When 删除, Then 与幽灵分支同语义:不写台账,提示产物已不存在并完成列表清理
-test('删除:处置期产物消失按幽灵语义收尾,不写台账不谎报已移入回收站', skipMissingDeps, async () => {
+test('SES-09d 暂存 rename ENOENT 但源仍在，不按幽灵解绑', skipMissingDeps, async () => {
   const artifact = await makeLocatedArtifact()
   try {
     const workspace = makeWorkspace('C:\\x', ['s1'])
@@ -2000,14 +2034,13 @@ test('删除:处置期产物消失按幽灵语义收尾,不写台账不谎报已
       trashPath: async () => { throw trashExitError },
       moveToQuarantine: async () => { throw renameGone },
     }, async () => {
-      await handlers.get('/api/session-manager/delete')(request('s1'), res)
+      await confirmedDelete(handlers, 's1', res)
     })
-    assert.equal(res.status, 200)
-    assert.deepEqual(res.body, { ok: true, message: MESSAGES.ghostCleanup }, '不得带 mode 或台账成功文案')
-    assert.equal(ledger.writes, 0, '无产物可还原,不写台账')
+    assert.equal(res.status, 400)
+    await access(artifact.locatedPath)
     assert.deepEqual(ledger.state.deleted, [])
-    assert.deepEqual(workspace.sessionIds, [], '列表记录照常移除')
-    assert.deepEqual(registry.state.archivedSessionIds, [], '归档记录照常清理')
+    assert.deepEqual(workspace.sessionIds, ['s1'])
+    assert.deepEqual(registry.state.archivedSessionIds, ['s1'])
   } finally {
     await artifact.cleanup()
   }
@@ -2038,11 +2071,11 @@ test('删除:回收区 mkdir ENOENT 不按产物缺失收尾', skipMissingDeps, 
       trashPath: async () => { throw new Error('gio: not found') },
       moveToQuarantine: async () => { throw mkdirError },
     }, async () => {
-      await handlers.get('/api/session-manager/delete')(request('s1'), res)
+      await confirmedDelete(handlers, 's1', res)
     })
     assert.equal(res.status, 400)
     assert.ok(res.body.error.startsWith(MESSAGES.trashFailed), 'mkdir 失败必须按回收区不可用处理')
-    assert.equal(ledger.writes, 0, '拒绝路径不写台账')
+    assert.deepEqual(ledger.state.deleted, [], '拒绝路径撤回预登记')
     assert.deepEqual(workspace.sessionIds, ['s1'], '列表记录不得被摘除')
     assert.deepEqual(registry.state.archivedSessionIds, ['s1'], '归档记录不得被清理')
     await access(artifact.locatedDir)
@@ -2063,7 +2096,7 @@ test('删除:产物缺失且无归档记录无台账时拒绝(防新建会话未
   })
   const res = response()
   await withTrashStub(async () => {}, async () => {
-    await handlers.get('/api/session-manager/delete')(request('s1'), res)
+    await confirmedDelete(handlers, 's1', res)
   })
   assert.equal(res.status, 400)
   assert.equal(res.body.error, MESSAGES.notArchived)
@@ -2081,7 +2114,7 @@ test('删除:产物已缺失时运行中守卫仍然生效', skipMissingDeps, as
   })
   const res = response()
   await withTrashStub(async () => {}, async () => {
-    await handlers.get('/api/session-manager/delete')(request('s1'), res)
+    await confirmedDelete(handlers, 's1', res)
   })
   assert.equal(res.status, 400)
   assert.equal(res.body.error, MESSAGES.running)
@@ -2100,7 +2133,7 @@ test('删除:产物已缺失且幽灵 detach 失败时保留归档与台账', sk
   })
   const res = response()
   await withTrashStub(async () => {}, async () => {
-    await handlers.get('/api/session-manager/delete')(request('s1'), res)
+    await confirmedDelete(handlers, 's1', res)
   })
   assert.equal(res.status, 200)
   assert.equal(res.body.partial, true)
@@ -2126,7 +2159,7 @@ test('删除:幽灵 detach 成功但归档清理失败时聚合归档失败点',
   registry.unarchiveSession = async () => { throw new Error('unarchive boom') }
   const res = response()
   await withTrashStub(async () => {}, async () => {
-    await handlers.get('/api/session-manager/delete')(request('s1'), res)
+    await confirmedDelete(handlers, 's1', res)
   })
   assert.equal(res.status, 200)
   assert.equal(res.body.partial, true)
@@ -2135,8 +2168,7 @@ test('删除:幽灵 detach 成功但归档清理失败时聚合归档失败点',
   assert.ok(logger.warns.some((message) => message.includes('s1') && message.includes('unarchive boom')), '幽灵归档清理失败应落日志')
 })
 
-// Given 回收窗口内会话恢复运行(runningDuringTrash), When 聚合, Then 警告形态且无 partial 键
-test('删除:回收窗口内会话恢复运行,响应警告形态且无 partial 键', skipMissingDeps, async () => {
+test('删除:回收窗口内会话恢复运行，报告部分处置并停止解绑', skipMissingDeps, async () => {
   const artifact = await makeLocatedArtifact()
   try {
     const agents = new Map([['s1', { status: 'idle' }]])
@@ -2150,11 +2182,10 @@ test('删除:回收窗口内会话恢复运行,响应警告形态且无 partial 
     const res = response()
     // trash 桩内翻转运行态:模拟 OS 回收异步窗口内的执行期翻转
     await withTrashStub(async () => { agents.set('s1', { status: 'running' }) }, async () => {
-      await handlers.get('/api/session-manager/delete')(request('s1'), res)
+      await confirmedDelete(handlers, 's1', res)
     })
     assert.equal(res.status, 200)
-    // 全成功警告态:{ok,message,mode} 形态,无 partial 键
-    assert.deepEqual(res.body, { ok: true, mode: 'os', message: DELETE_MESSAGES.runningDuringTrash })
+    assert.deepEqual(res.body, { ok: true, partial: true, mode: 'os', message: DELETE_MESSAGES.runningDuringTrash })
   } finally {
     await artifact.cleanup()
   }
@@ -2197,7 +2228,7 @@ test('删除:取消归档半失败时响应 partial 且台账已记录', skipMis
     registry.unarchiveSession = async () => { throw new Error('unarchive boom') }
     const res = response()
     await withTrashStub(async () => {}, async () => {
-      await handlers.get('/api/session-manager/delete')(request('s1'), res)
+      await confirmedDelete(handlers, 's1', res)
     })
     assert.equal(res.status, 200)
     assert.equal(res.body.partial, true)
@@ -2209,13 +2240,41 @@ test('删除:取消归档半失败时响应 partial 且台账已记录', skipMis
   }
 })
 
-test('删除:detach 与台账同时失败时,partial 消息聚合两个失败点', skipMissingDeps, async () => {
+for (const failure of ['解绑失败', '清归档失败', '清归档未生效']) {
+  test(`SES-07 删除后${failure}，重新挂载必须恢复主会话可见性才清账`, skipMissingDeps, async t => {
+    const artifact = await makeLocatedArtifact()
+    t.after(artifact.cleanup)
+    const attached = failure === '解绑失败'
+    const workspace = makeWorkspace(HEADER.cwd, ['s1'], { detachError: attached && new Error('detach') })
+    const { handlers, ledger, registry } = makeCtx({ archivedIds: ['s1'], headers: [HEADER], agents: IDLE_S1,
+      workspaces: [workspace], sessionPersistence: statPersistence(() => ({ path: artifact.locatedPath })) })
+    const unarchive = registry.unarchiveSession
+    registry.unarchiveSession = async () => { throw new Error('写归档失败') }
+    const deleted = response()
+    await withTrashStub(async () => { throw new Error('OS unavailable') }, () => confirmedDelete(handlers, 's1', deleted))
+    assert.equal(deleted.body.partial, true)
+    assert.deepEqual(registry.archivedSessionIds, ['s1'])
+    if (failure === '清归档未生效') registry.unarchiveSession = async () => {}
+    const retry = await groupAction(handlers, 'remount', 's1')
+    assert.ok(retry.body.partial || retry.body.error)
+    assert.match(retry.body.error ?? retry.body.message, /归档/)
+    assert.equal(ledger.state.deleted.length, 1)
+    registry.unarchiveSession = unarchive
+    assert.deepEqual((await groupAction(handlers, 'remount', 's1')).body, { ok: true })
+    assert.deepEqual(registry.archivedSessionIds, [])
+    assert.deepEqual(workspace.sessionIds, ['s1'])
+    assert.deepEqual(workspace.attachCalls, attached ? [] : ['s1'])
+    assert.deepEqual(ledger.state.deleted, [])
+  })
+}
+
+test('SES-09 首次台账写失败时不执行系统回收、暂存或解绑', skipMissingDeps, async () => {
   const artifact = await makeLocatedArtifact()
   try {
     const brokenLedger = makeLedgerDomain([])
     brokenLedger.global.set = async () => { throw new Error('medium broken') }
     const workspace = makeWorkspace('C:\\x', ['s1'], { detachError: new Error('detach boom') })
-    const { handlers, logger } = makeCtx({
+    const { handlers, logger, registry } = makeCtx({
       archivedIds: ['s1'],
       headers: [HEADER],
       agents: IDLE_S1,
@@ -2225,24 +2284,21 @@ test('删除:detach 与台账同时失败时,partial 消息聚合两个失败点
       workspaces: [workspace],
     })
     const res = response()
-    await withTrashStub(async () => {}, async () => {
-      await handlers.get('/api/session-manager/delete')(request('s1'), res)
-    })
-    assert.equal(res.status, 200)
-    assert.equal(res.body.partial, true)
-    assert.equal(res.body.message, '已移入回收站,但移除列表记录失败,且重挂载记录失败')
-    // 台账与 detach 的原始错误均进服务端日志
+    const attempted = []
+    await withTrashStub(async target => { attempted.push(target); throw new Error('OS unavailable') }, () => confirmedDelete(handlers, 's1', res))
+    assert.deepEqual(attempted, [])
+    assert.notEqual(res.status, 200)
+    assert.match(res.body.error, /台账/)
+    await access(artifact.locatedPath)
+    assert.deepEqual(registry.archivedSessionIds, ['s1'])
     assert.ok(logger.warns.some((message) => message.includes('s1') && message.includes('medium broken')), '台账失败应落日志')
-    assert.ok(logger.warns.some((message) => message.includes('s1') && message.includes('detach boom')), 'detach 失败应落日志')
+    assert.ok(!logger.warns.some(message => message.includes('detach boom')))
   } finally {
     await artifact.cleanup()
   }
 })
 
-// (旧「trash 失败整体中止」语义已被回收区降级取代:单 trash 失败见降级用例,
-// 双失败中止见「回收站与回收区均失败时拒绝且台账不写」)
-
-test('台账域打开失败:删除其余成功仍响应 partial', skipMissingDeps, async () => {
+test('SES-04 台账域打开失败:保留原始产物与归档', skipMissingDeps, async () => {
   const artifact = await makeLocatedArtifact()
   try {
     const { handlers, registry } = makeCtx({
@@ -2253,45 +2309,59 @@ test('台账域打开失败:删除其余成功仍响应 partial', skipMissingDep
       openRejected: new Error('ledger down'),
     })
     const res = response()
-    await withTrashStub(async () => {}, async () => {
-      await handlers.get('/api/session-manager/delete')(request('s1'), res)
-    })
-    assert.equal(res.status, 200)
-    assert.equal(res.body.partial, true)
-    assert.equal(res.body.message, '已移入回收站,但重挂载记录失败')
-    // 台账失败不阻断删除主链路:归档清理经官方 API 照常完成
-    assert.deepEqual(registry.state.archivedSessionIds, [])
+    const trashed = []
+    await withTrashStub(async target => trashed.push(target), () => confirmedDelete(handlers, 's1', res))
+    assert.equal(res.status, 400)
+    assert.deepEqual(trashed, [])
+    assert.match(res.body.error, /台账/)
+    assert.deepEqual(registry.state.archivedSessionIds, ['s1'])
   } finally {
     await artifact.cleanup()
   }
 })
 
-test('台账写入失败:删除其余成功仍响应 partial', skipMissingDeps, async () => {
+test('SES-09 主项回收后结算失败，保留预登记并停止解绑，手动还原后可重挂', skipMissingDeps, async () => {
   const artifact = await makeLocatedArtifact()
   try {
     const brokenLedger = makeLedgerDomain([])
-    brokenLedger.global.set = async () => { throw new Error('medium broken') }
-    const { handlers } = makeCtx({
+    const write = brokenLedger.global.set
+    let moved = false
+    brokenLedger.global.set = async next => {
+      if (moved) throw new Error('medium broken')
+      return write(next)
+    }
+    const workspace = makeWorkspace(HEADER.cwd, ['s1'])
+    const { handlers, registry } = makeCtx({
       archivedIds: ['s1'],
       headers: [HEADER],
       agents: IDLE_S1,
+      workspaces: [workspace],
       domain: makeDomain(['s1']),
       sessionPersistence: statPersistence((header) => header.id === 's1' ? { path: artifact.locatedPath } : undefined),
       ledger: brokenLedger,
     })
     const res = response()
-    await withTrashStub(async () => {}, async () => {
-      await handlers.get('/api/session-manager/delete')(request('s1'), res)
-    })
+    await withTrashStub(async target => {
+      await rename(target, target + '-os')
+      moved = true
+    }, () => confirmedDelete(handlers, 's1', res))
     assert.equal(res.status, 200)
     assert.equal(res.body.partial, true)
-    assert.equal(res.body.message, '已移入回收站,但重挂载记录失败')
+    assert.match(res.body.message, /台账/)
+    assert.deepEqual(workspace.sessionIds, ['s1'])
+    assert.deepEqual(registry.archivedSessionIds, ['s1'])
+    assert.equal((await deletedGroup(handlers, 's1')).pending, true)
+    assert.match((await groupAction(handlers, 'remount', 's1')).body.error, /系统回收站/)
+    await rename(artifact.locatedDir + '-os', artifact.locatedDir)
+    brokenLedger.global.set = write
+    assert.deepEqual((await groupAction(handlers, 'remount', 's1')).body, { ok: true })
+    assert.deepEqual(brokenLedger.state.deleted, [])
   } finally {
     await artifact.cleanup()
   }
 })
 
-test('已删除列表:GET 按存储序全量返回', skipMissingDeps, async () => {
+test('SES-08 已删除列表:旧记录按存储序全量返回，版本可复读且不改盘', skipMissingDeps, async () => {
   const entries = [
     { sessionId: 's2', path: 'p2', deletedAt: 2 },
     { sessionId: 's1', path: 'p1', deletedAt: 1 },
@@ -2305,8 +2375,44 @@ test('已删除列表:GET 按存储序全量返回', skipMissingDeps, async () =
   const res = response()
   await handlers.get('/api/session-manager/deleted')(request('x', 'GET'), res)
   assert.equal(res.status, 200)
-  assert.deepEqual(res.body, { deleted: entries })
+  assert.deepEqual(res.body.deleted.map(({ revision, ...entry }) => entry), entries)
+  for (const { sessionId, revision } of res.body.deleted) {
+    assert.ok(revision && typeof revision === 'string')
+    assert.equal((await deletedGroup(handlers, sessionId)).revision, revision)
+  }
+  assert.ok(entries.every(entry => !Object.hasOwn(entry, 'revision')))
 })
+
+for (const action of ['remount', 'forget']) {
+  test(`SES-08 ${action} 拒绝缺版本与另一页重删前的旧确认`, skipMissingDeps, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+    const artifact = await makeLocatedArtifact()
+    t.after(artifact.cleanup)
+    const workspace = makeWorkspace(HEADER.cwd, ['s1'])
+    const { handlers, registry } = makeCtx({ archivedIds: ['s1'], headers: [HEADER], agents: IDLE_S1,
+      workspaces: [workspace], sessionPersistence: statPersistence(() => ({ path: artifact.locatedPath })) })
+    async function recycle() {
+      const res = response()
+      await withTrashStub(async () => { throw new Error('OS unavailable') }, () => confirmedDelete(handlers, 's1', res))
+      assert.equal(res.status, 200)
+      return deletedGroup(handlers, 's1')
+    }
+    const old = await recycle()
+    assert.deepEqual((await groupAction(handlers, 'remount', 's1')).body, { ok: true })
+    await registry.archiveSession('s1')
+    const current = await recycle()
+    assert.equal(current.deletedAt, old.deletedAt)
+    for (const revision of [old.revision, undefined]) {
+      const res = await post(handlers, action, { sessionId: 's1', revision })
+      assert.equal(res.status, 409)
+      assert.deepEqual(await deletedGroup(handlers, 's1'), current)
+      await access(current.heldPath)
+      await assert.rejects(access(artifact.locatedPath))
+      assert.deepEqual(workspace.attachCalls, ['s1'])
+    }
+    assert.notEqual(old.revision, current.revision)
+  })
+}
 
 test('已删除列表:非 GET 拒绝', skipMissingDeps, async () => {
   const { handlers } = makeCtx({ archivedIds: [], headers: [], agents: new Map() })
@@ -2332,12 +2438,13 @@ test('重挂载:产物已还原时经官方 attachSession 挂回并清除台账'
   const { handlers, ledger } = makeCtx({
     archivedIds: [],
     headers: [HEADER],
+    sessionPersistence: restoredPersistence,
     agents: new Map(),
     workspaces: [workspace],
     ledger: makeLedgerDomain([{ sessionId: 's1', path: LEDGER_FIXTURE_PATH, deletedAt: 1 }]),
   })
   const res = response()
-  await handlers.get('/api/session-manager/remount')(request('s1'), res)
+  await groupAction(handlers, 'remount', 's1', res)
   assert.equal(res.status, 200)
   assert.deepEqual(res.body, { ok: true })
   assert.deepEqual(workspace.attachCalls, ['s1'])
@@ -2354,7 +2461,7 @@ test('重挂载:产物未还原(持久层无 header)拒绝', skipMissingDeps, as
     ledger: makeLedgerDomain([{ sessionId: 's1', path: LEDGER_FIXTURE_PATH, deletedAt: 1 }]),
   })
   const res = response()
-  await handlers.get('/api/session-manager/remount')(request('s1'), res)
+  await groupAction(handlers, 'remount', 's1', res)
   assert.equal(res.status, 400)
   assert.equal(res.body.error, '会话产物不在持久层,请先到系统回收站还原后重试')
   // 拒绝路径不动台账
@@ -2364,7 +2471,7 @@ test('重挂载:产物未还原(持久层无 header)拒绝', skipMissingDeps, as
 // Given 回收区暂存条目(heldPath)且产物在暂存处, When 重挂载, Then 先移回原位置再挂载,
 // 会话列表随产物回位而可见(动态 headers 模拟宿主按产物现状列会话),台账清除
 test('重挂载:回收区暂存条目自动移回原位置后挂载成功', skipMissingDeps, async () => {
-  const base = await mkdtemp(path.join(tmpdir(), 'sm-held-'))
+  const base = await mkdtemp(path.join(sessionsRoot, 'sm-held-'))
   const originalDir = path.join(base, 's1')
   const locatedPath = path.join(originalDir, 'session.jsonl.zstd')
   const workspace = makeWorkspace('C:\\x', [])
@@ -2372,7 +2479,7 @@ test('重挂载:回收区暂存条目自动移回原位置后挂载成功', skip
     await mkdir(originalDir, { recursive: true })
     await writeFile(locatedPath, 'log-bytes')
     const { moveToQuarantine } = await import('../src/trash.mjs')
-    const heldPath = await moveToQuarantine(originalDir, path.join(base, 'held'))
+    const heldPath = await moveToQuarantine(originalDir, process.env.DSH_QUARANTINE_DIR)
     await access(originalDir).then(() => { throw new Error('夹具前置失败:原位置应已空') }, () => {})
     const { handlers, ledger } = makeCtx({
       archivedIds: [],
@@ -2384,7 +2491,7 @@ test('重挂载:回收区暂存条目自动移回原位置后挂载成功', skip
       ledger: makeLedgerDomain([{ sessionId: 's1', path: originalDir, heldPath, deletedAt: 1 }]),
     })
     const res = response()
-    await handlers.get('/api/session-manager/remount')(request('s1'), res)
+    await groupAction(handlers, 'remount', 's1', res)
     assert.equal(res.status, 200)
     assert.deepEqual(res.body, { ok: true })
     assert.deepEqual(workspace.attachCalls, ['s1'])
@@ -2404,24 +2511,23 @@ test('重挂载:回收区暂存缺失时拒绝且不动台账', skipMissingDeps,
     archivedIds: [],
     headers: [],
     agents: new Map(),
-    ledger: makeLedgerDomain([{ sessionId: 's1', path: path.join(tmpdir(), 'sm-gone-original', 's1'), heldPath: path.join(tmpdir(), 'sm-gone-held', 's1-1'), deletedAt: 1 }]),
+    ledger: makeLedgerDomain([{ sessionId: 's1', path: path.join(sessionsRoot, 'sm-gone-original', 's1'), heldPath: path.join(process.env.DSH_QUARANTINE_DIR, 's1-1'), deletedAt: 1 }]),
   })
   const res = response()
-  await handlers.get('/api/session-manager/remount')(request('s1'), res)
+  await groupAction(handlers, 'remount', 's1', res)
   assert.equal(res.status, 400)
   assert.equal(res.body.error, MESSAGES.heldMissing)
   assert.equal(ledger.writes, 0)
 })
 
-// Given 回收区暂存条目且原位置产物已被手工还原, When 重挂载, Then 跳过移回直接挂载,暂存保留
-test('重挂载:原位置已有产物时跳过移回(手工还原场景)', skipMissingDeps, async () => {
-  const base = await mkdtemp(path.join(tmpdir(), 'sm-skip-held-'))
+test('SES-03 原位置与暂存同时存在，拒绝覆盖或挂错，两侧与台账保留', skipMissingDeps, async () => {
+  const base = await mkdtemp(path.join(sessionsRoot, 'sm-skip-held-'))
   const originalDir = path.join(base, 's1')
   const locatedPath = path.join(originalDir, 'session.jsonl.zstd')
   try {
     await mkdir(originalDir, { recursive: true })
     await writeFile(locatedPath, 'restored-by-hand')
-    const heldPath = path.join(base, 'held', 's1-123')
+    const heldPath = path.join(process.env.DSH_QUARANTINE_DIR, 's1-123')
     await mkdir(heldPath, { recursive: true })
     await writeFile(path.join(heldPath, 'session.jsonl.zstd'), 'held-copy')
     const workspace = makeWorkspace('C:\\x', [])
@@ -2434,12 +2540,11 @@ test('重挂载:原位置已有产物时跳过移回(手工还原场景)', skipM
       ledger: makeLedgerDomain([{ sessionId: 's1', path: originalDir, heldPath, deletedAt: 1 }]),
     })
     const res = response()
-    await handlers.get('/api/session-manager/remount')(request('s1'), res)
-    assert.equal(res.status, 200)
-    assert.deepEqual(res.body, { ok: true })
-    assert.deepEqual(workspace.attachCalls, ['s1'])
-    assert.deepEqual(ledger.state.deleted, [])
-    // 原位置内容未被覆盖,暂存目录按已知取舍保留(孤儿清理不做)
+    await groupAction(handlers, 'remount', 's1', res)
+    assert.equal(res.status, 400)
+    assert.match(res.body.error, /拒绝覆盖/)
+    assert.deepEqual(workspace.attachCalls, [])
+    assert.equal(ledger.state.deleted.length, 1)
     assert.equal(await readFile(locatedPath, 'utf8'), 'restored-by-hand')
     await access(heldPath)
   } finally {
@@ -2462,7 +2567,7 @@ test('删除:回收区降级加 detach 失败聚合为回收区前缀 partial', 
     })
     const res = response()
     await withExecutorStub({ trashPath: async () => { throw new Error('gio: not found') } }, async () => {
-      await handlers.get('/api/session-manager/delete')(request('s1'), res)
+      await confirmedDelete(handlers, 's1', res)
     })
     assert.equal(res.status, 200)
     assert.equal(res.body.partial, true)
@@ -2482,9 +2587,9 @@ test('重挂载:台账域打开失败时入口拒绝', skipMissingDeps, async ()
     openRejected: new Error('ledger down'),
   })
   const res = response()
-  await handlers.get('/api/session-manager/remount')(request('s1'), res)
+  await groupAction(handlers, 'remount', 's1', res)
   assert.equal(res.status, 400)
-  assert.equal(res.body.error, MESSAGES.systemError)
+  assert.match(res.body.error, /台账/)
   assert.equal(ledger.writes, 0)
 })
 
@@ -2492,12 +2597,13 @@ test('重挂载:找不到所属工作区拒绝', skipMissingDeps, async () => {
   const { handlers } = makeCtx({
     archivedIds: [],
     headers: [HEADER],
+    sessionPersistence: restoredPersistence,
     agents: new Map(),
     workspaces: [makeWorkspace('C:\\other', [])],
     ledger: makeLedgerDomain([{ sessionId: 's1', path: LEDGER_FIXTURE_PATH, deletedAt: 1 }]),
   })
   const res = response()
-  await handlers.get('/api/session-manager/remount')(request('s1'), res)
+  await groupAction(handlers, 'remount', 's1', res)
   assert.equal(res.status, 400)
   assert.equal(res.body.error, '未找到会话所属工作区,无法重新挂载')
 })
@@ -2508,12 +2614,13 @@ test('重挂载:attachSession 失败时拒绝且台账保留', skipMissingDeps, 
   const { handlers, ledger } = makeCtx({
     archivedIds: [],
     headers: [HEADER],
+    sessionPersistence: restoredPersistence,
     agents: new Map(),
     workspaces: [workspace],
     ledger: makeLedgerDomain(entries),
   })
   const res = response()
-  await handlers.get('/api/session-manager/remount')(request('s1'), res)
+  await groupAction(handlers, 'remount', 's1', res)
   assert.equal(res.status, 400)
   assert.match(res.body.error, /cwd 消失/)
   assert.deepEqual(ledger.state.deleted, entries)
@@ -2525,12 +2632,13 @@ test('重挂载:会话已在工作区时幂等收尾(残留条目重试无副作
   const { handlers, ledger } = makeCtx({
     archivedIds: [],
     headers: [HEADER],
+    sessionPersistence: restoredPersistence,
     agents: new Map(),
     workspaces: [workspace],
     ledger: makeLedgerDomain([{ sessionId: 's1', path: LEDGER_FIXTURE_PATH, deletedAt: 1 }]),
   })
   const res = response()
-  await handlers.get('/api/session-manager/remount')(request('s1'), res)
+  await groupAction(handlers, 'remount', 's1', res)
   assert.equal(res.status, 200)
   assert.deepEqual(res.body, { ok: true })
   // 官方契约:id 已在 sessionIds 中,挂载幂等无重复
@@ -2545,19 +2653,20 @@ test('重挂载:挂载成功但台账清除失败时响应 partial', skipMissing
   const { handlers } = makeCtx({
     archivedIds: [],
     headers: [HEADER],
+    sessionPersistence: restoredPersistence,
     agents: new Map(),
     workspaces: [workspace],
     ledger: brokenLedger,
   })
   const res = response()
-  await handlers.get('/api/session-manager/remount')(request('s1'), res)
+  await groupAction(handlers, 'remount', 's1', res)
   assert.equal(res.status, 200)
   assert.equal(res.body.partial, true)
   assert.equal(res.body.message, '已重新挂载,但清除台账记录失败;可在「已删除」区移除记录收尾')
   assert.deepEqual(workspace.attachCalls, ['s1'])
 })
 
-test('移除记录:命中删除,未命中幂等无写', skipMissingDeps, async () => {
+test('SES-08 移除记录:命中删除,过期时冲突无写', skipMissingDeps, async () => {
   const entries = [
     { sessionId: 's1', path: 'p1', deletedAt: 1 },
     { sessionId: 's2', path: 'p2', deletedAt: 2 },
@@ -2568,15 +2677,14 @@ test('移除记录:命中删除,未命中幂等无写', skipMissingDeps, async (
     agents: new Map(),
     ledger: makeLedgerDomain(entries),
   })
-  const hit = response()
-  await handlers.get('/api/session-manager/forget')(request('s1'), hit)
+  const first = await deletedGroup(handlers, 's1')
+  const hit = await groupAction(handlers, 'forget', 's1')
   assert.equal(hit.status, 200)
   assert.deepEqual(hit.body, { ok: true })
   assert.deepEqual(ledger.state.deleted.map((item) => item.sessionId), ['s2'])
   assert.equal(ledger.writes, 1)
-  const miss = response()
-  await handlers.get('/api/session-manager/forget')(request('s9'), miss)
-  assert.equal(miss.status, 200)
+  const miss = await post(handlers, 'forget', { sessionId: 's1', revision: first.revision })
+  assert.equal(miss.status, 409)
   assert.equal(ledger.writes, 1)
 })
 
@@ -2876,7 +2984,7 @@ test('删除路由:子 agent 会话拒绝,不触碰产物', skipMissingDeps, asy
   for (const header of DERIVED_HEADERS) {
     const { handlers } = makeCtx({ archivedIds: ['s1'], headers: [header], agents: new Map() })
     const res = response()
-    await handlers.get('/api/session-manager/delete')(request('s1'), res)
+    await confirmedDelete(handlers, 's1', res)
     assert.equal(res.status, 400)
     assert.deepEqual(res.body, { error: MESSAGES.derivedSession })
   }
@@ -2904,7 +3012,7 @@ test('重挂载路由:子 agent 会话拒绝,不写工作区归属行', skipMiss
       ledger: makeLedgerDomain([{ sessionId: 's1', path: LEDGER_FIXTURE_PATH, deletedAt: 1 }]),
     })
     const res = response()
-    await handlers.get('/api/session-manager/remount')(request('s1'), res)
+    await groupAction(handlers, 'remount', 's1', res)
     assert.equal(res.status, 400)
     assert.deepEqual(res.body, { error: MESSAGES.derivedSession })
     assert.deepEqual(workspace.attachCalls, [])
@@ -2930,7 +3038,7 @@ test('会话创建事件:子 agent 会话不触发归档评估(不列会话)', s
 // ── 删除父会话:级联回收派生子会话产物 ──
 
 async function makeCascadeArtifacts(ids) {
-  const root = await mkdtemp(path.join(tmpdir(), 'sm-cascade-'))
+  const root = await mkdtemp(path.join(sessionsRoot, 'sm-cascade-'))
   const paths = {}
   for (const id of ids) {
     await mkdir(path.join(root, id), { recursive: true })
@@ -2940,7 +3048,7 @@ async function makeCascadeArtifacts(ids) {
   return { root, paths, cleanup: () => rm(root, { recursive: true, force: true }) }
 }
 
-test('删除父会话:级联回收全部派生子会话且不记台账(子会话不可重挂载)', skipMissingDeps, async () => {
+test('SES-01b 删除父会话:多级子目录写入主记录，子会话不可独立挂载', skipMissingDeps, async () => {
   const artifacts = await makeCascadeArtifacts(['p', 'c', 'g'])
   try {
     const headers = [
@@ -2957,13 +3065,14 @@ test('删除父会话:级联回收全部派生子会话且不记台账(子会话
     const trashed = []
     const res = response()
     await withTrashStub(async (target) => { trashed.push(target) }, async () => {
-      await handlers.get('/api/session-manager/delete')(request('p'), res)
+      await confirmedDelete(handlers, 'p', res)
     })
     assert.equal(res.status, 200)
     assert.deepEqual(res.body.cascade, { deleted: ['c', 'g'], failed: [] })
     assert.deepEqual(trashed.sort(), [artifacts.paths.p, artifacts.paths.c, artifacts.paths.g].sort())
-    // 台账只服务「还原后重挂载」;重挂载明确拒绝子会话,写进去只会留下点击必 400 的面板行
     assert.deepEqual(ledger.state.deleted.map((item) => item.sessionId), ['p'])
+    assert.deepEqual(ledger.state.deleted[0].children?.map(({ sessionId, parentSession, path }) => [sessionId, parentSession, path]),
+      [['c', 'p', artifacts.paths.c], ['g', 'c', artifacts.paths.g]])
   } finally {
     await artifacts.cleanup()
   }
@@ -3006,7 +3115,7 @@ test('删除父会话:子会话目录不存在按无产物处理,照常 detach �
     const trashed = []
     const res = response()
     await withTrashStub(async (target) => { trashed.push(target) }, async () => {
-      await handlers.get('/api/session-manager/delete')(request('p'), res)
+      await confirmedDelete(handlers, 'p', res)
     })
     assert.equal(res.status, 200)
     assert.equal(res.body.partial, undefined, '目录不存在的子会话不得误报 partial')
@@ -3020,7 +3129,7 @@ test('删除父会话:子会话目录不存在按无产物处理,照常 detach �
   }
 })
 
-test('删除父会话:子会话回收时目录 ENOENT 按无产物收尾,不误报 partial', skipMissingDeps, async () => {
+test('SES-09d 子会话回收时目录 ENOENT 且目录已离开，保留待核对线索', skipMissingDeps, async () => {
   const artifacts = await makeCascadeArtifacts(['p', 'c'])
   try {
     const headers = [
@@ -3048,26 +3157,27 @@ test('删除父会话:子会话回收时目录 ENOENT 按无产物收尾,不误�
       trashPath: async (target) => {
         trashCalls.push(path.basename(target))
         if (path.basename(target) === 'c') {
-          // 目标目录在探测与回收之间消失:文件系统 rename ENOENT(非命令缺失)
+          await rename(target, target + '-os')
           throw Object.assign(new Error('directory vanished'), { code: 'ENOENT', errno: -2, syscall: 'rename', path: target })
         }
       },
     }, async () => {
-      await handlers.get('/api/session-manager/delete')(request('p'), res)
+      await confirmedDelete(handlers, 'p', res)
     })
     assert.equal(res.status, 200)
-    assert.equal(res.body.partial, undefined)
-    assert.deepEqual(res.body.cascade, { deleted: ['c'], failed: [] })
+    assert.equal(res.body.partial, true)
+    assert.deepEqual(res.body.cascade.deleted, [])
+    assert.equal(res.body.cascade.failed[0].sessionId, 'c')
     assert.deepEqual(trashCalls, ['p', 'c'], '目录消失的子会话不得降级到回收区')
-    assert.deepEqual(workspace.sessionIds, [], '子会话必须照常 detach')
-    assert.deepEqual(registry.state.archivedSessionIds, [], '子会话必须照常清归档')
-    assert.deepEqual(ledger.state.deleted.map((item) => item.sessionId), ['p'])
+    assert.deepEqual(workspace.sessionIds, ['c'])
+    assert.deepEqual(registry.state.archivedSessionIds, ['c'])
+    assert.equal(ledger.state.deleted[0].children[0].pending, true)
   } finally {
     await artifacts.cleanup()
   }
 })
 
-test('删除父会话:级联子会话不写已删除台账,台账写入仍只此一次', skipMissingDeps, async () => {
+test('SES-01b 删除父会话:主目录和子目录移走后分别更新同一条台账', skipMissingDeps, async () => {
   const artifacts = await makeCascadeArtifacts(['p', 'c'])
   try {
     const headers = [
@@ -3090,11 +3200,11 @@ test('删除父会话:级联子会话不写已删除台账,台账写入仍只此
     })
     const res = response()
     await withTrashStub(async () => {}, async () => {
-      await handlers.get('/api/session-manager/delete')(request('p'), res)
+      await confirmedDelete(handlers, 'p', res)
     })
     assert.equal(res.status, 200)
     assert.deepEqual(res.body.cascade, { deleted: ['c'], failed: [] })
-    assert.deepEqual(writes, [['p']], '级联子会话不得进入已删除台账(只写父会话一条)')
+    assert.ok(writes.length >= 2 && writes.every(ids => ids.length === 1 && ids[0] === 'p'), '预登记和结算仅更新主记录')
   } finally {
     await artifacts.cleanup()
   }
@@ -3116,7 +3226,7 @@ test('删除父会话:子会话运行中拒绝整次删除,父产物不动', ski
     const trashed = []
     const res = response()
     await withTrashStub(async (target) => { trashed.push(target) }, async () => {
-      await handlers.get('/api/session-manager/delete')(request('p'), res)
+      await confirmedDelete(handlers, 'p', res)
     })
     assert.equal(res.status, 400)
     assert.deepEqual(res.body, { error: MESSAGES.descendantRunning })
@@ -3142,7 +3252,7 @@ test('删除父会话:普通 fork 不随父级联(只回收父目录)', skipMiss
     const trashed = []
     const res = response()
     await withTrashStub(async (target) => { trashed.push(target) }, async () => {
-      await handlers.get('/api/session-manager/delete')(request('p'), res)
+      await confirmedDelete(handlers, 'p', res)
     })
     assert.equal(res.status, 200)
     assert.equal(res.body.cascade, undefined)
@@ -3153,7 +3263,7 @@ test('删除父会话:普通 fork 不随父级联(只回收父目录)', skipMiss
   }
 })
 
-test('删除父会话:父产物缺失的幽灵清理同样级联子会话', skipMissingDeps, async () => {
+test('SES-01b 删除父会话:父产物缺失的幽灵清理仍保留子记录', skipMissingDeps, async () => {
   const artifacts = await makeCascadeArtifacts(['c'])
   try {
     const headers = [
@@ -3169,12 +3279,14 @@ test('删除父会话:父产物缺失的幽灵清理同样级联子会话', skip
     const trashed = []
     const res = response()
     await withTrashStub(async (target) => { trashed.push(target) }, async () => {
-      await handlers.get('/api/session-manager/delete')(request('p'), res)
+      await confirmedDelete(handlers, 'p', res)
     })
     assert.equal(res.status, 200)
     assert.deepEqual(res.body.cascade, { deleted: ['c'], failed: [] })
     assert.deepEqual(trashed, [artifacts.paths.c])
-    assert.deepEqual(ledger.state.deleted.map((item) => item.sessionId), [], '幽灵清理不记台账,级联子会话同样不记')
+    assert.deepEqual(ledger.state.deleted.map((item) => item.sessionId), ['p'])
+    assert.equal(ledger.state.deleted[0].missing, true)
+    assert.equal(ledger.state.deleted[0].children[0].path, artifacts.paths.c)
   } finally {
     await artifacts.cleanup()
   }
@@ -3198,7 +3310,7 @@ test('删除父会话:子会话回收失败时如实返回 partial 与失败清�
       trashPath: async (target) => { if (path.basename(target) === 'c') throw new Error('gio: not found') },
       moveToQuarantine: async () => { throw new Error('EXDEV') },
     }, async () => {
-      await handlers.get('/api/session-manager/delete')(request('p'), res)
+      await confirmedDelete(handlers, 'p', res)
     })
     assert.equal(res.status, 200)
     assert.equal(res.body.partial, true)
@@ -3219,6 +3331,573 @@ const CASCADE_HEADERS = [
   { ...HEADER, id: 'p' },
   { ...HEADER, id: 'c', origin: 'subagent', parentSession: 'p', delegationDepth: 1 },
 ]
+
+async function recycledGroup(t, { manual = [], missing = [] } = {}) {
+  const headers = [...CASCADE_HEADERS, { ...CASCADE_HEADERS[1], id: 'g', parentSession: 'c', delegationDepth: 2 }]
+  const artifacts = await makeCascadeArtifacts(headers.map(h => h.id).filter(id => !missing.includes(id)))
+  t.after(artifacts.cleanup)
+  const agents = new Map()
+  const workspace = makeWorkspace(HEADER.cwd, ['p'])
+  const log = id => path.join(artifacts.root, id, 'session.jsonl.zstd')
+  const manualDir = id => path.join(artifacts.root, 'recycled-' + id)
+  const bundle = makeCtx({ archivedIds: ['p'], headers, agents, workspaces: [workspace],
+    sessionPersistence: { async stat(id) {
+      if (!await access(log(id)).then(() => true, () => false)) return undefined
+      return { header: headers.find(h => h.id === id), location: { kind: 'jsonl', path: log(id) } }
+    } } })
+  const res = response()
+  await withTrashStub(async target => {
+    const id = path.basename(target)
+    if (!manual.includes(id)) throw new Error('OS unavailable')
+    await rename(target, manualDir(id))
+  }, () => confirmedDelete(bundle.handlers, 'p', res))
+  assert.equal(res.status, 200)
+  assert.equal(res.body.partial, undefined)
+  return { ...bundle, workspace, log, agents, headers, restore: () => groupAction(bundle.handlers, 'remount', 'p'),
+    manualRestore: id => rename(manualDir(id), artifacts.paths[id]) }
+}
+
+test('SES-01b 整组移回暂存并只重挂主会话', skipMissingDeps, async t => {
+  const { restore, log, ledger, workspace } = await recycledGroup(t)
+  const res = await restore()
+  assert.equal(res.status, 200)
+  assert.equal(res.body.partial, undefined)
+  for (const id of ['p', 'c', 'g']) assert.equal(await readFile(log(id), 'utf8'), 'log-bytes')
+  assert.deepEqual(workspace.attachCalls, ['p'])
+  assert.deepEqual(ledger.state.deleted, [])
+})
+
+test('SES-01b 混合手工与暂存：留账至最后一项找回，重试不重复挂载', skipMissingDeps, async t => {
+  const { restore, log, ledger, workspace, manualRestore } = await recycledGroup(t, { manual: ['c'] })
+  const first = await restore()
+  assert.equal(first.body.partial, true)
+  assert.match(first.body.message, /c.*回收站/)
+  assert.equal(ledger.state.deleted.length, 1)
+  assert.equal(await readFile(log('g'), 'utf8'), 'log-bytes')
+  assert.deepEqual(workspace.attachCalls, ['p'])
+  await manualRestore('c')
+  assert.deepEqual((await restore()).body, { ok: true })
+  assert.deepEqual(workspace.attachCalls, ['p'])
+  assert.deepEqual(ledger.state.deleted, [])
+})
+
+test('SES-01b 幽灵主目录不可造回，仍移回可找回的子目录，明确报告缺失', skipMissingDeps, async t => {
+  const { restore, log, workspace } = await recycledGroup(t, { missing: ['p'] })
+  const res = await restore()
+  assert.equal(res.body.partial, true)
+  assert.match(res.body.message, /主会话.*缺失/)
+  assert.deepEqual(workspace.attachCalls, [])
+  for (const id of ['c', 'g']) assert.equal(await readFile(log(id), 'utf8'), 'log-bytes')
+})
+
+test('SES-01c 子会话恢复运行时不移回子目录，保持手工恢复入口', skipMissingDeps, async t => {
+  const { restore, log, ledger, agents } = await recycledGroup(t)
+  agents.set('c', { status: 'running' })
+  const res = await restore()
+  assert.equal(res.body.partial, true)
+  assert.match(res.body.message, /c.*运行/)
+  await assert.rejects(access(log('c')))
+  assert.equal(ledger.state.deleted.length, 1)
+  agents.clear()
+  assert.deepEqual((await restore()).body, { ok: true })
+})
+
+test('SES-01c 重挂载未结束，同根重入、移除台账均不受理', skipMissingDeps, async t => {
+  const { handlers, restore, workspace, ledger } = await recycledGroup(t)
+  let release, entered
+  const gate = new Promise(resolve => { release = resolve })
+  const ready = new Promise(resolve => { entered = resolve })
+  const attach = workspace.attachSession
+  workspace.attachSession = async id => { entered(); await gate; await attach(id) }
+  const first = restore()
+  await Promise.race([ready, first])
+  try {
+    assert.notEqual((await groupAction(handlers, 'forget', 'p')).status, 200)
+    assert.equal(ledger.state.deleted.length, 1)
+    assert.notEqual((await restore()).status, 200)
+  } finally { release(); await first }
+  assert.deepEqual(workspace.attachCalls, ['p'])
+})
+
+for (const reason of ['无台账', 'live 残留', '主会话运行', '错原位置', '读取期间恢复运行']) {
+  test(`SES-03 ${reason}，禁止直接挂载`, skipMissingDeps, async () => {
+    const workspace = makeWorkspace(HEADER.cwd, [])
+    const agents = new Map()
+    if (reason === '主会话运行') agents.set('s1', { status: 'running' })
+    const { handlers, ledger } = makeCtx({ archivedIds: [], headers: [HEADER], agents, workspaces: [workspace],
+      ledger: makeLedgerDomain(reason === '无台账' ? [] : [{ sessionId: 's1', path: reason === '错原位置' ? GHOST_DIR : LEDGER_FIXTURE_PATH, deletedAt: 1 }]),
+      sessionPersistence: { async stat() {
+        if (reason === '读取期间恢复运行') agents.set('s1', { status: 'running' })
+        return reason === 'live 残留' ? undefined : restoredPersistence.stat()
+      } } })
+    assert.notEqual((await groupAction(handlers, 'remount', 's1')).status, 200)
+    assert.deepEqual(workspace.attachCalls, [])
+    assert.equal(ledger.writes, 0)
+  })
+}
+
+for (const reason of ['暂存越界', '原位置越界', '暂存伪装为同名前缀', '原位置父级链接', '暂存目录链接', '暂存日志缺失']) {
+  test(`SES-03 ${reason}，不移动、不删除、不挂载`, skipMissingDeps, async t => {
+    const project = await mkdtemp(path.join(sessionsRoot, 'sm-guard-'))
+    t.after(() => rm(project, { recursive: true, force: true }))
+    const outside = await mkdtemp(path.join(tmpdir(), 'sm-outside-'))
+    t.after(() => rm(outside, { recursive: true, force: true }))
+    if (reason === '原位置父级链接') {
+      await rm(project, { recursive: true })
+      await symlink(outside, project, 'junction')
+    }
+    const heldPath = path.join(reason === '暂存越界' ? outside : process.env.DSH_QUARANTINE_DIR,
+      reason === '暂存伪装为同名前缀' ? 's1-impostor-42' : 's1-42')
+    await mkdir(process.env.DSH_QUARANTINE_DIR, { recursive: true })
+    if (reason === '暂存目录链接') await symlink(outside, heldPath, 'junction')
+    else await mkdir(heldPath)
+    t.after(() => rm(heldPath, { recursive: true, force: true }))
+    if (reason !== '暂存日志缺失') await writeFile(path.join(heldPath, 'session.jsonl'), 'held')
+    const original = path.join(reason === '原位置越界' ? outside : project, 's1')
+    const { handlers, ledger } = makeCtx({ archivedIds: [], headers: [], agents: new Map(),
+      sessionPersistence: { stat: async () => undefined }, ledger: makeLedgerDomain([{ sessionId: 's1', path: original, heldPath, deletedAt: 1 }]) })
+    const res = await groupAction(handlers, 'remount', 's1')
+    assert.notEqual(res.status, 200)
+    await assert.rejects(access(original))
+    await access(heldPath)
+    assert.equal(ledger.writes, 0)
+  })
+}
+
+test('SES-04 超量台账保留待取暂存和子目录，仍裁普通旧历史', skipMissingDeps, async (t) => {
+  const artifact = await makeLocatedArtifact()
+  t.after(artifact.cleanup)
+  const entries = Array.from({ length: 250 }, (_, i) => ({ sessionId: `old${i}`, path: `p${i}`, deletedAt: i }))
+  entries.push({ sessionId: 'held', path: 'q', heldPath: 'x', deletedAt: 0 },
+    { sessionId: 'group', path: 'g', children: [{ sessionId: 'c', parentSession: 'group', path: 'c', heldPath: 'y' }], deletedAt: 0 })
+  const { handlers, ledger } = makeCtx({ archivedIds: ['s1'], headers: [HEADER], agents: IDLE_S1,
+    ledger: makeLedgerDomain(entries), sessionPersistence: statPersistence(() => ({ path: artifact.locatedPath })) })
+  const res = response()
+  await withTrashStub(async () => {}, () => confirmedDelete(handlers, 's1', res))
+  assert.equal(res.status, 200)
+  const result = ledger.state.deleted.map(x => x.sessionId)
+  assert.ok(result.includes('held') && result.includes('group') && !result.includes('old249'))
+})
+
+test('SES-04 重删不能覆盖同 ID 未取回的子目录', skipMissingDeps, async (t) => {
+  const artifact = await makeLocatedArtifact()
+  t.after(artifact.cleanup)
+  const { handlers, ledger } = makeCtx({ archivedIds: ['s1'], headers: [HEADER], agents: IDLE_S1,
+    ledger: makeLedgerDomain([{ sessionId: 's1', path: artifact.locatedDir, deletedAt: 1,
+      children: [{ sessionId: 'c', parentSession: 's1', path: 'c', heldPath: 'y' }] }]),
+    sessionPersistence: statPersistence(() => ({ path: artifact.locatedPath })) })
+  const res = response()
+  const trashed = []
+  await withTrashStub(async path => trashed.push(path), () => confirmedDelete(handlers, 's1', res))
+  assert.deepEqual(trashed, [])
+  assert.equal(ledger.writes, 0)
+  assert.match(res.body.error, /已删除/)
+})
+
+for (const event of ['子会话改为分叉', '子归档清理失败', '子回收期间恢复运行', '主会话台账写入期间恢复运行']) {
+  test(`SES-01c ${event}，保留未完成动作及已移走的线索`, skipMissingDeps, async (t) => {
+    const artifacts = await makeCascadeArtifacts(['p', 'c'])
+    t.after(artifacts.cleanup)
+    const headers = [...CASCADE_HEADERS]
+    const agents = new Map(IDLE_PC)
+    const workspace = makeWorkspace(HEADER.cwd, ['p', 'c'])
+    const { handlers, registry, ledger } = makeCtx({ archivedIds: ['p', 'c'], headers, agents, workspaces: [workspace],
+      sessionPersistence: { async stat(id) {
+        return { header: headers.find(h => h.id === id), location: { kind: 'jsonl', path: path.join(artifacts.paths[id], 'session.jsonl.zstd') } }
+      } } })
+    const remove = registry.unarchiveSession
+    registry.unarchiveSession = async id => {
+      if (event === '子归档清理失败' && id === 'c') throw new Error('archive boom')
+      await remove(id)
+    }
+    const write = ledger.global.set
+    ledger.global.set = async next => {
+      if (event.startsWith('主会话') && !next.deleted[0]?.pending) agents.set('p', { status: 'running' })
+      await write(next)
+    }
+    const res = response()
+    const trashed = []
+    await withTrashStub(async target => {
+      trashed.push(path.basename(target))
+      if (event === '子会话改为分叉') headers[1] = { ...headers[1], origin: 'side' }
+      if (event === '子回收期间恢复运行' && path.basename(target) === 'c') agents.set('c', { status: 'running' })
+    }, () => confirmedDelete(handlers, 'p', res))
+    assert.equal(res.body.partial, true)
+    if (event === '子会话改为分叉' || event.startsWith('主会话')) assert.deepEqual(trashed, ['p'])
+    else assert.equal(ledger.state.deleted[0].children[0].sessionId, 'c')
+    if (event.startsWith('主会话')) assert.deepEqual(workspace.sessionIds, ['p', 'c'])
+    if (event === '子回收期间恢复运行') assert.deepEqual(workspace.sessionIds, ['c'])
+    if (event === '子归档清理失败') assert.equal(res.body.cascade.failed[0].sessionId, 'c')
+  })
+}
+
+test('SES-01c 执行前最后一次枚举期间日志有写入，拒绝误回收', skipMissingDeps, async t => {
+  const artifact = await makeLocatedArtifact()
+  t.after(artifact.cleanup)
+  let scans = 0
+  const { handlers } = makeCtx({ archivedIds: ['s1'], agents: IDLE_S1,
+    headers: async () => {
+      if (++scans === 4) await writeFile(artifact.locatedPath, 'just written')
+      return [HEADER]
+    }, sessionPersistence: statPersistence(() => ({ path: artifact.locatedPath })) })
+  const res = response()
+  const trashed = []
+  await withTrashStub(async target => trashed.push(target), () => confirmedDelete(handlers, 's1', res))
+  assert.deepEqual(trashed, [])
+  assert.equal(res.status, 409)
+})
+
+test('SES-01c 子项变为普通分叉后，停止整支级联，而非只跳过本项', skipMissingDeps, async t => {
+  const artifacts = await makeCascadeArtifacts(['p', 'c', 'g'])
+  t.after(artifacts.cleanup)
+  const headers = [...CASCADE_HEADERS, { ...CASCADE_HEADERS[1], id: 'g', parentSession: 'c', delegationDepth: 2 }]
+  const { handlers } = makeCtx({ archivedIds: ['p'], agents: IDLE_PC, headers,
+    sessionPersistence: { async stat(id) { return { header: headers.find(h => h.id === id),
+      location: { kind: 'jsonl', path: path.join(artifacts.paths[id], 'session.jsonl.zstd') } } } } })
+  const trashed = []
+  const res = response()
+  await withTrashStub(async target => {
+    trashed.push(path.basename(target))
+    headers[1] = { ...headers[1], origin: 'side' }
+  }, () => confirmedDelete(handlers, 'p', res))
+  assert.deepEqual(trashed, ['p'])
+  assert.equal(res.body.cascade.failed.length, 2)
+})
+
+test('SES-01b 主目录在系统回收站时，先取回仍可恢复的子目录，保留入口', skipMissingDeps, async t => {
+  const { restore, log, manualRestore, workspace, ledger } = await recycledGroup(t, { manual: ['p'] })
+  const first = await restore()
+  assert.equal(first.body.partial, true)
+  assert.match(first.body.message, /系统回收站/)
+  assert.deepEqual(workspace.attachCalls, [])
+  assert.equal(ledger.state.deleted.length, 1)
+  for (const id of ['c', 'g']) await access(log(id))
+  await manualRestore('p')
+  assert.deepEqual((await restore()).body, { ok: true })
+  assert.deepEqual(workspace.attachCalls, ['p'])
+})
+
+test('SES-03 旧单文件记录已手动还原且持久层选中同一日志，仍可挂载', skipMissingDeps, async () => {
+  const workspace = makeWorkspace(HEADER.cwd, [])
+  const { handlers } = makeCtx({ archivedIds: [], headers: [HEADER], agents: new Map(), workspaces: [workspace],
+    sessionPersistence: restoredPersistence,
+    ledger: makeLedgerDomain([{ sessionId: 's1', path: path.join(LEDGER_FIXTURE_PATH, 'session.jsonl'), deletedAt: 1 }]) })
+  const result = await groupAction(handlers, 'remount', 's1')
+  assert.equal(result.status, 200)
+  assert.deepEqual(workspace.attachCalls, ['s1'])
+})
+
+for (const failure of ['系统回收后命令报错', '系统回收后重建同名目录', '暂存复制后源仍存在', '未搬移']) {
+  test(`SES-09c ${failure}，核对两端后保留未决线索或回退旧历史`, skipMissingDeps, async t => {
+    const artifact = await makeLocatedArtifact()
+    t.after(artifact.cleanup)
+    const workspace = makeWorkspace(HEADER.cwd, ['s1'])
+    const previous = { sessionId: 's1', path: 'old', deletedAt: 1 }
+    const { handlers, ledger, registry } = makeCtx({ archivedIds: ['s1'], agents: IDLE_S1, headers: [HEADER],
+      ledger: makeLedgerDomain([previous]), workspaces: [workspace], sessionPersistence: statPersistence(() => ({ path: artifact.locatedPath })) })
+    const res = response()
+    await withExecutorStub({
+      async trashPath(target) {
+        if (failure.startsWith('系统')) await rename(target, target + '-os')
+        if (failure.endsWith('同名目录')) {
+          await mkdir(target)
+          await writeFile(artifact.locatedPath, 'replacement')
+        }
+        throw new Error('timeout')
+      },
+      async moveToQuarantine(_from, _dir, { heldPath }) {
+        if (failure.startsWith('暂存')) await mkdir(heldPath, { recursive: true })
+        throw new Error('copy failed')
+      },
+    }, () => confirmedDelete(handlers, 's1', res))
+    assert.notEqual(res.status, 200)
+    assert.deepEqual(workspace.sessionIds, ['s1'])
+    assert.deepEqual(registry.archivedSessionIds, ['s1'])
+    if (failure === '未搬移') assert.deepEqual(ledger.state.deleted, [previous])
+    else {
+      const entry = await deletedGroup(handlers, 's1')
+      assert.equal(entry.pending, true)
+      assert.equal(entry.path, artifact.locatedDir)
+      if (failure.startsWith('暂存')) {
+        await access(entry.heldPath)
+        await access(artifact.locatedPath)
+      }
+    }
+  })
+}
+
+for (const failure of ['预登记失败', '暂存后结算失败']) {
+  test(`SES-09 最后子项${failure}，重开仍能核实并找回全组`, skipMissingDeps, async t => {
+    const artifacts = await makeCascadeArtifacts(['p', 'c'])
+    t.after(artifacts.cleanup)
+    const log = id => path.join(artifacts.paths[id], 'session.jsonl.zstd')
+    const workspace = makeWorkspace(HEADER.cwd, ['p', 'c'])
+    const options = { headers: CASCADE_HEADERS, agents: IDLE_PC, workspaces: [workspace],
+      sessionPersistence: { async stat(id) {
+        if (!await access(log(id)).then(() => true, () => false)) return undefined
+        return { header: CASCADE_HEADERS.find(h => h.id === id), location: { kind: 'jsonl', path: log(id) } }
+      } } }
+    const { handlers, ledger, registry } = makeCtx({ ...options, archivedIds: ['p', 'c'] })
+    const write = ledger.global.set
+    let childAttempted = false
+    ledger.global.set = async next => {
+      if (failure === '预登记失败' ? next.deleted[0]?.children?.length : childAttempted) throw new Error('disk full')
+      await write(next)
+    }
+    const res = response()
+    await withTrashStub(async target => {
+      if (path.basename(target) === 'c') childAttempted = true
+      throw new Error('OS unavailable')
+    }, () => confirmedDelete(handlers, 'p', res))
+    assert.equal(res.body.partial, true)
+    assert.equal(res.body.cascade.failed[0].sessionId, 'c')
+    assert.deepEqual(workspace.sessionIds, ['c'])
+    assert.deepEqual(registry.archivedSessionIds, ['c'])
+    const saved = ledger.schema.parse(JSON.parse(JSON.stringify(ledger.state)))
+    const reopened = makeCtx({ ...options, archivedIds: ['c'], ledger: makeLedgerDomain(saved.deleted) })
+    const entry = await deletedGroup(reopened.handlers, 'p')
+    if (failure === '预登记失败') {
+      assert.equal(childAttempted, false)
+      await access(log('c'))
+    } else {
+      assert.equal(childAttempted, true)
+      await assert.rejects(access(log('c')))
+      const child = entry.children?.[0]
+      assert.equal(child?.pending, true)
+      assert.equal(child.parentSession, 'p')
+      await access(path.join(child.heldPath, 'session.jsonl.zstd'))
+    }
+    assert.deepEqual((await groupAction(reopened.handlers, 'remount', 'p')).body, { ok: true })
+    for (const id of ['p', 'c']) assert.equal(await readFile(log(id), 'utf8'), 'log-bytes')
+    assert.deepEqual(workspace.attachCalls, ['p'])
+    assert.deepEqual(reopened.ledger.state.deleted, [])
+  })
+}
+
+for (const change of ['台账写入超时', '写入期间日志被改写', '写入期间恢复运行']) {
+  test(`SES-09 主项预登记${change}，不处置、不解绑`, skipMissingDeps, async t => {
+    const artifact = await makeLocatedArtifact()
+    t.after(artifact.cleanup)
+    const agents = new Map(IDLE_S1)
+    const workspace = makeWorkspace(HEADER.cwd, ['s1'])
+    const { handlers, ledger, registry } = makeCtx({ archivedIds: ['s1'], headers: [HEADER], agents, workspaces: [workspace],
+      sessionPersistence: statPersistence(() => ({ path: artifact.locatedPath })) })
+    const write = ledger.global.set
+    const delayed = change === '台账写入超时'
+    let release
+    const gate = new Promise(resolve => { release = resolve })
+    if (delayed) {
+      const previous = indexModule.ledgerRuntime.opTimeoutMs
+      indexModule.ledgerRuntime.opTimeoutMs = 50
+      t.after(() => { indexModule.ledgerRuntime.opTimeoutMs = previous })
+    }
+    ledger.global.set = async next => {
+      if (delayed) await gate
+      else if (change.endsWith('改写')) await writeFile(artifact.locatedPath, 'new tail')
+      else agents.set('s1', { status: 'running' })
+      await write(next)
+    }
+    const res = response()
+    const moved = []
+    try {
+      await withTrashStub(async target => moved.push(target), () => confirmedDelete(handlers, 's1', res))
+      assert.notEqual(res.status, 200)
+    } finally { release() }
+    assert.deepEqual(moved, [])
+    assert.deepEqual(workspace.sessionIds, ['s1'])
+    assert.deepEqual(registry.archivedSessionIds, ['s1'])
+    if (delayed) {
+      assert.match(res.body.error, /台账.*(超时|未确认)/)
+      assert.equal((await deletedGroup(handlers, 's1')).pending, true)
+      await access(artifact.locatedPath)
+    } else assert.deepEqual(ledger.state.deleted, [])
+  })
+}
+
+for (const change of ['主日志改写', '主日志版本变化', '子日志改写', '子日志换代']) {
+  test(`SES-10 系统回收等待期间${change}，未获确认不得降级搬移`, skipMissingDeps, async t => {
+    const artifacts = await makeCascadeArtifacts(['p', 'c'])
+    t.after(artifacts.cleanup)
+    const workspace = makeWorkspace(HEADER.cwd, ['p', 'c'])
+    const affected = change.startsWith('主') ? 'p' : 'c'
+    const log = id => path.join(artifacts.paths[id], 'session.jsonl.zstd')
+    let changed = false
+    const { handlers, registry } = makeCtx({ headers: CASCADE_HEADERS, archivedIds: ['p', 'c'], agents: IDLE_PC, workspaces: [workspace],
+      sessionPersistence: { async stat(id) {
+        const switched = id === affected && changed
+        return { header: CASCADE_HEADERS.find(h => h.id === id), revision: switched && change.endsWith('版本变化') ? 'new' : 'old',
+          location: { kind: 'jsonl', path: switched && change.endsWith('换代') ? path.join(artifacts.paths[id], 'session.v4.jsonl') : log(id) } }
+      } } })
+    if (change.endsWith('换代')) await writeFile(path.join(artifacts.paths.c, 'session.v4.jsonl'), 'other')
+    const res = response()
+    await withTrashStub(async target => {
+      if (path.basename(target) !== affected) return rename(target, target + '-os')
+      changed = true
+      if (change.endsWith('改写')) await writeFile(log(affected), 'new content')
+      throw new Error('OS unavailable')
+    }, () => confirmedDelete(handlers, 'p', res))
+    if (affected === 'p') assert.equal(res.status, 409)
+    else {
+      assert.equal(res.body.partial, true)
+      assert.deepEqual(res.body.cascade.failed.map(item => item.sessionId), ['c'])
+    }
+    assert.equal(await readFile(log(affected), 'utf8'), change.endsWith('改写') ? 'new content' : 'log-bytes')
+    assert.ok(workspace.sessionIds.includes(affected))
+    assert.ok(registry.archivedSessionIds.includes(affected))
+  })
+}
+
+for (const change of ['父项移走', '无关写入']) {
+  test(`SES-06 ${change}改变旧代全库摘要，不改变未动日志的身份`, skipMissingDeps, async t => {
+    const artifacts = await makeCascadeArtifacts(['p', 'c'])
+    t.after(artifacts.cleanup)
+    let corpus = 0
+    const snapshot = header => ({ header, revision: `file:${corpus}`, formatStatus: 'migration-required',
+      location: { kind: 'jsonl', path: path.join(artifacts.paths[header.id], 'session.jsonl.zstd') } })
+    const { handlers, ledger } = makeCtx({ archivedIds: ['p'], headers: CASCADE_HEADERS, agents: IDLE_PC,
+      sessionPersistence: { list: async () => CASCADE_HEADERS.map(snapshot), stat: async id => snapshot(CASCADE_HEADERS.find(h => h.id === id)) } })
+    const { revision } = (await preview(handlers, 'p')).body
+    if (change === '无关写入') corpus++
+    const moved = []
+    await withTrashStub(async target => {
+      await rename(target, target + '-held')
+      moved.push(path.basename(target))
+      corpus++
+    }, async () => {
+      const res = await post(handlers, 'delete', { sessionId: 'p', revision })
+      assert.equal(res.status, 200)
+      assert.deepEqual(moved, ['p', 'c'])
+      assert.deepEqual(ledger.state.deleted[0].children.map(item => item.sessionId), ['c'])
+    })
+  })
+}
+
+for (const change of ['目录替换', '等长日志替换', '格式切换', '当前代版本变化']) {
+  test(`SES-06 ${change}不得沿用旧确认`, skipMissingDeps, async t => {
+    const artifacts = await makeCascadeArtifacts(['p'])
+    t.after(artifacts.cleanup)
+    const dir = artifacts.paths.p
+    const file = path.join(dir, 'session.jsonl.zstd')
+    const header = CASCADE_HEADERS[0]
+    const snapshot = { header, revision: 'r1', formatStatus: change === '当前代版本变化' ? 'current' : 'migration-required',
+      location: { kind: 'jsonl', path: file } }
+    const { handlers } = makeCtx({ archivedIds: ['p'], headers: [header], agents: IDLE_PC,
+      sessionPersistence: { stat: async () => snapshot } })
+    const { revision } = (await preview(handlers, 'p')).body
+    if (change === '目录替换') {
+      await rename(dir, dir + '-old')
+      await mkdir(dir)
+      await rename(path.join(dir + '-old', path.basename(file)), file)
+    } else if (change === '等长日志替换') {
+      await rename(file, file + '-old')
+      await writeFile(file, 'new-bytes')
+    } else if (change === '格式切换') snapshot.formatStatus = 'current'
+    else snapshot.revision = 'r2'
+    const moved = []
+    await withTrashStub(async target => moved.push(target), async () => {
+      const res = await post(handlers, 'delete', { sessionId: 'p', revision })
+      assert.equal(res.status, 409)
+      assert.deepEqual(moved, [])
+    })
+  })
+}
+
+test('SES-06 物理日志未变但持久层已选中同标识的另一创建身份，不回收', skipMissingDeps, async t => {
+  const artifacts = await makeCascadeArtifacts(['p'])
+  t.after(artifacts.cleanup)
+  const header = { ...CASCADE_HEADERS[0], createdAt: 1 }
+  const snapshot = { header, revision: 'file:1', formatStatus: 'migration-required',
+    location: { kind: 'jsonl', path: path.join(artifacts.paths.p, 'session.jsonl.zstd') } }
+  const { handlers } = makeCtx({ archivedIds: ['p'], headers: [header], agents: IDLE_PC,
+    sessionPersistence: { stat: async () => snapshot } })
+  const { revision } = (await preview(handlers, 'p')).body
+  snapshot.header = { ...header, createdAt: 2 }
+  const moved = []
+  await withTrashStub(async target => moved.push(target), async () => {
+    const res = await post(handlers, 'delete', { sessionId: 'p', revision })
+    assert.deepEqual(moved, [])
+    assert.notEqual(res.status, 200)
+  })
+})
+
+test('SES-01a 同层清单换序不作内容变化，当前压缩代日志可确认删除', skipMissingDeps, async t => {
+  const artifacts = await makeCascadeArtifacts(['p', 'c', 'd'])
+  t.after(artifacts.cleanup)
+  const headers = [...CASCADE_HEADERS, { ...CASCADE_HEADERS[1], id: 'd' }]
+  const snapshots = new Map()
+  for (const header of headers) {
+    const dir = artifacts.paths[header.id]
+    const file = path.join(dir, 'session.v4.jsonl.zstd')
+    await rename(path.join(dir, 'session.jsonl.zstd'), file)
+    snapshots.set(header.id, { header, revision: 'v4', location: { kind: 'jsonl', path: file } })
+  }
+  const { handlers } = makeCtx({ archivedIds: ['p'], headers: async () => headers.reverse(), agents: IDLE_PC,
+    sessionPersistence: { list: async () => [...snapshots.values()], stat: async id => snapshots.get(id) } })
+  const res = response()
+  const trashed = []
+  await withTrashStub(async target => trashed.push(path.basename(target)), () => confirmedDelete(handlers, 'p', res))
+  assert.equal(res.status, 200)
+  assert.deepEqual(trashed, ['p', 'c', 'd'])
+})
+
+test('SES-01a 预览只列可达派生，明确缺失；预览本身零写', skipMissingDeps, async (t) => {
+  const artifacts = await makeCascadeArtifacts(['p', 'c', 'f', 'd'])
+  t.after(artifacts.cleanup)
+  const headers = [...CASCADE_HEADERS,
+    { id: 'g', parentSession: 'c', delegationDepth: 2 },
+    { id: 'f', parentSession: 'p', origin: 'side', delegationDepth: 1 },
+    { id: 'd', parentSession: 'f', origin: 'subagent' },
+    { id: 'o', parentSession: 'missing', origin: 'subagent' },
+    { id: 'x', parentSession: 'y', origin: 'subagent' },
+    { id: 'y', parentSession: 'x', origin: 'subagent' },
+  ]
+  const { handlers, ledger, registry, emitted } = makeCtx({ archivedIds: ['p'], headers, agents: IDLE_PC,
+    sessionPersistence: statPersistence(({ id }) => artifacts.paths[id] && { path: path.join(artifacts.paths[id], 'session.jsonl.zstd') }) })
+  const read = await preview(handlers, 'p')
+  assert.equal(read.status, 200)
+  assert.deepEqual(read.body.items?.map(x => [x.sessionId, x.missing, x.sizeBytes]), [['p', false, 9], ['c', false, 9], ['g', true, 0]])
+  assert.ok(read.body.revision)
+  assert.equal(ledger.writes, 0)
+  assert.deepEqual(registry.archivedSessionIds, ['p'])
+  assert.deepEqual(emitted, [])
+})
+
+for (const change of ['未预览', '新增子会话', '父日志变更', '子替换为分叉']) {
+  test(`SES-01a ${change}拒绝整次删除，无处置与台账变化`, skipMissingDeps, async (t) => {
+    const artifacts = await makeCascadeArtifacts(['p', 'c', 'd'])
+    t.after(artifacts.cleanup)
+    const headers = [...CASCADE_HEADERS]
+    const { handlers, ledger } = makeCtx({ archivedIds: ['p'], headers, agents: IDLE_PC,
+      sessionPersistence: statPersistence(({ id }) => ({ path: path.join(artifacts.paths[id], 'session.jsonl.zstd') })) })
+    const revision = change === '未预览' ? undefined : (await preview(handlers, 'p')).body.revision
+    if (change === '新增子会话') headers.push({ ...CASCADE_HEADERS[1], id: 'd' })
+    if (change === '父日志变更') await writeFile(path.join(artifacts.paths.p, 'session.jsonl.zstd'), 'new')
+    if (change === '子替换为分叉') headers[1] = { ...headers[1], origin: 'side' }
+    const trashed = []
+    await withTrashStub(async target => { trashed.push(target) }, async () => {
+      const res = await post(handlers, 'delete', { sessionId: 'p', revision })
+      assert.equal(res.status, 409)
+      assert.match(res.body.error, /预览/)
+    })
+    assert.deepEqual(trashed, [])
+    assert.equal(ledger.writes, 0)
+  })
+}
+
+test('SES-03 非独占后端、错目录和错身份不能授权删除', skipMissingDeps, async (t) => {
+  const artifacts = await makeCascadeArtifacts(['p', 'c'])
+  t.after(artifacts.cleanup)
+  const location = { kind: 'jsonl', path: path.join(artifacts.paths.p, 'session.jsonl.zstd') }
+  for (const snapshot of [
+    { location: { ...location, kind: 'sqlite' } }, { header: CASCADE_HEADERS[0] },
+    { location: { ...location, path: path.join(artifacts.paths.c, 'session.jsonl.zstd') } },
+    { location, header: CASCADE_HEADERS[1] },
+  ]) {
+    const { handlers } = makeCtx({ archivedIds: ['p'], headers: CASCADE_HEADERS.slice(0, 1), agents: IDLE_PC,
+      sessionPersistence: { stat: async () => snapshot } })
+    assert.equal((await preview(handlers, 'p')).status, 400)
+  }
+})
 
 for (const [name, missing, restored] of [
   ['扫描后代期间父会话恢复运行', false, false],
@@ -3251,7 +3930,7 @@ for (const [name, missing, restored] of [
     const trashed = []
     const res = response()
     await withTrashStub(async (target) => { trashed.push(target) }, async () => {
-      await handlers.get('/api/session-manager/delete')(request('p'), res)
+      await confirmedDelete(handlers, 'p', res)
     })
     assert.deepEqual({ trashed, attached: workspace.sessionIds }, { trashed: [], attached: ['p', 'c'] })
     assert.equal(res.status, restored ? 409 : 400)
@@ -3294,7 +3973,7 @@ for (const [step, change] of [
     const trashed = []
     const res = response()
     await withTrashStub(async (target) => { trashed.push(target) }, async () => {
-      await handlers.get('/api/session-manager/delete')(request('p'), res)
+      await confirmedDelete(handlers, 'p', res)
     })
     assert.deepEqual({ trashed, attached: workspace.sessionIds }, { trashed: [], attached: ['p', 'c'] })
     assert.equal(res.status, step === 'list' ? 409 : 400)
@@ -3325,7 +4004,7 @@ for (const [hasSibling, detachFailed] of [[false, false], [true, false], [false,
       trashed.push(target)
       agents.set('p', { status: 'running' })
     }, async () => {
-      await handlers.get('/api/session-manager/delete')(request('p'), res)
+      await confirmedDelete(handlers, 'p', res)
     })
     const retained = detachFailed ? ['p', 'c'] : hasSibling ? ['p', 'd'] : ['p']
     assert.deepEqual({ trashed, attached: workspace.sessionIds }, { trashed: [artifacts.paths.c], attached: retained })
@@ -3354,7 +4033,7 @@ for (const missing of [false, true]) {
       sessionPersistence: {
         async stat(id) {
           await Promise.resolve()
-          if (id === 'c') agents.set('c', { status: 'running' })
+          if (id === 'c' && trashed.length) agents.set('c', { status: 'running' })
           if (!artifacts.paths[id]) return undefined
           return { location: { kind: 'jsonl', path: path.join(artifacts.paths[id], 'session.jsonl.zstd') } }
         },
@@ -3363,7 +4042,7 @@ for (const missing of [false, true]) {
     const trashed = []
     const res = response()
     await withTrashStub(async (target) => { trashed.push(target) }, async () => {
-      await handlers.get('/api/session-manager/delete')(request('p'), res)
+      await confirmedDelete(handlers, 'p', res)
     })
     assert.deepEqual({ trashed, attached: workspace.sessionIds }, { trashed: [artifacts.paths.p], attached: ['c'] })
     assert.equal(res.status, 200)
@@ -3397,7 +4076,7 @@ test('删除:资格判定到执行之间会话被恢复 → 409 中止且无副�
     const trashed = []
     const res = response()
     await withTrashStub(async (target) => { trashed.push(target) }, async () => {
-      await bundle.handlers.get('/api/session-manager/delete')(request('s1'), res)
+      await confirmedDelete(bundle.handlers, 's1', res)
     })
     assert.equal(res.status, 409)
     assert.equal(res.body.error, MESSAGES.archiveRevoked)
@@ -3408,9 +4087,7 @@ test('删除:资格判定到执行之间会话被恢复 → 409 中止且无副�
   }
 })
 
-// Given 执行前复核通过、trash 处置窗口内用户恢复该会话, When 处置返回,
-// Then 处置后复查归档资格 → 409,台账/detach/归档清理零副作用
-test('删除:处置窗口内会话被恢复(OS 回收) → 409 且不写台账不 detach', skipMissingDeps, async () => {
+test('SES-01c 处置窗口内取消归档，OS 无法自动回退，409 留账不 detach', skipMissingDeps, async () => {
   const artifact = await makeLocatedArtifact()
   try {
     const workspace = makeWorkspace('C:\\x', ['s1'])
@@ -3428,19 +4105,37 @@ test('删除:处置窗口内会话被恢复(OS 回收) → 409 且不写台账�
       // 模拟 OS 回收异步窗口内用户在另一窗口完成恢复
       bundle.registry.state.archivedSessionIds = []
     }, async () => {
-      await bundle.handlers.get('/api/session-manager/delete')(request('s1'), res)
+      await confirmedDelete(bundle.handlers, 's1', res)
     })
     assert.equal(res.status, 409)
-    assert.equal(res.body.error, MESSAGES.archiveRevoked)
-    assert.equal(bundle.ledger.writes, 0, '恢复中止路径不写台账')
+    assert.equal(res.body.partial, true)
+    assert.match(res.body.error, /系统回收站/)
+    assert.equal(bundle.ledger.state.deleted[0].path, artifact.locatedDir)
     assert.deepEqual(workspace.sessionIds, ['s1'], '不得 detach 已恢复会话')
   } finally {
     await artifact.cleanup()
   }
 })
 
+test('SES-01c 处置窗口内取消归档，暂存回退失败时保留找回依据', skipMissingDeps, async t => {
+  const artifact = await makeLocatedArtifact()
+  t.after(artifact.cleanup)
+  const bundle = makeCtx({ headers: [HEADER], archivedIds: ['s1'], agents: IDLE_S1,
+    sessionPersistence: statPersistence(() => ({ path: artifact.locatedPath })) })
+  const res = response()
+  const heldPath = path.join(process.env.DSH_QUARANTINE_DIR, 's1-42')
+  await withExecutorStub({
+    trashPath: async () => { throw new Error('OS unavailable') },
+    moveToQuarantine: async () => { bundle.registry.state.archivedSessionIds = []; return heldPath },
+    restoreFromQuarantine: async () => { throw new Error('conflict') },
+  }, () => confirmedDelete(bundle.handlers, 's1', res))
+  assert.equal(res.status, 409)
+  assert.equal(res.body.partial, true)
+  assert.equal(bundle.ledger.state.deleted[0].heldPath, heldPath)
+})
+
 // Given 处置降级到插件回收区后才发现会话已被恢复, When 收尾,
-// Then 暂存产物回退原位置并 409,不写台账/不 detach
+// Then 暂存产物回退原位置并 409,撤销登记/不 detach
 test('删除:处置窗口内会话被恢复(回收区) → 回退暂存并 409', skipMissingDeps, async () => {
   const artifact = await makeLocatedArtifact()
   try {
@@ -3465,12 +4160,12 @@ test('删除:处置窗口内会话被恢复(回收区) → 回退暂存并 409',
       },
       restoreFromQuarantine: async (held, original) => { restored.push([held, original]) },
     }, async () => {
-      await bundle.handlers.get('/api/session-manager/delete')(request('s1'), res)
+      await confirmedDelete(bundle.handlers, 's1', res)
     })
     assert.equal(res.status, 409)
     assert.equal(res.body.error, MESSAGES.archiveRevoked)
     assert.deepEqual(restored, [[heldPath, artifact.locatedDir]], '回收区暂存必须回退原位置')
-    assert.equal(bundle.ledger.writes, 0, '回退路径不写台账')
+    assert.deepEqual(bundle.ledger.state.deleted, [], '回退路径撤回预登记')
     assert.deepEqual(workspace.sessionIds, ['s1'], '不得 detach 已恢复会话')
   } finally {
     await artifact.cleanup()
@@ -3502,7 +4197,7 @@ test('删除父会话:子会话 detach 失败计入 failed+partial,不谎报已�
     })
     const res = response()
     await withTrashStub(async () => {}, async () => {
-      await handlers.get('/api/session-manager/delete')(request('p'), res)
+      await confirmedDelete(handlers, 'p', res)
     })
     assert.equal(res.status, 200)
     assert.equal(res.body.partial, true)
@@ -3535,7 +4230,7 @@ test('重挂载:header 缓存不击穿「产物未还原」守卫', skipMissingD
   // 产物已进回收站:持久层不再列出该会话
   present.value = false
   const res = response()
-  await handlers.get('/api/session-manager/remount')(request('s1'), res)
+  await groupAction(handlers, 'remount', 's1', res)
   assert.equal(res.status, 400)
   assert.equal(res.body.error, MESSAGES.notRestored)
   assert.deepEqual(workspace.attachCalls, [], '未还原不得调用 attachSession')
@@ -3558,7 +4253,7 @@ test('删除成功后失效 header 缓存:后续 info 不再读到已删除会�
     assert.equal(primed.status, 200)
     const del = response()
     await withTrashStub(async () => {}, async () => {
-      await handlers.get('/api/session-manager/delete')(request('s1'), del)
+      await confirmedDelete(handlers, 's1', del)
     })
     assert.equal(del.status, 200)
     present.value = false
@@ -3638,7 +4333,7 @@ test('台账读改写定时器在操作落定后清理', skipMissingDeps, async 
     })
     const res = response()
     await withTrashStub(async () => {}, async () => {
-      await handlers.get('/api/session-manager/delete')(request('s1'), res)
+      await confirmedDelete(handlers, 's1', res)
     })
     assert.equal(res.status, 200)
     assert.deepEqual(ledger.state.deleted.map((item) => item.sessionId), ['s1'])
@@ -3653,69 +4348,34 @@ test('台账读改写定时器在操作落定后清理', skipMissingDeps, async 
     '台账超时定时器未清理')
 })
 
-// Given 首个台账写挂起(被判超时)且后续写已提交, When 挂起的写迟到落定,
-// Then 互斥链等到真实落定才放行,两条条目都在(旧快照不得整表覆盖)
-test('台账迟到写不与后续写交错覆盖:两条删除条目都保留', skipMissingDeps, async () => {
-  const artifactA = await makeLocatedArtifact('a')
-  const artifactB = await makeLocatedArtifact('b')
+test('SES-09b 台账写超时不强放互斥，排队超时不复活，落定后可继续', skipMissingDeps, async t => {
+  const ledger = makeLedgerDomain(['a', 'b', 'c'].map(sessionId => ({ sessionId, path: sessionId, deletedAt: 1 })))
+  const { handlers } = makeCtx({ archivedIds: [], headers: [], agents: new Map(), ledger })
+  const a = await deletedGroup(handlers, 'a')
+  const b = await deletedGroup(handlers, 'b')
   const runtime = indexModule.ledgerRuntime
-  const saved = { opTimeoutMs: runtime.opTimeoutMs, chainEscapeMs: runtime.chainEscapeMs }
-  runtime.opTimeoutMs = 40
-  runtime.chainEscapeMs = 5000
-  try {
-    let releaseFirst
-    const gate = new Promise((resolve) => { releaseFirst = resolve })
-    const ledger = makeLedgerDomain([])
-    const write = ledger.global.set
-    const setCalls = []
-    let gated = false
-    ledger.global.set = async (next) => {
-      setCalls.push(next.deleted.map((entry) => entry.sessionId))
-      if (!gated) {
-        gated = true
-        await gate
-      }
-      return write(next)
-    }
-    const headers = [
-      { id: 'a', cwd: 'C:\\x', createdAt: 0 },
-      { id: 'b', cwd: 'C:\\x', createdAt: 0 },
-    ]
-    const { handlers } = makeCtx({
-      archivedIds: ['a', 'b'],
-      headers,
-      agents: new Map([['a', { status: 'idle' }], ['b', { status: 'idle' }]]),
-      domain: makeDomain(['a', 'b']),
-      sessionPersistence: statPersistence((header) => header.id === 'a' ? { path: artifactA.locatedPath } : { path: artifactB.locatedPath }),
-      ledger,
-      workspaces: [makeWorkspace('C:\\x', ['a', 'b'])],
-    })
-    const resA = response()
-    const firstDone = withTrashStub(async () => {}, async () => {
-      await handlers.get('/api/session-manager/delete')(request('a'), resA)
-    })
-    await waitFor(() => setCalls.length === 1)
-    const resB = response()
-    await withTrashStub(async () => {}, async () => {
-      await handlers.get('/api/session-manager/delete')(request('b'), resB)
-    })
-    // 首个写在挂起中:其调用方已按超时失败降级返回,迟到写仍会落定
-    await waitFor(() => resA.status !== undefined)
-    assert.equal(resA.status, 200)
-    assert.equal(resA.body.partial, true, 'a 的删除已按台账超时降级为 partial')
-    releaseFirst()
-    await firstDone
-    // 迟到写落定 + 链条放行后,后续写按最新快照重算:两条条目都在
-    await waitFor(() => ledger.state.deleted.length === 2)
-    assert.equal(resB.status, 200)
-    assert.deepEqual(ledger.state.deleted.map((item) => item.sessionId).sort(), ['a', 'b'],
-      '迟到写不得抹掉后续写提交的条目')
-  } finally {
-    runtime.opTimeoutMs = saved.opTimeoutMs
-    runtime.chainEscapeMs = saved.chainEscapeMs
-    await artifactA.cleanup()
-    await artifactB.cleanup()
+  const previous = runtime.opTimeoutMs
+  t.after(() => { runtime.opTimeoutMs = previous })
+  runtime.opTimeoutMs = 50
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const write = ledger.global.set
+  const writes = []
+  ledger.global.set = async next => {
+    writes.push(next.deleted.map(entry => entry.sessionId))
+    if (writes.length === 1) await gate
+    return write(next)
   }
+  try {
+    assert.match((await post(handlers, 'forget', a)).body.error, /超时/)
+    assert.match((await post(handlers, 'forget', b)).body.error, /超时/)
+    assert.deepEqual(writes, [['b', 'c']])
+  } finally { release() }
+  await waitFor(() => ledger.writes > 0)
+  assert.deepEqual(await deletedGroup(handlers, 'b'), b)
+  assert.deepEqual(writes, [['b', 'c']])
+  assert.equal((await post(handlers, 'forget', b)).status, 200)
+  assert.deepEqual(writes, [['b', 'c'], ['c']])
 })
 
 // Given 恢复 s1 后同轮又有另一条超期会话 s2, When 触发评估,
@@ -3754,7 +4414,7 @@ test('取消归档宽限按会话:恢复 s1 不阻止同轮归档 s2', skipMissi
   }
 })
 
-// Given 父级台账失败且级联子会话也半失败, When 聚合响应, Then 两段文案都在
+// Given 父级归档清理失败且级联子会话也半失败, When 聚合响应, Then 两段文案都在
 test('删除父会话:父级与级联半失败文案合并不互相覆盖', skipMissingDeps, async () => {
   const artifacts = await makeCascadeArtifacts(['p', 'c'])
   try {
@@ -3762,29 +4422,23 @@ test('删除父会话:父级与级联半失败文案合并不互相覆盖', skip
       { id: 'p', cwd: 'C:\\x', createdAt: 0 },
       { id: 'c', cwd: 'C:\\x', createdAt: 0, origin: 'subagent', parentSession: 'p', delegationDepth: 1 },
     ]
-    const ledger = makeLedgerDomain([])
-    const write = ledger.global.set
-    ledger.global.set = async (next) => {
-      if (next.deleted.some((entry) => entry.sessionId === 'p')) throw new Error('ledger unavailable')
-      return write(next)
-    }
-    const { handlers } = makeCtx({
+    const { handlers, registry } = makeCtx({
       archivedIds: ['p'],
       headers,
       agents: IDLE_PC,
       sessionPersistence: statPersistence((header) => ({ path: path.join(artifacts.paths[header.id], 'session.jsonl.zstd') })),
-      ledger,
     })
+    registry.unarchiveSession = async () => { throw new Error('cleanup failed') }
     const res = response()
     await withExecutorStub({
       trashPath: async (target) => { if (path.basename(target) === 'c') throw new Error('gio: not found') },
       moveToQuarantine: async () => { throw new Error('EXDEV') },
     }, async () => {
-      await handlers.get('/api/session-manager/delete')(request('p'), res)
+      await confirmedDelete(handlers, 'p', res)
     })
     assert.equal(res.status, 200)
     assert.equal(res.body.partial, true)
-    assert.equal(res.body.message, '已移入回收站,但重挂载记录失败;父会话已删除,1 个子会话未完全清理')
+    assert.equal(res.body.message, '已移入回收站,但移除归档记录失败;父会话已删除,1 个子会话未完全清理')
     assert.equal(res.body.cascade.failed.length, 1)
   } finally {
     await artifacts.cleanup()

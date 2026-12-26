@@ -5,6 +5,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { JSDOM } from 'jsdom'
+import React, { act } from 'react'
+import { createRoot } from 'react-dom/client'
 
 const CLIENT_SRC = readFileSync(fileURLToPath(new URL('../src/client.js', import.meta.url)), 'utf8')
 
@@ -21,7 +24,7 @@ test('源码契约:删除弹窗强提示与受控挂载齐备', () => {
   assert.ok(/DELETE_DIALOG_BODY[\s\S]{0,60}row\.title/.test(CLIENT_SRC), '弹窗正文未携带会话标题')
   assert.ok(CLIENT_SRC.includes("h(DeleteDialog"), '弹窗组件未在应用内挂载')
   assert.ok(CLIENT_SRC.includes('pendingDelete'), '缺待删会话受控状态')
-  assert.ok(/pendingDelete[\s\S]{0,80}setPendingDelete\(null\)/.test(CLIENT_SRC), '弹窗取消未清空待删状态')
+  assert.ok(CLIENT_SRC.includes('setPendingDelete(null)'), '弹窗取消未清空待删状态')
   // 可达性:aria 关联 + 初始焦点落取消 + Escape 出口
   assert.ok(CLIENT_SRC.includes("'aria-labelledby'"), '弹窗缺 aria-labelledby')
   assert.ok(CLIENT_SRC.includes("'aria-describedby'"), '弹窗缺 aria-describedby')
@@ -41,8 +44,8 @@ test('源码契约:弹窗确认触发请求且成功文案区分处置模式', (
 
 // Given 已删除区, When 渲染提示, Then 两种找回路径(OS 还原 / 回收区直接重挂载)均有说明
 test('源码契约:已删除区说明覆盖两种找回路径', () => {
-  assert.ok(CLIENT_SRC.includes('到系统回收站将会话文件夹还原到原位置'), '缺 OS 回收站还原指引')
-  assert.ok(CLIENT_SRC.includes('回收区暂存的会话直接点「重新挂载」即可找回'), '缺回收区直接重挂载指引')
+  assert.ok(CLIENT_SRC.includes('系统回收站逐个还原'), '缺 OS 回收站还原指引')
+  assert.ok(CLIENT_SRC.includes('尝试移回插件暂存'), '缺回收区重挂载指引')
 })
 
 // Given 删除与重挂载是服务端长事务(回收站命令 60s + 级联逐子会话), When 前端发请求,
@@ -57,8 +60,140 @@ test('源码契约:删除与重挂载使用独立长超时,超时文案说明仍
   // 两个长事务入口都要显式传 timeoutMs(源内 2 处:删除 + 重挂载)
   const explicit = CLIENT_SRC.match(/timeoutMs: LONG_ACTION_TIMEOUT_MS/g) || []
   assert.equal(explicit.length, 2, '删除/重挂载未各自显式使用长超时')
-  assert.ok(/api\(DELETE_URL, \{ method: 'POST', body: JSON\.stringify\(\{ sessionId: row\.id \}\), timeoutMs: LONG_ACTION_TIMEOUT_MS \}\)/.test(CLIENT_SRC),
+  assert.ok(/api\(DELETE_URL, \{ method: 'POST', body: JSON\.stringify\(\{ sessionId: row\.id, revision: row\.revision \}\), timeoutMs: LONG_ACTION_TIMEOUT_MS \}\)/.test(CLIENT_SRC),
     '删除请求未接长超时')
-  assert.ok(/api\(REMOUNT_URL, \{ method: 'POST', body: JSON\.stringify\(\{ sessionId: row\.sessionId \}\), timeoutMs: LONG_ACTION_TIMEOUT_MS \}\)/.test(CLIENT_SRC),
+  assert.ok(/api\(REMOUNT_URL, \{ method: 'POST', body: JSON\.stringify\(\{ sessionId: row\.sessionId, revision: row\.revision \}\), timeoutMs: LONG_ACTION_TIMEOUT_MS \}\)/.test(CLIENT_SRC),
     '重挂载请求未接长超时')
+})
+
+// 直接执行面板组件，浏览器和请求均为隔离替身，不依赖真实 profile。
+async function panel(t, respond) {
+  const dom = new JSDOM('<main></main>')
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const calls = [], notices = []
+  const fetch = async (url, { body }) => {
+    const route = url.split('/').at(-1)
+    const data = body && JSON.parse(body)
+    calls.push([route, data])
+    return { ok: true, json: async () => respond(route, data) || {} }
+  }
+  let App
+  window.__ModuleLoader__ = { load({ factory }) {
+    App = factory(name => name === 'react' ? React : { toast: { show: (...args) => notices.push(args) } })
+  } }
+  new Function('window', 'fetch', CLIENT_SRC.replace(/return \{\s*inject: \['slots'/, "return SessionManagerApp; return { inject: ['slots'"))(window, fetch)
+  const root = createRoot(document.querySelector('main'))
+  t.after(async () => {
+    await act(async () => root.unmount())
+    dom.window.close()
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT
+    delete globalThis.window
+    delete globalThis.document
+  })
+  await act(async () => root.render(React.createElement(App, { rows: [{ id: 'root', updatedAt: 1, title: 'test' }], listState: { byId: {} } })))
+  const click = async selector => act(async () => document.querySelector(selector).click())
+  return { calls, notices, click }
+}
+
+const previewItems = [{ sessionId: 'root', sizeBytes: 301 }, { sessionId: 'agent-c', sizeBytes: 302 },
+  { sessionId: 'agent-g', missing: true, sizeBytes: 0 }]
+
+test('SES-01a 面板只提交本次所见清单，Escape 清空；混合失败不弹绿色成功', async t => {
+  let attempt = 0
+  const { calls, notices, click } = await panel(t, route => {
+    if (route === 'info') return { supported: true, items: previewItems, revision: 'v' + ++attempt }
+    if (route === 'delete') return { ok: true, partial: true, message: '孙会话未清理' }
+    if (route === 'deleted') return { deleted: [{ sessionId: 'p', path: '/a/p', deletedAt: 1, revision: 'p-rev',
+      children: [{ sessionId: 'child-b', path: '/a/b', heldPath: '/held/b' }] }] }
+  })
+  await click('.sm-btn--danger')
+  assert.deepEqual(calls.find(([route]) => route === 'info')[1], { sessionId: 'root', preview: true })
+  await click('.sm-btn--confirm')
+  const dialog = document.querySelector('[role=alertdialog]')
+  assert.equal(document.activeElement.textContent, '取消')
+  const tab = shiftKey => document.activeElement.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true }))
+  tab(true)
+  assert.equal(document.activeElement.className, 'sm-scope')
+  tab(true)
+  assert.equal(document.activeElement.textContent, '确认删除')
+  tab(false)
+  assert.equal(document.activeElement.className, 'sm-scope')
+  for (const text of ['root', 'agent-c', 'agent-g', '缺失', '普通分叉', '不可恢复', '系统回收站', '302 B']) assert.ok(dialog.textContent.includes(text), text)
+  let outer = false
+  window.addEventListener('keydown', () => { outer = true }, { once: true })
+  await act(async () => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', cancelable: true })))
+  assert.equal(outer, false)
+  assert.equal(document.querySelector('[role=alertdialog]'), null)
+  assert.equal(calls.some(([route]) => route === 'delete'), false)
+  await click('.sm-btn--danger')
+  await click('.sm-btn--confirm')
+  await click('.sm-dialog__btn--confirm')
+  assert.deepEqual(calls.filter(([route]) => route === 'delete'), [['delete', { sessionId: 'root', revision: 'v2' }]])
+  assert.deepEqual(notices, [['孙会话未清理', { kind: 'warn', sticky: true }]])
+  const deleted = document.querySelector('.sm-deleted .sm-row')
+  assert.equal(deleted.querySelectorAll('.sm-btn--restore').length, 1)
+  for (const text of ['child-b', '/a/p', '/held/b', '系统回收站', '暂存']) assert.ok(deleted.textContent.includes(text), text)
+})
+
+test('SES-09 未决项说明两个可能去向，不计入已确认暂存或系统回收', async t => {
+  await panel(t, route => route === 'deleted' && { deleted: [{ sessionId: 'p', path: '/a/p', deletedAt: 1, revision: 'v1',
+    pending: true, heldPath: '/held/p' }] })
+  const row = document.querySelector('.sm-deleted .sm-row')
+  const summary = row.querySelector('summary').textContent
+  assert.match(summary, /系统回收站 0.*暂存 0.*待核对 1/)
+  for (const text of ['/a/p', '/held/p', '系统回收站']) assert.ok(row.textContent.includes(text))
+})
+
+test('SES-08 重挂和移除只提交所见版本，同 ID 换组不沿用确认态', async t => {
+  let version = 'v1'
+  const { calls, click } = await panel(t, route => {
+    if (route === 'deleted') return { deleted: [{ sessionId: 'p', path: '/a/p', deletedAt: 1, revision: version }] }
+    if (route === 'remount') { version = 'v2'; return { ok: true } }
+  })
+  const forget = '.sm-deleted .sm-row__actions button:last-child'
+  const confirm = '.sm-deleted .sm-btn--confirm'
+  await click(forget)
+  assert.ok(document.querySelector(confirm))
+  await click('.sm-deleted .sm-btn--restore')
+  assert.equal(document.querySelector(confirm) === null, true)
+  await click(forget)
+  await click(confirm)
+  assert.deepEqual(calls.filter(([name]) => ['remount', 'forget'].includes(name)), [
+    ['remount', { sessionId: 'p', revision: 'v1' }], ['forget', { sessionId: 'p', revision: 'v2' }],
+  ])
+})
+
+test('SES-01c 处置中 Escape 不误关弹窗，等待响应后清理', async t => {
+  let release
+  const pending = new Promise(resolve => { release = resolve })
+  const { click } = await panel(t, route => {
+    if (route === 'info') return { supported: true, items: previewItems, revision: 'v' }
+    if (route === 'delete') return pending
+  })
+  await click('.sm-btn--danger')
+  await click('.sm-btn--confirm')
+  await click('.sm-dialog__btn--confirm')
+  await act(async () => window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' })))
+  try {
+    assert.ok(document.querySelector('[role=alertdialog]'))
+    assert.equal(document.querySelector('.sm-dialog__btn--confirm').disabled, true)
+  } finally { await act(async () => release({ ok: true, mode: 'os' })) }
+  assert.equal(document.querySelector('[role=alertdialog]'), null)
+})
+
+test('SES-01a 预览无完整凭据或过时返回时不允许确认', async t => {
+  let release, calls = 0
+  const delayed = new Promise(resolve => { release = resolve })
+  const { click } = await panel(t, route => {
+    if (route === 'info') return ++calls === 1 ? delayed : { supported: true, sizeBytes: 1 }
+  })
+  await click('.sm-btn--danger')
+  assert.equal(document.querySelector('.sm-btn--confirm').disabled, true)
+  await click('.sm-btn--confirm + button')
+  await click('.sm-btn--danger')
+  await act(async () => release({ supported: true, items: previewItems, revision: 'old' }))
+  assert.equal(document.querySelector('.sm-btn--confirm').disabled, true)
+  assert.match(document.querySelector('.sm-row__error').textContent, /预览/)
 })

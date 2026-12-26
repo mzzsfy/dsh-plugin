@@ -4,7 +4,8 @@
 
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { cp, mkdir, rename, rm } from 'node:fs/promises'
+import { cp, lstat, mkdir, readdir, rename, rm } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
 import { basename, join } from 'node:path'
 
 const TRASH_TIMEOUT_MS = 60 * 1000
@@ -51,29 +52,55 @@ export async function trashPath(path, options = {}) {
   await run(command.file, command.args, { timeout: timeoutMs, env })
 }
 
-// 同一文件系统内 rename 即搬移;跨设备(容器卷挂载等)EXDEV 时复制后删除原路径
-async function movePath(from, to, fsImpl) {
+// 仅跨盘时枚举。复制期间出现新增、替换或写入，不再删源；不跟随链接。
+async function treeRevision(fs, path) {
+  const info = await fs.lstat(path)
+  if (!info.isFile() && !info.isDirectory()) throw new Error('跨盘搬移不支持链接或特殊文件')
+  const revision = [info.dev, info.ino, info.size, info.ctimeMs, info.mtimeMs]
+  if (info.isDirectory()) {
+    for (const name of (await fs.readdir(path)).sort()) revision.push(name, await treeRevision(fs, join(path, name)))
+  }
+  return revision
+}
+
+async function movePath(from, to, { fs: fsImpl = REAL_FS, check = () => {} }) {
+  if (await fsImpl.lstat(to).catch((error) => {
+    if (error.code !== 'ENOENT') throw error
+  })) throw Object.assign(new Error('目标已存在，拒绝覆盖'), { code: 'EEXIST' })
+  check()
   try {
     await fsImpl.rename(from, to)
   } catch (error) {
     if (!error || error.code !== 'EXDEV') throw error
-    await fsImpl.cp(from, to, { recursive: true })
-    await fsImpl.rm(from, { recursive: true, force: true })
+    // 先独占目标目录，避免合并到竞争者创建的目录；失败不删源，也不代删未知目标。
+    const before = await treeRevision(fsImpl, from)
+    check()
+    await fsImpl.mkdir(to)
+    for (const name of await fsImpl.readdir(from)) {
+      await fsImpl.cp(join(from, name), join(to, name), { recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true })
+    }
+    const after = await treeRevision(fsImpl, from)
+    if (JSON.stringify(before) !== JSON.stringify(after)) throw new Error('跨盘复制期间源目录变化，请核对两端后重试')
+    check()
+    await fsImpl.rm(from, { recursive: true })
   }
 }
 
-const REAL_FS = { rename, cp, rm, mkdir }
+const REAL_FS = { rename, cp, rm, mkdir, lstat, readdir }
+
+export function quarantinePath(path, quarantineDir, now = Date.now) {
+  return join(quarantineDir, basename(path) + '-' + now() + '-' + randomUUID())
+}
 
 /**
- * 把目录搬入插件回收区,返回暂存路径;同名基名经时间戳保证唯一。
- * @param options.fs - 注入的 fs 操作(rename/cp/rm/mkdir),默认真实实现
+ * 把目录搬入插件回收区，同一时刻的同名目录也分开保存。
+ * @param options.fs - 注入的 fs 操作，默认真实实现
  * @param options.now - 注入的时钟,默认 Date.now
  */
 export async function moveToQuarantine(path, quarantineDir, options = {}) {
-  const { fs: fsImpl = REAL_FS, now = Date.now } = options
+  const { fs: fsImpl = REAL_FS, heldPath = quarantinePath(path, quarantineDir, options.now) } = options
   await fsImpl.mkdir(quarantineDir, { recursive: true })
-  const heldPath = join(quarantineDir, basename(path) + '-' + now())
-  await movePath(path, heldPath, fsImpl)
+  await movePath(path, heldPath, options)
   return heldPath
 }
 
@@ -82,6 +109,5 @@ export async function moveToQuarantine(path, quarantineDir, options = {}) {
  * @param options.fs - 注入的 fs 操作(rename/cp/rm/mkdir),默认真实实现
  */
 export async function restoreFromQuarantine(heldPath, originalPath, options = {}) {
-  const { fs: fsImpl = REAL_FS } = options
-  await movePath(heldPath, originalPath, fsImpl)
+  await movePath(heldPath, originalPath, options)
 }

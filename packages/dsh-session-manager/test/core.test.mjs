@@ -156,6 +156,8 @@ test('归档面板投影:子 agent 行不入面板(origin 与旧格式两路)', 
 })
 
 test('子 agent 判定:origin 权威,旧记录只认 parentSession + delegationDepth≥1', () => {
+  assert.equal(isDerivedSessionHeader({ origin: 'side', parentSession: 'p', delegationDepth: 1 }), false)
+  assert.equal(isDerivedSessionHeader({ origin: 'rewind', parentSession: 'p', delegationDepth: 2 }), false)
   assert.equal(isDerivedSessionHeader({ origin: 'subagent' }), true)
   assert.equal(isDerivedSessionHeader({ parentSession: 'p', delegationDepth: 1 }), true)
   assert.equal(isDerivedSessionHeader({ parentSession: 'p', delegationDepth: 0 }), false)
@@ -573,4 +575,3 @@ test('台账移除:命中删除并报变化,未命中幂等不报变化', () => 
   assert.deepEqual(miss.deleted, existing)
   assert.equal(miss.removed, false)
 })
-

@@ -2,13 +2,14 @@
 // 评估三触发源共用同一门闩:新会话创建(session/created,按工作区限定)、settings 就绪后的
 // 启动补扫(全量)、每日周期轮(全量,经宿主 timer 软依赖);取消归档与删除后的归档清理经
 // 官方 workspaceRegistry.unarchiveSession;删除按失败矩阵
-// 执行链路:公共 stat 快照定位 → trash → detach → 归档清理,台账记录删除产物路径供回收站还原后
+// 执行链路:公共 stat 快照定位 → 预登记 → 回收 → 结算 → detach → 归档清理,台账记录产物路径供还原后
 // 一键重挂载(官方 attachSession)。面板数据不在此处:client 侧以 session.list
 // 行与归档集合做交集。
 
 import { open, realpath, stat } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import * as nodeZlib from 'node:zlib'
 
@@ -33,25 +34,34 @@ import {
   unarchiveGraceActive,
   updatedAtOf,
 } from './core.mjs'
-import { moveToQuarantine, restoreFromQuarantine, trashPath } from './trash.mjs'
+import { moveToQuarantine, quarantinePath, restoreFromQuarantine, trashPath } from './trash.mjs'
+import { canWithdraw, inspectArtifact, inSessionRoot, verifyDirectory, heldReady } from './artifacts.mjs'
 import { withRouteGate } from './route-gate.mjs'
 
 export const name = 'dsh-session-manager'
 
 export const inject = ['webServer', 'workspaceRegistry', 'sessionQuery', 'storageDomain', 'agents', 'sessions', 'sessionPersistence']
 
-// 已删除台账域:global 单列表,条目为回收站还原后重挂载所需的最小信息;
-// heldPath 仅回收区降级条目携带(暂存路径,重挂载时移回 path 原位置)
+const ARTIFACT_ENTRY = z.object({
+  sessionId: z.string(),
+  path: z.string(),
+  heldPath: z.string().optional(),
+  pending: z.boolean().optional(),
+  file: z.string().optional(),
+  missing: z.boolean().optional(),
+  createdAt: z.number().optional(),
+})
+
+// 一组仅有主会话入口，子记录只保存还原依据，不是挂载权限。
 const LEDGER_SPEC = defineDomain({
   name: 'session_manager',
   version: 1,
   tables: {},
   global: {
     schema: z.object({
-      deleted: z.array(z.object({
-        sessionId: z.string(),
-        path: z.string(),
-        heldPath: z.string().optional(),
+      deleted: z.array(ARTIFACT_ENTRY.extend({
+        children: z.array(ARTIFACT_ENTRY.extend({ parentSession: z.string() })).optional(),
+        revision: z.string().optional(),
         deletedAt: z.number(),
       })),
     }),
@@ -60,8 +70,23 @@ const LEDGER_SPEC = defineDomain({
 })
 
 const BLANK_PROBE_CHUNK_BYTES = 64 * 1024
-// 台账条目上限:超过即裁掉最旧条目(数组头部为新,尾部最旧),防无界增长写放大
+// 仅裁普通历史；待取回目录和分组的唯一索引必须保留。
 const LEDGER_MAX_ENTRIES = 200
+function protectedEntry(entry) {
+  return entry?.heldPath !== undefined || Boolean(entry?.children?.length)
+}
+
+// 旧条目只读时派生稳定版本，新写入不依赖删除时间区分同 ID 的不同批次。
+function groupRevision(entry) {
+  return entry.revision ?? createHash('sha256').update(JSON.stringify(entry)).digest('hex')
+}
+
+function confirmedEntry(entry, revision) {
+  if (!entry || !revision || groupRevision(entry) !== revision) {
+    throw Object.assign(new Error('已删除记录已变化，请刷新面板后重试'), { statusCode: 409 })
+  }
+  return entry
+}
 // 自动归档评估整体超时:超时只标记中止后续归档,门闩等 work 真正收尾后释放
 const EVALUATION_TIMEOUT_MS = 30 * 1000
 // 宽限年龄用单调时钟:墙钟回拨/前跳不改变会话恢复保护窗口
@@ -73,9 +98,6 @@ const HOUR_MS = 60 * 60 * 1000
 const PERIODIC_TICK_MS = 60 * 1000
 // 台账单次读改写超时:宿主存储域挂起时调用方按失败降级,不把删除路由挂死
 const LEDGER_OP_TIMEOUT_MS = 10 * 1000
-// 台账互斥链逃生阈值:超时 job 仍在写时链条继续等它真实落定(否则旧快照写回会整表
-// 覆盖新条目);只有存储域彻底挂死才按该阈值放行链条,防台账永久冻结
-const LEDGER_CHAIN_ESCAPE_MS = 60 * 1000
 // 归档行批量大小查询:单次请求上限(前端按同批大小分批),并发上限为宿主 IO 压力与聚合等待的折中
 export const SIZES_MAX_IDS = 500
 const SIZES_CONCURRENCY = 8
@@ -83,7 +105,6 @@ const SIZES_CONCURRENCY = 8
 // 台账时序参数的测试注入口:生产恒为上方常量,测试注入缩短值以覆盖超时/迟到写路径
 export const ledgerRuntime = {
   opTimeoutMs: LEDGER_OP_TIMEOUT_MS,
-  chainEscapeMs: LEDGER_CHAIN_ESCAPE_MS,
 }
 // 自动归档评估超时的测试注入口:生产恒为上方常量,测试注入短阈值验证中止/门闩
 export const evaluationRuntime = {
@@ -100,6 +121,7 @@ export const MESSAGES = {
   derivedSession: '子 agent 会话不参与会话管理',
   descendantRunning: '子会话运行中,不能删除父会话',
   cascadeScanFailed: '读取子会话清单失败,已中止删除',
+  previewChanged: '删除范围或产物已变化，请重新预览后确认',
   running: '运行中的会话不可删除',
   trashFailed: '移入回收站失败',
   notRestored: '会话产物不在持久层,请先到系统回收站还原后重试',
@@ -109,7 +131,7 @@ export const MESSAGES = {
   cascadeDetach: '产物已回收,但移除列表记录失败',
   noWorkspace: '未找到会话所属工作区,无法重新挂载',
   ledgerCleanup: '已重新挂载,但清除台账记录失败;可在「已删除」区移除记录收尾',
-  inFlight: '该会话正在删除中,请稍后重试',
+  inFlight: '该会话正在处理中,请稍后重试',
   badJsonBody: '请求体不是合法 JSON',
   systemError: '操作失败(系统级错误,详见服务端日志)',
   heldMissing: '回收区暂存已缺失,原位置亦无产物,无法找回',
@@ -261,7 +283,10 @@ async function readJsonBody(req) {
 }
 
 async function requireSessionId(req) {
-  const body = await readJsonBody(req)
+  return sessionIdOf(await readJsonBody(req))
+}
+
+function sessionIdOf(body) {
   const sessionId = body && typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
   if (sessionId.length === 0) throw new Error('sessionId 不能为空')
   return sessionId
@@ -394,13 +419,18 @@ export function apply(ctx, config) {
   // 清理路径发起的 unarchive(删除收尾/幽灵清理/级联/启动自愈)与用户恢复共用宿主事件:
   // 清理期间按会话抑制事件记账,避免把内部清理误记为用户恢复;并发的外部恢复不受影响。
   const unarchiveCleanupIds = new Set()
-  // 删除路由同 id 并发去重(进程内)
-  const inFlightDeletes = new Set()
+  const mutations = new Set()
+  function lockSession(id) {
+    if (mutations.has(id)) throw new Error(MESSAGES.inFlight)
+    mutations.add(id)
+    return () => mutations.delete(id)
+  }
 
   // 插件回收区:系统回收站不可用环境的删除降级暂存地,重挂载时移回原位置。
   // 测试经 env DSH_QUARANTINE_DIR 注入临时目录;缺省从宿主 home 派生(DSH_HOME 即 .dsh 根)
-  const quarantineDir = process.env.DSH_QUARANTINE_DIR
-    || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'trash', 'session-manager')
+  const home = process.env.DSH_HOME || join(homedir(), '.dsh')
+  const quarantineDir = process.env.DSH_QUARANTINE_DIR || join(home, 'trash', 'session-manager')
+  const sessionsRoot = join(home, 'sessions')
 
   // header 查找缓存:归档/删除/重挂载路由共用(inputs 浮层已迁 dsh-context-manager)
   const headerCache = new Map()
@@ -561,7 +591,7 @@ export function apply(ctx, config) {
       }
       for (const id of selectArchiveCandidates({ records: candidates, nowMs, thresholdDays: days })) {
         if (!current()) return
-        if (isSessionRunning({ agents, sessionId: id })) continue
+        if (mutations.has(id) || isSessionRunning({ agents, sessionId: id })) continue
         if (unarchiveGraceActive(unarchiveGraceBySession.get(id), monotonicNow())) continue
         try {
           await registry.archiveSession(id)
@@ -627,56 +657,45 @@ export function apply(ctx, config) {
     }
   }
 
-  // 台账记账:trash 成功即记录,路径为回收站「原位置」还原所需。
-  // ledgerChain 串行化所有读改写:get→set 交错时后写者会用旧快照整体覆盖,丢条目。
-  // 调用方按 ledgerRuntime.opTimeoutMs 超时失败(路由不被挂死),但互斥链等 job 真实
-  // 落定才放行下一个 —— 超时 job 仍在写时,后来的读改写不会与它的旧快照交错覆盖;
-  // 存储域彻底挂死时按 chainEscapeMs 放行链条(迟到写可能与后续写交错,落 warn)
+  // 存储域在写盘后才发布新快照。超时仅结束请求，不能放行基于旧快照的读改写。
   let ledgerChain = Promise.resolve()
 
-  function withTimeoutGuard(promise, timeoutMs, message) {
+  function withLedgerLock(job) {
+    let expired = false
+    const run = ledgerChain.then(async () => {
+      const ledger = await ledgerReady
+      if (!expired) return job(ledger)
+    })
+    ledgerChain = run.catch(() => {})
     let guard
     const timeout = new Promise((_, reject) => {
-      guard = setTimeout(() => reject(new Error(message)), timeoutMs)
+      guard = setTimeout(() => {
+        expired = true
+        reject(new Error('台账操作超时，结果未确认，请稍后刷新核对'))
+      }, ledgerRuntime.opTimeoutMs)
     })
-    return Promise.race([promise, timeout]).finally(() => clearTimeout(guard))
+    return Promise.race([run, timeout]).finally(() => clearTimeout(guard))
   }
 
-  function withLedgerLock(job) {
-    const run = ledgerChain.then(job, job)
-    // 链尾等真实落定;逃生阈值到期才放行,防存储域永久挂起把台账冻死
-    ledgerChain = new Promise((resolve) => {
-      let escape
-      const release = () => {
-        clearTimeout(escape)
-        resolve()
-      }
-      escape = setTimeout(() => {
-        ctx.logger && ctx.logger.warn('session-manager 台账互斥链逃生:在途读改写超时未落定,迟到写可能与后续写交错')
-        resolve()
-      }, ledgerRuntime.chainEscapeMs)
-      run.then(release, release)
-    })
-    return withTimeoutGuard(run, ledgerRuntime.opTimeoutMs, '台账操作超时(' + ledgerRuntime.opTimeoutMs / 1000 + 's)')
-  }
-
-  async function recordDeletedEntry(sessionId, path, heldPath) {
-    return withLedgerLock(async () => {
-      const ledger = await ledgerReady
+  async function recordDeletedEntry(entry, { provisional = false } = {}) {
+    return withLedgerLock(async ledger => {
       const current = ledger.global.get()
-      const entry = { sessionId, path, deletedAt: Date.now(), ...(heldPath !== undefined ? { heldPath } : {}) }
-      const merged = mergeDeletedEntry(current.deleted, entry)
-      await ledger.global.set({ ...current, deleted: merged.slice(0, LEDGER_MAX_ENTRIES) })
+      const previous = current.deleted.find(item => item.sessionId === entry.sessionId)
+      const revision = randomUUID()
+      const merged = mergeDeletedEntry(current.deleted, { ...entry, revision })
+      let ordinary = 0
+      const deleted = provisional ? merged : merged.filter(item => protectedEntry(item) || ++ordinary <= LEDGER_MAX_ENTRIES)
+      await ledger.global.set({ ...current, deleted })
+      return { previous, revision }
     })
   }
 
-  // 台账移除:幂等,未命中不产生写回
-  async function removeLedgerEntry(sessionId) {
-    return withLedgerLock(async () => {
-      const ledger = await ledgerReady
+  async function removeLedgerEntry(sessionId, revision, previous) {
+    return withLedgerLock(async ledger => {
       const current = ledger.global.get()
-      const { deleted, removed } = removeDeletedEntry(current.deleted, sessionId)
-      if (removed) await ledger.global.set({ ...current, deleted })
+      confirmedEntry(current.deleted.find(item => item.sessionId === sessionId), revision)
+      const { deleted } = removeDeletedEntry(current.deleted, sessionId)
+      await ledger.global.set({ ...current, deleted: previous ? [previous, ...deleted] : deleted })
     })
   }
 
@@ -706,23 +725,11 @@ export function apply(ctx, config) {
     for (const [sessionId, unarchivedAtMs] of active) unarchiveGraceBySession.set(sessionId, unarchivedAtMs)
   }
 
-  // 台账命中查询:同 id 曾删除过(重删场景的幽灵资格依据);域不可用时按未命中
-  async function ledgerHasEntry(sessionId) {
-    try {
-      const ledger = await ledgerReady
-      return ledger.global.get().deleted.some((item) => item.sessionId === sessionId)
-    } catch {
-      return false
-    }
-  }
-
-  // 台账条目读取:重挂载移回依据;域不可用或未命中均按无条目
   async function ledgerEntryFor(sessionId) {
     try {
-      const ledger = await ledgerReady
-      return ledger.global.get().deleted.find((item) => item.sessionId === sessionId)
+      return await withLedgerLock(ledger => ledger.global.get().deleted.find(item => item.sessionId === sessionId))
     } catch {
-      return undefined
+      throw new Error('读取已删除台账失败，请稍后重试')
     }
   }
 
@@ -757,61 +764,139 @@ export function apply(ctx, config) {
     return suffix
   }
 
-  // 重挂载前把回收区暂存产物移回原位置:回收区条目的找回动作就是重挂载本身,
-  // 不要求用户手工搬移。原位置已有产物(已自行还原)或暂存缺失时不动
-  async function restoreHeldArtifact(sessionId) {
-    const entry = await ledgerEntryFor(sessionId)
-    if (entry === undefined || entry.heldPath === undefined) return
-    const originalGone = await stat(entry.path).then(() => false, (error) => {
-      if (error && error.code === 'ENOENT') return true
-      throw error
-    })
-    if (!originalGone) return
-    const heldExists = await stat(entry.heldPath).then(() => true, (error) => {
-      if (error && error.code === 'ENOENT') return false
-      throw error
-    })
-    if (!heldExists) throw new Error(MESSAGES.heldMissing)
+  function requireIdle(id) {
+    if (disposed || isSessionRunning({ agents: ctx.get('agents'), sessionId: id })) throw new Error('会话运行中或服务已停止，请稍后重试')
+  }
+
+  function verifyIdentity(header, item, child) {
+    if (!header || header.id !== item.sessionId) throw new Error(MESSAGES.notRestored)
+    if (!child && isDerivedSessionHeader(header)) throw new Error(MESSAGES.derivedSession)
+    if ((child && (!isDerivedSessionHeader(header) || header.parentSession !== item.parentSession))
+        || (item.createdAt !== undefined && item.createdAt !== header.createdAt)) throw new Error('会话身份与删除记录不符')
+  }
+
+  // 不能把 live 列表残留当成磁盘已还原。手动与自动还原都回问宿主选中的代和身份。
+  async function recoverArtifact(item, rootId, known, child) {
+    const id = item.sessionId
+    const check = () => { requireIdle(rootId); requireIdle(id) }
+    check()
+    if (known) verifyIdentity(known, item, child)
+    const persistence = ctx.get('sessionPersistence')
+    const held = await heldReady(item, quarantineDir, sessionsRoot)
+    const missingMessage = item.heldPath && !item.pending ? MESSAGES.heldMissing : MESSAGES.notRestored
+    if (!persistence?.stat) throw new Error(missingMessage)
+    if (held) {
+      const active = await persistence.stat(id)
+      if (active?.location) {
+        const current = await inspectArtifact(active, active.header ?? known ?? { id, ...item })
+        if (!current.missing) throw new Error('同 ID 的产物已存在，不能移回暂存')
+      }
+      check()
+      await executor.restoreFromQuarantine(item.heldPath, item.path, { check })
+    }
+    const snapshot = await persistence.stat(id)
+    if (!snapshot?.location) throw new Error(missingMessage)
+    const header = snapshot.header ?? known ?? (await readGroup(id))[0].header
+    verifyIdentity(header, item, child)
+    const actual = await inspectArtifact(snapshot, header)
+    const historicalFile = !child && !item.heldPath && !item.file && samePath(snapshot.location.path, item.path)
+    if (actual.missing) throw new Error(missingMessage)
+    if (!samePath(actual.path, item.path) && !historicalFile) throw new Error('持久层未确认会话原位置，请手动核对后重试')
+    check()
+    headerCache.delete(id)
+    return header
+  }
+
+  async function remountGroup(entry) {
+    const { sessionId, children = [] } = entry
+    requireIdle(sessionId)
+    const archived = () => ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)
+    const wasArchived = archived()
+    const known = new Map((await ctx.sessionQuery.listSessions()).map(({ header }) => [header.id, header]))
+    const pending = []
+    let header
+    if (entry.missing) pending.push('主会话原产物已缺失，不能重新挂载')
+    else {
+      try {
+        header = await recoverArtifact(entry, sessionId, known.get(sessionId), false)
+      } catch (error) {
+        if (!children.length || ![MESSAGES.notRestored, MESSAGES.heldMissing].includes(error.message)) throw error
+        pending.push('主会话：' + error.message)
+      }
+    }
+    const ids = new Set([sessionId])
+    for (const item of children) {
+      const id = item.sessionId
+      if (ids.has(id) || !ids.has(item.parentSession)) {
+        pending.push(id + '：派生关系不完整，未移动')
+        continue
+      }
+      ids.add(id)
+      try {
+        if (item.missing) throw new Error('删除前已缺失，无法自动还原')
+        await recoverArtifact(item, sessionId, known.get(id), true)
+      } catch (error) {
+        pending.push(id + '：' + (error.code ? MESSAGES.restoreFailed : error.message))
+      }
+    }
+    if (header) {
+      const workspace = await findWorkspaceByCwd(ctx, header.cwd)
+      if (!workspace) throw new Error(MESSAGES.noWorkspace)
+      requireIdle(sessionId)
+      if (!workspace.sessionIds.includes(sessionId)) await workspace.attachSession(sessionId)
+      requireIdle(sessionId)
+      // 重挂只处理进入时已残留的标记，不能撤销等待期间的新归档。
+      if (wasArchived && archived() && workspace.sessionIds.includes(sessionId)) {
+        try {
+          await ctx.workspaceRegistry.unarchiveSession(sessionId)
+        } catch (error) {
+          ctx.logger?.warn('session-manager 重挂取消归档失败(' + sessionId + '): ' + String(error))
+          throw new Error('未能取消主会话归档，已保留记录，请核对后重试')
+        }
+      }
+      requireIdle(sessionId)
+      if (archived() || !workspace.sessionIds.includes(sessionId)) {
+        throw new Error('主会话仍在归档中或未出现在所属工作区，已保留记录，请核对后重试')
+      }
+      recordUnarchiveGrace(sessionId)
+    }
+    if (pending.length) return { ok: true, partial: true, message: (header ? '主会话已挂载；' : '') + pending.join('；') + '。已保留记录，请核对后重试' }
     try {
-      await executor.restoreFromQuarantine(entry.heldPath, entry.path)
-    } catch (error) {
-      throw new Error(MESSAGES.restoreFailed + ': ' + String(error && error.message || error))
+      await removeLedgerEntry(sessionId, groupRevision(entry))
+    } catch {
+      return { ok: true, partial: true, message: MESSAGES.ledgerCleanup }
+    }
+    return { ok: true }
+  }
+
+  async function recheckArtifact(header, expected, check) {
+    const current = await inspectArtifact(await ctx.get('sessionPersistence').stat(header.id), header)
+    check()
+    if (JSON.stringify(current) !== JSON.stringify(expected)) {
+      throw Object.assign(new Error(MESSAGES.previewChanged), { statusCode: 409 })
     }
   }
 
-  // 命令不可执行(spawn 失败)与产物消失同码 ENOENT:前者必须走回收区降级,
-  // 后者才按无产物收尾。spawn 错误的 syscall 为 "spawn <file>",文件系统错误为
-  // rename/stat 等操作名,据此区分,不做版本或平台硬编码。
-  function isCommandSpawnError(error) {
-    return Boolean(error && error.code === 'ENOENT'
-      && typeof error.syscall === 'string' && error.syscall.startsWith('spawn'))
-  }
-
-  // 回收区搬移只有在 rename/cp 的源路径 ENOENT 时才是产物已消失;mkdir 等
-  // 目标侧 ENOENT 表示回收区不可用,必须按 trashFailed 拒绝并保留会话。
-  function isQuarantineSourceGone(error, artifactDir) {
-    if (!error || error.code !== 'ENOENT') return false
-    const syscall = typeof error.syscall === 'string' ? error.syscall : ''
-    if (syscall !== 'rename' && syscall !== 'cp') return false
-    return typeof error.path !== 'string' || error.path === '' || samePath(error.path, artifactDir)
-  }
-
-  // 删除产物:系统回收站优先,不可用降级插件回收区;失败返回可读错误,由调用方决定响应
-  async function disposeArtifact(sessionId, artifactDir) {
+  // 命令缺失与源目录消失都可能报 ENOENT。以选中的产物身份为准，不凭错误码解绑。
+  async function disposeArtifact(header, artifact, check, heldPath) {
+    const sessionId = header.id
+    const artifactDir = artifact.path
+    check()
     try {
       await executor.trashPath(artifactDir)
       return { mode: 'os', heldPath: undefined }
     } catch (trashError) {
-      // 目录在探测与处置之间消失:产物已不存在,按无产物收尾,不误报回收失败
-      if (trashError && trashError.code === 'ENOENT' && !isCommandSpawnError(trashError)) return { missing: true }
       ctx.logger && ctx.logger.warn('session-manager 系统回收站不可用(' + sessionId + '),尝试回收区降级: ' + String(trashError))
-      try {
-        const heldPath = await executor.moveToQuarantine(artifactDir, quarantineDir)
-        return { mode: 'quarantine', heldPath }
-      } catch (heldError) {
-        if (isQuarantineSourceGone(heldError, artifactDir)) return { missing: true }
-        return { error: MESSAGES.trashFailed + '(系统回收站与插件回收区均不可用): ' + String(heldError && heldError.message || heldError) }
-      }
+    }
+    await verifyDirectory(quarantineDir)
+    await recheckArtifact(header, artifact, check)
+    try {
+      const target = await executor.moveToQuarantine(artifactDir, quarantineDir, { check, heldPath })
+      return { mode: 'quarantine', heldPath: target }
+    } catch (error) {
+      check()
+      ctx.logger?.warn('session-manager 暂存失败(' + sessionId + '): ' + String(error))
+      throw new Error(MESSAGES.trashFailed + '(系统回收站与插件回收区均不可用)')
     }
   }
 
@@ -842,64 +927,159 @@ export function apply(ctx, config) {
     return out
   }
 
-  // 级联清理:父会话删除后,子会话仍被父 catalog 引用且无独立 UI 入口;
-  // 逐个走同一回收/归档清理链,失败项如实返回,不静默留产物。
-  // 子会话不写已删除台账:重挂载拒绝派生子会话,台账行只会指向不可执行动作。
-  async function cascadeDeleteDescendants(records, rootId, checkParent) {
+  function checkParent(sessionId) {
+    if (disposed) return { status: 409, error: '服务已停止，请刷新面板' }
+    if (!deleteEligibility({ archivedIds: ctx.workspaceRegistry.archivedSessionIds.map(String), sessionId }).ok) {
+      return { status: 409, error: MESSAGES.archiveRevoked }
+    }
+    if (isSessionRunning({ agents: ctx.get('agents'), sessionId })) return { status: 400, error: MESSAGES.running }
+  }
+
+  async function readGroup(sessionId) {
+    let records
+    try {
+      records = await ctx.sessionQuery.listSessions()
+    } catch (error) {
+      ctx.logger?.warn('session-manager 删除前读取清单失败: ' + String(error))
+      throw new Error(MESSAGES.cascadeScanFailed)
+    }
+    const root = records.find(({ header }) => header.id === sessionId)
+    if (!root) throw new Error(MESSAGES.unknownSession)
+    if (isDerivedSessionHeader(root.header)) throw new Error(MESSAGES.derivedSession)
+    // 宿主不保证枚举顺序。仅对清单副本排序，保留 BFS 的父先子后关系。
+    const ordered = [...records].sort((a, b) => a.header.id < b.header.id ? -1 : a.header.id > b.header.id ? 1 : 0)
+    const group = [root, ...derivedDescendants(ordered, sessionId)]
+    const ids = new Set(group.map(({ header }) => header.id))
+    if (records.filter(({ header }) => ids.has(header.id)).length !== group.length) throw new Error(MESSAGES.cascadeScanFailed)
+    return group
+  }
+
+  function checkGroup(group) {
+    const [root, ...children] = group
+    const interrupted = checkParent(root.header.id)
+    if (interrupted) throw Object.assign(new Error(interrupted.error), { statusCode: interrupted.status })
+    if (children.some(({ header }) => isSessionRunning({ agents: ctx.get('agents'), sessionId: header.id }))) {
+      throw new Error(MESSAGES.descendantRunning)
+    }
+  }
+
+  // 校验值只绑定本次效果，不代替宿主授权。预览与执行都从宿主重建，不接收文件路径。
+  async function deletionPlan(sessionId) {
+    const group = await readGroup(sessionId)
+    if (isSessionRunning({ agents: ctx.get('agents'), sessionId })) throw new Error(MESSAGES.running)
+    if (checkParent(sessionId)) throw new Error(MESSAGES.notArchived)
+    checkGroup(group)
+    const existing = await ledgerEntryFor(sessionId)
+    if (protectedEntry(existing)) throw new Error('「已删除」中仍有待找回的同名记录，请先处理原记录')
     const persistence = ctx.get('sessionPersistence')
-    const artifactMap = await listArtifactMap(persistence)
+    if (typeof persistence?.stat !== 'function') throw new Error(MESSAGES.unsupportedBackend)
+    const artifacts = new Map()
+    const snapshots = group.length > 1 && typeof persistence.list === 'function'
+      ? new Map((await persistence.list()).map(snapshot => [snapshot.header.id, snapshot])) : undefined
+    checkGroup(group)
+    await mapWithConcurrency(group, SIZES_CONCURRENCY, async ({ header }) => {
+      const snapshot = snapshots?.get(header.id) ?? await persistence.stat(header.id)
+      artifacts.set(header.id, await inspectArtifact(snapshot, header))
+    })
+    const identity = rows => rows.map(({ header }) => [header.id, header.parentSession, header.origin, header.createdAt, header.cwd])
+    const current = await readGroup(sessionId)
+    checkGroup(current)
+    if (JSON.stringify(identity(current)) !== JSON.stringify(identity(group))) throw Object.assign(new Error(MESSAGES.previewChanged), { statusCode: 409 })
+    const items = group.map(({ header }) => {
+      const { missing, sizeBytes, path } = artifacts.get(header.id)
+      return { sessionId: header.id, missing, sizeBytes, automatic: !missing && inSessionRoot(path, sessionsRoot) }
+    })
+    const revision = createHash('sha256').update(JSON.stringify([identity(group), group.map(({ header }) => artifacts.get(header.id))])).digest('hex')
+    return { group, artifacts, preview: { supported: true, ...items[0], items, revision } }
+  }
+
+  function recoveryItem(header, artifact, disposal) {
+    return { sessionId: header.id, path: artifact.path ?? '',
+      ...(Number.isFinite(header.createdAt) ? { createdAt: header.createdAt } : {}),
+      ...(artifact.file ? { file: artifact.file } : {}),
+      ...(disposal.heldPath ? { heldPath: disposal.heldPath } : {}),
+      ...(disposal.missing ? { missing: true } : {}) }
+  }
+
+  // 每项先落可恢复意图，再尝试系统回收或按同一预留路径暂存。结算失败不能抹掉意图。
+  async function disposeRecorded(header, artifact, check, groupOf) {
+    const heldPath = quarantinePath(artifact.path, quarantineDir)
+    const pending = groupOf({ ...recoveryItem(header, artifact, { heldPath }), pending: true })
+    let registration
+    try {
+      registration = await recordDeletedEntry(pending, { provisional: true })
+    } catch (error) {
+      ctx.logger?.warn('session-manager 回收预登记失败(' + header.id + '): ' + String(error))
+      throw Object.assign(new Error('台账预登记未确认，未移动该目录，请稍后刷新核对'), { stop: true })
+    }
+    const rollback = () => removeLedgerEntry(pending.sessionId, registration.revision, registration.previous)
+    let attempted = false
+    try {
+      await recheckArtifact(header, artifact, check)
+      attempted = true
+      const disposal = await disposeArtifact(header, artifact, check, heldPath)
+      return { ...disposal, rollback }
+    } catch (error) {
+      // 源已离开或目标有部分副本，不能推断失败等于未移动。
+      if (attempted && !await canWithdraw(artifact, heldPath).catch(() => false)) {
+        throw Object.assign(new Error('处置结果未确认，已保留台账，请核对原位置、系统回收站与暂存位置'),
+          { stop: true, partial: true, statusCode: error.statusCode })
+      }
+      try {
+        await rollback()
+      } catch {
+        throw Object.assign(new Error('未完成回收，台账撤回未确认，请稍后刷新核对'), { stop: true })
+      }
+      throw error
+    }
+  }
+
+  async function cascadeDeleteDescendants(descendants, artifacts, entry, checkRoot) {
+    const persistence = ctx.get('sessionPersistence')
     const deleted = []
     const failed = []
-    for (const recordItem of derivedDescendants(records, rootId)) {
-      const header = recordItem.header
+    const children = []
+    const processed = new Set([entry.sessionId])
+    for (const { header } of descendants) {
       const sessionId = String(header.id)
-      // 父会话回收窗口内子会话可能被唤醒:逐个子会话复检,运行中者不搬产物
-      if (isSessionRunning({ agents: ctx.get('agents'), sessionId })) {
-        failed.push({ sessionId, error: MESSAGES.descendantRunning })
-        continue
+      const childRunning = () => isSessionRunning({ agents: ctx.get('agents'), sessionId })
+      const check = () => {
+        const interrupted = checkRoot()
+        if (interrupted) throw new Error(interrupted.error)
+        if (childRunning()) throw new Error(MESSAGES.descendantRunning)
       }
-      let artifact
+      let moved = false
       try {
-        artifact = await resolveArtifact(persistence, header, artifactMap)
-      } catch (error) {
-        failed.push({ sessionId, error: String(error && error.message || error) })
-        continue
-      }
-      // 无观测能力或产物未落盘:没有可回收目录,不制造台账条;仍照常 detach/清归档
-      let artifactDir
-      if (artifact !== undefined && !artifact.missing) {
-        const candidateDir = dirname(artifact.path)
+        if (!processed.has(header.parentSession)) throw new Error('上级子会话未处置，保留该分支')
+        check()
+        const artifact = await inspectArtifact(await persistence.stat(sessionId), header)
+        check()
+        if (JSON.stringify(artifact) !== JSON.stringify(artifacts.get(sessionId))) throw new Error(MESSAGES.previewChanged)
+        const groupOf = item => ({ ...entry, children: [...children, { ...item, parentSession: header.parentSession }] })
+        const disposal = artifact.missing ? artifact : await disposeRecorded(header, artifact, check, groupOf)
+        moved = !disposal.missing
+        processed.add(sessionId)
+        children.push({ ...recoveryItem(header, artifact, disposal), parentSession: header.parentSession })
         try {
-          await stat(candidateDir)
-          artifactDir = candidateDir
-        } catch (error) {
-          // 目录 ENOENT = 产物已不存在,按无产物继续收尾;其余错误如实失败
-          if (error && error.code !== 'ENOENT') {
-            failed.push({ sessionId, error: String(error && error.message || error) })
-            continue
+          if (!entry.missing || children.some(child => !child.missing)) {
+            await recordDeletedEntry({ ...entry, children: [...children] })
           }
+        } catch (error) {
+          ctx.logger?.warn('session-manager 子产物台账失败(' + sessionId + '): ' + String(error))
+          throw Object.assign(new Error('子项台账结算未确认，请从「已删除」核对后重试'), { stop: true })
         }
-      }
-      // 幽灵父尚未解绑。定位期间它若已恢复,本项及后续项都不能再处置。
-      const interrupted = checkParent?.()
-      if (interrupted) return { deleted, failed, interrupted }
-      // 定位期间可能恢复运行,即使没有目录也不能解除工作区关联。
-      if (isSessionRunning({ agents: ctx.get('agents'), sessionId })) {
-        failed.push({ sessionId, error: MESSAGES.descendantRunning })
+        headerCache.delete(sessionId)
+        if (childRunning()) throw new Error(MESSAGES.descendantRunning)
+      } catch (error) {
+        const interrupted = checkRoot()
+        if (interrupted && !moved && entry.missing) return { deleted, failed, interrupted }
+        failed.push({ sessionId, error: error.code ? MESSAGES.systemError : error.message, ...(moved || error.partial ? { partial: true } : {}) })
+        if (error.stop) {
+          for (const next of descendants.slice(deleted.length + failed.length)) failed.push({ sessionId: next.header.id, error: '台账或处置结果未确认，已停止回收' })
+          if (entry.missing) return { deleted, failed, interrupted: { status: 409, error: error.message } }
+          break
+        }
         continue
-      }
-      if (artifactDir !== undefined) {
-        const disposal = await disposeArtifact(sessionId, artifactDir)
-        if (disposal.error !== undefined) {
-          failed.push({ sessionId, error: disposal.error })
-          continue
-        }
-        // 派生子会话不记台账:台账唯一用途是「还原后重挂载」,而重挂载明确拒绝
-        // 子会话(isDerivedSessionHeader)= 记了也只会生成点击必 400 的面板行。
-        // 回收区降级场景下产物会留作孤儿,落 warn 使其可观测(无台账入口可重挂载)
-        if (disposal.mode === 'quarantine') {
-          ctx.logger && ctx.logger.warn('session-manager 子会话产物降级入回收区(无台账入口,不可重挂载): ' + sessionId)
-        }
       }
       // detach 失败与父路径同口径:产物已移走但列表仍引用它,进 failed+partial,
       // 且不清理归档集合(保留归档资格供重试);不能计入 deleted 谎报清理完成
@@ -909,9 +1089,12 @@ export function apply(ctx, config) {
         continue
       }
       try {
+        if (childRunning()) throw new Error(MESSAGES.descendantRunning)
         await removeArchivedId(sessionId)
       } catch (error) {
         ctx.logger && ctx.logger.warn('session-manager 级联归档清理失败(' + sessionId + '): ' + String(error && error.stack || error))
+        failed.push({ sessionId, error: '子会话归档清理失败', partial: true })
+        continue
       }
       notifySessionRemoved(sessionId)
       deleted.push(sessionId)
@@ -919,11 +1102,10 @@ export function apply(ctx, config) {
     return { deleted, failed }
   }
 
-  // 产物缺失统一收尾:与幽灵分支同语义——只解除列表可见性(detach + 归档清理),
-  // 不写台账(无产物可还原),级联子会话照常清理。
-  async function finishMissingSession(sessionId, records, descendants, checkParent) {
-    const cascade = descendants.length > 0 ? await cascadeDeleteDescendants(records, sessionId, checkParent) : undefined
-    const interrupted = cascade?.interrupted ?? checkParent()
+  async function finishMissingSession(sessionId, artifacts, descendants) {
+    const entry = { sessionId, path: '', missing: true, deletedAt: Date.now() }
+    const cascade = descendants.length > 0 ? await cascadeDeleteDescendants(descendants, artifacts, entry, () => checkParent(sessionId)) : undefined
+    const interrupted = cascade?.interrupted ?? checkParent(sessionId)
     if (interrupted) return { interrupted, cascade }
     const cleanupError = await cleanupDeletedSession(sessionId)
     headerCache.delete(sessionId)
@@ -989,7 +1171,12 @@ export function apply(ctx, config) {
       handler: async (req, res) => {
         if (!rejectMethod(req, res, 'POST')) return
         try {
-          const sessionId = await requireSessionId(req)
+          const body = await readJsonBody(req)
+          const sessionId = sessionIdOf(body)
+          if (body.preview === true) {
+            sendJson(res, 200, (await deletionPlan(sessionId)).preview)
+            return
+          }
           const header = await findHeader(ctx, sessionId, headerCache)
           if (header === undefined) {
             sendJson(res, 400, { error: MESSAGES.unknownSession })
@@ -1047,148 +1234,88 @@ export function apply(ctx, config) {
       path: '/api/session-manager/delete',
       handler: async (req, res) => {
         if (!rejectMethod(req, res, 'POST')) return
-        const sessionId = await requireSessionId(req).catch((error) => {
+        let sessionId, revision
+        try {
+          const body = await readJsonBody(req)
+          sessionId = sessionIdOf(body)
+          revision = body.revision
+        } catch (error) {
           respondError(ctx, res, error)
-          return undefined
-        })
-        if (sessionId === undefined) return
-        // 同 id 去重:并发第二次删除会走幽灵清理,语义混乱且响应文案不一致
-        if (inFlightDeletes.has(sessionId)) {
-          sendJson(res, 400, { error: MESSAGES.inFlight })
           return
         }
-        inFlightDeletes.add(sessionId)
+        let unlock
         try {
-          const header = await findHeader(ctx, sessionId, headerCache)
-          if (header === undefined) {
-            sendJson(res, 400, { error: MESSAGES.unknownSession })
+          unlock = lockSession(sessionId)
+          const { group: records, artifacts, preview } = await deletionPlan(sessionId)
+          if (preview.revision !== revision) {
+            sendJson(res, 409, { error: MESSAGES.previewChanged })
             return
           }
-          // 子 agent 会话不属用户会话:面板不展示,也不接受删除(避免父会话 catalog
-          // 留下指向已消失子会话的条目)
-          if (isDerivedSessionHeader(header)) {
-            sendJson(res, 400, { error: MESSAGES.derivedSession })
+          const descendants = records.slice(1)
+          const { path: artifactDir, missing } = artifacts.get(sessionId)
+          const root = await inspectArtifact(await ctx.get('sessionPersistence').stat(sessionId), records[0].header)
+          checkGroup(records)
+          if (JSON.stringify(root) !== JSON.stringify(artifacts.get(sessionId))) {
+            sendJson(res, 409, { error: MESSAGES.previewChanged })
             return
           }
-          // 运行中守卫:与归档评估同款判据,落实"运行中会话永不被删除"不变量
-          if (isSessionRunning({ agents: ctx.get('agents'), sessionId })) {
-            sendJson(res, 400, { error: MESSAGES.running })
+          if (missing) {
+            respondMissingCleanup(res, await finishMissingSession(sessionId, artifacts, descendants))
             return
           }
-          const persistence = ctx.get('sessionPersistence')
-          const artifact = await resolveArtifact(persistence, header)
-          if (artifact === undefined) {
-            sendJson(res, 400, { error: MESSAGES.unsupportedBackend })
-            return
-          }
-          // 快照 location 指向会话目录下的真实日志文件;回收对象是目录整体,残留空目录
-          // 会让已删除会话在面板以空壳复活。缺失判定按目录级:日志缺失但目录在
-          // (半删除残留)仍走完整回收,目录消失才是幽灵
-          let artifactDir
-          let artifactMissing = artifact.missing === true
-          if (!artifactMissing) {
-            artifactDir = dirname(artifact.path)
-            try {
-              await stat(artifactDir)
-            } catch (error) {
-              if (error && error.code !== 'ENOENT') throw error
-              artifactMissing = true
-            }
-          }
-          // 仅无产物的残留清理允许凭台账重试,避免剥离尚未落盘的新建会话。
-          const archivedBeforeScan = deleteEligibility({
-            archivedIds: ctx.workspaceRegistry.archivedSessionIds.map(String),
-            sessionId,
-          }).ok
-          if (!archivedBeforeScan && (!artifactMissing || !(await ledgerHasEntry(sessionId)))) {
-            sendJson(res, 400, { error: MESSAGES.notArchived })
-            return
-          }
-          // TOCTOU 复检:守卫通过到执行间存在多个 await 间隙,会话可能已恢复运行
-          if (isSessionRunning({ agents: ctx.get('agents'), sessionId })) {
-            sendJson(res, 400, { error: MESSAGES.running })
-            return
-          }
-          // 父产物缺失时仍可能回收子目录,幽灵清理与普通删除共用执行前复核。
-          let records
-          try {
-            records = await ctx.sessionQuery.listSessions()
-          } catch (error) {
-            const action = artifactMissing ? '幽灵清理' : '删除'
-            ctx.logger && ctx.logger.warn('session-manager ' + action + '前列会话失败(' + sessionId + '): ' + String(error))
-            sendJson(res, 400, { error: MESSAGES.cascadeScanFailed })
-            return
-          }
-          const descendants = derivedDescendants(records, sessionId)
-          for (const recordItem of descendants) {
-            if (isSessionRunning({ agents: ctx.get('agents'), sessionId: String(recordItem.header.id) })) {
-              sendJson(res, 400, { error: MESSAGES.descendantRunning })
-              return
-            }
-          }
-          // 归档授权可在等待中被撤回;仅凭台账清理的残留原本就不在归档中。
-          function checkParent() {
-            if (archivedBeforeScan && !deleteEligibility({ archivedIds: ctx.workspaceRegistry.archivedSessionIds.map(String), sessionId }).ok) {
-              ctx.logger && ctx.logger.warn('session-manager 删除执行前资格复核失败(会话已恢复): ' + sessionId)
-              return { status: 409, error: MESSAGES.archiveRevoked }
-            }
-            if (isSessionRunning({ agents: ctx.get('agents'), sessionId })) return { status: 400, error: MESSAGES.running }
-          }
-          const interrupted = checkParent()
-          if (interrupted) {
-            sendJson(res, interrupted.status, { error: interrupted.error })
-            return
-          }
-          if (artifactMissing) {
-            respondMissingCleanup(res, await finishMissingSession(sessionId, records, descendants, checkParent))
-            return
-          }
-          // 处置:优先系统回收站;不可用(容器无 gio/dbus 等)降级插件回收区
-          // rename 搬移,仍可经重挂载移回原位置。双失败才会话保留并拒绝,
-          // 原始回收站错误落日志(降级环境的诊断依据),拒绝响应携回收区错误
-          const disposal = await disposeArtifact(sessionId, artifactDir)
-          if (disposal.error !== undefined) {
-            sendJson(res, 400, { error: disposal.error })
-            return
-          }
-          // 处置窗口内用户恢复:回收站/回收区操作是异步的,执行前复核挡不住这之后的
-          // 档案集合变化。已恢复则回退回收区暂存(OS 回收站无程序化回退,仅保留可手动
-          // 还原)并 409 中止,台账、detach、归档清理全部不执行——恢复意图优先。
+          const deletedAt = Date.now()
+          const disposal = await disposeRecorded(records[0].header, root, () => checkGroup(records), item => ({ ...item, deletedAt }))
+          // 已移走但无法回退时，保留找回依据；绝不继续解绑。
+          const entry = { ...recoveryItem(records[0].header, root, disposal), deletedAt }
           if (!ctx.workspaceRegistry.archivedSessionIds.map(String).includes(sessionId)) {
-            ctx.logger && ctx.logger.warn('session-manager 删除处置期间会话恢复为未归档,已回退并中止: ' + sessionId)
             if (disposal.mode === 'quarantine' && disposal.heldPath !== undefined) {
               try {
-                await executor.restoreFromQuarantine(disposal.heldPath, artifactDir)
+                await executor.restoreFromQuarantine(disposal.heldPath, artifactDir, { check: () => requireIdle(sessionId) })
+                try {
+                  await disposal.rollback()
+                } catch {
+                  sendJson(res, 409, { partial: true, error: '目录已回退，台账撤回未确认，请刷新核对' })
+                  return
+                }
+                sendJson(res, 409, { error: MESSAGES.archiveRevoked })
+                return
               } catch (error) {
                 ctx.logger && ctx.logger.warn('session-manager 删除回退回收区暂存失败(' + sessionId + '): ' + String(error && error.stack || error))
               }
             }
-            sendJson(res, 409, { error: MESSAGES.archiveRevoked })
-            return
-          }
-          // 产物在探测与处置之间消失:与幽灵分支同语义,不写台账、不谎报已移入回收站
-          if (disposal.missing === true) {
-            respondMissingCleanup(res, await finishMissingSession(sessionId, records, descendants, checkParent))
+            let message = disposal.heldPath ? '插件暂存未能回退' : '主产物已移入系统回收站，请手动还原'
+            try {
+              await recordDeletedEntry(entry)
+            } catch (error) {
+              ctx.logger?.warn('session-manager 回退台账失败(' + sessionId + '): ' + String(error))
+              message += '；台账结算未确认，请刷新「已删除」核对'
+            }
+            sendJson(res, 409, { partial: true, error: '已取消归档，未继续清理；' + message })
             return
           }
           // 产物已离开原位置:该 id 的 header 缓存从此不得再被重挂载当作「仍可查到」
           headerCache.delete(sessionId)
-          const heldPath = disposal.heldPath
           const quarantined = disposal.mode === 'quarantine'
           // 执行期翻转检测:OS 回收存在数百 ms 异步窗口,复检通过后仍可能恢复运行。
-          // 产物已移走,中断只会更糟,照常完成收尾,但把不变量破坏变为可观测事件
+          // 产物已移走，先保留恢复依据，运行中不可继续解绑。
           const runningDuringTrash = isSessionRunning({ agents: ctx.get('agents'), sessionId })
           if (runningDuringTrash) {
             ctx.logger && ctx.logger.warn('session-manager 删除执行期间会话恢复运行: ' + sessionId)
           }
-          // 台账在处置成功后立即记录:产物已离开原位置,后续任何半失败都不影响还原资格;
-          // 台账失败只降级重挂载便利,不回滚删除
-          let ledgerError
           try {
-            await recordDeletedEntry(sessionId, artifactDir, heldPath)
+            await recordDeletedEntry(entry)
           } catch (error) {
-            ledgerError = error
-            ctx.logger && ctx.logger.warn('session-manager 台账记录失败(' + sessionId + '): ' + String(error && error.stack || error))
+            ctx.logger?.warn('session-manager 台账结算失败(' + sessionId + '): ' + String(error))
+            sendJson(res, 200, { ok: true, partial: true, mode: disposal.mode,
+              message: '主目录已回收，台账结算未确认，未继续解绑或回收子目录，请刷新「已删除」核对' })
+            return
+          }
+          const interrupted = checkParent(sessionId)
+          if (interrupted) {
+            const { message } = aggregateDeleteOutcome({ runningDuringTrash: true, quarantined })
+            sendJson(res, 200, { ok: true, partial: true, mode: disposal.mode,
+              message: interrupted.status === 409 ? '主产物已回收，但会话已取消归档，未继续清理，请检查回收位置' : message })
+            return
           }
           const detachError = await detachSession(ctx, sessionId)
           if (detachError !== undefined) {
@@ -1207,13 +1334,14 @@ export function apply(ctx, config) {
               ctx.logger && ctx.logger.warn('session-manager 归档清理失败(' + sessionId + '): ' + String(error && error.stack || error))
             }
           }
-          const cascade = descendants.length > 0 ? await cascadeDeleteDescendants(records, sessionId) : undefined
+          const cascade = !descendants.length ? undefined
+            : await cascadeDeleteDescendants(descendants, artifacts, entry, () => isSessionRunning({ agents: ctx.get('agents'), sessionId })
+              ? { status: 400, error: MESSAGES.running } : undefined)
           // 级联失败点是父级失败点的补充而非替代:两段文案合并,父级「台账/归档清理」
           // 提示不得被「N 个子会话未清理」覆盖掉
           const outcome = aggregateDeleteOutcome({
             detachFailed: detachError !== undefined,
             archiveCleanupFailed,
-            ledgerFailed: ledgerError !== undefined,
             runningDuringTrash,
             quarantined,
           })
@@ -1231,7 +1359,7 @@ export function apply(ctx, config) {
         } catch (error) {
           respondError(ctx, res, error)
         } finally {
-          inFlightDeletes.delete(sessionId)
+          unlock?.()
         }
       },
     },
@@ -1269,8 +1397,8 @@ export function apply(ctx, config) {
       handler: async (req, res) => {
         if (!rejectMethod(req, res, 'GET')) return
         try {
-          const ledger = await ledgerReady
-          sendJson(res, 200, { deleted: ledger.global.get().deleted })
+          const deleted = await withLedgerLock(ledger => ledger.global.get().deleted)
+          sendJson(res, 200, { deleted: deleted.map(entry => ({ ...entry, revision: groupRevision(entry) })) })
         } catch (error) {
           respondError(ctx, res, error)
         }
@@ -1280,50 +1408,17 @@ export function apply(ctx, config) {
       path: '/api/session-manager/remount',
       handler: async (req, res) => {
         if (!rejectMethod(req, res, 'POST')) return
+        let unlock
         try {
-          const sessionId = await requireSessionId(req)
-          // 移回依据是台账条目,台账域不可用时整个重挂载拒绝:
-          // 静默按无条目处理会让回收区产物永远找不回,还误导用户去系统回收站
-          try {
-            await ledgerReady
-          } catch {
-            sendJson(res, 400, { error: MESSAGES.systemError })
-            return
-          }
-          // 回收区暂存的产物先移回原位置(host 按产物现状列会话,移回后 header 可见);
-          // OS 回收站条目无 heldPath,此调用为空操作
-          await restoreHeldArtifact(sessionId)
-          // 产物还原的判定即持久层能重新读到 header:未还原时在此拒绝。
-          // 必须先失效缓存——缓存命中会让「删除后 10 分钟内」的重挂载绕过本守卫,
-          // 直接调 attachSession 吃宿主原始英文错误
-          headerCache.delete(sessionId)
-          const header = await findHeader(ctx, sessionId, headerCache)
-          if (header === undefined) {
-            sendJson(res, 400, { error: MESSAGES.notRestored })
-            return
-          }
-          // 子会话不写归属行:attachSession 只校验 cwd,不拦 origin
-          if (isDerivedSessionHeader(header)) {
-            sendJson(res, 400, { error: MESSAGES.derivedSession })
-            return
-          }
-          const workspace = await findWorkspaceByCwd(ctx, header.cwd)
-          if (workspace === undefined) {
-            sendJson(res, 400, { error: MESSAGES.noWorkspace })
-            return
-          }
-          // 官方挂载通道:自带 header cwd 校验,失败即整体拒绝,台账保留供重试
-          await workspace.attachSession(sessionId)
-          // 挂载已成功:台账清除失败只影响收尾,不得报成挂载失败
-          try {
-            await removeLedgerEntry(sessionId)
-          } catch {
-            sendJson(res, 200, { ok: true, partial: true, message: MESSAGES.ledgerCleanup })
-            return
-          }
-          sendJson(res, 200, { ok: true })
+          const body = await readJsonBody(req)
+          const sessionId = sessionIdOf(body)
+          unlock = lockSession(sessionId)
+          const entry = confirmedEntry(await ledgerEntryFor(sessionId), body.revision)
+          sendJson(res, 200, await remountGroup(entry))
         } catch (error) {
           respondError(ctx, res, error)
+        } finally {
+          unlock?.()
         }
       },
     },
@@ -1331,11 +1426,17 @@ export function apply(ctx, config) {
       path: '/api/session-manager/forget',
       handler: async (req, res) => {
         if (!rejectMethod(req, res, 'POST')) return
+        let unlock
         try {
-          await removeLedgerEntry(await requireSessionId(req))
+          const body = await readJsonBody(req)
+          const sessionId = sessionIdOf(body)
+          unlock = lockSession(sessionId)
+          await removeLedgerEntry(sessionId, body.revision)
           sendJson(res, 200, { ok: true })
         } catch (error) {
           respondError(ctx, res, error)
+        } finally {
+          unlock?.()
         }
       },
     },
