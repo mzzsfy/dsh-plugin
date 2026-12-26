@@ -5,7 +5,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { runsPathOf } from '../src/lib/runs-store.mjs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -157,6 +157,27 @@ const saveConfig = async (service, workspace, configId, label) => {
   assert.equal(saved.ok, true, JSON.stringify(saved))
 }
 
+const saveLongConfig = async (service, workspace, configId, label) => {
+  const saved = await service.saveConfig({
+    workspace,
+    configuration: {
+      configId,
+      label,
+      command: process.execPath,
+      args: ['-e', 'setInterval(() => {}, 1000)'],
+    },
+  })
+  assert.equal(saved.ok, true, JSON.stringify(saved))
+}
+
+const waitRunning = async (service, runId) => {
+  for (let i = 0; i < 200; i += 1) {
+    if (service.recordOf(runId)?.state === 'running') return true
+    await delay(20)
+  }
+  return false
+}
+
 const waitTerminal = async (service, runId) => {
   for (let i = 0; i < 200; i += 1) {
     const state = service.recordOf(runId)?.state
@@ -192,12 +213,12 @@ test('ACC-LIST-27 删除最后一个配置再移除分组，磁盘和面板仍�
   await withService(async ({ service, workspace, dataDir }) => {
     assert.equal((await service.createGroup({ workspace, name: '原组' })).ok, true)
     const saved = await service.saveConfig({ workspace, configuration: {
-      configId: 'svc', label: '服务', command: process.execPath, args: ['-e', 'process.exit(0)'], group: '原组', order: 1500,
+      configId: 'svc', label: '服务', command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'], group: '原组', order: 1500,
     } })
     assert.equal(saved.ok, true, JSON.stringify(saved))
     const started = await service.runAction('start', { configId: 'svc' }, { workspace })
     assert.equal(started.ok, true, JSON.stringify(started))
-    assert.notEqual(await waitTerminal(service, started.runId), null)
+    assert.equal(await waitRunning(service, started.runId), true, '要跑到运行中')
     assert.equal((await service.deleteConfig({ workspace, configId: 'svc' })).ok, true)
     const removed = await service.removeGroup({ workspace, name: '原组' })
     assert.equal(removed.ok, true, JSON.stringify(removed))
@@ -213,10 +234,10 @@ test('ACC-LIST-27 删除最后一个配置再移除分组，磁盘和面板仍�
 
 test('服务 deleteConfig:配置删除时把显示名冻结进该配置每一条记录', async () => {
   await withService(async ({ service, workspace }) => {
-    await saveConfig(service, workspace, 'c1', 'svc')
+    await saveLongConfig(service, workspace, 'c1', 'svc')
     const started = await service.runAction('start', { configId: 'c1' }, { workspace })
     assert.equal(started.ok, true, JSON.stringify(started))
-    assert.notEqual(await waitTerminal(service, started.runId), null, '要跑到终态')
+    assert.equal(await waitRunning(service, started.runId), true, '要跑到运行中')
     assert.equal(service.recordOf(started.runId).configLabel, null, '删除之前不冻结')
     const deleted = await service.deleteConfig({ workspace, configId: 'c1' })
     assert.equal(deleted.ok, true, JSON.stringify(deleted))
@@ -226,16 +247,40 @@ test('服务 deleteConfig:配置删除时把显示名冻结进该配置每一条
 
 test('服务 deleteConfig:配置删除时显示名冻结后,再次读取补充文件也不改记录', async () => {
   await withService(async ({ service, workspace }) => {
-    await saveConfig(service, workspace, 'c1', 'svc')
+    await saveLongConfig(service, workspace, 'c1', 'svc')
     const started = await service.runAction('start', { configId: 'c1' }, { workspace })
     assert.equal(started.ok, true, JSON.stringify(started))
-    assert.notEqual(await waitTerminal(service, started.runId), null, '要跑到终态')
+    assert.equal(await waitRunning(service, started.runId), true, '要跑到运行中')
     assert.equal((await service.deleteConfig({ workspace, configId: 'c1' })).ok, true)
     assert.equal(service.recordOf(started.runId).configLabel, 'svc')
     // 重载运行记录:冻结名随盘读回,后续不会因为配置没了而丢
     await service.store.persist()
     await service.store.load()
     assert.equal(service.recordOf(started.runId).configLabel, 'svc', '冻结名落盘后重载仍在')
+  })
+})
+
+test('服务删除配置:已确认终态任务随配置和日志一起删除,编辑器与普通入口一致', async () => {
+  await withService(async ({ service, workspace, dataDir }) => {
+    await saveConfig(service, workspace, 'quick', 'quick')
+    const started = await service.runAction('start', { configId: 'quick' }, { workspace })
+    assert.equal(started.ok, true, JSON.stringify(started))
+    assert.notEqual(await waitTerminal(service, started.runId), null, '要跑到终态')
+    const logPath = service.list().find(row => row.runId === started.runId)?.logPath
+    assert.equal((await service.deleteConfig({ workspace, configId: 'quick' })).ok, true)
+    assert.equal(service.recordOf(started.runId), null, '已确认终态任务随配置删除')
+    assert.deepEqual(JSON.parse(await readFile(runsPathOf(dataDir), 'utf8')).runs, [], '运行记录文件同步删除')
+    const tasks = JSON.parse(await readFile(join(workspace, '.vscode', 'tasks.json'), 'utf8'))
+    assert.equal(tasks.tasks.some(task => task.label === 'quick'), false, '关联任务块同步删除')
+    await assert.rejects(stat(logPath), { code: 'ENOENT' }, '原始日志同步删除')
+
+    await saveConfig(service, workspace, 'quick-editor', 'quick-editor')
+    const second = await service.runAction('start', { configId: 'quick-editor' }, { workspace })
+    assert.equal(second.ok, true, JSON.stringify(second))
+    assert.notEqual(await waitTerminal(service, second.runId), null, '要跑到终态')
+    const edited = await service.deleteConfigEditor({ workspace, configId: 'quick-editor' })
+    assert.equal(edited.ok, true, JSON.stringify(edited))
+    assert.equal(service.recordOf(second.runId), null, '编辑器删除入口同样清理已确认终态任务')
   })
 })
 

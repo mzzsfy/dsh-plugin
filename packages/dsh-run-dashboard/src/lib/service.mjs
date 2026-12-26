@@ -2235,6 +2235,15 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     return { ok: true, runId }
   }
 
+  // 配置删除后的任务收尾:已确认终态的任务随配置一起移除,活动态与未确认态保留为孤儿
+  async function clearFinishedTasksOfConfig(workspace, configId) {
+    if (store.isCorrupted()) return
+    for (const record of store.byWorkspace(workspace)) {
+      if (record.configId !== configId || isConfirmedTerminal(record.state) === false) continue
+      await clearRecord(record.runId)
+    }
+  }
+
   const service = {
     events,
     store,
@@ -2316,8 +2325,12 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     importConfigSuggestions: ({ workspace, keys } = {}) => editor.importScan({ workspace, keys }),
     duplicateConfigEditor: ({ workspace, configId, label, expectedRevision }) =>
       editor.duplicateConfiguration({ workspace, configId, label, expectedRevision }),
-    deleteConfigEditor: ({ workspace, configId, expectedRevision, base }) =>
-      editor.deleteConfiguration({ workspace, configId, expectedRevision, base }),
+    async deleteConfigEditor({ workspace, configId, expectedRevision, base }) {
+      const result = await editor.deleteConfiguration({ workspace, configId, expectedRevision, base })
+      if (result.ok === false) return result
+      await clearFinishedTasksOfConfig(workspace, configId)
+      return result
+    },
     rebuildTasksFile: ({ workspace, confirm }) => editor.rebuildTasks({ workspace, confirm }),
 
     // 初始化:读盘 → 两步回灌(落盘态改成 live / 准备中的删除 → 一次 5 秒探测)→ 落盘。
@@ -2870,12 +2883,13 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       return { ok: true, config: summaryDetailOf(result.config), revision: result.revision }
     },
 
-    // 删除一条配置:写账本 + 从 tasks.json 删掉任务块。
-    // 同一时刻把配置显示名冻结进该配置每一条现存记录(r24 L113),孤儿行与日志标题都靠它
+    // 删除一条配置:写账本 + 从 tasks.json 删掉任务块;已确认终态的运行记录随配置清理,活动与未确认记录保留为孤儿。
+    // 删除事务先把配置显示名冻结进现存记录,保留下的孤儿行与日志标题都靠它
     async deleteConfig({ workspace, configId, expectedRevision }) {
       if (store.isCorrupted()) return { ok: false, code: ERR.STORE_CORRUPTED, store: 'runs', path: runsPathOf(dataDir) }
       const result = await editor.deleteConfiguration({ workspace, configId, expectedRevision })
       if (result.ok === false) return withCode(result, ERR.CONFIG_CORRUPTED)
+      await clearFinishedTasksOfConfig(workspace, configId)
       return result
     },
 

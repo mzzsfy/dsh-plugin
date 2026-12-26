@@ -1505,7 +1505,7 @@ export function createEditorView(h, hooks = {}) {
       deletion ? h('div', { key: 'delete', className: 'rd-editor__shade' },
         h('div', { className: 'rd-editor__delete', role: 'alertdialog', 'aria-modal': true, 'aria-labelledby': 'rd-delete-title', 'aria-describedby': 'rd-delete-note' },
           h('strong', { id: 'rd-delete-title' }, `${deletion.persisted ? '删除配置' : '丢弃草稿'}「${deletion.name}」？`),
-          h('div', { id: 'rd-delete-note' }, deletion.persisted ? '确认后立即删除配置和关联任务，不会停止正在运行的实例。此操作无法撤销。' : '尚未保存的内容将丢失，不会删除已有配置。'),
+          h('div', { id: 'rd-delete-note' }, deletion.persisted ? '确认后立即删除配置、关联任务和已结束的运行记录；仍活动的任务会保留，不会停止正在运行的实例。此操作无法撤销。' : '尚未保存的内容将丢失，不会删除已有配置。'),
           deletion.error ? h('div', { role: 'alert', className: 'rd-editor__field-error' }, deletion.error) : null,
           h('div', { className: 'rd-confirm__actions' },
             h('button', { type: 'button', className: 'rd-button', 'data-role': 'editor-delete-confirm', disabled: busy,
