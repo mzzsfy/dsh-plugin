@@ -1,6 +1,7 @@
 // 只在已加载工作区的行矩形内命中；末行以下的空白不是末端落点。
 import { reduceSequence } from '../model/list.js'
-import { dragEnteredOf, dragTravelOf, dropPlanOf } from './drop.js'
+import { dragEnteredOf, dragTravelOf } from '../model/drag-motion.js'
+import { dropPlanOf } from './drop.js'
 
 function hitOf(list, source, dragId, units, event) {
   const { clientX: x, clientY: y } = event

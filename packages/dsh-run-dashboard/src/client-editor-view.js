@@ -897,7 +897,7 @@ export function createEditorView(h, hooks = {}) {
   const SdkFields = createSdkFields({ h, hooks, ArgumentsInput })
   const EnvironmentField = createEnvironmentField(h, hooks)
   const ProjectMappingPanel = createProjectMappingPanel(h, hooks)
-  const RunHooks = createRunHooks({ h, hooks: { useState: hooks.useState }, toolIcon: hooks.toolIcon })
+  const RunHooks = createRunHooks({ h, hooks, toolIcon: hooks.toolIcon })
   // 顶层不校验 hooks:裸装载(factory 没给真实 React)时不该在这里就炸
   return function EditorView({ state, busy, onEdit, onSelect, onReorder, onSave, onCancel, onDuplicate, onCreate, onDelete, onClose, onReload, onOverwrite, onReselect, onProjectMapping, onRefreshCatalog, scan, onScanOpen, onScanRescan, onScanClose, onScanToggle, onScanToggleAll, onScanGroupToggle, onScanFilter, onScanImport }) {
     const useState = hooks.useState

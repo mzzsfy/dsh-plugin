@@ -1,14 +1,15 @@
-// UI-03 启动前任务:缺省转换、三类增删改、上下排序、引用缺失保留与构建禁用。
+// UI-03 启动前任务:缺省转换、三类增删改、拖动排序、引用缺失保留与构建禁用。
 
 import { test } from 'node:test'
 import assert from './helpers/dom-assert.mjs'
 import { disableAct, enableAct, installDom, loadReact, loadReactDom, settleOnce } from './helpers/real-dom.mjs'
 import { createRunHooks } from '../src/client-run-hooks.js'
+import { drag, handles, press } from './helpers/draft-sort.mjs'
 
 let shared = null
 function rig() {
+  enableAct()
   if (shared === null) {
-    enableAct()
     shared = { dom: installDom(), React: loadReact(), ReactDOM: loadReactDom() }
   }
   return shared
@@ -23,8 +24,7 @@ const configs = () => [
 function mount(initialDraft, options = {}) {
   const { React, ReactDOM, dom } = rig()
   const h = React.createElement
-  const hooks = { useState: React.useState }
-  const RunHooks = createRunHooks({ h, hooks, toolIcon: () => null })
+  const RunHooks = createRunHooks({ h, hooks: React, toolIcon: () => null })
   let draft = { configId: 'self', ...initialDraft }
   const edits = []
   let root
@@ -138,14 +138,15 @@ test('新增三类:构建只能一次,引用排除自身,脚本支持文本', as
   await view.dispose()
 })
 
-test('编辑、上下排序、删除', async () => {
+test('编辑、拖动插入、删除', async () => {
   const view = mount({ hooks: [
     { kind: 'script', command: 'one' },
     { kind: 'reference', configId: 'gen' },
     { kind: 'script', command: 'three' },
   ] })
   await view.mount()
-  assert.equal(view.action('up').disabled, true)
+  assert.equal(view.action('up'), null)
+  assert.equal(view.action('down'), null)
   // 编辑文本
   await view.click(view.row(0))
   await view.click(view.action('edit'))
@@ -156,11 +157,10 @@ test('编辑、上下排序、删除', async () => {
   await view.click(view.action('edit'))
   await view.select(view.host.querySelector('[data-hook-field="configId"]'), 'check')
   assert.equal(view.currentDraft().hooks[1].configId, 'check')
-  // 下移
-  await view.click(view.action('down'))
+  await drag(rig().React, view.host, 1, 2, 'after')
   assert.deepEqual(view.currentDraft().hooks.map((item) => item.kind), ['script', 'script', 'reference'])
-  // 上移
-  await view.click(view.action('up'))
+  assert.equal(view.row(2).getAttribute('aria-pressed'), 'true')
+  await drag(rig().React, view.host, 2, 1, 'before')
   assert.deepEqual(view.currentDraft().hooks.map((item) => item.kind), ['script', 'reference', 'script'])
   // 删除
   await view.click(view.row(2))
@@ -170,9 +170,91 @@ test('编辑、上下排序、删除', async () => {
   await view.dispose()
 })
 
+test('跨行插入时，编辑与选中各自跟随原任务，重复脚本也不串行', async () => {
+  const view = mount({ beforeRun: ['first', 'same', 'same', 'last'] })
+  await view.mount()
+  try {
+    await view.click(view.row(1))
+    await view.type(view.host.querySelector('textarea'), 'same!')
+    await view.type(view.host.querySelector('textarea'), 'same')
+    await view.click(view.row(2))
+    await drag(rig().React, view.host, 0, 3, 'after')
+    assert.deepEqual(view.currentDraft().hooks.map(item => item.command), ['same', 'same', 'last', 'first'])
+    assert.equal(view.row(1).getAttribute('aria-pressed'), 'true')
+    assert.equal(view.host.querySelector('textarea').value, 'same')
+    await view.type(view.host.querySelector('textarea'), 'changed')
+    assert.equal(view.currentDraft().hooks[0].command, 'changed')
+  } finally { await view.dispose() }
+})
+
+test('拖动后接着按方向键时继续移动原任务，不误动原位置的任务', async () => {
+  const view = mount({ beforeRun: ['one', 'two', 'three'] })
+  await view.mount()
+  try {
+    const { React, dom } = rig()
+    await drag(React, view.host, 2, 0, 'before')
+    await press(React, dom.document.activeElement, 'ArrowDown')
+    assert.deepEqual(view.currentDraft().hooks.map(item => item.command), ['one', 'three', 'two'])
+  } finally { await view.dispose() }
+})
+
+test('原位、取消或列表外松手均不把旧启动前步骤写进草稿', async () => {
+  const view = mount({ beforeRun: ['one', 'two'] })
+  await view.mount()
+  try {
+    for (const end of ['Escape', 'blur', 'pointercancel', 'outside']) {
+      await drag(rig().React, view.host, 0, 1, 'after', end)
+    }
+    await drag(rig().React, view.host, 0, 1, 'before')
+    assert.equal(view.edits.length, 0)
+  } finally { await view.dispose() }
+})
+
+test('长列表拖出窗口松手，不会命中被裁剪的任务', async () => {
+  const view = mount({ beforeRun: ['one', 'two', 'three'] })
+  await view.mount()
+  try {
+    await drag(rig().React, view.host, 2, 0, 'before', 'offscreen')
+    assert.equal(view.edits.length, 0)
+  } finally { await view.dispose() }
+})
+
+test('拖动时指针不动、列表滚动，插入线与松手结果一致', async () => {
+  const view = mount({ beforeRun: ['one', 'two', 'three'] })
+  await view.mount()
+  try {
+    await drag(rig().React, view.host, 0, 1, 'after', 'scroll')
+    assert.deepEqual(view.currentDraft().hooks.map(item => item.command), ['two', 'three', 'one'])
+  } finally { await view.dispose() }
+})
+
+test('边缘自动滚动跨过行中线，在下一次滚动事件前就能按预览松手', async () => {
+  const view = mount({ beforeRun: ['one', 'two', 'three', 'four'] })
+  await view.mount()
+  try {
+    await drag(rig().React, view.host, 0, 2, 'before', 'edge')
+    assert.deepEqual(view.currentDraft().hooks.map(item => item.command), ['two', 'three', 'one', 'four'])
+  } finally { await view.dispose() }
+})
+
+test('方向键仅在手柄上排序，焦点跟随，边界不提交', async () => {
+  const view = mount({ beforeRun: ['a', 'b', 'c'] })
+  await view.mount()
+  try {
+    const { React, dom } = rig()
+    assert.equal(handles(view.host).length, 3)
+    await press(React, handles(view.host)[0], 'ArrowUp')
+    await press(React, handles(view.host)[0], 'ArrowDown')
+    assert.equal(dom.document.activeElement, handles(view.host)[1])
+    assert.deepEqual(view.currentDraft().hooks.map(item => item.command), ['b', 'a', 'c'])
+    assert.equal(view.edits.length, 1)
+  } finally { await view.dispose() }
+})
+
 test('引用保留缺失项,不悄悄清空', async () => {
   const view = mount({ configId: 'self', hooks: [{ kind: 'reference', configId: 'ghost' }] })
   await view.mount()
+  assert.equal(handles(view.host).length, 0)
   await view.click(view.row(0))
   await view.click(view.action('edit'))
   const select = view.host.querySelector('[data-hook-field="configId"]')
@@ -212,14 +294,13 @@ test('构建编辑区复用传入的 buildEditor 节点', async () => {
 })
 
 test('disabled 时所有操作不可用', async () => {
-  const view = mount({ hooks: [{ kind: 'script', command: 'x' }] }, { disabled: true })
+  const view = mount({ hooks: [{ kind: 'script', command: 'x' }, { kind: 'script', command: 'y' }] }, { disabled: true })
   await view.mount()
   assert.equal(view.action('add').disabled, true)
   await view.click(view.row(0))
   assert.equal(view.action('remove').disabled, true)
   assert.equal(view.action('edit').disabled, true)
-  assert.equal(view.action('up').disabled, true)
-  assert.equal(view.action('down').disabled, true)
+  assert.equal(handles(view.host).length, 0)
   assert.equal(view.host.querySelector('[data-hook-field="command"]'), null)
   await view.dispose()
 })

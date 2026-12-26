@@ -2,6 +2,7 @@
 // 脚本仍是同一类,按形态二选一:脚本文本 {command} 或脚本文件 {file, interpreter, interpreterArgs, args}。
 // 只画状态、把编辑回传为 onEdit({ hooks }),不写盘、不执行。
 import { formatArguments, parseArguments } from './model/argument-line.js'
+import { useDraftSort } from './client-draft-sort.js'
 
 const HOOK_OPTIONS = Object.freeze([
   { id: 'build', label: '构建' },
@@ -24,8 +25,10 @@ const STYLE = `
 .rd-hooks__kind-option{text-align:left;padding:6px 10px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:inherit;cursor:pointer}
 .rd-hooks__kind-option:hover:enabled{background:var(--dsw-alias-interactive-bg-hover)}
 .rd-hooks__kind-option:disabled{opacity:0.5;cursor:not-allowed}
-.rd-hooks__list{display:flex;flex-direction:column;gap:2px}
-.rd-hooks__row{display:flex;align-items:center;gap:8px;min-height:32px;padding:4px 8px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:inherit;cursor:pointer;text-align:left}
+.rd-hooks__list{display:flex;flex-direction:column}
+.rd-hooks__list>.rd-sort-item{display:flex;align-items:center;min-width:0}
+.rd-hooks__list>.rd-sort-item:not(:last-child){padding-bottom:2px}
+.rd-hooks__row{display:flex;flex:1;min-width:0;align-items:center;gap:8px;min-height:32px;padding:4px 8px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:inherit;cursor:pointer;text-align:left}
 .rd-hooks__row:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .rd-hooks__row--selected{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent)}
 .rd-hooks__order{min-width:16px;color:var(--dsw-alias-label-tertiary)}
@@ -161,15 +164,20 @@ export function createRunHooks({ h, hooks, toolIcon }) {
       setEditing((prev) => (prev === null ? null : prev === index ? null : prev > index ? prev - 1 : prev))
       emit(list.filter((_, i) => i !== index))
     }
-    const move = (index, delta) => {
-      const target = index + delta
-      if (target < 0 || target >= list.length) return
-      const next = [...list]
-      ;[next[index], next[target]] = [next[target], next[index]]
-      setSelected(target)
-      setEditing((prev) => (prev === null ? null : prev === index ? target : prev === target ? index : prev))
+    const reorder = (next, from, to) => {
+      // 选中项和编辑项可以不同，且脚本内容允许重复，按位置而不是名称跟踪。
+      const follow = index => {
+        if (index === null) return null
+        if (index === from) return to
+        if (from < index && index <= to) return index - 1
+        if (to <= index && index < from) return index + 1
+        return index
+      }
+      setSelected(follow)
+      setEditing(follow)
       emit(next)
     }
+    const grip = useDraftSort({ h, hooks, draft, items: list, disabled, onSort: reorder })
 
     const optionDisabled = {
       build: buildDisabledReason !== undefined,
@@ -231,10 +239,10 @@ export function createRunHooks({ h, hooks, toolIcon }) {
 
     const rows = list.length === 0
       ? [h('div', { key: 'empty', className: 'rd-hooks__empty' }, '启动前没有要运行的任务')]
-      : list.map((item, index) => h('button', {
-          key: `row-${index}`,
+      : list.map((item, index) => h('div', { key: `row-${index}`, role: 'listitem', className: 'rd-sort-item' },
+        grip(index, rowLabel(item)),
+        h('button', {
           type: 'button',
-          role: 'listitem',
           className: index === selectedIndex ? 'rd-hooks__row rd-hooks__row--selected' : 'rd-hooks__row',
           'data-hook-row': index,
           'data-hook-kind': item.kind,
@@ -247,7 +255,7 @@ export function createRunHooks({ h, hooks, toolIcon }) {
         h('span', { key: 'order', className: 'rd-hooks__order' }, String(index + 1)),
         h('span', { key: 'kind', className: 'rd-hooks__row-kind' }, KIND_LABEL[item.kind]),
         h('span', { key: 'label', className: 'rd-hooks__row-label' }, rowLabel(item)),
-      ))
+      )))
 
     let editor = null
     const item = editIndex === null ? null : list[editIndex]
@@ -377,24 +385,6 @@ export function createRunHooks({ h, hooks, toolIcon }) {
         disabled: disabled || selectedIndex === null,
         onClick: () => { if (selectedIndex !== null) remove(selectedIndex) },
       }, '删除'),
-      h('button', {
-        key: 'up',
-        type: 'button',
-        className: 'rd-button rd-hooks__up',
-        'data-hook-action': 'up',
-        'aria-label': '上移',
-        disabled: disabled || selectedIndex === null || selectedIndex === 0,
-        onClick: () => { if (selectedIndex !== null) move(selectedIndex, -1) },
-      }, '上移'),
-      h('button', {
-        key: 'down',
-        type: 'button',
-        className: 'rd-button rd-hooks__down',
-        'data-hook-action': 'down',
-        'aria-label': '下移',
-        disabled: disabled || selectedIndex === null || selectedIndex === list.length - 1,
-        onClick: () => { if (selectedIndex !== null) move(selectedIndex, 1) },
-      }, '下移'),
     ])
 
     const parts = [toolbar, h('div', { key: 'list', className: 'rd-hooks__list', role: 'list' }, rows)]

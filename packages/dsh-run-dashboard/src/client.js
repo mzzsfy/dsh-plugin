@@ -1218,6 +1218,19 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-list-pane:has(.rd-row--drop-forbidden, .rd-group--drop-forbidden),
 .rd-list-pane:has(.rd-row--drop-forbidden, .rd-group--drop-forbidden) * { cursor: not-allowed; }
 .rd-row--dragging { opacity: 0.6; }
+.rd-sort-grip {
+  flex: none; display: grid; place-items: center; width: 28px; height: 28px; padding: 0;
+  border: 0; border-radius: var(--dsw-radius-sm); color: var(--rd-text-2); background: transparent;
+  touch-action: none; user-select: none; cursor: grab;
+}
+.rd-sort-grip::before {
+  content: ''; width: 12px; height: 2px; border-radius: 999px;
+  background: currentColor; box-shadow: 0 -4px currentColor, 0 4px currentColor;
+}
+.rd-sort-grip:hover { color: var(--rd-text); background: var(--rd-bg-hover); }
+.rd-sort-grip:active { cursor: grabbing; }
+.rd-sort-grip:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
+@media (pointer: coarse) { .rd-sort-grip { width: 44px; height: 44px; } }
 .rd-group--drop-inside { outline: 2px dashed var(--rd-accent); outline-offset: -2px; border-radius: var(--dsw-radius-sm); }
 /* 分隔条:1px hairline 居中在 8px 命中区里,hover/拖时转 accent 提示可拖 */
 .rd-splitter {
@@ -1330,6 +1343,11 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-settings summary { cursor: pointer; font-weight: 500; }
 .rd-settings summary + .rd-field { margin-top: 8px; }
 .rd-sdk-profiles fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.rd-sdk-field { position: relative; display: flex; flex-direction: column; gap: 8px; padding-block: 12px; border-top: 1px solid var(--rd-line); }
+.rd-sdk-field > .rd-button { align-self: flex-start; }
+.rd-sdk-field:has(> .rd-sort-grip) { padding-inline-start: 36px; }
+.rd-sdk-field > .rd-sort-grip { position: absolute; inset-inline-start: 0; top: 12px; }
+@media (pointer: coarse) { .rd-sdk-field:has(> .rd-sort-grip) { padding-inline-start: 52px; } }
 .rd-settings-hint { overflow-wrap: anywhere; }
 .rd-settings .rd-field-row { align-items: end; }
 @media (pointer: coarse), (max-width: 570px) {

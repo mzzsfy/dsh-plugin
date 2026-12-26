@@ -5,6 +5,7 @@ import assert from './helpers/dom-assert.mjs'
 import { disableAct, enableAct, installDom, loadReact, loadReactDom as loadReactDOM, settleOnce, tick } from './helpers/real-dom.mjs'
 import { createSettingsSection } from '../src/client-settings-view.js'
 import { createSdkProfiles, profileOfDraft, draftFromProfile } from '../src/client-sdk-profiles.js'
+import { drag, handles, press } from './helpers/draft-sort.mjs'
 
 let shared = null
 function rig() {
@@ -136,14 +137,61 @@ test('内置 SDK 命令只读，复制后可以独立编辑且不保留内置标
     await view.click(view.field('sdk-profile-go'))
     assert.equal(view.field('sdk-profile-delete').disabled, true)
     assert.equal(view.field('sdk-profile-form').disabled, true)
+    assert.equal(handles(view.host).length, 0)
     await view.click(view.field('sdk-profile-copy'))
     assert.equal(view.field('sdk-profile-form').disabled, false)
+    assert.equal(handles(view.host).length, 4)
     await view.click(view.field('sdk-profile-save'))
     const [original, copy] = s.list()
     assert.equal(original.builtin, true)
     assert.equal(copy.id, 'go-copy')
     assert.equal(copy.builtin, undefined)
     assert.deepEqual(copy.build, original.build)
+  } finally { await disposeAll(view) }
+})
+
+test('UI-04:跨行拖动只改草稿，保存重开后字段、输入、扩展属性和命令引用一致', async () => {
+  const original = goProfile()
+  original.fields[0].hint = '保留扩展属性'
+  const s = store([original])
+  const view = createHarness({ sectionFactory: createSdkProfiles, replyOf: s.replyOf })
+  await view.mount()
+  try {
+    await view.click(view.field('sdk-profile-go'))
+    assert.equal(view.field('sdk-field-0-up'), null)
+    assert.equal(view.field('sdk-field-0-down'), null)
+    await view.type(view.field('sdk-field-0-name'), '主文件')
+    await drag(view.React, view.host, 0, 3, 'after')
+    assert.equal(view.field('sdk-field-3-name').value, '主文件')
+    assert.equal(view.calls.some(call => call.method === 'POST'), false)
+    await view.click(view.field('sdk-profile-save'))
+    const [saved] = s.list()
+    assert.deepEqual(saved.fields, [...original.fields.slice(1), { ...original.fields[0], name: '主文件' }])
+    assert.deepEqual(saved.build, original.build)
+    await view.click(view.field('sdk-profile-cancel'))
+    await view.click(view.field('sdk-profile-go'))
+    assert.equal(view.field('sdk-field-3-id').value, 'source')
+  } finally { await disposeAll(view) }
+})
+
+test('UI-04:方向键移动字段后焦点跟随，取消编辑后重开恢复原序', async () => {
+  const s = store([goProfile()])
+  const view = createHarness({ sectionFactory: createSdkProfiles, replyOf: s.replyOf })
+  await view.mount()
+  try {
+    await view.click(view.field('sdk-profile-go'))
+    assert.equal(handles(view.host).length, 4)
+    const grip = handles(view.host)[3]
+    let revealed = false
+    grip.scrollIntoView = () => { revealed = true }
+    await press(view.React, grip, 'ArrowUp')
+    assert.equal(view.field('sdk-field-2-id').value, 'programArgs')
+    assert.equal(view.dom.document.activeElement, handles(view.host)[2])
+    assert.ok(revealed, '即使字段复用原焦点节点，也要将手柄滚入视野')
+    await view.click(view.field('sdk-profile-cancel'))
+    await view.click(view.field('sdk-profile-go'))
+    assert.equal(view.field('sdk-field-2-id').value, 'buildArgs')
+    assert.equal(view.calls.some(call => call.method === 'POST'), false)
   } finally { await disposeAll(view) }
 })
 
@@ -157,6 +205,7 @@ test('UI-04:新增普通 CLI 类型走独立 POST,字段增删与可选/必填�
   await view.type(view.field('sdk-run-executable'), 'mycli')
   await view.type(view.field('sdk-run-args'), 'run --name "a b"')
   await view.click(view.field('sdk-field-add'))
+  assert.equal(handles(view.host).length, 0)
   await view.type(view.field('sdk-field-0-id'), 'source')
   await view.type(view.field('sdk-field-0-name'), 'Source')
   await view.select(view.field('sdk-field-0-type'), 'path')

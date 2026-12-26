@@ -1994,6 +1994,163 @@ ${confirmOverwriteText({
     return { ok: true, command: commandName, args };
   }
 
+  // src/model/drag-motion.js
+  var DRAG_THRESHOLD_PX = 4;
+  function dragTravelOf({ last, current, distance = 0 }) {
+    return distance + Math.hypot((current?.x ?? 0) - (last?.x ?? 0), (current?.y ?? 0) - (last?.y ?? 0));
+  }
+  function dragEnteredOf({ distance = 0, dragging = false, threshold = DRAG_THRESHOLD_PX }) {
+    return dragging === true || distance > threshold;
+  }
+
+  // src/client-draft-sort.js
+  var SCROLL_EDGE = 40;
+  var SCROLL_STEP = 8;
+  function scrollParent(node, view) {
+    for (let el = node.parentElement; el; el = el.parentElement) {
+      if (el.scrollHeight > el.clientHeight && /auto|scroll/.test(view.getComputedStyle(el).overflowY)) return el;
+    }
+    return node.ownerDocument.scrollingElement;
+  }
+  function beginDrag(event, session, commit) {
+    const grip = event.currentTarget;
+    const source = grip.parentElement;
+    const list2 = source.parentElement;
+    const doc = grip.ownerDocument;
+    const view = doc.defaultView;
+    const { pointerId } = event;
+    const rows = [...list2.querySelectorAll(":scope > .rd-sort-item")];
+    const from = rows.indexOf(source);
+    const scroll = scrollParent(list2, view);
+    const style = scroll && view.getComputedStyle(scroll);
+    const insetTop = parseFloat(style?.scrollPaddingTop) || 0;
+    const insetBottom = parseFloat(style?.scrollPaddingBottom) || 0;
+    const controller = new view.AbortController();
+    const { signal } = controller;
+    let marker = null;
+    let frame = null;
+    let dragging = false;
+    let last = { x: event.clientX, y: event.clientY };
+    let distance = 0;
+    function locate(x, y) {
+      const row = doc.elementFromPoint(x, y)?.closest(".rd-sort-item");
+      const index = rows.indexOf(row);
+      if (index < 0) return null;
+      const rect = row.getBoundingClientRect();
+      const after = y >= (rect.top + rect.bottom) / 2;
+      const insert = index + (after ? 1 : 0);
+      const to = insert > from ? insert - 1 : insert;
+      return to === from ? null : { row, to, line: after ? "rd-row--drop-after" : "rd-row--drop-before" };
+    }
+    function markTarget() {
+      const target = locate(last.x, last.y);
+      if (marker?.row === target?.row && marker?.line === target?.line) return;
+      marker?.row.classList.remove(marker.line);
+      marker = target;
+      marker?.row.classList.add(marker.line);
+    }
+    function preview() {
+      if (frame !== null) view.cancelAnimationFrame(frame);
+      frame = null;
+      markTarget();
+      if (!scroll) return;
+      const { x, y } = last;
+      const rect = scroll.getBoundingClientRect();
+      const top = Math.max(0, rect.top);
+      const bottom = Math.min(view.innerHeight, rect.bottom);
+      if (x < rect.left || x > rect.right || y < top || y > bottom) return;
+      const step = y < top + insetTop + SCROLL_EDGE ? -SCROLL_STEP : y > bottom - insetBottom - SCROLL_EDGE ? SCROLL_STEP : 0;
+      if (step) frame = view.requestAnimationFrame(() => {
+        frame = null;
+        scroll.scrollTop += step;
+        markTarget();
+      });
+    }
+    function cancel() {
+      session.cancel = null;
+      controller.abort();
+      if (frame !== null) view.cancelAnimationFrame(frame);
+      marker?.row.classList.remove(marker.line);
+      source.classList.remove("rd-row--dragging");
+      if (grip.hasPointerCapture?.(pointerId)) grip.releasePointerCapture(pointerId);
+    }
+    function end(e) {
+      if (e.pointerId !== pointerId) return;
+      const target = e.type === "pointerup" && dragging && grip.isConnected ? locate(e.clientX, e.clientY) : null;
+      cancel();
+      if (target) commit(grip, from, target.to);
+    }
+    grip.setPointerCapture?.(pointerId);
+    grip.addEventListener("lostpointercapture", end, { signal });
+    view.addEventListener("pointermove", (e) => {
+      if (e.pointerId !== pointerId) return;
+      const current = { x: e.clientX, y: e.clientY };
+      distance = dragTravelOf({ last, current, distance });
+      last = current;
+      dragging = dragEnteredOf({ distance, dragging });
+      if (!dragging) return;
+      source.classList.add("rd-row--dragging");
+      preview();
+    }, { signal });
+    doc.addEventListener("scroll", (e) => {
+      if (dragging && e.target.contains(list2)) preview();
+    }, { capture: true, signal });
+    view.addEventListener("pointerup", end, { signal });
+    view.addEventListener("pointercancel", end, { signal });
+    view.addEventListener("blur", cancel, { signal });
+    view.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      cancel();
+    }, { capture: true, signal });
+    session.cancel = cancel;
+  }
+  function useDraftSort({ h, hooks, draft, items, disabled, onSort }) {
+    const [session] = hooks.useState(() => ({ cancel: null, focus: null }));
+    hooks.useEffect(() => {
+      if (session.focus) {
+        const { list: list2, to, keyboard } = session.focus;
+        session.focus = null;
+        const grip = list2.querySelectorAll(".rd-sort-grip")[to];
+        grip?.focus({ preventScroll: true });
+        if (keyboard) grip?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      }
+      return () => session.cancel?.();
+    }, [draft, disabled, session]);
+    function commit(grip, from, to, keyboard = false) {
+      if (grip === grip.ownerDocument.activeElement) {
+        session.focus = { list: grip.parentElement.parentElement, to, keyboard };
+      }
+      const next = items.slice();
+      const [moved] = next.splice(from, 1);
+      next.splice(to, 0, moved);
+      onSort(next, from, to);
+    }
+    return (index, label) => disabled || items.length < 2 ? null : h("button", {
+      key: "grip",
+      type: "button",
+      className: "rd-sort-grip",
+      "aria-label": `拖动排序：${label}，第 ${index + 1} 项，共 ${items.length} 项`,
+      "aria-keyshortcuts": "ArrowUp ArrowDown",
+      title: "拖动排序，或聚焦后按上下方向键移动",
+      onPointerDown: (event) => {
+        if (event.button !== 0 || event.isPrimary === false) return;
+        session.cancel?.();
+        beginDrag(event, session, commit);
+      },
+      onKeyDown: (event) => {
+        if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+        event.preventDefault();
+        event.stopPropagation();
+        const to = index + (event.key === "ArrowUp" ? -1 : 1);
+        if (to < 0 || to >= items.length) return;
+        session.cancel?.();
+        commit(event.currentTarget, index, to, true);
+      }
+    });
+  }
+
   // src/client-run-hooks.js
   var HOOK_OPTIONS = Object.freeze([
     { id: "build", label: "构建" },
@@ -2014,8 +2171,10 @@ ${confirmOverwriteText({
 .rd-hooks__kind-option{text-align:left;padding:6px 10px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:inherit;cursor:pointer}
 .rd-hooks__kind-option:hover:enabled{background:var(--dsw-alias-interactive-bg-hover)}
 .rd-hooks__kind-option:disabled{opacity:0.5;cursor:not-allowed}
-.rd-hooks__list{display:flex;flex-direction:column;gap:2px}
-.rd-hooks__row{display:flex;align-items:center;gap:8px;min-height:32px;padding:4px 8px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:inherit;cursor:pointer;text-align:left}
+.rd-hooks__list{display:flex;flex-direction:column}
+.rd-hooks__list>.rd-sort-item{display:flex;align-items:center;min-width:0}
+.rd-hooks__list>.rd-sort-item:not(:last-child){padding-bottom:2px}
+.rd-hooks__row{display:flex;flex:1;min-width:0;align-items:center;gap:8px;min-height:32px;padding:4px 8px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:inherit;cursor:pointer;text-align:left}
 .rd-hooks__row:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .rd-hooks__row--selected{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent)}
 .rd-hooks__order{min-width:16px;color:var(--dsw-alias-label-tertiary)}
@@ -2140,15 +2299,19 @@ ${confirmOverwriteText({
         setEditing((prev) => prev === null ? null : prev === index ? null : prev > index ? prev - 1 : prev);
         emit(list2.filter((_, i) => i !== index));
       };
-      const move = (index, delta) => {
-        const target = index + delta;
-        if (target < 0 || target >= list2.length) return;
-        const next = [...list2];
-        [next[index], next[target]] = [next[target], next[index]];
-        setSelected(target);
-        setEditing((prev) => prev === null ? null : prev === index ? target : prev === target ? index : prev);
+      const reorder = (next, from, to) => {
+        const follow = (index) => {
+          if (index === null) return null;
+          if (index === from) return to;
+          if (from < index && index <= to) return index - 1;
+          if (to <= index && index < from) return index + 1;
+          return index;
+        };
+        setSelected(follow);
+        setEditing(follow);
         emit(next);
       };
+      const grip = useDraftSort({ h, hooks, draft, items: list2, disabled, onSort: reorder });
       const optionDisabled = {
         build: buildDisabledReason !== void 0,
         reference: false,
@@ -2200,23 +2363,26 @@ ${confirmOverwriteText({
         return missingName || `配置已缺失（${item2.configId}）`;
       };
       const rows = list2.length === 0 ? [h("div", { key: "empty", className: "rd-hooks__empty" }, "启动前没有要运行的任务")] : list2.map((item2, index) => h(
-        "button",
-        {
-          key: `row-${index}`,
-          type: "button",
-          role: "listitem",
-          className: index === selectedIndex ? "rd-hooks__row rd-hooks__row--selected" : "rd-hooks__row",
-          "data-hook-row": index,
-          "data-hook-kind": item2.kind,
-          "aria-pressed": index === selectedIndex ? "true" : "false",
-          onClick: () => {
-            setSelected(index);
-            if (!Array.isArray(draft?.hooks)) setEditing(index);
-          }
-        },
-        h("span", { key: "order", className: "rd-hooks__order" }, String(index + 1)),
-        h("span", { key: "kind", className: "rd-hooks__row-kind" }, KIND_LABEL[item2.kind]),
-        h("span", { key: "label", className: "rd-hooks__row-label" }, rowLabel(item2))
+        "div",
+        { key: `row-${index}`, role: "listitem", className: "rd-sort-item" },
+        grip(index, rowLabel(item2)),
+        h(
+          "button",
+          {
+            type: "button",
+            className: index === selectedIndex ? "rd-hooks__row rd-hooks__row--selected" : "rd-hooks__row",
+            "data-hook-row": index,
+            "data-hook-kind": item2.kind,
+            "aria-pressed": index === selectedIndex ? "true" : "false",
+            onClick: () => {
+              setSelected(index);
+              if (!Array.isArray(draft?.hooks)) setEditing(index);
+            }
+          },
+          h("span", { key: "order", className: "rd-hooks__order" }, String(index + 1)),
+          h("span", { key: "kind", className: "rd-hooks__row-kind" }, KIND_LABEL[item2.kind]),
+          h("span", { key: "label", className: "rd-hooks__row-label" }, rowLabel(item2))
+        )
       ));
       let editor = null;
       const item = editIndex === null ? null : list2[editIndex];
@@ -2372,29 +2538,7 @@ ${confirmOverwriteText({
           onClick: () => {
             if (selectedIndex !== null) remove(selectedIndex);
           }
-        }, "删除"),
-        h("button", {
-          key: "up",
-          type: "button",
-          className: "rd-button rd-hooks__up",
-          "data-hook-action": "up",
-          "aria-label": "上移",
-          disabled: disabled || selectedIndex === null || selectedIndex === 0,
-          onClick: () => {
-            if (selectedIndex !== null) move(selectedIndex, -1);
-          }
-        }, "上移"),
-        h("button", {
-          key: "down",
-          type: "button",
-          className: "rd-button rd-hooks__down",
-          "data-hook-action": "down",
-          "aria-label": "下移",
-          disabled: disabled || selectedIndex === null || selectedIndex === list2.length - 1,
-          onClick: () => {
-            if (selectedIndex !== null) move(selectedIndex, 1);
-          }
-        }, "下移")
+        }, "删除")
       ]);
       const parts = [toolbar, h("div", { key: "list", className: "rd-hooks__list", role: "list" }, rows)];
       if (editor !== null) parts.push(editor);
@@ -4016,7 +4160,7 @@ ${confirmOverwriteText({
     const SdkFields = createSdkFields({ h, hooks, ArgumentsInput });
     const EnvironmentField = createEnvironmentField(h, hooks);
     const ProjectMappingPanel = createProjectMappingPanel(h, hooks);
-    const RunHooks = createRunHooks({ h, hooks: { useState: hooks.useState }, toolIcon: hooks.toolIcon });
+    const RunHooks = createRunHooks({ h, hooks, toolIcon: hooks.toolIcon });
     return function EditorView({ state, busy, onEdit, onSelect, onReorder, onSave, onCancel, onDuplicate, onCreate, onDelete, onClose, onReload, onOverwrite, onReselect, onProjectMapping, onRefreshCatalog, scan, onScanOpen, onScanRescan, onScanClose, onScanToggle, onScanToggleAll, onScanGroupToggle, onScanFilter, onScanImport }) {
       const useState = hooks.useState;
       if (typeof useState !== "function") throw new Error("EditorView 需要注入 useState");
@@ -5959,13 +6103,15 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         const fields = draft.fields.map((field, at) => at === index ? { ...field, ...patch } : field);
         editDraft2({ fields });
       };
-      const moveField = (index, delta) => {
-        const target = index + delta;
-        if (target < 0 || target >= draft.fields.length) return;
-        const fields = [...draft.fields];
-        [fields[index], fields[target]] = [fields[target], fields[index]];
-        editDraft2({ fields });
-      };
+      const builtin = profiles.some((item) => item.id === selectedId && item.builtin);
+      const grip = useDraftSort({
+        h,
+        hooks,
+        draft,
+        items: draft?.fields ?? [],
+        disabled: builtin || busy,
+        onSort: (fields) => editDraft2({ fields })
+      });
       const fieldRow = (field, index) => {
         const required = field.requiredFor ?? [];
         const detail = [];
@@ -5996,12 +6142,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         if (field.type === "switch") {
           detail.push(textField(field.args ?? "", (value) => updateField(index, { args: value }), "开关参数片段", `${field.key}-args`, `sdk-field-${index}-args`, "开启时输出的参数"));
         }
-        const tools = h("div", { key: "tools", className: "rd-field-row" }, [
-          h("button", { key: "remove-field", type: "button", className: "rd-button", "data-settings": `sdk-field-${index}-remove`, onClick: () => editDraft2({ fields: draft.fields.filter((_, at) => at !== index) }) }, "删除字段"),
-          h("button", { key: "up", type: "button", className: "rd-button", disabled: index === 0, "data-settings": `sdk-field-${index}-up`, onClick: () => moveField(index, -1) }, "上移"),
-          h("button", { key: "down", type: "button", className: "rd-button", disabled: index === draft.fields.length - 1, "data-settings": `sdk-field-${index}-down`, onClick: () => moveField(index, 1) }, "下移")
-        ]);
-        return h("div", { key: field.key, className: "rd-sdk-field", "data-sdk-field-key": field.key }, [
+        return h("div", { key: field.key, className: "rd-sdk-field rd-sort-item", "data-sdk-field-key": field.key }, [
+          grip(index, field.name || field.id || "未命名字段"),
           h("div", { key: "row", className: "rd-field-row" }, [
             textField(field.id, (value) => updateField(index, { id: value }), "字段名", `${field.key}-id`, `sdk-field-${index}-id`, "稳定 ID"),
             textField(field.name, (value) => updateField(index, { name: value }), "显示名称", `${field.key}-name`, `sdk-field-${index}-name`),
@@ -6009,10 +6151,9 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             switchField(field.optional === true, (value) => updateField(index, { optional: value }), "可选", `${field.key}-optional`, `sdk-field-${index}-optional`)
           ]),
           ...detail,
-          tools
+          h("button", { key: "remove-field", type: "button", className: "rd-button", "data-settings": `sdk-field-${index}-remove`, onClick: () => editDraft2({ fields: draft.fields.filter((_, at) => at !== index) }) }, "删除字段")
         ]);
       };
-      const builtin = profiles.some((item) => item.id === selectedId && item.builtin);
       const listRows = profiles.length === 0 ? h("div", { key: "empty", className: "rd-empty", "data-settings": "sdk-profiles-empty" }, loaded ? "还没有 SDK 类型定义" : "加载中…") : h("ul", { key: "rows", className: "rd-settings-list", "data-settings": "sdk-profiles-list" }, profiles.map((profile) => h("li", { key: profile.id, className: "rd-settings-item", "data-profile-id": profile.id, "aria-current": profile.id === selectedId ? "true" : void 0 }, [
         h("button", {
           key: "pick",
@@ -9358,14 +9499,6 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   }
 
   // src/client-list/drop.js
-  var DRAG_THRESHOLD_PX = 4;
-  function dragTravelOf({ last, current, distance = 0 }) {
-    return distance + Math.hypot((current?.x ?? 0) - (last?.x ?? 0), (current?.y ?? 0) - (last?.y ?? 0));
-  }
-  function dragEnteredOf({ distance = 0, dragging = false, threshold = DRAG_THRESHOLD_PX }) {
-    if (dragging === true) return true;
-    return distance > threshold;
-  }
   function draggableOf({ kind, record = null, temp = false, orphan = false, other = false } = {}) {
     if (temp === true) return { draggable: false, reason: "temp" };
     if (orphan === true || kind === "orphan") return { draggable: false, reason: "orphan" };
@@ -11059,6 +11192,19 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-list-pane:has(.rd-row--drop-forbidden, .rd-group--drop-forbidden),
 .rd-list-pane:has(.rd-row--drop-forbidden, .rd-group--drop-forbidden) * { cursor: not-allowed; }
 .rd-row--dragging { opacity: 0.6; }
+.rd-sort-grip {
+  flex: none; display: grid; place-items: center; width: 28px; height: 28px; padding: 0;
+  border: 0; border-radius: var(--dsw-radius-sm); color: var(--rd-text-2); background: transparent;
+  touch-action: none; user-select: none; cursor: grab;
+}
+.rd-sort-grip::before {
+  content: ''; width: 12px; height: 2px; border-radius: 999px;
+  background: currentColor; box-shadow: 0 -4px currentColor, 0 4px currentColor;
+}
+.rd-sort-grip:hover { color: var(--rd-text); background: var(--rd-bg-hover); }
+.rd-sort-grip:active { cursor: grabbing; }
+.rd-sort-grip:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
+@media (pointer: coarse) { .rd-sort-grip { width: 44px; height: 44px; } }
 .rd-group--drop-inside { outline: 2px dashed var(--rd-accent); outline-offset: -2px; border-radius: var(--dsw-radius-sm); }
 /* 分隔条:1px hairline 居中在 8px 命中区里,hover/拖时转 accent 提示可拖 */
 .rd-splitter {
@@ -11171,6 +11317,11 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-settings summary { cursor: pointer; font-weight: 500; }
 .rd-settings summary + .rd-field { margin-top: 8px; }
 .rd-sdk-profiles fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.rd-sdk-field { position: relative; display: flex; flex-direction: column; gap: 8px; padding-block: 12px; border-top: 1px solid var(--rd-line); }
+.rd-sdk-field > .rd-button { align-self: flex-start; }
+.rd-sdk-field:has(> .rd-sort-grip) { padding-inline-start: 36px; }
+.rd-sdk-field > .rd-sort-grip { position: absolute; inset-inline-start: 0; top: 12px; }
+@media (pointer: coarse) { .rd-sdk-field:has(> .rd-sort-grip) { padding-inline-start: 52px; } }
 .rd-settings-hint { overflow-wrap: anywhere; }
 .rd-settings .rd-field-row { align-items: end; }
 @media (pointer: coarse), (max-width: 570px) {

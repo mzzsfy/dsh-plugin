@@ -2,10 +2,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { ORDER_STEP, buildUnits, unitsAreSpaced } from '../src/lib/order.mjs'
+import { DRAG_THRESHOLD_PX, dragEnteredOf, dragTravelOf } from '../src/model/drag-motion.js'
 import {
-  DRAG_THRESHOLD_PX,
-  dragEnteredOf,
-  dragTravelOf,
   draggableOf,
   dropPlanOf,
   isForbiddenZone,
