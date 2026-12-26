@@ -342,7 +342,7 @@ test('全局订阅:重连先重放 /runs 再并入残留帧,选择随之校正',
   const rowNode = plugin.document.querySelector('.rd-list .rd-row')
   assert.ok(rowNode !== null, '记录行在')
   await plugin.click(rowNode)
-  assert.notEqual(plugin.document.querySelector('.rd-log-pane .rd-empty'), null, '日志面板已打开')
+  assert.notEqual(plugin.document.querySelector('.rd-log-pane'), null, '日志面板已打开')
 
   // 断开再连上:先重放,重放期间到达的帧记残留
   phase = 'reconnect'

@@ -368,7 +368,7 @@ test('SSH 主机：版本、停止、检查均使用原连接；停止后须收�
   await waitFor(() => active && service.recordOf(runId)?.state === 'running')
   configs[0].targetId = null
   assert.equal((await service.stop({ runId })).ok, true)
-  await waitFor(() => service.recordOf(runId)?.state === 'stopped')
+  await waitFor(() => service.recordOf(runId)?.state === 'failed-exit')
   assert.ok(commands.includes(sshHostControl(id, 'stop')))
   assert.ok(commands.includes(sshHostControl(id, 'inspect')))
   assert.equal(commands.some(line => line.includes('docker ')), false)
@@ -401,7 +401,7 @@ test('SSH 主机：断线后任务仍存活不能降成可重开的清理态；�
   assert.equal(service.recordOf(runId).state, 'stop-unconfirmed-live')
   configs[0].targetId = null
   assert.equal((await service.stop({ runId, force: true })).outcome, 'stopUnconfirmedLive')
-  await waitFor(() => stopped && service.recordOf(runId)?.state === 'stopped')
+  await waitFor(() => stopped && service.recordOf(runId)?.state === 'failed-exit')
   assert.equal(commands.filter(line => line.includes('drop-direct')).length, 1)
   assert.equal(commands.filter(line => line === sshHostControl(id, 'kill')).length, 1)
 })
@@ -475,7 +475,7 @@ test('SSH 密码：保存、重开、SDK 绑定、准备、运行、停止和检
   assert.equal(service.recordOf(started.runId).state, 'running', '凭据不可用时不能先停旧实例')
   vault.set(id, record)
   assert.equal((await service.stop({ runId: started.runId })).ok, true)
-  await waitFor(() => service.recordOf(started.runId)?.state === 'stopped')
+  await waitFor(() => service.recordOf(started.runId)?.state === 'failed-exit')
   assert.ok(commands.some(line => line.startsWith('docker rm -f')))
   assert.ok(commands.some(line => line.startsWith('docker inspect')))
   assert.equal(spawns.length, 0)

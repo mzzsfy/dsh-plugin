@@ -64,4 +64,6 @@ test('记录搜索:状态词、失败阶段、失败原因与退出码都能命�
     assert.equal(listSearchMatches(text, query), true, `应命中: ${query}`)
   }
   assert.equal(listSearchMatches(text, '运行中'), false)
+  const unknown = recordSearchTextOf({ runId: 'run-unknown', configId: 'api-dev', state: 'failed-exit', exitCode: null })
+  assert.equal(listSearchMatches(unknown, '退出码 -1'), true, '已确认终态未知退出码统一为 -1')
 })

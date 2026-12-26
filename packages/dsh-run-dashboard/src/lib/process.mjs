@@ -266,7 +266,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
           // 先让调用方把终态落好,再唤醒等退出的人:
           // 他们醒来时会去读记录,读到的必须是落好的结果
           try {
-            // 退出码拿不到时原样传 null:拿不到退出码不能当成正常退出(r24 L383)
+            // 退出码拿不到时原样传 null,由记录层统一归一为 UNKNOWN_EXIT_CODE
             await onExit?.(runId, { code: code ?? null, signal: signal ?? null, handle })
           } finally {
             for (const waiter of [...handle.exitWaiters]) waiter({ ok: true })

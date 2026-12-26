@@ -696,11 +696,12 @@ ${SCAN_KIND_TONE_RULES}
   color: var(--rd-text-2);
   white-space: nowrap;
 }
-/* 运行状态使用通行交通色，不跟随主题的通用状态槽位。 */
+/* 运行状态使用通行交通色：绿=活动，灰=正常停止，红=异常或未确认，不跟随主题的通用状态槽位。 */
 .rd-dot { display: block; width: 8px; height: 8px; flex: none; border-radius: 50%; background: #d74444; }
 .rd-badge--preparing .rd-dot { background: #228b55; border-radius: 0; }
 .rd-badge--running .rd-dot { background: #228b55; }
 .rd-badge--stopped .rd-dot { background: #d74444; }
+.rd-badge--normal-stop .rd-dot { background: #8a8f98; }
 .rd-badge--idle .rd-dot { width: 10px; height: 10px; background: transparent; border: 1.5px solid var(--rd-text-3); }
 .rd-muted { color: var(--rd-text-2); font-size: 12px; }
 .rd-warn { color: var(--rd-warn); font-size: 12px; }

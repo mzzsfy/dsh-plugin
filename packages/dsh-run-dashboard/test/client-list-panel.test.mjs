@@ -954,15 +954,21 @@ test('列表区:启动被服务端拒绝时给出原因提示,不改变选择', 
   assert.match(feedback.textContent ?? '', /run\/conflict/, '被拒原因在日志末尾')
 })
 
-test('列表区:状态点运行绿圆、准备绿方、停止红圆与未运行空心圆', async (t) => {
+test('列表区:状态点运行绿圆、准备绿方、正常停止灰圆、异常失败红圆与未运行空心圆', async (t) => {
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A, WS_B),
     routes: makeRoutes({
-      configs: [config('c-running', 1000), config('c-preparing', 2000), config('c-stopped', 3000), config('c-idle', 4000)],
+      configs: [
+        config('c-running', 1000), config('c-preparing', 2000), config('c-stopped', 3000),
+        config('c-exited', 4000), config('c-failed', 5000), config('c-cleanup', 6000), config('c-idle', 7000),
+      ],
       runs: [
         record('r-running', 'c-running', 'running'),
         record('r-preparing', 'c-preparing', 'starting'),
         record('r-stopped', 'c-stopped', 'stopped'),
+        record('r-exited', 'c-exited', 'exited'),
+        record('r-failed', 'c-failed', 'failed-exit'),
+        record('r-cleanup', 'c-cleanup', 'stop-unconfirmed-cleanup'),
       ],
     }),
   })
@@ -981,12 +987,19 @@ test('列表区:状态点运行绿圆、准备绿方、停止红圆与未运行�
   const running = colorOf('running')
   const preparing = colorOf('starting')
   const stopped = colorOf('stopped')
+  const exited = colorOf('exited')
+  const failed = colorOf('failed-exit')
+  const cleanup = colorOf('stop-unconfirmed-cleanup')
   assert.equal(running.backgroundColor, 'rgb(34, 139, 85)', '正在运行使用绿色')
   assert.equal(running.borderRadius, '50%', '正在运行是圆点')
   assert.equal(preparing.backgroundColor, 'rgb(34, 139, 85)', '准备中使用绿色')
   assert.ok(['0', '0px'].includes(preparing.borderRadius), '准备中是正方形')
-  assert.equal(stopped.backgroundColor, 'rgb(215, 68, 68)', '停止使用红色')
-  assert.equal(stopped.borderRadius, '50%', '停止是圆点')
+  for (const normal of [stopped, exited]) {
+    assert.equal(normal.backgroundColor, 'rgb(138, 143, 152)', '正常停止使用实心灰色')
+    assert.equal(normal.borderRadius, '50%', '正常停止是实心圆点')
+  }
+  assert.equal(failed.backgroundColor, 'rgb(215, 68, 68)', '异常退出保持红色')
+  assert.equal(cleanup.backgroundColor, 'rgb(215, 68, 68)', '停止清理未确认保持红色')
   const idle = colorOf('idle')
   assert.ok(['transparent', 'rgba(0, 0, 0, 0)'].includes(idle.backgroundColor), '未运行配置是空心圆')
   assert.equal(idle.borderRadius, '50%', '未运行配置为圆形')

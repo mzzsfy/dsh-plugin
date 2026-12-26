@@ -43,7 +43,9 @@ test('选中记录实时失败后补齐本代退出码，不沿用上代的退�
   const before = runsReads()
   await fail()
   await plugin.refresh()
-  assert.match(q('.rd-log-tail')?.textContent ?? '', /失败阶段：退出；退出码 7/)
+  const tailText = q('.rd-log-tail')?.textContent ?? ''
+  assert.match(tailText, /失败阶段：退出/)
+  assert.match(tailText, /退出码 7/)
   assert.equal(runsReads(), before, '终态状态帧自带退出码，不额外补拉 /runs')
 })
 
@@ -119,7 +121,8 @@ test('失败说明直接接在最后一行输出后，列表不展开；清屏�
   assert.equal(q('.rd-list [data-item]'), null)
   const tail = q('.rd-log .rd-log-tail')
   assert.equal(tail?.previousElementSibling?.textContent, 'old')
-  assert.match(tail.textContent, /失败阶段：退出；退出码 1/)
+  assert.match(tail.textContent, /失败阶段：退出/)
+  assert.match(tail.textContent, /退出码 1/)
   assert.equal(tail.closest('button,[role="button"]'), null)
   await plugin.click(tail)
   assert.equal(q('.rd-menu'), null)

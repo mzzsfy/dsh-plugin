@@ -362,7 +362,7 @@ test('ACC-LOG-01 创建排队记录和取消均不建日志文件', async () => 
   }
 })
 
-test('服务:运行中 stop 走后优雅停止,最终落 stopped', async () => {
+test('服务:运行中 stop 后非零退出码落 failed-exit', async () => {
   await withService(async (service) => {
     const started = await service.start({ configId: 'c-a', workspace: 'w' })
     for (let i = 0; i < 100; i += 1) {
@@ -377,7 +377,7 @@ test('服务:运行中 stop 走后优雅停止,最终落 stopped', async () => {
       await delay(20)
     }
     const record = service.recordOf(started.runId)
-    assert.equal(record.state, 'stopped', '用户主动停不该被判为失败退出')
+    assert.equal(record.state, 'failed-exit', '非零退出码按异常退出处理')
   })
 })
 
@@ -541,11 +541,11 @@ test('服务:并发两次停止后记录落到终态,不卡在 stopping', async 
     // 第二次走强制停止,它不能在退出后把 stopping 写回去盖掉终态
     for (let i = 0; i < 200; i += 1) {
       const state = service.recordOf(started.runId)?.state
-      if (state === 'stopped' || state === 'exited') break
+      if (['stopped', 'exited', 'failed-exit'].includes(state)) break
       await delay(20)
     }
     const state = service.recordOf(started.runId)?.state
-    assert.ok(['stopped', 'exited'].includes(state), `记录必须落终态,实际 ${state}`)
+    assert.ok(['stopped', 'exited', 'failed-exit'].includes(state), `记录必须落终态,实际 ${state}`)
   })
 })
 

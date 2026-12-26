@@ -500,7 +500,7 @@ test('ACC-LIFE-22 restartTransaction 与 state 只有三种合法组合(逐格)'
   // 新建记录与推进终态都不越出三种组合
   const fresh = createRecord({ runId: 'r', configId: 'c', workspace: 'w', now: null })
   assert.deepEqual([fresh.state, fresh.restartTransaction], ['queued', null])
-  const terminal = applyPromotion({ ...fresh, state: 'stop-unconfirmed-live', interruptedFrom: null })
+  const terminal = applyPromotion({ ...fresh, state: 'stop-unconfirmed-live', interruptedFrom: null }, { exitCode: 0 })
   assert.deepEqual([terminal.state, terminal.restartTransaction], ['stopped', null])
 })
 
@@ -658,10 +658,11 @@ test('ACC-LIFE-27 cleanup 在产生那一刻直接判定,已确认终态只能�
   // 已是 cleanup 的保持原状(单向推进,同一引用)
   assert.equal(applyCarrierDirty(dirty), dirty, '已是 cleanup 的保持原状')
   // 推进到已确认终态的唯一入口是探测/重试共用的 applyPromotion(归属表)
-  const promoted = applyPromotion(dirty)
-  assert.equal(promoted.state, 'stopped', 'interruptedFrom=stopping 的 cleanup 推进落 stopped 无标记')
+  const promoted = applyPromotion(dirty, { exitCode: 0 })
+  assert.equal(promoted.state, 'stopped', '退出码为 0 时 cleanup 推进落 stopped 无标记')
   assert.equal(promoted.failureMark, null)
   assert.equal(promoted.interruptedFrom, null, '推进后 interruptedFrom 清空')
+  assert.equal(applyPromotion(dirty).state, 'failed-exit', '退出码未知归一为 -1 时按异常退出推进')
 })
 
 // ---- ACC-LIFE-32 interruptedFrom 穿越 cleanup;重试成功按归属表(L446/L457) ----
@@ -692,15 +693,17 @@ test('ACC-LIFE-32 cleanup 记录的 interruptedFrom 保持落 cleanup 之前的�
 
 // ---- ACC-LIFE-33 DSH 停止动作不带失败标记(L381/L383) ----
 
-test('ACC-LIFE-33 DSH 强制停止造成的退出落 stopped 且不带失败标记,与退出码无关', async () => {
+test('ACC-LIFE-33 DSH 强制停止造成的退出若退出码非 0 或未知，按异常退出处理', async () => {
   await withService(async ({ service }) => {
     const started = await service.start({ configId: 'c-a', workspace: 'w' })
     await waitForRunning(service, started.runId)
     const stopped = await service.stop({ runId: started.runId, force: true })
     assert.equal(stopped.ok, true)
-    const record = await waitFor(service, started.runId, ['stopped', 'stop-unconfirmed-live'])
-    assert.equal(record.state, 'stopped', `实测 ${record.state}`)
-    assert.equal(record.failureMark, null, `实测 ${JSON.stringify(record.failureMark)}`)
+    const record = await waitFor(service, started.runId, [...TERMINAL_STATES, 'stop-unconfirmed-live'])
+    assert.equal(record.state, 'failed-exit', `实测 ${record.state}，退出码 ${record.exitCode}`)
+    assert.equal(record.failureMark, 'failed-exit', `实测 ${JSON.stringify(record.failureMark)}`)
+    assert.notEqual(record.exitCode, 0, '非 0 或未知退出码不能算正常停止')
+    assert.equal(record.failureStage, '退出')
   })
 })
 
@@ -751,6 +754,7 @@ test('ACC-LIFE-34 分界 failed-spawn 侧:主命令未被确认进入 running �
     assert.equal(record.cleared, true, '拉起失败发生在清空点之后,cleared 为真')
     assert.equal(record.failureMark, 'failed-spawn')
     assert.equal(record.failureStage, '拉起', `实测 ${record.failureStage}`)
+    assert.equal(record.exitCode, -1, '未跑起主命令的失败终态退出码统一为 -1')
   } finally {
     await service.shutdown()
     await delay(50)
@@ -1074,15 +1078,22 @@ test('ACC-LIFE-12 复用记录落终态时历史提示不写中断前状态,放�
 // ---- ACC-LIFE-48 归属表三行 × 推进路径共用一张表(L436-L442) ----
 
 test('ACC-LIFE-48 归属表三行逐格:各推进路径共用 promotedTerminalOf', () => {
-  const expected = (from) =>
-    from === 'running' ? { state: 'failed-exit', failureMark: 'failed-exit' } : { state: 'stopped', failureMark: null }
+  const expected = (from, exitCode) =>
+    from === 'running' || exitCode !== 0 ? { state: 'failed-exit', failureMark: 'failed-exit' } : { state: 'stopped', failureMark: null }
   for (const from of ['stopping', null, 'running']) {
-    assert.deepEqual(promotedTerminalOf(from), expected(from), `interruptedFrom=${from}`)
-    const base = { ...createRecord({ runId: 'r', configId: 'c', workspace: 'w', now: null }), interruptedFrom: from }
-    const fromLive = applyPromotion({ ...base, state: 'stop-unconfirmed-live' })
-    assert.deepEqual([fromLive.state, fromLive.failureMark], [expected(from).state, expected(from).failureMark], `live 推进 from=${from}`)
-    const fromCleanup = applyPromotion({ ...base, state: 'stop-unconfirmed-cleanup' })
-    assert.deepEqual([fromCleanup.state, fromCleanup.failureMark], [expected(from).state, expected(from).failureMark], `cleanup 推进 from=${from}`)
+    for (const exitCode of [0, 1, -1]) {
+      const wanted = expected(from, exitCode)
+      assert.deepEqual(promotedTerminalOf(from, exitCode), wanted, `interruptedFrom=${from}, exitCode=${exitCode}`)
+      const base = {
+        ...createRecord({ runId: 'r', configId: 'c', workspace: 'w', now: null }),
+        interruptedFrom: from,
+        exitCode,
+      }
+      const fromLive = applyPromotion({ ...base, state: 'stop-unconfirmed-live' }, { exitCode })
+      assert.deepEqual([fromLive.state, fromLive.failureMark], [wanted.state, wanted.failureMark], `live 推进 from=${from}, exitCode=${exitCode}`)
+      const fromCleanup = applyPromotion({ ...base, state: 'stop-unconfirmed-cleanup' }, { exitCode })
+      assert.deepEqual([fromCleanup.state, fromCleanup.failureMark], [wanted.state, wanted.failureMark], `cleanup 推进 from=${from}, exitCode=${exitCode}`)
+    }
   }
   // 放弃确认不看归属表:一律 failed-exit 带标记
   for (const from of ['stopping', null, 'running']) {
@@ -1097,16 +1108,18 @@ test('ACC-LIFE-48 归属表三行逐格:各推进路径共用 promotedTerminalOf
   }
 })
 
-// ---- ACC-LIFE-31 四级优先级的「当时」指停止结果被处理那一刻(L380;state.mjs L126-L128) ----
+// ---- ACC-LIFE-31 退出码为 0 才算正常退出，宿主中断保持最高优先级 ----
 
-test('ACC-LIFE-31 四级优先级的「当时」按停止结果被处理那一刻的内部状态取值', () => {
+test('ACC-LIFE-31 退出码为 0 的用户停止才落 stopped，非 0 与未知按异常退出', () => {
   // isStopPath 只认 stopping:归属的「当时」按那一刻记录是否处于停止路径
   assert.equal(isStopPath('stopping'), true)
   for (const state of ['running', 'queued', 'building', 'starting', 'restarting', 'stop-unconfirmed-live', 'exited', 'stopped']) {
     assert.equal(isStopPath(state), false, `${state} 不在停止路径`)
   }
-  // 组合行为:用户停止 + 非零退出码 → 仍落 stopped(优先级 2 高于 3)
-  assert.equal(terminalStateOf({ userStopRequested: true, exitCode: 1 }), 'stopped')
+  // 用户停止 + 非零退出码 → failed-exit,手动关闭不能盖过非零退出码
+  assert.equal(terminalStateOf({ userStopRequested: true, exitCode: 1 }), 'failed-exit')
+  assert.equal(terminalStateOf({ userStopRequested: true }), 'failed-exit')
+  assert.equal(terminalStateOf({ userStopRequested: true, exitCode: 0 }), 'stopped')
   // 宿主中断最高(优先级 1),即便用户也停过、退出码为 0
   assert.equal(terminalStateOf({ interrupted: true, userStopRequested: true, exitCode: 0 }), 'failed-exit')
   // 非 0 落 failed-exit(优先级 3),0 落 exited(优先级 4)

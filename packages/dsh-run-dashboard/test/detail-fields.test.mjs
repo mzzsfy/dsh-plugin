@@ -21,8 +21,8 @@ test('展示字段:失败阶段/原因/退出码读回,不认识的值一律 nul
     assert.equal(readOf({ failureStage: value }).failureStage, null, `failureStage: ${JSON.stringify(value)}`)
     assert.equal(readOf({ failureDetail: value }).failureDetail, null, `failureDetail: ${JSON.stringify(value)}`)
   }
-  for (const value of [null, '3', 1.5, NaN, Infinity]) {
-    assert.equal(readOf({ exitCode: value }).exitCode, null, `exitCode: ${JSON.stringify(value)}`)
+  for (const value of [null, '3', 1.5, NaN, Infinity, undefined]) {
+    assert.equal(readOf({ exitCode: value }).exitCode, -1, `未知退出码归一为 -1: ${JSON.stringify(value)}`)
   }
   assert.equal(readOf({ exitCode: 0 }).exitCode, 0, '退出码 0 是合法值')
 })
@@ -113,7 +113,7 @@ test('展示字段:失败原因文本随失败落盘(找不到可执行文件 �
   assert.equal(recordSummary(rec, { logPath: '/l' }).failureDetail, 'spawn-failed: ENOENT')
 })
 
-test('退出码不可得:宿主重启后探测到进程已退出、拿不到退出码,落 failed-exit 并写明原因', async () => {
+test('退出码未知:宿主重启后探测到进程已退出、拿不到退出码,落 failed-exit 并归一为 -1', async () => {
   const { createService } = await import('../src/lib/service.mjs')
   const { createWorkspaceStore } = await import('../src/lib/workspace.mjs')
   const { createSettingsStore } = await import('../src/lib/settings.mjs')
@@ -162,12 +162,12 @@ test('退出码不可得:宿主重启后探测到进程已退出、拿不到退�
     assert.equal(record.state, 'failed-exit', '拿不到退出码不能当成正常退出')
     assert.equal(record.failureMark, 'failed-exit')
     assert.equal(record.failureStage, '退出')
-    assert.equal(record.exitCode, null, '退出码落 null')
-    assert.equal(record.failureDetail, '进程已退出，退出码不可得')
+    assert.equal(record.exitCode, -1, '未知退出码统一为 -1')
+    assert.equal(record.failureDetail, null, '不再改写失败原因文本')
     const terminal = frames.findLast((frame) => frame.kind === 'state' && frame.runId === 'r-exit' && frame.state === 'failed-exit')
     assert.equal(terminal?.failureStage, '退出')
-    assert.equal(terminal?.failureDetail, '进程已退出，退出码不可得')
-    assert.equal(terminal?.exitCode, null)
+    assert.equal(terminal?.failureDetail, null)
+    assert.equal(terminal?.exitCode, -1)
   } finally {
     await service.shutdown()
     await delay(50)

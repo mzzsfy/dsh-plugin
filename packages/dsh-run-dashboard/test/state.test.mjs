@@ -74,14 +74,18 @@ test('状态机:失败标记只在四个 failed-* 终态', () => {
   }
 })
 
-test('状态机:终态归属四级优先级', () => {
+test('状态机:终态归属以退出码 0 为正常，非 0 与未知均异常', () => {
   // 1 宿主中断最高:即便用户也停过、退出码为 0,也落 failed-exit
   assert.equal(terminalStateOf({ interrupted: true, userStopRequested: true, exitCode: 0 }), 'failed-exit')
-  // 2 用户主动停:落 stopped 不带标记
-  assert.equal(terminalStateOf({ userStopRequested: true, exitCode: 1 }), 'stopped')
-  // 3 进程自己失败退出
+  // 2 退出码非 0 异常:用户主动停止也不例外
+  assert.equal(terminalStateOf({ userStopRequested: true, exitCode: 1 }), 'failed-exit')
   assert.equal(terminalStateOf({ exitCode: 2 }), 'failed-exit')
-  // 4 进程自己正常退出
+  // 未知退出码归一为 UNKNOWN_EXIT_CODE,同样按异常退出
+  assert.equal(terminalStateOf({ exitCode: null }), 'failed-exit')
+  assert.equal(terminalStateOf({ userStopRequested: true }), 'failed-exit')
+  // 3 退出码为 0 的用户主动停止
+  assert.equal(terminalStateOf({ userStopRequested: true, exitCode: 0 }), 'stopped')
+  // 4 退出码为 0 的进程退出
   assert.equal(terminalStateOf({ exitCode: 0 }), 'exited')
 })
 

@@ -2223,10 +2223,16 @@ ${confirmOverwriteText({
     "failed-build",
     "failed-exit"
   ]);
+  var UNKNOWN_EXIT_CODE = -1;
+  var exitCodeOf = (value) => Number.isInteger(value) ? value : UNKNOWN_EXIT_CODE;
   var ALL_STATES = Object.freeze([...NON_TERMINAL_STATES, ...TERMINAL_STATES]);
   var STATE_SET = new Set(ALL_STATES);
   var isKnownState = (state) => STATE_SET.has(state);
   var TERMINAL_SET = new Set(TERMINAL_STATES);
+  var isTerminal = (state) => TERMINAL_SET.has(state);
+  var NORMAL_STOP_STATES = Object.freeze(["exited", "stopped"]);
+  var NORMAL_STOP_SET = new Set(NORMAL_STOP_STATES);
+  var isNormalStop = (state) => NORMAL_STOP_SET.has(state);
   var isConfirmedTerminal = (state) => TERMINAL_SET.has(state);
   var UNCONFIRMED_STATES = Object.freeze(["stop-unconfirmed-live", "stop-unconfirmed-cleanup"]);
   var UNCONFIRMED_SET = new Set(UNCONFIRMED_STATES);
@@ -2354,6 +2360,7 @@ ${confirmOverwriteText({
   function recordSearchTextOf(record) {
     if (record === null || typeof record !== "object") return "";
     const parts = [];
+    const exit = isTerminal(record.state) === true ? `退出码 ${exitCodeOf(record.exitCode)}` : Number.isInteger(record.exitCode) ? `退出码 ${record.exitCode}` : null;
     appendValue(parts, [
       record.runId,
       record.configId,
@@ -2362,7 +2369,7 @@ ${confirmOverwriteText({
       record.workspace,
       record.failureStage,
       record.failureDetail,
-      Number.isInteger(record.exitCode) ? `退出码 ${record.exitCode}` : null
+      exit
     ]);
     parts.push(stateSearchTextOf(record.state));
     return normalizedText(parts);
@@ -7732,6 +7739,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     运行中: "rd-badge--running",
     已停止: "rd-badge--stopped"
   });
+  var NORMAL_STOP_BADGE_CLASS = "rd-badge--normal-stop";
   function badgeClassOfRun(state) {
     let badge = null;
     try {
@@ -7739,7 +7747,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     } catch {
       return "";
     }
-    return BADGE_CLASS_OF[badge] ?? "";
+    const base = BADGE_CLASS_OF[badge] ?? "";
+    return base !== "" && isNormalStop(state) === true ? `${base} ${NORMAL_STOP_BADGE_CLASS}` : base;
   }
   function badgeTextOfRun(state) {
     let badge = null;
@@ -8688,9 +8697,11 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     if (record !== null && hasFailureMark(state) === true) {
       const stage = record.failureStage ?? null;
       const detail = record.failureDetail ?? null;
-      const exit = Number.isInteger(record.exitCode) ? `退出码 ${record.exitCode}` : detail !== null && detail.includes("退出码不可得") ? null : "退出码不可得";
-      const parts = [stage === null ? null : `失败阶段：${stage}`, detail, exit].filter((part) => part !== null);
+      const parts = [stage === null ? null : `失败阶段：${stage}`, detail].filter((part) => part !== null);
       push("failure", parts.join("；"));
+    }
+    if (record !== null && isTerminal(state) === true) {
+      push("exit-code", `退出码 ${exitCodeOf(record.exitCode)}`);
     }
     if (record !== null && typeof record.history === "string" && record.history !== "") {
       push("history", record.history);
@@ -10376,11 +10387,12 @@ ${SCAN_KIND_TONE_RULES}
   color: var(--rd-text-2);
   white-space: nowrap;
 }
-/* 运行状态使用通行交通色，不跟随主题的通用状态槽位。 */
+/* 运行状态使用通行交通色：绿=活动，灰=正常停止，红=异常或未确认，不跟随主题的通用状态槽位。 */
 .rd-dot { display: block; width: 8px; height: 8px; flex: none; border-radius: 50%; background: #d74444; }
 .rd-badge--preparing .rd-dot { background: #228b55; border-radius: 0; }
 .rd-badge--running .rd-dot { background: #228b55; }
 .rd-badge--stopped .rd-dot { background: #d74444; }
+.rd-badge--normal-stop .rd-dot { background: #8a8f98; }
 .rd-badge--idle .rd-dot { width: 10px; height: 10px; background: transparent; border: 1.5px solid var(--rd-text-3); }
 .rd-muted { color: var(--rd-text-2); font-size: 12px; }
 .rd-warn { color: var(--rd-warn); font-size: 12px; }

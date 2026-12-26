@@ -732,7 +732,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     gone(runId, 'cancelled', extra)
   }
 
-  // 进程退出:按四级优先级落终态
+  // 进程退出:按宿主中断与退出码是否为 0 落终态
   async function finishRun(runId, { code, handle }) {
     // 卸载仍落中断态。只有本地托管范围已确认清空时，给下一宿主留下该代回执。
     if (shuttingDown) {
@@ -798,7 +798,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         exitCode: code,
       }
       const next = store.toTerminal(runId, confirmed)
-      noteTerminalFailure(runId, next, { exitCode: Number.isInteger(code) ? code : null })
+      noteTerminalFailure(runId, next)
       if (next !== null) noteInterrupted(next.runId, current.interruptedFrom)
       signalFailures.delete(runId)
       clearUserStopRequested(runId)
@@ -847,8 +847,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       userStopRequested: userStop,
       exitCode: code,
     })
-    // 详情区第 3 项:失败阶段写「退出」,退出码记下来(拿不到时留 null,由详情写「不可得」)
-    noteTerminalFailure(runId, next, { exitCode: Number.isInteger(code) ? code : null })
+    // 详情区第 3 项:失败阶段写「退出」;退出码在落终态时已归一化
+    noteTerminalFailure(runId, next)
     // 落终态时把中断前状态写进历史提示(复用的记录不写,见 interruptedFrom 那一条)
     if (next !== null) noteInterrupted(next.runId, record.interruptedFrom)
     signalFailures.delete(runId)
@@ -878,17 +878,13 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
   }
 
   // 详情区第 3 项:失败类终态才写失败阶段;阶段已经由失败来源写过时不覆盖。
-  // 退出码只有拿到整数才写,拿不到留 null(详情写「退出码不可得」)
-  function noteTerminalFailure(runId, next, { exitCode = null } = {}) {
+  // 退出码在落终态时统一归一化,未知值记为 UNKNOWN_EXIT_CODE
+  function noteTerminalFailure(runId, next) {
     if (next === null || next.state !== 'failed-exit') return
     const record = store.byRunId(runId)
     if (record === null || record.failureStage !== null) return
-    const known = Number.isInteger(exitCode)
     store.update(runId, {
       failureStage: '退出',
-      exitCode: known ? exitCode : null,
-      // 进程退出了但退出码拿不到(r24 L383):原因文本写明,不能当成正常退出
-      ...(known === false && record.failureDetail === null ? { failureDetail: '进程已退出，退出码不可得' } : {}),
     })
   }
 
@@ -1515,7 +1511,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
   }
 
   // 探测结果落到记录上。只允许单向推进:live→cleanup、任一未确认→已确认终态
-  function applyProbe(runId, { result, reason }) {
+  function applyProbe(runId, { result, reason, code }) {
     const record = store.byRunId(runId)
     if (record === null) return
     if (isUnconfirmed(record.state) === false) return
@@ -1532,11 +1528,11 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     }
     // 已退出且承载已清理(含崩溃/重启后承载句柄不存在、承载层状态未知的情形):
     // 未确认记录按归属表推进到已确认终态(r24 §13 回灌)
-    const next = store.promote(runId)
+    const next = store.promote(runId, { exitCode: code })
     if (next === null) return
     if (next.state !== record.state) {
       noteInterrupted(runId, record.interruptedFrom)
-      noteTerminalFailure(runId, next, { exitCode: null })
+      noteTerminalFailure(runId, next)
       signalFailures.delete(runId)
       clearUserStopRequested(runId)
       releaseInstance(runId)
@@ -1598,14 +1594,14 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     const next = store.toTerminal(runId, {
       interrupted: false,
       userStopRequested: from === 'stopping',
-      // 探测看到进程没了但没拿到退出码:不能当 0 正常退出,按「退出码不可得」落 failed-exit
-      exitCode: item.code ?? null,
+      // 探测看到进程没了但没拿到退出码:归一为 UNKNOWN_EXIT_CODE,不能当 0 正常退出
+      exitCode: item.code,
     })
     signalFailures.delete(runId)
     clearUserStopRequested(runId)
     bumpGeneration(runId)
     releaseInstance(runId)
-    noteTerminalFailure(runId, next, { exitCode: Number.isInteger(item.code) ? item.code : null })
+    noteTerminalFailure(runId, next)
     if (next !== null) changed(runId)
     events.emit('terminal', next)
   }
@@ -2060,7 +2056,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       return { outcome: STOP_OUTCOME.STOP_UNCONFIRMED_CLEANUP, reason: null }
     }
     // 承载已清理:按归属表落终态
-    const next = store.toTerminal(runId, { interrupted: false, userStopRequested: true, exitCode: code ?? 0 })
+    const next = store.toTerminal(runId, { interrupted: false, userStopRequested: true, exitCode: code })
+    noteTerminalFailure(runId, next)
     if (next !== null) {
       noteInterrupted(runId, record.interruptedFrom)
       signalFailures.delete(runId)
@@ -2707,7 +2704,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       noteHistory(runId, `${ABANDON_NOTE};实例标识 ${instanceOf(runId) ?? '未知'}`)
       const next = store.abandon(runId)
       if (next !== null) {
-        store.update(runId, { failureStage: '退出', failureDetail: '用户放弃确认，退出未被确认', exitCode: null })
+        store.update(runId, { failureStage: '退出', failureDetail: '用户放弃确认，退出未被确认' })
       }
       bumpGeneration(runId)
       signalFailures.delete(runId)

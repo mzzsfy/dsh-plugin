@@ -4,6 +4,7 @@
 
 import {
   badgeOf,
+  exitCodeOf,
   hasFailureMark,
   interruptedFromOf,
   isConfirmedTerminal,
@@ -176,10 +177,11 @@ export function recordFromDisk(raw, { workspace } = {}) {
     order: Number.isSafeInteger(raw.order) ? raw.order : null,
     // 历史提示:非空字符串原样保留,其余一律 null(详情区第 4 项「有值就显示」)
     history: typeof raw.history === 'string' && raw.history !== '' ? raw.history : null,
-    // 详情区第 3 项的失败阶段/原因与退出码:只用于展示,不认识的值一律 null
+    // 详情区第 3 项的失败阶段/原因:只用于展示,不认识的值一律 null
     failureStage: typeof raw.failureStage === 'string' && raw.failureStage !== '' ? raw.failureStage : null,
     failureDetail: typeof raw.failureDetail === 'string' && raw.failureDetail !== '' ? raw.failureDetail : null,
-    exitCode: Number.isInteger(raw.exitCode) ? raw.exitCode : null,
+    // 退出码只属于已确认终态,未知值统一归一为 UNKNOWN_EXIT_CODE
+    exitCode: stateKnown === true && isTerminal(state) ? exitCodeOf(raw.exitCode) : null,
     // 未确认态不带失败标记:失败与否是「停止之后才确定」的事
     failureMark: stateKnown === true && hasFailureMark(state) ? (typeof raw.failureMark === 'string' ? raw.failureMark : state) : null,
     readyAt: null,
@@ -249,7 +251,7 @@ export const ZEROED_WRITE_FAILURE = Object.freeze({
 
 // 落终态时这一代已经结束:写失败的那几个字段随同一次落盘归零。
 // runSeq/cleared/文件都不动——落终态不是清空点,换代只由清空点决定
-export function applyTerminal(record, { state, failureMark = null }) {
+export function applyTerminal(record, { state, failureMark = null, exitCode = undefined }) {
   return {
     ...record,
     state,
@@ -258,6 +260,7 @@ export function applyTerminal(record, { state, failureMark = null }) {
     restartTransaction: RESTART_TRANSACTION.NONE,
     stopDeadline: null,
     failureMark: hasFailureMark(state) ? (failureMark ?? state) : null,
+    exitCode: exitCodeOf(exitCode),
     ...ZEROED_WRITE_FAILURE,
   }
 }
@@ -321,10 +324,10 @@ export function applyHostInterrupt(record) {
 
 // 推进到已确认终态:按归属表取 state 与失败标记,并把 interruptedFrom 清空。
 // 复用的记录落终态时历史提示里不写中断前状态,由调用方用 interruptedFrom 的现值决定
-export function applyPromotion(record) {
-  const promoted = promotedTerminalOf(record.interruptedFrom)
+export function applyPromotion(record, { exitCode = undefined } = {}) {
+  const promoted = promotedTerminalOf(record.interruptedFrom, exitCode)
   return {
-    ...applyTerminal(record, promoted),
+    ...applyTerminal(record, { ...promoted, exitCode }),
     interruptedFrom: null,
   }
 }

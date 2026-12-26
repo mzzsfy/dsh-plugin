@@ -28,9 +28,13 @@ test('球徽章:数 running、损坏时未知,「未知」用宽角标', async (
 
 test('徽章:失败态仍是「已停止」,失败标记不是第五种徽章', async () => {
   const { tests } = await loadClient()
-  for (const state of ['failed-exit', 'failed-build', 'failed-beforeRun', 'failed-spawn', 'stopped', 'exited']) {
+  for (const state of ['failed-exit', 'failed-build', 'failed-beforeRun', 'failed-spawn']) {
     assert.equal(tests.badgeTextOfRun(state), '已停止', `${state} 的徽章不对`)
     assert.equal(tests.badgeClassOfRun(state), 'rd-badge--stopped')
+  }
+  for (const state of ['stopped', 'exited']) {
+    assert.equal(tests.badgeTextOfRun(state), '已停止', `${state} 的徽章不对`)
+    assert.equal(tests.badgeClassOfRun(state), 'rd-badge--stopped rd-badge--normal-stop', `${state} 应使用正常停止灰色`)
   }
   for (const state of ['running', 'stopping']) {
     assert.match(tests.badgeTextOfRun(state), /^运行中/, `${state} 的徽章不对`)
@@ -38,6 +42,7 @@ test('徽章:失败态仍是「已停止」,失败标记不是第五种徽章', 
   assert.equal(tests.badgeTextOfRun('stopping'), '运行中（停止处理中）', '停止处理中挂辅助标记')
   assert.equal(tests.badgeTextOfRun('stop-unconfirmed-live'), '运行中（停止未确认）')
   assert.equal(tests.badgeTextOfRun('stop-unconfirmed-cleanup'), '已停止（停止清理未确认）')
+  assert.equal(tests.badgeClassOfRun('stop-unconfirmed-cleanup'), 'rd-badge--stopped', '停止清理未确认不套用正常停止灰色')
   for (const state of ['queued', 'building', 'starting', 'restarting']) {
     assert.equal(tests.badgeTextOfRun(state), '准备中', `${state} 的徽章不对`)
     assert.equal(tests.badgeClassOfRun(state), 'rd-badge--preparing')

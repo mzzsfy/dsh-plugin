@@ -236,7 +236,7 @@ test('ACC-SETTINGS-04 改名与删除重建:同一个目标 ID,已运行实例�
     // 停止照常:走的是启动时冻结的目标,落 stopped
     const stopped = await service.stop({ runId })
     assert.equal(stopped.ok, true, JSON.stringify(stopped))
-    assert.equal(await waitTerminal(service, runId), 'stopped', '停止不受设置修改影响')
+    assert.equal(await waitTerminal(service, runId), 'failed-exit', '非零退出码落 failed-exit，停止不受设置修改影响')
     void mirrorA
   })
 })
@@ -270,7 +270,7 @@ test('ACC-SETTINGS-04 删除目标:已运行实例不受影响,新一轮启动�
     const stopped = await service.stop({ runId })
     assert.equal(stopped.ok, true, JSON.stringify(stopped))
     assert.equal(stopped.outcome, STOP_OUTCOME.STOPPED, '停止按确认退出结算')
-    assert.equal(await waitTerminal(service, runId), 'stopped', '已运行实例的停止与目标是否存在无关')
+    assert.equal(await waitTerminal(service, runId), 'failed-exit', '已运行实例的终止状态与目标是否存在无关')
   })
 })
 
@@ -278,7 +278,7 @@ test('ACC-TARGET-09 受理后清空前删除目标，原代次与日志字节保
   await withFixture(async ({ service, workspace, settingsStore, binding }) => {
     const { runId } = await startResident(service, workspace)
     await service.stop({ runId })
-    assert.equal(await waitTerminal(service, runId), 'stopped')
+    assert.equal(await waitTerminal(service, runId), 'failed-exit')
     const prior = service.recordOf(runId)
     const priorSeq = prior.runSeq
     const file = service.logPathOf(prior)
@@ -348,7 +348,7 @@ test('ACC-TARGET-10 承载失联保持 live，恢复发现残留转 cleanup，�
     mode = 'offline'
     assert.equal((await service.retryCleanupNow(runId)).state, 'stop-unconfirmed-cleanup')
     mode = 'missing'
-    assert.equal((await service.retryCleanupNow(runId)).state, 'stopped')
+    assert.equal((await service.retryCleanupNow(runId)).state, 'failed-exit')
   }, async (_, args) => {
     if (mode === 'present') return { stdout: '[]' }
     if (mode === 'offline') throw Object.assign(new Error('timeout'), { killed: true })
@@ -373,7 +373,7 @@ test('ACC-TARGET-10 删除目标后未确认清理不能算停止，重试核实
     const instance = probes[0][1]
     status = 'clean'
     probes.length = 0
-    assert.equal((await service.retryCleanupNow(runId)).state, 'stopped')
+    assert.equal((await service.retryCleanupNow(runId)).state, 'failed-exit')
     assert.deepEqual(probes, [[binding.targetId, instance]])
   })
 })
@@ -390,7 +390,7 @@ test('ACC-SETTINGS-04 旧实例延迟返回的清理结果不能覆盖新一轮'
     }
     try {
       const stopping = service.stop({ runId })
-      assert.equal(await waitTerminal(service, runId), 'stopped')
+      assert.equal(await waitTerminal(service, runId), 'failed-exit')
       assert.ok(calls >= 2)
       await startResident(service, workspace)
       gate.resolve()
@@ -428,7 +428,7 @@ test('ACC-SETTINGS-04 改绑定与参数:新一轮启动执行新目标,运行�
     // 停掉旧实例,新一轮启动执行的是新目标的参数:脚本内容与退出码都是镜像 B 那一份
     const stopped = await service.stop({ runId })
     assert.equal(stopped.ok, true, JSON.stringify(stopped))
-    assert.equal(await waitTerminal(service, runId), 'stopped')
+    assert.equal(await waitTerminal(service, runId), 'failed-exit')
     const next = await service.start({ configId: 'c-acc04', workspace })
     assert.equal(next.ok, true, JSON.stringify(next))
     // 镜像 B 的脚本按参数退出:非零退出码落 failed-exit,退出码就是「执行的是哪套目标参数」

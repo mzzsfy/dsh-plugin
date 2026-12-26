@@ -4,7 +4,7 @@
 //   分组头标题两个数的四格写法、同名工作区的最短路径后缀、行上的徽章辅助标记、
 //   无记录配置的占位记录形态、写盘失败的回滚提示。
 
-import { auxiliaryMarkOf, badgeOf, hasFailureMark } from '../lib/state.mjs'
+import { auxiliaryMarkOf, badgeOf, hasFailureMark, isNormalStop } from '../lib/state.mjs'
 
 // 无记录配置在列表里的占位记录前缀:它只用来做行键,不是真 runId(r24 L370)
 export const IDLE_PREFIX = 'idle:'
@@ -134,6 +134,9 @@ const BADGE_CLASS_OF = Object.freeze({
   已停止: 'rd-badge--stopped',
 })
 
+// 正常停止沿用已停止徽章,额外标记为灰色实心点;失败与停止清理未确认保持异常色。
+const NORMAL_STOP_BADGE_CLASS = 'rd-badge--normal-stop'
+
 export function badgeClassOfRun(state) {
   let badge = null
   try {
@@ -141,7 +144,8 @@ export function badgeClassOfRun(state) {
   } catch {
     return ''
   }
-  return BADGE_CLASS_OF[badge] ?? ''
+  const base = BADGE_CLASS_OF[badge] ?? ''
+  return base !== '' && isNormalStop(state) === true ? `${base} ${NORMAL_STOP_BADGE_CLASS}` : base
 }
 
 // 行上的徽章文字:徽章名,未确认态与停止处理中带上那句辅助标记(r24 L524)。

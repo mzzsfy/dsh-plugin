@@ -1,4 +1,4 @@
-// 运行记录状态机的唯一出处。14 个内部状态、徽章映射、终态归属与四级优先级都在这里定义,
+// 运行记录状态机的唯一出处。14 个内部状态、徽章映射、退出码归一与终态归属都在这里定义,
 // 其余模块只许查询本文件导出的表与函数,不许自己写 state === 'xxx' 的散列判断。
 //
 // 未确认记录的推进同样只认这里的表:四种探测结果(进程仍在 / 已退出且承载已清理 /
@@ -25,6 +25,10 @@ export const TERMINAL_STATES = Object.freeze([
   'failed-exit',
 ])
 
+// 退出码:拿不到或未成形时统一归为未知值,只有 0 代表正常退出。
+export const UNKNOWN_EXIT_CODE = -1
+export const exitCodeOf = (value) => (Number.isInteger(value) ? value : UNKNOWN_EXIT_CODE)
+
 export const ALL_STATES = Object.freeze([...NON_TERMINAL_STATES, ...TERMINAL_STATES])
 
 const STATE_SET = new Set(ALL_STATES)
@@ -32,6 +36,11 @@ export const isKnownState = (state) => STATE_SET.has(state)
 
 const TERMINAL_SET = new Set(TERMINAL_STATES)
 export const isTerminal = (state) => TERMINAL_SET.has(state)
+
+// 正常结束:退出码为 0 的进程退出或用户主动停止;不含未确认清理与失败终止。
+export const NORMAL_STOP_STATES = Object.freeze(['exited', 'stopped'])
+const NORMAL_STOP_SET = new Set(NORMAL_STOP_STATES)
+export const isNormalStop = (state) => NORMAL_STOP_SET.has(state)
 
 // 已确认终态:徽章为「已停止」且不是未确认态的终态。stop-unconfirmed-cleanup 虽已停止但不是已确认终态,
 // 它还有清理动作没走完,所以不能再运行(见第 5 节复用规则)。
@@ -98,7 +107,7 @@ const FAILED_SET = new Set(FAILED_STATES)
 export const hasFailureMark = (state) => FAILED_SET.has(state)
 
 // 失败标记的来源:宿主中断那一路(CH 写 interruptedFrom)推进时落 failed-exit;
-// 用户主动停的那一路落 stopped、不带标记。这个判断依赖记录,不只看 state。
+// 用户主动停只在退出码为 0 时落 stopped,带非零或未知退出码仍落 failed-exit。
 export const FAILURE_CAUSE = Object.freeze({
   SPAWN: 'failed-spawn',
   BEFORE_RUN: 'failed-beforeRun',
@@ -108,16 +117,16 @@ export const FAILURE_CAUSE = Object.freeze({
   USER_STOP: 'user-stop',
 })
 
-// 终态归属:进程退出或被停止时,按四级优先级判定落哪个终态。这是全系统的唯一出处。
+// 终态归属:进程退出或被停止时,以退出码是否为 0 判定正常或异常。这是全系统的唯一出处。
 // 优先级自高而低:
 //   1. 宿主中断过(记录带 interruptedFrom) → failed-exit 带失败标记
-//   2. 用户主动停止(本轮 stop 请求已受理且进程正常退出) → stopped 不带失败标记
-//   3. 进程自己以非零退出码结束 → failed-exit 带失败标记
-//   4. 进程自己以零退出码结束 → exited 不带失败标记
-export function terminalStateOf({ interrupted = false, userStopRequested = false, exitCode = 0 } = {}) {
+//   2. 退出码非 0(含未知值归一后的 UNKNOWN_EXIT_CODE) → failed-exit 带失败标记
+//   3. 退出码为 0 且用户主动停止 → stopped 不带失败标记
+//   4. 退出码为 0 的普通退出 → exited 不带失败标记
+export function terminalStateOf({ interrupted = false, userStopRequested = false, exitCode = UNKNOWN_EXIT_CODE } = {}) {
   if (interrupted) return 'failed-exit'
+  if (exitCodeOf(exitCode) !== 0) return 'failed-exit'
   if (userStopRequested) return 'stopped'
-  if (exitCode !== 0) return 'failed-exit'
   return 'exited'
 }
 
@@ -133,11 +142,11 @@ const INTERRUPTED_FROM_SET = new Set(INTERRUPTED_FROM_VALUES)
 export const interruptedFromOf = (value) => (INTERRUPTED_FROM_SET.has(value) ? value : null)
 
 // 未确认记录推进到已确认终态的归属表:进程已退出且承载已清理时落哪一态、带不带失败标记。
-// 由强制停止超时与「停止信号发不出去」产生的 live,interruptedFrom 为空,落 stopped 不带标记;
-// 只有运行中被宿主中断的记录落 failed-exit 并带标记。所有推进路径都用这一张表
-export function promotedTerminalOf(interruptedFrom) {
+// 宿主中断与退出码非 0(含未知值归一后的 UNKNOWN_EXIT_CODE)落 failed-exit 并带标记;
+// 只有退出码为 0 且非宿主中断的记录落 stopped。所有推进路径都用这一张表
+export function promotedTerminalOf(interruptedFrom, exitCode = UNKNOWN_EXIT_CODE) {
   const from = interruptedFromOf(interruptedFrom)
-  if (from === 'running') return { state: 'failed-exit', failureMark: 'failed-exit' }
+  if (from === 'running' || exitCodeOf(exitCode) !== 0) return { state: 'failed-exit', failureMark: 'failed-exit' }
   return { state: 'stopped', failureMark: null }
 }
 

@@ -103,7 +103,7 @@ test('ACC-LIFE-40 放弃确认后徽章为红色已停止且可再次运行', as
   const row = fx.service.list().find((item) => item.runId === runId)
   assert.equal(row.badge, '已停止')
   assert.equal(row.failureMark, 'failed-exit')
-  assert.equal(badgeClassOfRun(row.state), 'rd-badge--stopped', '徽章为红色已停止')
+  assert.equal(badgeClassOfRun(row.state), 'rd-badge--stopped', '异常退出的已停止徽章保持红色')
 
   // 可再次运行:同一条记录复用
   fx.service.processes.stopGracefully = async () => ({ ok: false, reason: 'signal-failed' })

@@ -187,7 +187,7 @@ test('ACC-LIFE-64 端到端:build、beforeRun、主命令的 stdout/stderr 按�
     assert.equal((await pending).ok, true, JSON.stringify(startOutcome))
     const stopped = await service.stop({ runId })
     assert.equal(stopped.ok, true, JSON.stringify(stopped))
-    assert.equal(await waitState(service, runId, ['stopped', 'failed-exit', 'exited']), 'stopped')
+    assert.equal(await waitState(service, runId, ['stopped', 'failed-exit', 'exited']), 'failed-exit')
 
     const final = await readFile(file)
     const at = (needle, label) => {

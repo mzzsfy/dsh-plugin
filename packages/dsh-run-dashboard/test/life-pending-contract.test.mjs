@@ -153,7 +153,7 @@ test('ACC-LIFE-29 build 超时后杀树到上界仍未退出，记录和磁盘�
   assert.match(record.failureDetail, /进程树可能仍在目标内运行，请手动检查/)
 })
 
-test('ACC-LIFE-39 强停超时落 live，重试重发信号，托管范围清空后才经重试探测落 stopped', async t => {
+test('ACC-LIFE-39 强停超时落 live，重试重发信号，托管范围清空后按非零退出码落 failed-exit', async t => {
   let signals = 0
   const child = controlledChild(t, () => { signals++ })
   const { service, start, frames, disk } = await fixture(t, () => child.handle)
@@ -176,8 +176,8 @@ test('ACC-LIFE-39 强停超时落 live，重试重发信号，托管范围清空
   child.clear()
   const result = await bounded(persisted)
   assert.ok(result.ok, JSON.stringify(result))
-  assert.deepEqual(frames.slice(before).map(row => [row.runId, row.state, row.failureMark]), [[runId, 'stopped', null]])
-  assert.equal((await disk())[0]?.state, 'stopped')
+  assert.deepEqual(frames.slice(before).map(row => [row.runId, row.state, row.failureMark]), [[runId, 'failed-exit', 'failed-exit']])
+  assert.equal((await disk())[0]?.state, 'failed-exit')
   assert.equal(signals, 2)
 })
 

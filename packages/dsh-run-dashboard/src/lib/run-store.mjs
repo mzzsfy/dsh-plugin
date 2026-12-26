@@ -27,7 +27,7 @@ import {
   RECORD_FIELDS,
 } from './record.mjs'
 import { monotonicNow } from './clock.mjs'
-import { terminalStateOf } from './state.mjs'
+import { exitCodeOf, isTerminal, terminalStateOf } from './state.mjs'
 import { readRuns, writeRuns } from './runs-store.mjs'
 
 // 生成 runId:UUID v4,与 configId 无关
@@ -311,6 +311,7 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
       const prev = records.get(runId)
       if (prev === undefined) return null
       const next = { ...prev, ...patch }
+      if (isTerminal(next.state)) next.exitCode = exitCodeOf(next.exitCode)
       records.set(runId, next)
       emitRecord(prev, next)
       return next
@@ -337,23 +338,24 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
       return next
     },
 
-    // 落终态:按四级优先级判定。这一代到此结束,写失败的五个字段随同一次落盘归零
-    toTerminal(runId, { interrupted = false, userStopRequested = false, exitCode = 0, failureMark = null }) {
+    // 落终态:按退出码与中断归属判定。这一代到此结束,写失败的五个字段随同一次落盘归零
+    toTerminal(runId, { interrupted = false, userStopRequested = false, exitCode = undefined, failureMark = null }) {
       const prev = records.get(runId)
       if (prev === undefined) return null
-      const state = terminalStateOf({ interrupted, userStopRequested, exitCode })
-      const next = { ...applyTerminal(prev, { state, failureMark }), interruptedFrom: null }
+      const code = exitCodeOf(exitCode)
+      const state = terminalStateOf({ interrupted, userStopRequested, exitCode: code })
+      const next = { ...applyTerminal(prev, { state, failureMark, exitCode: code }), interruptedFrom: null }
       records.set(runId, next)
       emitRecord(prev, next)
       return next
     },
 
     // 未确认记录按归属表推进到已确认终态(五种推进路径共用)
-    promote(runId) {
+    promote(runId, { exitCode = undefined } = {}) {
       const prev = records.get(runId)
       if (prev === undefined) return null
       if (prev.state !== 'stop-unconfirmed-live' && prev.state !== 'stop-unconfirmed-cleanup') return prev
-      const next = applyPromotion(prev)
+      const next = applyPromotion(prev, { exitCode })
       records.set(runId, next)
       emitRecord(prev, next)
       return next

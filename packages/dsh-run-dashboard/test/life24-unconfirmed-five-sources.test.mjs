@@ -154,5 +154,8 @@ test('ACC-LIFE-24 宿主中断落 live 并写 interruptedFrom;state 认不出兜
   assert.equal(unknown.record.interruptedFrom ?? null, null)
   // 纯函数:applyPromotion 不产生 interruptedFrom
   const promoted = applyPromotion({ ...createRecord({ runId: 'r1', configId: 'c', workspace: 'w', now: null }), state: 'stop-unconfirmed-live', interruptedFrom: null })
-  assert.equal(promoted.state, 'stopped')
+  assert.equal(promoted.state, 'failed-exit')
+  assert.equal(promoted.exitCode, -1, '未取得退出码时统一归一为 -1')
+  const normal = applyPromotion({ ...createRecord({ runId: 'r2', configId: 'c', workspace: 'w', now: null }), state: 'stop-unconfirmed-live', interruptedFrom: null }, { exitCode: 0 })
+  assert.equal(normal.state, 'stopped')
 })
