@@ -60,9 +60,10 @@ function makeServer() {
   }
 }
 
-function makeCtx({ connection, server } = {}) {
+function makeCtx({ server, bail = () => ({ kind: 'allow', peer: { signal: { aborted: false } } }) } = {}) {
   return {
-    get: (name) => (name === 'webServer' ? server : name === 'connection' ? connection : undefined),
+    get: (name) => (name === 'webServer' ? server : undefined),
+    bail,
   }
 }
 
@@ -86,7 +87,7 @@ function makeDeps(overrides = {}) {
 
 test('快照路由:GET 返回 providers 与 routes,过宿主闸门', async () => {
   const server = makeServer()
-  const ctx = makeCtx({ server, connection: { requestRejection: () => undefined } })
+  const ctx = makeCtx({ server })
   const dispose = registerFingerprintRoutes(ctx, makeDeps())
   assert.equal(typeof dispose, 'function')
 
@@ -98,19 +99,34 @@ test('快照路由:GET 返回 providers 与 routes,过宿主闸门', async () =>
   assert.deepEqual(body.routes, [])
 })
 
-test('宿主闸门拒绝:401/403 原样结束,不进入业务面', async () => {
+test('宿主拒绝时，全部指纹入口都先检查授权，不读取请求体或调用模型', async () => {
   const server = makeServer()
-  const ctx = makeCtx({ server, connection: { requestRejection: () => 401 } })
-  registerFingerprintRoutes(ctx, makeDeps())
-  const res = makeRes()
-  await server.handler(SNAPSHOT_PATH)(makeReq({ url: SNAPSHOT_PATH }), res)
-  assert.equal(res.status, 401)
-  assert.equal(res.body, 'unauthorized')
+  const calls = []
+  const ctx = makeCtx({ server, bail: (...args) => {
+    calls.push(args)
+    return { kind: 'deny', status: 401 }
+  } })
+  registerFingerprintRoutes(ctx, makeDeps({ identify: assert.fail, refresh: assert.fail, providersFor: assert.fail }))
+  for (const url of [SNAPSHOT_PATH, IDENTIFY_PATH, REFRESH_PATH, HISTORY_PATH]) {
+    const res = makeRes()
+    const req = makeReq({ url, method: url === SNAPSHOT_PATH ? 'GET' : 'POST' })
+    req[Symbol.asyncIterator] = assert.fail
+    await server.handler(url)(req, res)
+    assert.equal(res.status, 401, url)
+    assert.equal(res.body, 'unauthorized')
+    assert.equal(calls.length, 1)
+    const [subject, event, request, policy] = calls.pop()
+    assert.equal(subject, server)
+    assert.equal(event, 'webserver/authorize')
+    assert.equal(policy, 'required')
+    assert.equal(request.transport, 'http')
+    assert.equal(request.url.pathname, url)
+  }
 })
 
 test('宿主闸门抛错:按 403 拒绝而非放行', async () => {
   const server = makeServer()
-  const ctx = makeCtx({ server, connection: { requestRejection: () => { throw new Error('boom') } } })
+  const ctx = makeCtx({ server, bail: () => { throw new Error('boom') } })
   registerFingerprintRoutes(ctx, makeDeps())
   const res = makeRes()
   await server.handler(SNAPSHOT_PATH)(makeReq({ url: SNAPSHOT_PATH }), res)
@@ -119,7 +135,7 @@ test('宿主闸门抛错:按 403 拒绝而非放行', async () => {
 
 test('未注册的路径与方法返回 404', async () => {
   const server = makeServer()
-  const ctx = makeCtx({ server, connection: { requestRejection: () => undefined } })
+  const ctx = makeCtx({ server })
   registerFingerprintRoutes(ctx, makeDeps())
   const notFound = makeRes()
   await server.handler(SNAPSHOT_PATH)(makeReq({
@@ -143,7 +159,7 @@ test('无 webServer 服务时返回空注销器,不报错', () => {
 
 test('注销器释放全部路由注册', () => {
   const server = makeServer()
-  const ctx = makeCtx({ server, connection: { requestRejection: () => undefined } })
+  const ctx = makeCtx({ server })
   const dispose = registerFingerprintRoutes(ctx, makeDeps())
   dispose()
   assert.deepEqual(server.disposed.sort(), [SNAPSHOT_PATH, IDENTIFY_PATH, REFRESH_PATH, HISTORY_PATH].sort())
@@ -151,7 +167,7 @@ test('注销器释放全部路由注册', () => {
 
 test('识别路由:注入 identify 时校验 provider/model 并透传结果', async () => {
   const server = makeServer()
-  const ctx = makeCtx({ server, connection: { requestRejection: () => undefined } })
+  const ctx = makeCtx({ server })
   const calls = []
   registerFingerprintRoutes(ctx, makeDeps({
     identify: async (req, route) => {
@@ -175,7 +191,7 @@ test('识别路由:注入 identify 时校验 provider/model 并透传结果', as
 
 test('识别路由:拒绝批次请求，不发起计费调用', async () => {
   const server = makeServer()
-  const ctx = makeCtx({ server, connection: { requestRejection: () => undefined } })
+  const ctx = makeCtx({ server })
   const seen = []
   registerFingerprintRoutes(ctx, makeDeps({
     identify: async (req) => {
@@ -232,7 +248,7 @@ test('同模型重复请求直接拒绝，其他模型可完成，断连只取�
 
 test('识别路由:stream 为真时按 SSE 推出挑战、片段与评分', async () => {
   const server = makeServer()
-  const ctx = makeCtx({ server, connection: { requestRejection: () => undefined } })
+  const ctx = makeCtx({ server })
   registerFingerprintRoutes(ctx, makeDeps({
     identify: async (req, route, hooks) => {
       hooks.onChallenge(0, '提示', 300)
@@ -262,7 +278,7 @@ test('识别路由:stream 为真时按 SSE 推出挑战、片段与评分', asyn
 
 test('识别路由:SSE 的 sample 事件带首字与吞吐,结果事件带首字与平均吞吐', async () => {
   const server = makeServer()
-  const ctx = makeCtx({ server, connection: { requestRejection: () => undefined } })
+  const ctx = makeCtx({ server })
   registerFingerprintRoutes(ctx, makeDeps({
     identify: async (req, route, hooks) => {
       hooks.onSample(0, { numbers: 3, stopReason: 'stop', elapsedMs: 850, ttftMs: 100, outputTokens: 30, speed: 40 })
@@ -293,7 +309,7 @@ test('识别路由:SSE 的 sample 事件带首字与吞吐,结果事件带首字
 
 test('识别路由:SSE 透传思考等级自动重试事件', async () => {
   const server = makeServer()
-  const ctx = makeCtx({ server, connection: { requestRejection: () => undefined } })
+  const ctx = makeCtx({ server })
   registerFingerprintRoutes(ctx, makeDeps({
     identify: async (req, route, hooks) => {
       hooks.onRetry(0, { from: 'off', to: 'low' })
@@ -317,7 +333,7 @@ test('识别路由:SSE 透传思考等级自动重试事件', async () => {
 test('识别路由:分析请求体里的思考等级并透传给 identify', async () => {
   const server = makeServer()
   const seen = []
-  const ctx = makeCtx({ server, connection: { requestRejection: () => undefined } })
+  const ctx = makeCtx({ server })
   registerFingerprintRoutes(ctx, makeDeps({
     identify: async (req) => {
       seen.push(req.reasoningEffort)
@@ -337,7 +353,7 @@ test('识别路由:分析请求体里的思考等级并透传给 identify', asyn
 
 test('识别路由:缺少 provider/model 时 400,未注入 identify 时 501', async () => {
   const server = makeServer()
-  const ctx = makeCtx({ server, connection: { requestRejection: () => undefined } })
+  const ctx = makeCtx({ server })
   registerFingerprintRoutes(ctx, makeDeps({ identify: async () => ({}) }))
   const bad = makeRes()
   await server.handler(IDENTIFY_PATH)(makeReq({
@@ -347,7 +363,7 @@ test('识别路由:缺少 provider/model 时 400,未注入 identify 时 501', as
   assert.equal(bad.status, 400)
 
   const server2 = makeServer()
-  const ctx2 = makeCtx({ server: server2, connection: { requestRejection: () => undefined } })
+  const ctx2 = makeCtx({ server: server2 })
   registerFingerprintRoutes(ctx2, makeDeps())
   const missing = makeRes()
   await server2.handler(IDENTIFY_PATH)(makeReq({
@@ -359,7 +375,7 @@ test('识别路由:缺少 provider/model 时 400,未注入 identify 时 501', as
 
 test('刷新路由:调用注入的 refresh 并返回构建时间', async () => {
   const server = makeServer()
-  const ctx = makeCtx({ server, connection: { requestRejection: () => undefined } })
+  const ctx = makeCtx({ server })
   let called = 0
   registerFingerprintRoutes(ctx, makeDeps({ refresh: async () => { called += 1; return { builtAt: 'now' } } }))
   const res = makeRes()
@@ -394,7 +410,7 @@ function makeHistory() {
 
 test('历史路由:GET/POST 走宿主持久化并进入快照汇总', async () => {
   const server = makeServer()
-  const ctx = makeCtx({ server, connection: { requestRejection: () => undefined } })
+  const ctx = makeCtx({ server })
   const history = makeHistory()
   registerFingerprintRoutes(ctx, makeDeps({ history }))
   const summary = { key: 'echo-openai/m1', failed: false, verdict: 'glm-5.3-flash (62%)', at: 1700000000000 }
@@ -421,7 +437,7 @@ test('历史路由:GET/POST 走宿主持久化并进入快照汇总', async () =
 
 test('历史路由:缺 key 摘要 400,未注入历史存储 501,写路由同源闸门生效', async () => {
   const server = makeServer()
-  const ctx = makeCtx({ server, connection: { requestRejection: () => undefined } })
+  const ctx = makeCtx({ server })
   registerFingerprintRoutes(ctx, makeDeps({ history: makeHistory() }))
   const bad = makeRes()
   await server.handler(HISTORY_PATH)(makeReq({
@@ -440,7 +456,7 @@ test('历史路由:缺 key 摘要 400,未注入历史存储 501,写路由同源�
   assert.equal(cross.status, 403)
 
   const server2 = makeServer()
-  const ctx2 = makeCtx({ server: server2, connection: { requestRejection: () => undefined } })
+  const ctx2 = makeCtx({ server: server2 })
   registerFingerprintRoutes(ctx2, makeDeps())
   const missing = makeRes()
   await server2.handler(HISTORY_PATH)(makeReq({

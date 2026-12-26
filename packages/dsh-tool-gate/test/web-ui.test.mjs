@@ -136,7 +136,7 @@ function ctxStub(options = {}) {
     registered,
     effect: (factory) => registered.push(factory()),
     get: (name) => (name === 'webServer' ? webServer : undefined),
-    bail: () => options.admission,
+    bail: () => options.admission ?? { kind: 'allow', peer: { signal: { aborted: false } } },
   }
 }
 

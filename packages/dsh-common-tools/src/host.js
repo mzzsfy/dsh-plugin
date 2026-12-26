@@ -1,5 +1,7 @@
 import { createRequire } from 'node:module'
+import { STATUS_CODES } from 'node:http'
 import { PROTOCOL, SUPPORTED_PROTOCOLS } from './protocol.mjs'
+import { canPublishFrom, hostRejection, rejectionStatus } from './route-gate.mjs'
 
 // ws 解析失败只停总线,不拖垮宿主启动:消费方在 apply 里硬 import 本模块,
 // 任何顶层静态依赖缺失都会让整棵插件树的激活一起失败
@@ -46,24 +48,6 @@ function encode(value) {
   assertSerializablePayload(value, text)
   if (Buffer.byteLength(text) > MAX_BYTES) throw new Error('common-tools: 消息超过大小上限')
   return text
-}
-
-// Origin↔Host 同源比较与全仓 route-gate 一致:大小写不敏感;无 Origin 的非浏览器
-// 调用可发布,Origin 非法或 Host 缺失一律 fail-closed
-function canPublishFrom(origin, host) {
-  if (origin === undefined) return true
-  try {
-    return typeof host === 'string' && new URL(origin).host.toLowerCase() === host.toLowerCase()
-  } catch {
-    return false
-  }
-}
-
-// 闸门返回值收敛为状态码:只认整数 400-599,其余(null/0/对象/Promise/NaN)按 403 收敛;
-// undefined 表示放行。与全仓 route-gate 同口径,原始返回值不得拼进状态行
-function rejectionStatus(rejection) {
-  if (rejection === undefined) return undefined
-  return Number.isInteger(rejection) && rejection >= 400 && rejection <= 599 ? rejection : 403
 }
 
 const CHANGE_INTERVAL_MS = 1000
@@ -191,16 +175,6 @@ function install(ctx, version) {
 
 function createTransport(ctx, ver, state) {
   const webServer = ctx.webServer
-  // 宿主闸门:upgrade 只按 exact pathname 分发,不经 /api 前缀的 admit;
-  // 查不到或查询抛错一律拒绝,避免闸门异常变成放行
-  const admit = (req) => {
-    try {
-      const connection = typeof ctx.get === 'function' ? ctx.get('connection') : undefined
-      return connection?.requestRejection?.(req)
-    } catch {
-      return 403
-    }
-  }
   const server = new WebSocketServer({ noServer: true, maxPayload: MAX_BYTES, perMessageDeflate: false })
   const connections = new Set()
   const count = plugin => [...connections].filter(connection => connection.plugins.has(plugin)).length
@@ -264,14 +238,9 @@ function createTransport(ctx, ver, state) {
     dispose = webServer.registerUpgrade({
       path: BUS_ROUTE,
       handler(req, socket, head) {
-        // upgrade 不经宿主 /api 闸门(只按 exact pathname 分发),自己回问一次;
-        // 先例 dsh-api-gateway 的 admitConnection,这里只需判定,不接管 socket
-        // 原始返回值只作放行判定,状态行一律用收敛后的码,不得拼接原始值
-        const rejection = admit(req)
-        if (rejection !== undefined) {
-          const status = rejectionStatus(rejection)
-          socket.write(`HTTP/1.1 ${status} ${status === 401 ? 'Unauthorized' : 'Forbidden'}\r\n\r\n`)
-          socket.destroy()
+        const status = hostRejection(ctx, req, 'upgrade')
+        if (status !== undefined) {
+          socket.end(`HTTP/1.1 ${status} ${STATUS_CODES[status] ?? 'Forbidden'}\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
           return
         }
         server.handleUpgrade(req, socket, head, websocket => accept(websocket, req))

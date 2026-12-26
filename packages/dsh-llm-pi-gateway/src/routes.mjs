@@ -2,6 +2,7 @@
 // 路由复用宿主连接闸门,不新增认证层;写请求走宿主闸门 + 同源 + JSON 三重闸门。
 
 import { errorMessageOf } from './dubias.mjs'
+import { withRouteGate } from './route-gate.mjs'
 
 const ROUTE_PREFIX = '/api/dsh-llm-pi-gateway/fingerprint'
 const IDENTIFY_ROUTE = `${ROUTE_PREFIX}/identify`
@@ -10,10 +11,6 @@ const HISTORY_ROUTE = `${ROUTE_PREFIX}/history`
 const JSON_CONTENT_TYPE = 'application/json; charset=utf-8'
 const SSE_CONTENT_TYPE = 'text/event-stream; charset=utf-8'
 const MAX_BODY_BYTES = 16 * 1024
-const REJECTION_MIN = 400
-const REJECTION_MAX = 599
-const DEFAULT_REJECTION = 403
-const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const HISTORY_FIELD_ERROR = '摘要须含 key'
 
 // 历史路由的请求体:单个 summary 或 summaries 数组;缺 key 的条目不写
@@ -56,50 +53,6 @@ function openStream(res, key, signal) {
   }
 }
 
-// 宿主闸门拒绝则按状态码结束响应;服务缺失(非 web 传输)时放行。
-function rejectUnadmitted(ctx, req, res) {
-  let rejection
-  try {
-    const connection = typeof ctx?.get === 'function' ? ctx.get('connection') : undefined
-    rejection = connection?.requestRejection?.(req)
-  } catch {
-    rejection = DEFAULT_REJECTION
-  }
-  if (rejection === undefined) return false
-  const status = Number.isInteger(rejection) && rejection >= REJECTION_MIN && rejection <= REJECTION_MAX
-    ? rejection
-    : DEFAULT_REJECTION
-  res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8' })
-  res.end(status === 401 ? 'unauthorized' : 'forbidden')
-  return true
-}
-
-// 写方法只接受 JSON 与同源:跨站表单无预检,内容类型必须显式;Origin 存在即比对 Host。
-function rejectWriteGate(req, res) {
-  const method = String(req.method || '').toUpperCase()
-  if (!WRITE_METHODS.has(method)) return false
-  const origin = req.headers?.origin
-  const host = req.headers?.host
-  if (typeof origin === 'string' && origin.length > 0) {
-    let same = false
-    try {
-      same = typeof host === 'string' && new URL(origin).host.toLowerCase() === host.toLowerCase()
-    } catch {
-      same = false
-    }
-    if (!same) {
-      sendJson(res, 403, { error: '跨源请求被拒绝' })
-      return true
-    }
-  }
-  const essence = String(req.headers?.['content-type'] || '').split(';', 1)[0].trim().toLowerCase()
-  if (essence !== 'application/json') {
-    sendJson(res, 400, { error: 'content-type 须为 application/json' })
-    return true
-  }
-  return false
-}
-
 async function readJsonBody(req) {
   const chunks = []
   let size = 0
@@ -127,9 +80,7 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
   if (server === undefined || typeof server.register !== 'function') return () => {}
   const active = new Set()
   const lifetime = new AbortController()
-  const handler = async (req, res) => {
-    if (rejectUnadmitted(ctx, req, res)) return
-    if (rejectWriteGate(req, res)) return
+  const dispatch = async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost')
     if (url.pathname === ROUTE_PREFIX && (req.method === 'GET' || req.method === 'HEAD')) {
       const providers = await providersFor()
@@ -228,7 +179,8 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
     }
     sendJson(res, 404, { error: 'not found' })
   }
-  const disposers = [ROUTE_PREFIX, IDENTIFY_ROUTE, REFRESH_ROUTE, HISTORY_ROUTE].map((path) => server.register({ kind: 'exact', path, handler }))
+  const disposers = [ROUTE_PREFIX, IDENTIFY_ROUTE, REFRESH_ROUTE, HISTORY_ROUTE].map((path) =>
+    server.register({ kind: 'exact', path, handler: withRouteGate(ctx, dispatch) }))
   return () => {
     lifetime.abort()
     for (const dispose of disposers) if (typeof dispose === 'function') dispose()

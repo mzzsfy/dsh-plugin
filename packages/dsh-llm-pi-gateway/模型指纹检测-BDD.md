@@ -71,9 +71,9 @@
 
 ### 路由闸门
 
-- **Given** 宿主提供 `connection` 服务且带 `requestRejection(req)` 方法
-- **When** 请求到达指纹快照或识别路由
-- **Then** 先回问宿主 `connection.requestRejection`：返回 400–599 的整数状态码时按该状态码回纯文本结束（401 为 `unauthorized`，其余为 `forbidden`），非法值收敛 403，回问抛错按拒绝；服务或方法缺失（含现行 0.3.x 宿主已移除该方法，或非 web 传输）时放行
+- **Given** 宿主提供 `bail`，只有精简上下文缺少该方法时免回问
+- **When** 请求到达指纹快照、识别、刷新或历史路由
+- **Then** 先以 `required` 回问 `webserver/authorize`，仅放行带存活身份的许可；拒绝、无裁决、身份失效或回问异常时按共享闸门的状态码结束，不读取请求体、不调用上游
 - **And** 写方法（POST/PUT/PATCH/DELETE）另加同源与 JSON content-type 校验，不新增自有认证层
 
 ### 设置页入口

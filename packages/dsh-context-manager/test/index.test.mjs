@@ -132,8 +132,7 @@ function makeCtx({
       if (name === 'webServer') return services.webServer
       return { agents, sessionPersistence, settings: settingsService, attachments }[name]
     },
-    // 宿主闸门新契约:webserver/authorize 的 bail 事件;测试桩放行(无认证需求)
-    bail: () => undefined,
+    bail: () => ({ kind: 'allow', peer: { signal: { aborted: false } } }),
     logger: { warns: [], warn(message) { this.warns.push(message) }, infos: [], info(message) { this.infos.push(message) } },
   }
   const ctx = new Proxy(base, {

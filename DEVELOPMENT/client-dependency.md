@@ -34,7 +34,7 @@
 - 版本范围管不住装载行:npm 的 `^0.5.0` 只约束安装,行解析按包名取 profile 顶层
   那份。所以"0.6.0 同批发"是硬规则,不是建议。
 - 0.4.x → 0.5.0 的实际变更:client 新增导出 `Tooltip` 与 `tipPlacement`(通用悬浮
-  提示),host 侧 WS upgrade 补一次宿主闸门回问(`connection.requestRejection`;该 API 在宿主 v0.2.2-rc.2 起已移除,现行调用按缺失放行,尚未迁移 `webserver/authorize`);
+  提示),host 侧 WS upgrade 补一次宿主闸门回问(现由共享 `route-gate` 按 `upgrade` 回问 `webserver/authorize`);
   既有帧集合、`setupCommonTools` 门面与 toast 语义均未变。
 
 ## 版本协商(hello 首帧)

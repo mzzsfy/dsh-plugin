@@ -6,18 +6,14 @@
 //   - 只认形如 `NAME({ ...handler... })` 的注册对象(含 spread 的包装器也算)
 //   - 包装判定两级:注册调用本身是闸门别名(如 gatedRegister/route),或 handler 表达式
 //     以闸门/闸门别名开头(含三元选择 (cond ? withRouteGate : withHostGate))
-//   - 别名 = 同包源码里初始值/函数体出现 withRouteGate|withHostGate|rejectUnadmitted 的
-//     具名定义;别家包的别名不串用
+//   - 只认直接包装调用，或同文件中唯一、单表达式的包装函数；不信任裸处理器名。
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 
-const GATE_NAMES = ['withRouteGate', 'withHostGate', 'rejectUnadmitted']
-const GATE_REFERENCE = new RegExp(`\\b(?:${GATE_NAMES.join('|')})\\b`)
-// 内联闸门(common-tools 的 admit):定义自身 fail-closed 即视为闸门函数,可用于 upgrade handler
-const FAIL_CLOSED_DEFINITION = /catch\s*\{\s*return\s+40[13]\s*\}/
+const GATE = /^(?:withRouteGate|withHostGate)$/
 const UPGRADE_CALLEE = 'registerUpgrade'
 const SOURCE_EXT = /\.(?:mjs|js)$/
-const STATEMENT_START = /^\s*(?:const|let|var|function|class|export|import)\b/
+const SERVER_REGISTRATION = /\b(?:webServer|server)\s*\.\s*(registerUpgrade|register)\s*\(/g
 
 // 注释、字符串、模板、正则内容抹为空白(保留换行以维持行号);结构匹配只依赖代码骨架
 export function stripLiterals(source) {
@@ -68,7 +64,9 @@ export function stripLiterals(source) {
         if (source[j] === char) { j += 1; break }
         j += 1
       }
-      out += blank(source.slice(i, j))
+      const literal = source.slice(i, j)
+      // 只保留升级所需的确切传输常量，长度不变，不能在字面量中伪造调用。
+      out += literal === "'upgrade'" || literal === '"upgrade"' ? literal : blank(literal)
       previous = char
       i = j
       continue
@@ -118,6 +116,7 @@ function objectEntries(body) {
 function propertyOf(entry) {
   const match = entry.match(/^(?:\.\.\.|([A-Za-z_$][\w$]*)\s*:)/)
   if (!match) {
+    if (['handler', 'kind', 'path'].includes(entry)) return { key: entry, value: entry }
     // 方法简写 handler(req, socket) {...}(upgrade 注册的常见形态)
     const method = entry.match(/^([A-Za-z_$][\w$]*)\s*\(/)
     return method === null ? null : { key: method[1], value: entry.slice(method[0].length - 1) }
@@ -126,108 +125,31 @@ function propertyOf(entry) {
   return { key: match[1], value: entry.slice(match[0].length).trim() }
 }
 
-const leadingIdentifier = (expression) => expression.match(/^([A-Za-z_$][\w$]*)/)?.[1] ?? null
-
-// 表达式是否被闸门包装:直接闸门/闸门别名/三元选择闸门/带括号的同义写法
-export function isGatedExpression(expression, aliases) {
-  let text = expression.trim()
-  while (text.startsWith('(')) {
-    const close = matchingBracket(text, 0)
-    if (close === -1) return false
-    const head = text.slice(1, close)
-    if (GATE_REFERENCE.test(head)) return true
-    // (cond ? withRouteGate : withHostGate)(ctx, h) 形态:括号组后还有调用
-    text = text.slice(close + 1).trim()
-    if (text.startsWith('.')) return false
-  }
-  const name = leadingIdentifier(text)
-  if (name === null) return false
-  const chain = text.slice(name.length)
-  // handler: ctx.gates.route(...) 之类成员链只在最后一段是别名时采信
-  if (chain.startsWith('.')) {
-    const last = chain.match(/\.\s*([A-Za-z_$][\w$]*)\s*\(/)?.[1] ?? null
-    return last !== null && aliases.has(last)
-  }
-  return GATE_NAMES.includes(name) || aliases.has(name)
+function isGatedExpression(text, aliases) {
+  const call = text.match(/^([\w$]+|\([\w$.]+\s*\?\s*(?:withRouteGate|withHostGate)\s*:\s*(?:withRouteGate|withHostGate)\))\s*\(/)
+  if (!call || matchingBracket(text, call[0].length - 1) !== text.length - 1) return false
+  return call[1].startsWith('(') || GATE.test(call[1]) || aliases.has(call[1])
 }
 
-// 一次扫出所有具名声明的起始位置;定义文本的判定不追求完整 JS 解析,只求不跨语句。
-// 按名字逐个跑全局正则会在大客户端包上退化成 O(名字数 x 文件大小)(那里有上千个名字)。
-function declarationStarts(code) {
-  const starts = new Map()
-  const record = (name, index) => {
-    const list = starts.get(name)
-    if (list === undefined) starts.set(name, [index])
-    else list.push(index)
+// 只解析仓库使用的两类包装函数，不用“函数体中提到过闸门”给整个函数授信。
+function gateAliasesOf(code) {
+  const aliases = new Set(), handlerAliases = new Set()
+  for (const match of code.matchAll(/\bconst\s+(\w+)\s*=\s*\([\w, ]*\)\s*=>\s*([^;\n]+)/g)) {
+    const [, name, body] = match
+    if (!/\b(?:withRouteGate|withHostGate)\s*\(/.test(body)) continue
+    // 除定义外只允许以调用形式使用，出现参数遮蔽或重名声明一律不推断。
+    const uses = [...code.matchAll(new RegExp(`\\bfunction\\s*\\*?\\s*\\b${name}\\b|\\b${name}\\b(?!\\s*\\()`, 'g'))]
+    if (uses.length !== 1) continue
+    if (isGatedExpression(body.trim(), new Set())) handlerAliases.add(name)
+    const registration = body.match(/^register\(\{\s*\.\.\.\w+\s*,\s*handler:\s*(.+)\s*\}\)$/)
+    if (registration && isGatedExpression(registration[1].trim(), new Set())) aliases.add(name)
   }
-  for (const match of code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/g)) {
-    record(match[1], match.index + match[0].length)
-  }
-  for (const match of code.matchAll(/\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/g)) {
-    const openParen = code.indexOf('(', match.index)
-    const closeParen = matchingBracket(code, openParen)
-    if (closeParen !== -1) record(match[1], closeParen + 1)
-  }
-  return starts
+  return { aliases, handlerAliases }
 }
 
-// 按已定位的起点取定义文本(与按名字现扫逐字段等价)
-function definitionAt(code, start) {
-  const sliceFrom = (index) => code.slice(start, index)
-  let depth = 0
-  for (let i = start; i < code.length; i++) {
-    const char = code[i]
-    if ('([{'.includes(char)) depth += 1
-    else if (')]}'.includes(char)) depth -= 1
-    else if (char === ';' && depth === 0) return sliceFrom(i)
-    else if (char === '\n' && depth === 0) {
-      const before = code.slice(start, i).trimEnd()
-      const nextLine = (code.slice(i + 1).match(/^[^\n]*/) ?? [''])[0]
-      // 续行:上一行以运算符/逗号/箭头结尾,或下一行以 . / 运算符开头
-      const continues = /[=,.+\-*/&|?:([{!<>]$/.test(before) || /^\s*[.?]/.test(nextLine)
-      if (!continues) return sliceFrom(i)
-    }
-  }
-  return code.slice(start)
-}
-
-const gateAliasesOf = (texts) => {
-  const aliases = new Set()
-  const handlerAliases = new Set()
-  const gateFunctions = new Set()
-  const indexed = texts.map((code) => ({ code, starts: declarationStarts(code) }))
-  const names = new Set()
-  for (const { starts } of indexed) for (const name of starts.keys()) names.add(name)
-  for (const name of names) {
-    let definition = null
-    for (const { code, starts } of indexed) {
-      const list = starts.get(name)
-      if (list === undefined) continue
-      definition = definitionAt(code, list[0])
-      break
-    }
-    if (definition === null) continue
-    if (!GATE_REFERENCE.test(definition)) {
-      // 内联实现只作 upgrade handler 的闸门函数,不当 handler 包装器(避免 fail-closed 终态函数被误认成包装)
-      if (FAIL_CLOSED_DEFINITION.test(definition)) gateFunctions.add(name)
-      continue
-    }
-    aliases.add(name)
-    // 注册包装器(gatedRegister/route/mountRoutes)是"调用它注册即被包",它返回的是 dispose,
-    // 不能当 handler 结果用;handler 位置只认返回已包装 handler 的别名(gatedRoute 类)
-    if (!/\.register\s*\(|\bregister\s*\(/.test(definition)) handlerAliases.add(name)
-  }
-  return { aliases, handlerAliases, gateFunctions }
-}
-
-// upgrade handler 的门禁在函数体内:必须用闸门函数(req) 得到拒绝值并落到响应。
-// 只看"文件里定义过 admit"不算接线——删掉 handler 里的调用必须变红。
-export function isGatedHandlerBody(expression, gateFunctions) {
-  const names = [...new Set([...GATE_NAMES, ...gateFunctions])]
-  if (names.length === 0) return false
-  const escaped = names.map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-  if (!new RegExp(`\\b(?:${escaped.join('|')})\\s*\\(\\s*req\\b`).test(expression)) return false
-  return /(?:rejection\s*!==\s*undefined|if\s*\(\s*reject)/.test(expression)
+// 升级前必须检查同一次回问所得的状态码并中止拒绝的请求。
+function isGatedHandlerBody(expression) {
+  return /^\([^)]*\)\s*\{\s*const\s+(\w+)\s*=\s*hostRejection\(\s*ctx\s*,\s*req\s*,\s*['"]upgrade['"]\s*\)\s*;?\s*if\s*\(\s*\1\s*!==\s*undefined\s*\)\s*\{[^{}]*\breturn\b/.test(expression)
 }
 
 function lineOf(text, index) {
@@ -278,17 +200,17 @@ export function registrationsIn(code) {
   return found
 }
 
-// 包级扫描:别名按包隔离,注册点带行号与文件。unrecognized 记录"有 webServer.register/
+// 包级扫描:注册点带行号与文件。unrecognized 记录"有 webServer.register/
 // registerUpgrade 调用但没有识别出注册对象"的位置(变量形态注册),避免扫描器被绕过后假绿。
 export function scanPackage(packageDir) {
   const files = [...new Set([...sourceFiles(join(packageDir, 'src')), ...sourceFiles(join(packageDir, 'lib'))])]
   const codes = files.map((file) => ({ file, code: stripLiterals(readFileSync(file, 'utf8')) }))
-  const { aliases, handlerAliases, gateFunctions } = gateAliasesOf(codes.map((item) => item.code))
   const registrations = []
   const unrecognized = []
   for (const { file, code } of codes) {
     if (file.endsWith('route-gate.mjs')) continue
-    const detected = new Map()
+    const { aliases, handlerAliases } = gateAliasesOf(code)
+    const detected = new Set()
     for (const registration of registrationsIn(code)) {
       const kind = registration.callee === UPGRADE_CALLEE ? 'upgrade' : 'route'
       const entry = {
@@ -298,39 +220,29 @@ export function scanPackage(packageDir) {
         kind,
         handler: registration.handler,
         path: registration.path,
-        gatedByCallee: aliases.has(registration.callee),
-        gatedByHandler: isGatedExpression(registration.handler, handlerAliases)
-          || (kind === 'upgrade' && isGatedHandlerBody(registration.handler, gateFunctions)),
+        gatedByCallee: kind === 'route' && aliases.has(registration.callee),
+        gatedByHandler: kind === 'upgrade' ? isGatedHandlerBody(registration.handler) : isGatedExpression(registration.handler, handlerAliases),
       }
       entry.gated = entry.gatedByCallee || entry.gatedByHandler
       registrations.push(entry)
-      detected.set(registration.callee, (detected.get(registration.callee) ?? 0) + 1)
+      detected.add(registration.index)
     }
-    for (const callee of ['register', UPGRADE_CALLEE]) {
-      const callSites = [...code.matchAll(new RegExp(`webServer\\s*\\.\\s*${callee}\\s*\\(`, 'g'))]
-      const count = detected.get(callee) ?? 0
-      if (callSites.length > count) {
-        unrecognized.push({ file, callee, callSites: callSites.length, detected: count, line: lineOf(code, callSites[count].index) })
-      }
+    for (const call of code.matchAll(SERVER_REGISTRATION)) {
+      const start = call.index + call[0].length
+      const index = start + code.slice(start).search(/\S/)
+      if (!detected.has(index)) unrecognized.push({ file, callee: call[1], line: lineOf(code, call.index) })
     }
   }
-  return {
-    registrations,
-    unrecognized,
-    aliases: [...aliases].sort(),
-    handlerAliases: [...handlerAliases].sort(),
-    gateFunctions: [...gateFunctions].sort(),
-  }
+  return { registrations, unrecognized }
 }
 
-// 纳入扫描的包 = 带 route-gate 副本的包 + 直接调 webServer.register/registerUpgrade 的包
-// (upgrade 面无共享副本,靠内联 admit 兜底;只扫副本包会漏掉 common-tools 这类面)
+// 不以是否已经带副本作为唯一扫描依据。
 export function scanPackages(packagesRoot) {
   const result = new Map()
   for (const name of readdirSync(packagesRoot).sort()) {
     const dir = join(packagesRoot, name)
     if (!statSafe(dir)) continue
-    const hasCopy = ['src', 'lib'].some((sub) => statSafe(join(dir, sub, 'route-gate.mjs')) || existsFile(join(dir, sub, 'route-gate.mjs')))
+    const hasCopy = ['src', 'lib'].some((sub) => existsFile(join(dir, sub, 'route-gate.mjs')))
     if (!hasCopy && !hasRegistrationSurface(dir)) continue
     result.set(name, { ...scanPackage(dir), hasRouteGateCopy: hasCopy })
   }
@@ -342,7 +254,7 @@ function hasRegistrationSurface(packageDir) {
     for (const file of sourceFiles(join(packageDir, sub))) {
       let text = ''
       try { text = readFileSync(file, 'utf8') } catch { continue }
-      if (/webServer\s*\.\s*(?:register|registerUpgrade)\s*\(/.test(stripLiterals(text))) return true
+      if (stripLiterals(text).search(SERVER_REGISTRATION) !== -1) return true
     }
   }
   return false

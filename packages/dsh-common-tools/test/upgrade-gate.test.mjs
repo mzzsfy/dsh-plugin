@@ -1,39 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import WebSocket from 'ws'
+import { fixture, until } from './_ws-fixture.mjs'
 import { setupCommonTools, __test } from '../src/host.js'
 
 const ROUTE = '/api/bus/ws'
 const { rejectionStatus } = __test
-
-// 最小宿主:闸门实现按用例注入,registerUpgrade 捕获真实注册的 upgrade 路由
-function gate(t, requestRejection) {
-  delete globalThis.__dshCommonTools
-  const upgrades = new Map(), cleanups = []
-  const ctx = {
-    fiber: { entry: { options: { name: '@mzzsfy/gate' } } },
-    webServer: {
-      registerUpgrade(route) {
-        assert.equal(upgrades.has(route.path), false)
-        upgrades.set(route.path, route)
-        return () => upgrades.delete(route.path)
-      },
-    },
-    get: service => (service === 'connection' ? { requestRejection } : undefined),
-    effect(fn) { cleanups.push(fn()) },
-    dispose() { while (cleanups.length) cleanups.pop()() },
-  }
-  t.after(() => { ctx.dispose(); delete globalThis.__dshCommonTools })
-  setupCommonTools(ctx)
-  const route = upgrades.get(ROUTE)
-  assert.ok(route, 'upgrade 路由应已注册')
-  return route
-}
-
-// 假 socket:拒绝面只该写状态行并销毁,任一路径进入 handleUpgrade 都会因缺 socket 语义抛错
-function fakeSocket() {
-  const socket = { written: [], write(chunk) { socket.written.push(chunk) }, destroy() { socket.destroyed = true } }
-  return socket
-}
 
 test('Given 闸门非错误码返回值 When 收敛状态码 Then 一律 403 且 undefined 放行', () => {
   assert.equal(rejectionStatus(undefined), undefined)
@@ -44,23 +17,58 @@ test('Given 闸门非错误码返回值 When 收敛状态码 Then 一律 403 且
   }
 })
 
-test('Given 宿主闸门返回 null/0/对象/NaN When upgrade Then 状态行是 403 且销毁 socket', t => {
-  const route = gate(t, req => req.gate)
-  for (const rejection of [null, 0, {}, NaN]) {
-    const socket = fakeSocket()
-    route.handler({ headers: {}, gate: rejection }, socket, null)
-    assert.deepEqual(socket.written, ['HTTP/1.1 403 Forbidden\r\n\r\n'], `rejection=${String(rejection)} 的状态行`)
-    assert.equal(socket.destroyed, true)
+test('升级前按 upgrade 和 required 回问宿主，存活身份才能完成握手', async t => {
+  const f = await fixture(t)
+  const ctx = f.context()
+  const calls = []
+  ctx.bail = (...args) => {
+    calls.push(args)
+    return { kind: 'allow', peer: { signal: new AbortController().signal } }
   }
+  setupCommonTools(ctx)
+  const client = new WebSocket(f.base.replace('http:', 'ws:') + ROUTE)
+  t.after(() => client.terminate())
+  await once(client, 'open')
+  assert.equal(calls.length, 1)
+  const [subject, event, request, policy] = calls[0]
+  assert.equal(subject, ctx.webServer)
+  assert.equal(event, 'webserver/authorize')
+  assert.equal(policy, 'required')
+  assert.equal(request.transport, 'upgrade')
+  assert.equal(request.method, 'GET')
+  assert.equal(request.url.pathname, ROUTE)
+  assert.ok(f.sockets.has(request.socket))
 })
 
-test('Given 宿主闸门返回整数状态 When upgrade Then 按码回状态行且 401 用 Unauthorized', t => {
-  const route = gate(t, req => req.gate)
-  const expected = [[401, 'HTTP/1.1 401 Unauthorized\r\n\r\n'], [403, 'HTTP/1.1 403 Forbidden\r\n\r\n'], [503, 'HTTP/1.1 503 Forbidden\r\n\r\n']]
-  for (const [rejection, line] of expected) {
-    const socket = fakeSocket()
-    route.handler({ headers: {}, gate: rejection }, socket, null)
-    assert.deepEqual(socket.written, [line])
-    assert.equal(socket.destroyed, true)
+test('拒绝、无裁决、身份失效或授权异常时客户端收到完整拒绝响应，连接关闭', async t => {
+  const f = await fixture(t)
+  const ctx = f.context()
+  let decide
+  ctx.bail = () => decide()
+  setupCommonTools(ctx)
+  const cases = [
+    [() => undefined, 503],
+    [() => ({ kind: 'allow' }), 503],
+    [() => ({ kind: 'allow', peer: { signal: AbortSignal.abort() } }), 401],
+    [() => { throw new Error('boom') }, 403],
+    ...[401, 403, 503, 599].map(status => [() => ({ kind: 'deny', status }), status]),
+    ...[null, 0, {}, NaN, '401', 399, 600].map(status => [() => ({ kind: 'deny', status }), 403]),
+  ]
+  for (const [decision, status] of cases) {
+    decide = decision
+    const response = await new Promise((resolve, reject) => {
+      const client = new WebSocket(f.base.replace('http:', 'ws:') + ROUTE, { handshakeTimeout: 3000 })
+      client.once('error', reject)
+      client.once('open', () => { client.terminate(); reject(new Error('被拒请求完成了握手')) })
+      client.once('unexpected-response', (_req, res) => {
+        res.once('error', reject)
+        res.once('end', () => resolve(res))
+        res.resume()
+      })
+    })
+    assert.equal(response.statusCode, status)
+    if (status === 401) assert.equal(response.statusMessage, 'Unauthorized')
+    assert.equal(response.headers['cache-control'], 'no-store')
+    await until(() => f.sockets.size === 0, '拒绝后仍保留连接')
   }
 })

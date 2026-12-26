@@ -1493,7 +1493,7 @@ test('路由:新入口经 withRouteGate 的宿主闸门、同源与 JSON 校验'
       return { ok: true, added: 0, skipped: 0, configIds: [], revision: 0 }
     },
   }
-  const ctxWith = (admission) => ({
+  const ctxWith = (admission = { kind: 'allow', peer: { signal: { aborted: false } } }) => ({
     get: (name) => (name === 'webServer' ? { name: 'webServer' } : undefined),
     bail: () => admission,
   })
@@ -1515,7 +1515,7 @@ test('路由:新入口经 withRouteGate 的宿主闸门、同源与 JSON 校验'
         },
         {
           label: '跨源',
-          ctx: ctxWith(undefined),
+          ctx: ctxWith(),
           status: 403,
           type: 'application/json; charset=utf-8',
           headers: { origin: 'http://evil.example', host: '127.0.0.1:3080' },
@@ -1524,7 +1524,7 @@ test('路由:新入口经 withRouteGate 的宿主闸门、同源与 JSON 校验'
         },
         {
           label: '非 JSON',
-          ctx: ctxWith(undefined),
+          ctx: ctxWith(),
           status: 400,
           type: 'application/json; charset=utf-8',
           headers: { 'content-type': 'text/plain', host: '127.0.0.1:3080' },
@@ -1533,7 +1533,7 @@ test('路由:新入口经 withRouteGate 的宿主闸门、同源与 JSON 校验'
         },
         {
           label: '合法同源 JSON',
-          ctx: ctxWith(undefined),
+          ctx: ctxWith(),
           status: 200,
           type: 'application/json; charset=utf-8',
           headers: {

@@ -38,7 +38,7 @@ Anthropic 标记由 sessionId 派生，不包含原始 sessionId；同 owner 内
 
 识别历史：每次识别（成功或失败）的摘要（`最像模型 (概率)` 或失败原因 + 时间）在 `result` 到达或该行终态时即写入 `/api/dsh-llm-pi-gateway/fingerprint/history`（不等流结束），落宿主 `storageDomain` 的 `llm_pi_gateway_fingerprint` 域（`$DSH_HOME/storages/llm_pi_gateway_fingerprint.json`），不再写浏览器 `localStorage`；页面刷新、宿主重启后列表的「上次识别」列仍在，逐模型增量更新不互相覆盖。存储域不可用时降级为空表、写操作报错，不影响指纹识别本身。
 
-路由（当前复用宿主 `connection.requestRejection` 可选闸门：宿主 `connection` 服务或该方法缺失时放行；写请求另加同源与 JSON content-type 校验。现行 0.3.x 宿主已移除 `requestRejection`，本包尚未迁移到 `webserver/authorize` bail，属已知源码缺口）：
+以下路由统一通过 `webserver/authorize` 回问宿主。拒绝、无裁决或身份失效时不进入业务逻辑，不发起计费调用。只有缺少 `bail` 的精简上下文免回问；写请求另做同源与 JSON content-type 校验。
 
 | 路由 | 方法 | 用途 |
 | --- | --- | --- |
@@ -84,5 +84,7 @@ node scripts/compat/fingerprint-probe.mjs --host-dir <本机隔离宿主闭包�
 GUI 的隔离测试方法与覆盖边界见 [兼容性测试.md](./兼容性测试.md)。Compat runner 的 UI roundtrip 只证明当前 turn 的 fixture 回复已渲染、composer 清空且 UI error/alert 为空，不证明协议流完整终止；实际 adapter 探针另行检查成功终态。
 
 ## dsh 版本兼容
+
+`hostMin` 只表示可装载下限。旧宿主有 `bail` 但未提供 `webserver/authorize` 裁决时，指纹路由返回 503，不会切回已移除的旧接口。
 
 按仓库动态窗口验证(scripts/compat/window.mjs),不预置任何固定版本槽:主测 = 渠道 dist-tag 最新 rc,完全适配口径;基线 = npm latest,不崩溃底线口径;主测与基线同版时收敛单槽。本包声明 `dsh.hostMin = "0.2.2-rc.1"`,不再支持低于该版本的宿主,compat 装载层自动排除;本包保留旧宿主路径与两代 settings/volatile 兼容。现行兼容窗口(2026-12-26 实算):主测 `0.3.0-rc.5`(full PASS;当轮登记,12-26 result 当前缺失待补证)、基线 `0.3.0-rc.4`(crash-only PASS);另 `DSH_COMPAT_VERSIONS=0.4.0-alpha.1` 实测 full PASS(全仓 19 个带 bundle 的包 live,`dsh-common-tools` 为公共库),manifest 已登记 `dsh.compatibility.dshReleases["0.4.0-alpha.1"]="compatible"`。此前 0.2.0/0.2.1 实测记录仅为历史。逐轮实测结论见 `docs/兼容性测试/逐包测试进度.md`(本地维护,不入库)与本包 [兼容性测试.md](./兼容性测试.md)。
