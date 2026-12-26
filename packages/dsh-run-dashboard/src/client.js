@@ -653,6 +653,8 @@ ${SCAN_KIND_TONE_RULES}
   cursor: pointer;
   min-width: 0;
 }
+/* 分组展开后的子行:缩进并用浅底表明从属关系 */
+.rd-row--grouped { background: var(--rd-bg-subtle); }
 .rd-row__label {
   font-weight: 400;
   color: var(--rd-text);
@@ -757,6 +759,7 @@ ${SCAN_KIND_TONE_RULES}
 .rd-row .rd-detail__actions { order: 3; min-width: 32px; overflow-x: auto; flex-wrap: nowrap; scrollbar-width: thin; margin-inline-start: auto; }
 .rd-row .rd-detail__actions > .rd-button__wrap { flex-shrink: 0; }
 .rd-list .rd-row { gap: 4px; padding-inline: 6px 2px; height: 34px; font-size: 13px; }
+.rd-list-pane .rd-row--grouped { padding-left: 24px; }
 .rd-row--selected .rd-row__label { font-weight: 600; }
 .rd-row .rd-detail__actions .rd-icon-button:enabled { color: var(--rd-ok); }
 .rd-row .rd-detail__actions [data-action=stop]:enabled { color: var(--rd-err); }
@@ -5641,7 +5644,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (effectiveCollapsed) return [head]
           const rows = [...members, ...orphans].sort((a, b) =>
             (a.config?.order ?? a.record?.order ?? Infinity) - (b.config?.order ?? b.record?.order ?? Infinity))
-          return [head, ...rows.map(rowNodeOf)]
+          return [head, ...rows.map(row => rowNodeOf({ ...row, grouped: true }))]
         }
         const row = rowByConfig.get(unit.config.configId)
         return row === undefined || matchedConfigRows.has(row) === false ? [] : [rowNodeOf(row)]
@@ -5680,6 +5683,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             temp: item.temp === true,
             inGroup: null,
             selected: selectionHit(item.record),
+            grouped: true,
           }))
         return [head, ...rowNodes]
       }

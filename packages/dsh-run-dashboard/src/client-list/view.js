@@ -63,6 +63,7 @@ export function createListView({ React }) {
     if (row.selected === true) classes.push('rd-row--selected')
     if (row.temp === true) classes.push('rd-row--temp')
     if (row.hidden === true) classes.push('rd-row--hidden')
+    if (row.grouped === true) classes.push('rd-row--grouped')
     const title = row.title ?? row.label
     return h(
       'div',

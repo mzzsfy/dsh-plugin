@@ -265,6 +265,10 @@ test('列表区:其他工作区的分组头带两个数,「显示已停止」打
   const head = () => plugin.document.querySelector('[data-role="other-header"]')
   assert.ok(head() !== null, '底部出现其他工作区分组头')
   assert.match(head().textContent ?? '', /工作区 B，1 个运行中/, '标题带运行数')
+  const otherRun = () => plugin.document.querySelector('.rd-row[data-run-id="run-b1"]')
+  assert.equal(otherRun()?.classList.contains('rd-row--grouped'), true, '其他工作区分组内的行带层级标记')
+  assert.equal(plugin.document.querySelector('.rd-row[data-config-id="c1"]')?.classList.contains('rd-row--grouped'), false, '未分组行不带层级标记')
+  assert.equal(plugin.dom.window.getComputedStyle(otherRun()).paddingLeft, '24px', '其他工作区分组内的行同样缩进')
   // 已停止的记录默认不显示
   assert.doesNotMatch(plugin.document.querySelector('.rd-list-pane').textContent ?? '', /cb2/)
   await plugin.click(head().querySelector('[data-role="show-stopped"]'))
@@ -278,6 +282,52 @@ test('列表区:其他工作区的分组头带两个数,「显示已停止」打
   assert.match(head().textContent ?? '', /工作区 B，1 个运行中/, '标题不因折叠改变')
   await plugin.click(head())
   assert.equal(head().getAttribute('aria-expanded'), 'true', '再点展开')
+})
+
+test('列表区:展开分组内的行缩进并带浅底,与未分组行区分', async (t) => {
+  const groups = [{ name: '构建', collapsed: false, lastOrder: 4000, createdSeq: 1 }]
+  const runs = [
+    record('orphan-in', 'gone-in', 'stopped', '/work/a', { group: '构建', order: 2500, configLabel: '组内孤儿' }),
+    record('orphan-flat', 'gone-flat', 'stopped', '/work/a', { group: null, order: 3500, configLabel: '平铺孤儿' }),
+  ]
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A),
+    routes: ({ path }) => {
+      if (path === '/scan') {
+        return scanOf('/work/a', [
+          config('u1', 1000),
+          config('g1', 2000, { group: '构建' }),
+          config('g2', 3000, { group: '构建' }),
+          config('u2', 4000),
+        ], groups, runs)
+      }
+      if (path === '/runs') return { ok: true, runs }
+      return { ok: true }
+    },
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  const rowOf = (id) => plugin.document.querySelector(`.rd-row[data-config-id="${id}"]`)
+  const styleOf = (node) => plugin.dom.window.getComputedStyle(node)
+  assert.equal(plugin.document.querySelector('.rd-group[data-group-name="构建"]')?.getAttribute('aria-expanded'), 'true', '分组处于展开状态')
+  assert.equal(rowOf('g1').classList.contains('rd-row--grouped'), true, '组内行带分组层级类')
+  assert.equal(rowOf('u1').classList.contains('rd-row--grouped'), false, '未分组行不带分组层级类')
+  assert.equal(styleOf(rowOf('g1')).paddingLeft, '24px', '组内行相对未分组行缩进')
+  assert.notEqual(styleOf(rowOf('u1')).paddingLeft, '24px', '未分组行不套用分组缩进')
+  assert.equal(styleOf(rowOf('g1')).getPropertyValue('background'), 'var(--rd-bg-subtle)', '组内行计算背景使用嵌套层浅底')
+  const groupedBg = [...plugin.document.styleSheets]
+    .flatMap(sheet => [...sheet.cssRules])
+    .find(rule => rule.selectorText === '.rd-row--grouped')
+  assert.ok(groupedBg !== undefined, '分组内行有浅底规则')
+  assert.equal(groupedBg.style.background, 'var(--rd-bg-subtle)', '浅底使用嵌套层主题令牌')
+  assert.equal(plugin.document.querySelector('.rd-row[data-run-id="orphan-in"]')?.classList.contains('rd-row--grouped'), true, '组内孤儿随分组缩进')
+  assert.equal(plugin.document.querySelector('.rd-row[data-run-id="orphan-flat"]')?.classList.contains('rd-row--grouped'), false, '未归属孤儿保持平铺层级')
+  await plugin.click(rowOf('g1'))
+  assert.equal(rowOf('g1').classList.contains('rd-row--selected'), true)
+  assert.equal(styleOf(rowOf('g1')).paddingLeft, '24px', '选中后保留分组缩进')
+  assert.equal(styleOf(rowOf('g1')).getPropertyValue('background'), 'var(--rd-bg-selected)', '选中背景覆盖分组浅底')
 })
 
 test('列表区:启动被服务端拒绝时给出原因提示,不改变选择', async (t) => {
