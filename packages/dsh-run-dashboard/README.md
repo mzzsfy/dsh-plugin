@@ -8,12 +8,16 @@
 - **AI 运行提示**：AI 通过 `runner_run` 启动、重启任务或执行一次性命令时，悬浮球会短促抖动几下。提示表示请求已受理，不代表任务执行成功。同一宿主上已连接的看板页面都会收到提示，不限当前会话或工作区，断线后不补播。手动运行、面板展开或系统开启「减少动态效果」时不抖动。
 - **设置页**:宿主设置里的独立分区,含「SDK」「执行目标」「其他设置」三个页签。执行目标含 SSH 连接；「其他设置」当前提供日志内存上限与命令模板管理。各管理区以列表摘要和新建入口为主，不常驻编辑表单；点击新建或编辑后在列表下方展开编辑区，取消或关闭即收起。展开后焦点进入编辑区首个可编辑字段，只读条目进入编辑区标题；收起后焦点回到触发按钮。展开、收起、取消或关闭均不发起保存或删除请求；取消或关闭不会保存当前改动，再次打开已有条目时按已保存值加载，新建表单不保留名称、路径等文本输入。
 - **配置就是 VS Code 任务**:每条配置在 `<工作区>/.vscode/tasks.json` 里有一段任务块,用户在 VS Code 里也能看到、能跑。
-- **原始日志落盘**:每个配置一个日志文件,写入位置之后的字节才读,不经过二次格式化。
+- **原始日志落盘**：每个配置一个日志文件，不二次格式化。只读到文件长度和已写位置中的较小值。保存配置不会中断同一轮日志；选中记录的连接单独断开时，面板会退避重连并从断点补读。
 - **两个 Agent 工具**:`runner_run`(运行程序与一次性命令)与 `runner_config`(配置),均为 action 模式,顶层只保留 `action`、`id`、`query`、`data`(`runner_run` 的 `data` 只用于 `exec`,配置工具的 `data` 用于配置写负载),且只能操作执行会话当前工作区,详见各自的 `action=help`。
 
-在面板中选择一行查看日志；行内按状态显示「运行」或「重启」，另有「停止」。在「运行配置」中编辑、复制或删除配置。删除配置会一并删除 `tasks.json` 中的对应任务和该配置已确认结束的运行记录（含原始日志）；活动态、停止中与未确认记录保留为孤儿。停止保留日志，清理运行记录不会删除配置。
+在面板中选择一行查看日志；行内按状态显示「运行」或「重启」，另有「停止」。在「运行配置」中一次编辑一条。修改表单后切换配置或新建时，可以保存并切换、放弃并切换，或取消并留在当前配置。保存失败时保留修改；若已保存但无法重新读取，请关闭并重新打开编辑器。仅拖动排序不触发切换确认，放弃表单修改不会撤销拖动，下一次保存会一并提交排序。
 
-当前工作区有配置或未归属记录时，运行看板主列表顶部提供搜索框，按既有隐藏规则可显示的配置（含折叠分组内成员）与未归属记录做本地筛选。匹配范围包括配置名称、`configId`、命令、参数、工作目录、分组、准备步骤、运行状态、失败阶段、失败详情和退出码，不索引环境变量值；输入按空白分词，多个关键词须同时命中，大小写与目录分隔符不敏感。搜索只影响显示，隐藏配置规则保持不变；其他工作区分组及其「显示已停止」开关不参与搜索、状态不受影响。有匹配的折叠分组临时展开，清空后恢复原折叠状态，不修改选择、详情或日志。搜索期间暂停拖动排序；无匹配时提供「清除搜索」，Esc 先清空查询，查询为空时仅让输入框失焦。同一工作区重新读取或关闭面板后重新打开时保留查询，切换已加载工作区或刷新页面时清空。运行配置编辑器在宽屏且存在多条草稿时，左栏也提供搜索框，按同样的配置字段（名称、`configId`、命令、参数、工作目录、分组及准备步骤等）过滤配置列表，匹配规则与环境变量值排除规则同主列表；窄屏下左栏收起，改用配置下拉切换，不提供左栏搜索。清空查询恢复全部草稿，筛选时不修改选中与草稿，同样暂停拖动排序，Esc 清空或失焦，不触发未保存关闭确认。
+删除配置时，先删除配置及 `tasks.json` 中的对应任务，再清理已确认结束的记录和原始日志。若后一步失败，配置已经删除，不要重复删除配置；解决占用或写入问题后，通过「更多 → 清理已删除配置」重试。活动、停止中与未确认记录保留为孤儿。停止保留日志，清理记录不会删除配置；清理期间不能启动同一配置。
+
+当前工作区有配置或未归属记录时，运行看板主列表顶部提供搜索框，按既有隐藏规则可显示的配置（含折叠分组内成员）与未归属记录做本地筛选。匹配范围包括配置名称、`configId`、命令、参数、工作目录、分组、准备步骤、运行状态、失败阶段、失败详情和退出码，不索引环境变量值；输入按空白分词，多个关键词须同时命中，大小写与目录分隔符不敏感。搜索只影响显示，隐藏配置规则保持不变；其他工作区分组及其「显示已停止」开关不参与搜索、状态不受影响。有匹配的折叠分组临时展开，清空后恢复原折叠状态，不修改选择、详情或日志。搜索期间暂停拖动排序；无匹配时提供「清除搜索」，Esc 先清空查询，查询为空时仅让输入框失焦。同一工作区重新读取或关闭面板后重新打开时保留查询，切换已加载工作区或刷新页面时清空。
+
+编辑器宽屏下有多条配置时，左栏也提供搜索框，按同样的配置字段和匹配规则过滤，不索引环境变量值；窄屏下改用配置下拉切换，不提供左栏搜索。清空查询恢复完整列表，筛选时不修改选中项与当前草稿，同样暂停拖动排序，Esc 清空或失焦，不触发未保存关闭确认。
 
 「显示全部隐藏配置」只作用于当前已加载工作区：宿主当前会话切到其他工作区而面板尚未重载时，不显示该开关，隐藏配置也不显示；重载到另一工作区后开关恢复为关闭，不把隐藏配置的显示状态带到新工作区。
 
@@ -121,6 +125,8 @@
 点一次「停止」由宿主终止它管理的进程范围，超时自动升级，不额外弹窗。
 到了还确认不了进程已退出,落 `stop-unconfirmed-live`,由用户决定「放弃确认」。
 展开面板或手动重新加载工作区时，仅重新确认当前工作区内未确认的记录。目标无法连接时，记录仍保持未确认，不能当成进程已退出。
+
+重启只有在原实例仍在运行且请求已受理后，才会发出停止信号。自动强停失败或超时会取消重启，不能确认退出时可重试停止。容器客户端退出不代表容器停止；即使之前查到已退出的残留，重新启动前也要复核同一实例。宿主重开后如果失去原容器的控制凭据，先在目标上核实实际状态，必要时再「放弃确认」。放弃确认不会停止容器。
 等待时长按目标类型分级:本地与 WSL 直连 5 秒，SSH 主机和容器类优雅 10 秒、强制 15 秒。
 
 **Windows 上这条阶梯退化为单级**:实测 Node 的 `SIGTERM` 处理函数在 Windows 不生效,
@@ -145,10 +151,10 @@
   填运行记录 id,`config.delete`/`config.duplicate` 填配置 id;其他动作不接受 `id`.
 - `query` 是 URL 查询串(`URLSearchParams` 解析,`key=value&key2=value2`),只允许动作白名单字段:
   未知字段、重复字段、格式错误与类型/取值错误都会在业务层之前拒绝.
-- `runner_run` 的 `data` 是 `object`,只允许 `exec`(一次性命令对象:必填非空 `command`,可选 `args` 字符串数组、`options.cwd`/`options.env`、`timeoutMs` 正整数);其他运行动作不接受 `data`. `exec` 在本机发起并以当前工作区为默认目录;`options.cwd` 与配置一致可用相对或绝对路径,不是文件系统沙箱. `exec` 成功不写配置文件、任务文件或运行记录,只在当前进程内看板的 `byAiOnce` 分组留下只读临时任务,重启宿主不恢复.
+- `runner_run` 的 `data` 只用于 `exec`：对象中必填非空 `command`，可选 `args` 字符串数组、`options.cwd`、`options.env` 和正整数 `timeoutMs`。命令在本机执行，默认目录为当前工作区；`options.cwd` 可用相对或绝对路径，不是文件系统沙箱。临时任务登记只用内存，不读取配置取号、不触发迁移，也不创建运行记录。命令自身仍可读写文件。成功后在 `byAiOnce` 分组显示只读临时任务，标识与永久配置不重叠，重启宿主不恢复。
 - `runner_config` 的 `data` 是 `object`,只允许 `config.save`(配置内容对象,必填,至少含非空 `label` 与 `command`,参数放 `args` 字符串数组;可带 `options.cwd`/`options.env`)与
   `config.duplicate`(可选 `{ "label": "新名字" }`);其他配置动作不接受 `data`. `help` 的 `parameters.data.fields` 列出字段与必填性.
-- **AI 默认分组**:`runner_config` 的 `config.save` 新建配置且未显式提供 `group` 时默认归入 `byAi` 并补建分组元数据;更新已有配置时保留原分组,显式提供 `group` 时按提供值保存. `config.duplicate` 的副本默认归入 `byAi`. 面板保存与复制不套用 AI 默认分组.
+- **AI 默认分组**：`runner_config` 的 `config.save` 新建配置且未提供 `group` 时，以及 `config.duplicate` 复制时，默认归入 `byAi`；已有同名组时忽略大小写匹配并沿用其拼写，否则补建。更新配置未提供 `group` 时保留原分组，显式提供时按提供值保存。面板保存与复制不套用这一默认值。
 - 不再接受 `params`、`configId`、`runId`、`force`、`confirm`、`expectedRevision`、`label`、
   `target`、`options`、`configuration`、`url` 等旧顶层字段.
 - **help 携带动作**:`{ "action": "help" }` 默认等价于 `target=all`,返回本工具全部动作的完整说明;
@@ -184,7 +190,7 @@
 | `exec` | `data`=一次性命令对象(必填):`command` 必填非空字符串、`args` 字符串数组、`options.cwd`/`options.env`、`timeoutMs` 正整数(省略使用默认超时);在本机以当前工作区为默认目录执行(`options.cwd` 可覆盖,不构成文件系统沙箱),不保存配置、不产生运行记录;当前进程内看板在 `byAiOnce` 分组显示只读临时任务,不写盘且重启不恢复. 返回 `command,args,exitCode,signal,timedOut,elapsedMs,stdout,stderr,stdoutBytes,stderrBytes,stdoutTruncated,stderrTruncated`;非零退出仍返回成功结果并给 `exitCode`,超时后等待宿主确认终止托管范围,成功返回 `timedOut:true`,确认失败返回 `internal`(`stop-unconfirmed`/`exit-unconfirmed`)并保留已收集输出 |
 | `stop` | `id`=运行记录 id;`query.force` 可选 `true/false` |
 | `restart` | `id`=运行记录 id |
-| `log` | `id`=运行记录 id;`query` 可选 `afterByte` `beforeLine` `limitLines` `runSeq`(整数) |
+| `log` | `id`=运行记录 id；首次不带游标，取返回的 `runSeq`。后续跟读用 `afterByte`，向前翻页用 `beforeLine`，二者互斥，使用任一游标均须带当前 `runSeq`；缺失或过期返回 `log/invalid-cursor`，重新无游标打开。可选 `limitLines` |
 | `scan` | `query.part` 可选 `summary`(默认)、`configs`、`groups`、`unowned`、`suggestions`. `configs` 支持 `group`、`lang`、`limit`、`offset`;`suggestions` 支持 `lang`、`limit`、`offset`;`groups`/`unowned` 支持 `limit`、`offset`. 默认只给 summary 计数,不返回全量. `suggestions` 使用项目扫描,`lang` 按建议 `kind` 匹配. |
 | `sdks` | `query`:可选 `type`、`source`、`available`(true/false)、`limit`(默认 20)、`offset`;返回分页字段. |
 | `environments` | `query.section` 默认 `summary`;可选 `wsl`/`docker`/`remote`;只有 `remote` 接受 `limit`/`offset`(默认 20). 概览不探测远端,不返回全量列表. |
@@ -199,9 +205,9 @@
 | `scan` | 与 `runner_run.scan` 相同的分段、筛选与分页约定 |
 | `sdks` | 与 `runner_run.sdks` 相同的筛选与分页约定 |
 | `environments` | 与 `runner_run.environments` 相同的 section/分页约定 |
-| `config.save` | `data`=配置内容对象(必填,至少含非空 `label` 与 `command`,参数放 `args` 字符串数组;新建且未提供 `group` 时默认归 `byAi` 并补建分组,更新已有配置时不改 `group`),`query.expectedRevision` 可选(非负整数);返回的 `config.configId` 用作 `runner_run.start` 的 `id` |
-| `config.delete` | `id`=配置 id,`query.expectedRevision` 可选 |
-| `config.duplicate` | `id`=配置 id,`data` 可选且只允许 `{ "label": "..." }`,副本默认归 `byAi`,`query.expectedRevision` 可选 |
+| `config.save` | `data` 至少含非空 `label` 与 `command`，参数放 `args` 字符串数组。新建省略 `group` 时默认归 `byAi`，忽略大小写复用同名组，没有才补建；更新省略 `group` 时保留原组。`query.expectedRevision` 可选（非负整数）；返回的 `config.configId` 用作 `runner_run.start` 的 `id` |
+| `config.delete` | `id`=配置 id，`query.expectedRevision` 可选。`ok:true` 表示配置已删除；若有 `cleanupFailures`，按 `code`、`reason` 排除故障后，逐条调用 `runner_run` 的 `run.clear`，`id` 取失败项的 `runId`，`query` 传 `confirm=true`。不要重删配置；记录写入失败时日志可能已删除 |
+| `config.duplicate` | `id`=配置 id，`data` 可选且只允许 `{ "label": "..." }`。副本默认归 `byAi`，同名组复用原拼写；新建、复制后均按返回的实际 `group` 精确筛选。`query.expectedRevision` 可选 |
 
 工作区由工具从当前会话自动获取,不接受显式 `workspace` 或 URL 目标地址参数;工具的记录与资源范围限于当前工作区,`exec`/配置的 `options.cwd` 可指定工作区外的工作目录(不构成文件系统沙箱).
 被拒绝的请求不产生 `runId`、不改变徽章、不触碰日志文件;`exec` 的被拒请求不启动进程,成功执行也不保存配置、不产生运行记录,只在当前进程内看板的 `byAiOnce` 分组显示只读临时任务(重启不恢复,不参与拖动、运行或写盘操作,分组折叠仅本地生效).
@@ -220,7 +226,7 @@
 | POST | `/runs/:runId/restart` | 重启 |
 | POST | `/runs/:runId/abandon` | 放弃确认 |
 | DELETE | `/runs/:runId` | 清理记录 |
-| GET | `/runs/:runId/log` | 读日志,`afterByte`/`beforeLine`/`limitLines`/`runSeq` |
+| GET | `/runs/:runId/log` | 读日志；与工具 `log` 相同，`afterByte` 与 `beforeLine` 互斥，使用任一游标须带当前 `runSeq`，可选 `limitLines` |
 | GET | `/events` | 帧通道(SSE) |
 | POST | `/runs/:runId/search`、`/search/page`、`/search/context`、`/search/release` | 深度搜索:发起、翻页、上下文、释放 |
 | GET | `/scan` | 当前工作区的配置与 revision。面板展开和手动重载时带 `probe=1`，读取成功后探测该工作区的未确认记录；普通读取不探测 |
@@ -234,7 +240,7 @@
 ## 干净停用
 
 - 缺 `webServer`:整个 fiber 不激活。
-- 缺 `subprocess`:执行面停用,只保留健康面,打日志不抛错。
+- 缺 `subprocess.spawn`：`/health` 仍可用，`capabilities.spawnProcess` 为 `false`。业务请求返回 `internal`、`reason: subprocess-unavailable` 和缺少执行通道的说明，不排队、不生成运行记录。工具的本地帮助仍可查看。
 - 缺 `tools`:Agent 工具面不注册,面板照常。
 
 ## 日志内存边界

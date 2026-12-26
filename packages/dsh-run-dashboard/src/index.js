@@ -10,14 +10,14 @@ import { join } from 'node:path'
 import { setupCommonTools } from '@mzzsfy/dsh-common-tools/host'
 
 import { AI_RUN_NOTIFY_TYPE } from './shared/run-events.js'
-import { createService, logPathIn } from './lib/service.mjs'
+import { createService, logPathIn, subprocessUnavailable } from './lib/service.mjs'
 import { createDeepSearch } from './lib/deep-search.mjs'
 import { createWorkspaceResolver } from './lib/workspace-resolver.mjs'
 import { createWorkspaceStore } from './lib/workspace.mjs'
 import { runtimePoolPathOf } from './lib/migration.mjs'
 import { LOG_MEMORY_DEFAULT_MIB, LOG_MEMORY_KEY, createSettingsStore, isValidLogMemory } from './lib/settings.mjs'
 import { registerTool } from './tool.mjs'
-import { API_PREFIX, ROUTES, createRouter, healthPayloadOf } from './routes.mjs'
+import { API_PREFIX, createRouter } from './routes.mjs'
 import { withRouteGate } from './route-gate.mjs'
 
 export const name = '@mzzsfy/dsh-run-dashboard'
@@ -65,8 +65,9 @@ export async function apply(ctx, options = {}) {
   }
 
   const dataDir = options.dataDir ?? resolveDataDir()
-  const capabilities = probeCapabilities(ctx)
-  if (!capabilities.spawnProcess) {
+  const capabilities = () => probeCapabilities(ctx)
+  const canSpawn = () => capabilities().spawnProcess
+  if (!canSpawn()) {
     console.warn(`${LOG_TAG}宿主缺执行通道(subprocess),运行看板只保留健康面`)
   }
 
@@ -113,8 +114,8 @@ export async function apply(ctx, options = {}) {
       () => memoryMiB,
     )
   const memoryLimitBytes = () => memoryMiB * MIB
-  // 启动时读一次:进程刚起来时 service 还没建,先拿到设置里的值
-  void readMemoryLimit()
+  // 只在执行面可用时预读，后续每次请求仍会重读。
+  if (canSpawn()) void readMemoryLimit()
 
   // 深搜:快照只存行偏移表,内存上限与保留窗口取同一条设置,发起时按「文件长度不超过上限」保守拒绝。
   // 它的 lookup 走 service.store,所以 store 还没建好时这几个调用一律按记录不存在处理。
@@ -139,7 +140,7 @@ export async function apply(ctx, options = {}) {
   const spawnProcess = (spec) => {
     const subprocess = ctx.get('subprocess')
     if (typeof subprocess?.spawn === 'function') return subprocess.spawn(spec)
-    throw new Error('宿主没有可用的执行通道(subprocess.spawn)')
+    throw new Error(subprocessUnavailable().message)
   }
   // 命令存在性:宿主 spawn 不报「找不到命令」,必须自己先问一次
   const resolveExecutable = async (command) => {
@@ -161,6 +162,7 @@ export async function apply(ctx, options = {}) {
     service = createService({
       dataDir,
       spawnProcess,
+      canSpawn,
       resolveExecutable,
       // 面板与编辑器:锁内读取,与写入共用同一把工作区锁
       loadWorkspace: (workspace) => workspaceStore.read(workspace),
@@ -195,7 +197,7 @@ export async function apply(ctx, options = {}) {
     getService: ensureService,
     resolver: workspaceResolver,
     store: workspaceStore,
-    capabilities: () => probeCapabilities(ctx),
+    capabilities,
     dataDir,
   })
 
@@ -218,6 +220,7 @@ export async function apply(ctx, options = {}) {
   // workspaceScoped 让 list 与 runId 动作也只能触达这个工作区。
   const disposeTool = registerTool(ctx, {
     call: async (action, args, toolContext) => {
+      if (!canSpawn()) return subprocessUnavailable()
       const service = await ensureService()
       // ToolRunContext 的会话属于执行 Agent；只解析该会话在宿主登记的工作区。
       const header = toolContext?.agent?.session?.header
@@ -225,6 +228,7 @@ export async function apply(ctx, options = {}) {
         sessionId: typeof header?.id === 'string' ? header.id : null,
         cwd: typeof header?.cwd === 'string' ? header.cwd : null,
       })
+      if (!canSpawn()) return subprocessUnavailable()
       return service.runAction(action, args, {
         workspace: resolved.ok === true ? resolved.workspace : null,
         workspaceReason: resolved.ok === true ? null : resolved.detail ?? null,

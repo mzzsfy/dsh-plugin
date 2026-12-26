@@ -4,8 +4,13 @@
 // 与存储适配器(workspace.mjs)分开是因为两件事的依赖方向不同:解析只读宿主注册表,
 // 存储适配器要 import 迁移与账本;合在一个文件里会让 index 的静态导入把迁移闭包一起拉起来。
 
+import { posix, win32 } from 'node:path'
+
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
 const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null)
+// 空白路径不可用，但合法目录名末尾的空格属于路径本身。
+const pathOf = (value) => textOf(value) === null ? null : value
+const AMBIGUOUS = Symbol('ambiguous-workspace')
 
 // 宿主实体状态:0.2.2-rc.5 @deepseek-ai/dsh-workspace 的 `{id,path,title,sessionIds,status()}`。
 // status 给 ok / missing-dir;没有这个方法或抛错时按「未知」处理,不据此判不可访问
@@ -24,8 +29,15 @@ function statusOf(record) {
  * 宿主没有注册表时回落到 fallbackDir,但只在调用方显式要求时(构造参数 allowFallback)——
  * 把装配期的工作目录当成「当前会话的工作区」会让没有工作区的会话看起来像有工作区。
  */
-export function createWorkspaceResolver({ ctx, fallbackDir, allowFallback = true } = {}) {
+export function createWorkspaceResolver({ ctx, fallbackDir, allowFallback = true, platform = process.platform } = {}) {
   const notes = []
+  const paths = platform === 'win32' ? win32 : posix
+
+  function directoryKey(path) {
+    if (typeof path !== 'string' || !paths.isAbsolute(path)) return null
+    const normalized = paths === win32 ? path.replaceAll('\\', '/') : path
+    return normalized.replace(/\/+$/, '')
+  }
 
   async function registryRecords() {
     const registry = typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : undefined
@@ -63,16 +75,16 @@ export function createWorkspaceResolver({ ctx, fallbackDir, allowFallback = true
       })
       if (bySession !== undefined) return bySession
     }
-    if (cwd !== null) {
-      const normalized = cwd.replace(/[\\/]+$/, '').toLowerCase()
-      return (
-        records.find((record) => {
-          const path = textOf(record?.path)
-          return path !== null && path.replace(/[\\/]+$/, '').toLowerCase() === normalized
-        }) ?? null
-      )
-    }
-    return null
+    const key = directoryKey(cwd)
+    if (key === null) return null
+    if (paths === posix) return records.find((record) => directoryKey(record?.path) === key) ?? null
+
+    // Windows 也能有区分大小写的目录。先按原拼写消歧，只有唯一候选才允许折叠匹配。
+    const folded = key.toLowerCase()
+    const matches = records.filter((record) => directoryKey(record?.path)?.toLowerCase() === folded)
+    if (matches.length <= 1) return matches[0] ?? null
+    const exact = matches.filter((record) => directoryKey(record.path) === key)
+    return exact.length === 1 ? exact[0] : AMBIGUOUS
   }
 
   return {
@@ -83,8 +95,9 @@ export function createWorkspaceResolver({ ctx, fallbackDir, allowFallback = true
     // 猜出来一个目录等于替用户决定了「他的工作区是哪儿」
     async resolve({ sessionId = null, workspaceId = null, cwd = null }) {
       const record = workspaceId !== null ? await findById(workspaceId) : await findByIdentity({ sessionId, cwd })
+      if (record === AMBIGUOUS) return { ok: false, reason: 'workspace/unavailable', detail: 'no-workspace' }
       if (record !== null) {
-        const path = textOf(record?.path)
+        const path = pathOf(record?.path)
         const status = statusOf(record)
         if (path !== null && status !== 'missing-dir') {
           return { ok: true, workspace: path, workspaceId: textOf(record?.workspaceId ?? record?.id), source: 'registry' }
@@ -94,7 +107,7 @@ export function createWorkspaceResolver({ ctx, fallbackDir, allowFallback = true
         return { ok: false, reason: 'workspace/unavailable', detail: 'directory-unreadable', workspaceId: textOf(record?.workspaceId ?? record?.id) }
       }
       // 宿主没有注册表(或没有这个工作区):只有显式允许时才回落到装配期目录
-      const fallback = allowFallback ? textOf(fallbackDir) : null
+      const fallback = allowFallback ? pathOf(fallbackDir) : null
       if (fallback !== null) {
         return { ok: true, workspace: fallback, workspaceId: null, source: 'fallback' }
       }
@@ -108,7 +121,7 @@ export function createWorkspaceResolver({ ctx, fallbackDir, allowFallback = true
       return records
         .map((record) => ({
           workspaceId: textOf(record?.workspaceId ?? record?.id),
-          path: textOf(record?.path),
+          path: pathOf(record?.path),
           sessionIds: Array.isArray(record?.sessionIds) ? record.sessionIds.map(String) : [],
         }))
         .filter((record) => record.path !== null)

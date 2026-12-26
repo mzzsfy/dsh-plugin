@@ -21,14 +21,17 @@ export function onceTaskLabelOf({ command, args }) {
 
 export function createOnceTaskStore() {
   const byWorkspace = new Map()
+  let sequence = 0
   return {
-    listOf(workspace) {
-      return [...(byWorkspace.get(workspaceKeyOf(workspace)) ?? [])]
-    },
     add(workspace, task) {
       const key = workspaceKeyOf(workspace)
-      byWorkspace.set(key, [...(byWorkspace.get(key) ?? []), task])
-      return task
+      const tasks = byWorkspace.get(key) ?? []
+      // 冒号不属于持久配置的合法字符。登记临时任务无需读工作区或触发迁移。
+      const order = ++sequence
+      const entry = { ...task, configId: `ai-once:${order}`, order }
+      tasks.push(entry)
+      byWorkspace.set(key, tasks)
+      return entry
     },
     remove(workspace, configId) {
       const key = workspaceKeyOf(workspace)

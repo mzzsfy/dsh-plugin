@@ -1,7 +1,7 @@
 // AI 工具的默认分组与进程内一次性任务:byAi/byAiOnce 的写入边界与扫描可见性。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -225,3 +225,43 @@ test('exec 成功在当前进程的 byAiOnce 分组生成临时任务，只读�
   assert.equal(afterFailed.configs.some((item) => item.group === 'byAiOnce'), false, '启动失败时移除预登记的临时任务')
   assert.equal(afterFailed.groups.some((item) => item.name === 'byAiOnce'), false)
 })
+
+test('P2-03 先执行临时命令，后保存同名派生 ID 的永久配置，二者各自可辨', async t => {
+  const { invokeRun, invokeConfig, first } = await fixture(t)
+  const command = process.execPath
+  const args = ['-e', '0']
+  assert.equal((await invokeRun({ action: 'exec', data: { command, args } })).ok, true)
+  const saved = await invokeConfig({ action: 'config.save', data: { label: 'AI Once', command, args } })
+  assert.equal(saved.config.configId, 'ai-once')
+  const { items } = await invokeRun({ action: 'scan', query: 'part=configs' })
+  assert.equal(items.length, 2)
+  const once = items.find(item => item.group === 'byAiOnce')
+  const permanent = items.find(item => item.group === 'byAi')
+  assert.notEqual(once.configId, permanent.configId)
+  assert.equal(once.reason, 'once-only')
+  assert.equal(permanent.runnable, true)
+  const panel = await first.panelScan()
+  assert.equal(panel.configs.find(item => item.ephemeral)?.configId, once.configId)
+  assert.equal((await invokeRun({ action: 'start', id: once.configId })).ok, false)
+  assert.equal((await invokeRun({ action: 'start', id: permanent.configId })).ok, true)
+})
+
+for (const failed of [false, true]) {
+  test(`P2-05 旧工作区 exec ${failed ? '拉起失败' : '成功'}，临时登记不触发迁移`, async t => {
+    const { workspace, first, start } = await fixture(t)
+    const legacyDir = join(workspace, '.dsh', 'run')
+    await mkdir(legacyDir, { recursive: true })
+    const legacy = JSON.stringify({ version: '1', configurations: [{ id: 'api', name: 'API', run: { command: 'node' } }] })
+    const path = join(legacyDir, 'configs.json')
+    await writeFile(path, legacy)
+    const instance = failed ? await start({ spawnTransform: () => null }) : first
+    const result = await instance.run.execute({ action: 'exec', data: { command: process.execPath, args: ['-e', '0'] } }, {})
+    assert.equal(result.ok, !failed)
+    assert.equal(instance.service.withAgentTasks(workspace, [], []).configs.length, failed ? 0 : 1)
+    assert.equal(await readFile(path, 'utf8'), legacy)
+    assert.deepEqual(await readdir(join(workspace, '.vscode')), [])
+    // 反证输入确实可迁移；主动读取才应触发迁移。
+    const loaded = await instance.store.read(workspace)
+    assert.equal(loaded.configs[0].label, 'API')
+  })
+}

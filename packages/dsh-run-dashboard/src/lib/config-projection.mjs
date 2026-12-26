@@ -5,6 +5,7 @@
 // 这里负责「一整组任务按原顺序就地写回」——覆盖时任务要回到基准那一刻的位置,
 // 不能一律追加到末尾。
 
+import { DSH_TASK_TYPE } from './config-task.mjs'
 import { detectFormat, nodeToValue, parseTasksText, taskSpans } from './jsonc.mjs'
 import { appendTask, taskTextOf } from './tasks-writer.mjs'
 
@@ -30,11 +31,10 @@ export function renameTaskLabels(text, entries) {
  * 在 tasks.json 文本里就地替换指定的任务块,其余字节一个不动。
  *
  * plan 的形状:
- *   newBlocks      Map<label, task>   本条 DSH 任务块的新内容
+ *   newBlocks      Map<原名, task>    新内容包含写回后的任务名
  *   remove         Set<label>         要删掉的 DSH 任务
  *   keepNames      Set<label>         名字已被用户任务占用:即使落在 newBlocks 里也不替换
  *   pending        [{ label, task }]  文件里没有的任务(新建、重建):按数组顺序追加到末尾
- *   bindUntitled   boolean            任务块里没有 label 时把名字补上(覆盖恢复的任务要能被下一次读取按名字找到)
  *
  * 返回 { ok:true, text, appended, removed } 或 { ok:false, reason }。
  */
@@ -50,168 +50,121 @@ export function rewriteTasks(text, plan) {
   const newBlocks = plan.newBlocks ?? new Map()
 
   const present = new Set()
-  const rewrites = []
-  for (const span of spans.spans) {
-    const value = nodeToValue(span.node)
-    const label = typeof value?.label === 'string' ? value.label : null
-    if (label === null) {
-      if (plan.bindUntitled === true) rewrites.push({ span, replaceWith: bindUntitled(value, newBlocks, indent) })
-      continue
+  const edits = []
+  if (typeof parsed.value.version !== 'string') {
+    const version = parsed.ast.members.findLast(member => member.key === 'version')
+    if (version) edits.push({ ...version.value, text: JSON.stringify(TASKS_VERSION) })
+    else {
+      const start = parsed.ast.members[0].keyStart
+      edits.push({ start, end: start, text: `"version": ${JSON.stringify(TASKS_VERSION)},${separatorBefore(parsed, start)}` })
     }
-    if (present.has(label)) continue
+  }
+  for (const [index, span] of spans.spans.entries()) {
+    const value = parsed.value.tasks[index]
+    const label = typeof value?.label === 'string' ? value.label : null
+    if (label === null || present.has(label)) continue
     present.add(label)
     if (remove.has(label)) {
-      rewrites.push({ span, drop: true })
+      edits.push({ ...removalRange(source, span, spans.spans), text: '' })
       continue
     }
-    if (newBlocks.has(label) && keepNames.has(label) === false) {
+    if (keepNames.has(label)) continue
+    if (newBlocks.has(label)) {
       const task = newBlocks.get(label)
-      // 未声明字段(presentation / problemMatcher / isBackground / 自定义键…)不在账本副本口径里,
-      // 但 r24 L129 要求「不认识不等于可以删」:从原任务块取出来,随新块一起写回
-      rewrites.push({ span, task, extras: undeclaredFieldsOf(span.node), replaceWith: null })
-    } else if (plan.managed?.has(label) && !keepNames.has(label) && undeclaredFieldsOf(span.node).length !== rawUndeclaredCountOf(span.node)) {
-      if (value?.type !== 'process') continue
-      // r24 L130:不在这次要重写的块里,但带着 DSH 字段(dependsOn)——下一次保存同样移除,
-      // 保留任务原文里的其余字段与格式,只把冲突字段剔掉
-      rewrites.push({ span, task: value, extras: undeclaredFieldsOf(span.node), replaceWith: null })
+      present.add(task.label)
+      editMembers(parsed, span.node, {
+        label: task.label,
+        type: DSH_TASK_TYPE,
+        command: task.command,
+        args: task.args ?? (Array.isArray(value.args) ? [] : undefined),
+        options: { cwd: task.options?.cwd, env: task.options?.env },
+        dependsOn: undefined,
+      }, edits)
+    } else if (plan.managed?.has(label) && value.type === DSH_TASK_TYPE && Object.hasOwn(value, 'dependsOn')) {
+      // 依赖归账本管理，只移除重复声明，不重写其他字段。
+      editMembers(parsed, span.node, { dependsOn: undefined }, edits)
     }
   }
 
-  // 从后往前改:每一处只按自己的区间算切点,前面的区间不受影响
-  let body = source
-  for (let index = rewrites.length - 1; index >= 0; index -= 1) {
-    const rewrite = rewrites[index]
-    const cut = removalRange(body, rewrite.span, spans.spans)
-    if (rewrite.drop === true) {
-      body = body.slice(0, cut.start) + body.slice(cut.end)
-      continue
-    }
-    // 替换块的首行不带缩进(行首那段前缀统一由下面写回)。
-    // 块内成员行 = 行首那层 + 一层文件缩进;闭括号 = 行首那层(闭括号不在行首,自己带回)
-    const lineStart = lineStartOf(body, rewrite.span.start)
-    const indentText = body.slice(lineStart, rewrite.span.start)
-    // 未声明字段随新块写回,排在 options 之后
-    const withExtras = rewrite.extras.length === 0 ? rewrite.task : { ...rewrite.task, extras: rewrite.extras }
-    const replaceWith = blockFor(withExtras, indent, indentText)
-    body = body.slice(0, lineStart) + indentText + replaceWith + body.slice(rewrite.span.end)
+  // 所有区间基于同一份原文，后置的 version 也不会因任务长度变化而错位。
+  let next = source
+  for (const { start, end, text } of edits.sort((a, b) => b.start - a.start || b.end - a.end)) {
+    next = next.slice(0, start) + text + next.slice(end)
   }
   const appended = (plan.pending ?? []).filter((item) => present.has(item.label) === false)
-  let next = body
-  // 追加位置取「最后一个任务块」之后:同一处重写过的块先落位,再按数组顺序依次追加。
-  // blockTextOf 产出的块首行不带缩进、块内成员行带一层,appendTask 整体右移一块即可
   for (const item of appended) {
-    const after = appendTask(next, blockTextOf(item.task, indent))
+    const after = appendTask(next, taskTextOf(item.task, indent))
     if (after === null) return { ok: false, reason: 'shape-invalid' }
     next = after
   }
   return {
     ok: true,
-    // 就地改写沿用原文字节,但顶层 version 必须按 r24 L130 补齐:
-    // 字符串形态原样保留,缺失或不是字符串才补成当前主版本(整数 2 也补——VS Code 的 schema 不认整数)
-    text: `${parsed.bom === true ? BOM_CHAR : ''}${withTasksVersion(next, parsed)}`,
+    text: `${parsed.bom === true ? BOM_CHAR : ''}${next}`,
     appended: appended.map((item) => item.label),
     removed: [...remove].filter((label) => present.has(label)),
   }
 }
 
-// 顶层 version 的补齐。只动 version 这处,其余字节一个不碰:
-//   · 已有字符串形态(如 "2.0.0")→ 原样返回
-//   · 有 version 键但不是字符串 → 就地换掉那个值
-//   · 没有 version 键 → 插到顶层第一个成员之前(与「从头生成」的 version/tasks 次序一致)
-// 解析不出顶层对象时不动原文,交给调用方按损坏处理
-function withTasksVersion(text, parsed) {
-  const value = parsed.ok === true ? parsed.value : null
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return text
-  if (typeof value.version === 'string') return text
-  const versionText = JSON.stringify(TASKS_VERSION)
-  if (!Object.prototype.hasOwnProperty.call(value, 'version')) {
-    // 插入点取顶层第一个成员的键起点:沿用该成员所在行的缩进与换行风格
-    return insertVersionMember(text, parsed, versionText)
+// 只借用行首的空白；紧凑写法中键之前的内容不是缩进。
+function separatorBefore({ body, format }, start) {
+  const prefix = body.slice(body.lastIndexOf('\n', start - 1) + 1, start)
+  return prefix.trim() === '' ? format.eol + prefix : ' '
+}
+
+// 参数按位置改值。缩短时只删除多余的值和分隔逗号，保留间隙里的注释。
+function editArgs(parsed, node, args, edits) {
+  const { items } = node
+  for (const [index, item] of items.entries()) {
+    if (index < args.length && item.value === args[index]) continue
+    edits.push({ start: item.start, end: item.end, text: index < args.length ? JSON.stringify(args[index]) : '' })
+    if (index < args.length) continue
+    const comma = items[index - 1]?.comma
+    if (comma != null) edits.push({ start: comma, end: comma + 1, text: '' })
   }
-  return replaceVersionValue(text, parsed, versionText)
-}
-
-// 有 version 键但值不是字符串:只换那个值,键名、冒号、逗号与周围空白都不动
-function replaceVersionValue(text, parsed, versionText) {
-  const member = parsed.ast.members.find((item) => item.key === 'version')
-  if (member === undefined) return text
-  return text.slice(0, member.value.start) + versionText + text.slice(member.value.end)
-}
-
-// 没有 version 键:插到顶层第一个成员之前,缩进取「顶层对象成员」那一层
-function insertVersionMember(text, parsed, versionText) {
-  const first = parsed.ast.members[0]
-  const eol = parsed.format.eol
-  // 空对象 `{}`:没法借行缩进,展开成两行
-  if (first === undefined) {
-    const open = text.indexOf('{')
-    if (open < 0) return text
-    return `${text.slice(0, open + 1)}${eol}${parsed.format.indent}"version": ${versionText}${eol}}${text.slice(open + 1 + 1)}`
+  const last = items.at(-1)
+  if (!args.length && last?.comma != null) edits.push({ start: last.comma, end: last.comma + 1, text: '' })
+  if (args.length > items.length) {
+    const start = last?.end ?? node.start + 1
+    const separator = last ? `,${separatorBefore(parsed, last.start)}` : ', '
+    const added = args.slice(items.length).map(value => JSON.stringify(value))
+    edits.push({ start, end: start, text: (last ? separator : '') + added.join(separator) })
   }
-  // 顶层成员独占一行时,借用它的行首空白作为新成员的缩进(与它同层);
-  // 单个任务块内部的缩进比顶层深,这里只看第一个顶成员的键所在行,不会取到块内缩进
-  const lineStart = text.lastIndexOf('\n', first.keyStart - 1) + 1
-  const ownIndent = text.slice(lineStart, first.keyStart)
-  if (lineStart < first.keyStart && ownIndent.trim() === '') {
-    return `${text.slice(0, lineStart)}${ownIndent}"version": ${versionText},${eol}${text.slice(lineStart)}`
+}
+
+// 未列出的外部成员不动。环境变量则由草稿完整管理，缺少的键要删除。
+function editMembers(parsed, node, patch, edits, environment = false) {
+  const existing = new Map(node.members.map(member => [member.key, member]))
+  let last = null
+  for (const member of node.members) {
+    const { key, keyStart, value, comma } = member
+    if (Object.hasOwn(patch, key) ? patch[key] === undefined : environment) {
+      edits.push({ start: keyStart, end: value.end, text: '' })
+      if (comma !== null) edits.push({ start: comma, end: comma + 1, text: '' })
+      continue
+    }
+    last = member
+    if (!Object.hasOwn(patch, key) || existing.get(key) !== member) continue
+    if (!environment && (key === 'options' || key === 'env') && value.type === 'object') {
+      editMembers(parsed, value, patch[key], edits, key === 'env')
+      continue
+    }
+    if (!environment && key === 'args' && value.type === 'array') {
+      editArgs(parsed, value, patch.args, edits)
+      continue
+    }
+    const text = JSON.stringify(patch[key])
+    if (JSON.stringify(nodeToValue(value)) !== text) edits.push({ start: value.start, end: value.end, text })
   }
-  // 第一个成员与左花括号同行(单行或紧凑写法):补一个缩进层
-  return `${text.slice(0, first.keyStart)}"version": ${versionText}, ${text.slice(first.keyStart)}`
-}
-
-// 任务块没有 label 时补上名字:有可换的内容就整块换成它,否则原地补一个 label 字段
-function bindUntitled(value, newBlocks, indent) {
-  const first = newBlocks.values().next()
-  if (first.done === false) return blockFor(first.value, indent)
-  const item = { label: '', ...value }
-  return blockFor(item, indent)
-}
-
-// 任务块里本文未声明的字段(除 label/type/command/args/options 之外的一切),按原顺序保留。
-// r24 L129:用户在 VS Code 里加的 problemMatcher、presentation、任务级 group、options.shell、
-// isBackground 等,DSH 不读也不删,原样保留并随每次重写写回
-const DECLARED_TASK_KEYS = new Set(['label', 'type', 'command', 'args', 'options'])
-// r24 L130:DSH 任务里的 DSH 字段(如 dependsOn)是「同一 DSH 字段重复」——下次保存移除,
-// 不随未声明字段写回。它们以补充文件为唯一出处,写进 tasks.json 会让 VS Code 按另一套执行
-const DSH_OWNED_FIELDS = new Set(['dependsOn'])
-function undeclaredFieldsOf(node) {
-  const out = []
-  for (const member of node?.members ?? []) {
-    if (DECLARED_TASK_KEYS.has(member.key)) continue
-    if (DSH_OWNED_FIELDS.has(member.key)) continue
-    out.push([member.key, nodeToValue(member.value)])
+  // 删除末尾一段成员时，连同前一项的分隔逗号一起删，注释和空白仍留在原处。
+  if (last && last !== node.members.at(-1)) edits.push({ start: last.comma, end: last.comma + 1, text: '' })
+  const added = Object.entries(patch)
+    .filter(([key, value]) => value !== undefined && !existing.has(key))
+    .map(([key, value]) => `${JSON.stringify(key)}: ${JSON.stringify(value)}`)
+  if (added.length) {
+    const start = last ? last.value.end : node.start + 1
+    const separator = last ? `,${separatorBefore(parsed, last.keyStart)}` : ', '
+    edits.push({ start, end: start, text: (last ? separator : '') + added.join(separator) })
   }
-  return out
-}
-// 原任务块里「未声明字段」的个数(含 DSH 字段):和 undeclaredFieldsOf 的差就是被剔掉的冲突字段
-const rawUndeclaredCountOf = (node) => (node?.members ?? []).filter((member) => !DECLARED_TASK_KEYS.has(member.key)).length
-
-// 任务块文本(首行不带缩进):块内各行缩进一层,追加与就地替换共用同一份排版
-// 任务块文本(首行不带缩进):块内成员行带一层缩进,闭括号回到块首层(无缩进)。
-// taskTextOf(task, indent) 已按 indent 排好块内成员行并把闭括号落在文件缩进那一层,
-// 这里把闭括号退回到块首,让「追加」与「就地替换」都能由调用方统一补行首缩进
-function blockTextOf(task, indent) {
-  const lines = taskTextOf(task, indent).split('\n')
-  lines[lines.length - 1] = '}'
-  return lines.join('\n')
-}
-
-// 就地替换用的块(首行不带缩进)。三处缩进分开算,错一处就会随保存次数漂移:
-//   memberIndent 块内成员行的完整缩进(行首那层 + 一层文件缩进)
-//   closeIndent  闭括号的完整缩进(行首那层,闭括号不在行首,拿不到调用方补的前缀)
-function blockFor(task, memberIndent, closeIndent) {
-  const lines = taskTextOf(task, memberIndent).split('\n')
-  lines[lines.length - 1] = `${closeIndent}}`
-  return lines.join('\n')
-}
-
-// 收尾大括号:与首行同层
-const closingOf = (task) => taskTextOf(task, '').split('\n').pop().trim()
-
-// 区间起点到行首之间全是空白时返回这段空白,否则返回空串
-function lineStartOf(body, index) {
-  const at = body.lastIndexOf('\n', index - 1)
-  return at < 0 ? 0 : at + 1
 }
 
 // 删除元素时连带它前面的逗号与空白(第一个元素则删后面的逗号),保证 JSON 仍然合法

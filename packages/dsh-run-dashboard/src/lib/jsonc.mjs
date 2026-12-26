@@ -73,7 +73,7 @@ function parseStringLiteral(text, start) {
 
 // 解析一个值,返回带区间信息的节点。
 // 节点形状: { type, start, end, value?, members?, items? }
-//   对象 members: [{ key, keyStart, keyEnd, value: node }]
+//   对象 members: [{ key, keyStart, keyEnd, value: node, comma }]
 //   数组 items:   [node]
 function parseValue(text, start) {
   const i = skipTrivia(text, start)
@@ -112,8 +112,8 @@ function parseObject(text, start) {
     i = skipTrivia(text, keyEnd)
     if (text[i] !== ':') throw new SyntaxError(`位置 ${i} 缺少冒号`)
     const value = parseValue(text, i + 1)
-    members.push({ key, keyStart, keyEnd, value })
     i = skipTrivia(text, value.end)
+    members.push({ key, keyStart, keyEnd, value, comma: text[i] === ',' ? i : null })
     if (text[i] === ',') {
       i += 1
       // 尾逗号:后面紧跟 } 就结束
@@ -133,6 +133,7 @@ function parseArray(text, start) {
     const item = parseValue(text, i)
     items.push(item)
     i = skipTrivia(text, item.end)
+    item.comma = text[i] === ',' ? i : null
     if (text[i] === ',') {
       i += 1
       if (text[skipTrivia(text, i)] === ']') return { type: 'array', start, end: skipTrivia(text, i) + 1, items }

@@ -13,14 +13,17 @@ import {
   BUILD_HELP,
   ENV_EDITOR_HELP,
   ENV_EDITOR_LABEL,
+  NEW_DRAFT_KEY,
   NO_SELECTION_TEXT,
   SAVE_ACTION,
   applyEdit,
   cancelEditor,
   confirmOverwriteText,
+  draftOf,
   fieldErrorOf,
   groupSections,
   linesToArgs,
+  newDraft,
   openedState,
   payloadOfDraft,
   rebuildPromptOf,
@@ -30,6 +33,7 @@ import {
   selectionAfterSave,
 } from './editor-page.js'
 import { SELECTED_CONFLICT_HINT, reloadOnly, resetConflicts } from './editor-util.js'
+import { ORDER_STEP } from './lib/order.mjs'
 
 export const PACKAGE_NAME = '@mzzsfy/dsh-run-dashboard'
 export const STYLE_ID = 'rd-editor-style'
@@ -189,6 +193,9 @@ const CSS = `
 .rd-editor__shade { position: absolute; inset: 0; z-index: 4; display: grid; place-items: center; background: color-mix(in srgb, var(--rd-text) 20%, transparent); padding: 16px; }
 .rd-editor__delete { display: grid; gap: 12px; width: min(360px, 100%); max-height: 100%; overflow: auto; min-width: 0; padding: 20px; background: var(--rd-bg-panel); border: 1px solid var(--rd-line); border-radius: var(--dsw-radius-md); box-shadow: var(--rd-shadow-overlay); overflow-wrap: anywhere; }
 .rd-editor__delete strong { font-size: 15px; }
+.rd-editor__delete.rd-editor__leave { width: min(420px, 100%); }
+.rd-editor__leave .rd-editor__discard { color: var(--rd-err); border-color: transparent; }
+.rd-editor__leave .rd-editor__discard:hover:enabled { background: var(--dsw-alias-interactive-bg-hover-danger); }
 .rd-editor__delete #rd-delete-note { color: var(--rd-text-2); }
 .rd-editor__delete .rd-button { min-height: 32px; padding-inline: 14px; }
 .rd-editor__delete [data-role=editor-delete-confirm] { color: var(--rd-err); border-color: currentColor; }
@@ -326,7 +333,7 @@ export function unmountOverlay(host) {
 export async function openConfigEditor({ entry, configId, request }) {
   const payload = await request('/editor')
   if (payload?.ok !== true) {
-    return { ok: false, code: payload?.code ?? 'internal', reason: payload?.reason ?? null }
+    return { ok: false, code: payload?.code ?? 'internal', reason: payload?.reason ?? null, message: payload?.message }
   }
   const state = openedState(payload, { mode: entry === 'manage' ? 'edit' : 'create' })
   // 纯层不认设置损坏标记:目标建议要靠它区分「列表为空」与「读不出来」
@@ -359,9 +366,12 @@ export async function submitSave({ state, request, action, overwrite = false }) 
   if (draft === null) return { ok: false, failure: { kind: 'field', parameter: 'label', reason: 'empty', locked: false } }
   const mode = action === SAVE_ACTION.SAVE_AS ? 'save-as' : action === SAVE_ACTION.CREATE ? 'create' : 'update'
   const configuration = payloadOfDraft(draft)
+  const stored = state.configs?.find(item => item.configId === draft.configId)
+  // 批量排序优先于单条配置。两种输入只提交一个值，不修改放弃表单时要用的拖动结果。
+  const orders = state.orders?.map(item => item.configId === draft.configId && draft.order != null ? { ...item, order: draft.order } : item)
+  if (draft.order != null && draft.order !== stored?.order && !orders?.some(item => item.configId === draft.configId)) configuration.order = draft.order
   // 更新时省略字段表示保留旧值，改回通用命令或解除实例必须显式清空。
   if (mode === 'update') {
-    const stored = state.configs?.find(item => item.configId === draft.configId)
     if (stored?.sdkProfileId && !draft.sdkProfileId) configuration.sdkProfileId = null
     // 解除实例：服务端更新把 null/省略当沿用旧值，客户端用空串标记「解除」使其写入显式 null
     if (draft.sdkId === null || draft.sdkId === '' || (stored?.sdkId && configuration.sdkId === undefined)) {
@@ -373,7 +383,7 @@ export async function submitSave({ state, request, action, overwrite = false }) 
     body: JSON.stringify({
       mode,
       configuration,
-      orders: state.orders,
+      orders,
       base: state.base,
       missingConfigId: draft.configId,
       overwrite,
@@ -582,11 +592,57 @@ export function toolbarOf(state) {
   }
 }
 
-// 草稿上的局部修改(编辑器内的编辑一律不写盘)
+// 放弃表单时保留尚未提交的拖动结果。
+function originalDraft(state) {
+  const draft = draftOf(state.configs.find(item => item.configId === state.selectedId))
+  draft.order = state.orders?.find(item => item.configId === state.selectedId)?.order ?? draft.order
+  return draft
+}
+
+const draftText = draft => JSON.stringify({
+  ...draft, targetId: draft.targetId || '', sdkId: draft.sdkId ?? null,
+  envLines: draft.envLines.filter(row => row.key || row.value),
+})
+
+function updatedDrafts(state) {
+  const selected = state.drafts.get(state.selectedId)
+  const draftDirty = !!selected && draftText(selected) !== draftText(originalDraft(state))
+  return { ...state, importSuccess: 0, draftDirty, dirty: draftDirty || Boolean(state.orders?.length) }
+}
+
 export function editDraft(state, configId, patch) {
-  const draft = state.drafts.get(configId)
+  const draft = state.selectedId === configId ? state.drafts.get(configId) : undefined
   if (draft === undefined) return state
-  return { ...state, drafts: new Map(state.drafts).set(configId, applyEdit(draft, patch)), dirty: true }
+  return updatedDrafts({ ...state, drafts: new Map(state.drafts).set(configId, applyEdit(draft, patch)) })
+}
+
+export function orderDrafts(state, ids) {
+  const drafts = new Map()
+  const orders = []
+  for (const id of ids) {
+    const draft = state.drafts.get(id)
+    if (draft.configId == null) drafts.set(id, draft)
+    else {
+      const order = (orders.length + 1) * ORDER_STEP
+      orders.push({ configId: id, order })
+      drafts.set(id, { ...draft, order })
+    }
+  }
+  return updatedDrafts({ ...state, drafts, orders })
+}
+
+export function switchDraft(state, selectedId) {
+  const drafts = new Map(state.drafts)
+  if (state.selectedId === NEW_DRAFT_KEY) drafts.delete(NEW_DRAFT_KEY)
+  else if (state.selectedId != null) drafts.set(state.selectedId, originalDraft(state))
+  const creating = selectedId === NEW_DRAFT_KEY
+  if (creating) drafts.set(selectedId, newDraft())
+  if (!drafts.has(selectedId)) return state
+  return {
+    ...state, drafts, selectedId, mode: creating ? 'create' : 'edit',
+    draftDirty: false, dirty: Boolean(state.orders?.length), importSuccess: 0,
+    saveError: state.readOnly ? state.saveError : null, conflict: resetConflicts(), banner: null,
+  }
 }
 
 // 拖动的落点:编辑器里的顺序调整和其他字段一样随保存写盘,取消一并放弃

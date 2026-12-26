@@ -1,4 +1,4 @@
-// ACC-LIFE-51 / ACC-LIFE-38: 面板展开只探测已加载工作区的未确认记录;Agent list 探测全部未确认记录;
+// ACC-LIFE-51 / ACC-LIFE-38: 面板与注入工具只探测当前工作区，未限定范围的内部查询探测全部。
 // 分类表里 running 可 restart。
 
 import { test } from 'node:test'
@@ -13,6 +13,7 @@ import { createRecord } from '../src/lib/record.mjs'
 import { createSettingsStore } from '../src/lib/settings.mjs'
 import { createWorkspaceStore } from '../src/lib/workspace.mjs'
 import { buttonTableOf } from '../src/client-list/menu.js'
+import { createActionTools } from '../src/tool.mjs'
 
 const CONFIG_ID = 'c-life51'
 const GRACEFUL_MS = 60
@@ -46,7 +47,7 @@ async function withFixture(t, probeSpy) {
   return { service, seed }
 }
 
-test('ACC-LIFE-51 面板展开 probeWorkspace 只探测已加载工作区的未确认记录；Agent list 探测全部', async (t) => {
+test('ACC-LIFE-51 面板展开只探测已加载工作区，未限定范围的内部查询探测全部', async (t) => {
   const probed = []
   const fx = await withFixture(t, probed)
   fx.seed('r-w1', 'w1')
@@ -56,10 +57,9 @@ test('ACC-LIFE-51 面板展开 probeWorkspace 只探测已加载工作区的未�
   await fx.service.probeWorkspace('w1')
   assert.deepEqual(probed, ['r-w1'], '面板展开只探测已加载工作区的未确认记录')
 
-  // Agent list:探测全部未确认记录,不论工作区
   probed.length = 0
   await fx.service.listReport()
-  assert.deepEqual([...probed].sort(), ['r-w1', 'r-w2'], 'Agent list 探测全部未确认记录')
+  assert.deepEqual([...probed].sort(), ['r-w1', 'r-w2'], '全局查询探测全部未确认记录')
 
   // 分类表:running 可 restart
   const table = buttonTableOf({ state: 'running', gray: null })
@@ -68,6 +68,29 @@ test('ACC-LIFE-51 面板展开 probeWorkspace 只探测已加载工作区的未�
   assert.equal(restart.title, '重启')
   const stoppedTable = buttonTableOf({ state: 'stopped', gray: null })
   assert.equal(stoppedTable.find((entry) => entry.id === 'restart').enabled, false, '非 running 不可 restart')
+})
+
+test('面板和当前工作区的 runner_run.list 并发，共用探测且不触及其他工作区', async t => {
+  const { service, seed } = await withFixture(t)
+  seed('local', 'w1')
+  seed('other', 'w2')
+  const probe = Promise.withResolvers()
+  const calls = []
+  service.processes.probeExit = async id => {
+    calls.push(id)
+    return probe.promise
+  }
+  const [runner] = createActionTools({
+    call: (action, args) => service.runAction(action, args, { workspaceScoped: true, workspace: 'w1' }),
+  })
+  const panel = service.probeWorkspace('w1')
+  const query = runner.execute({ action: 'list' }, {})
+  await new Promise(resolve => setImmediate(resolve))
+  probe.resolve({ state: 'exited', code: 0 })
+  const [, result] = await Promise.all([panel, query])
+  assert.deepEqual(calls, ['local'])
+  assert.deepEqual(result.runs.map(row => [row.runId, row.state]), [['local', 'stopped']])
+  assert.equal(service.recordOf('other').state, 'stop-unconfirmed-live')
 })
 
 test('面板与全局查询并发时只合并同一轮探测，另一工作区不被跳过', async t => {

@@ -3,6 +3,7 @@
 
 import { SCAN_IMPORT_MAX_KEYS } from './lib/config-editor.mjs'
 import { SCAN_PROGRESS_INTERVAL_MS } from './lib/project-scan.mjs'
+import { subprocessUnavailable } from './lib/service.mjs'
 
 export const API_PREFIX = '/api/dsh-run-dashboard'
 
@@ -55,7 +56,7 @@ const sendJson = (res, status, payload) => {
   res.end(typeof payload === 'string' ? payload : JSON.stringify(payload))
 }
 
-const readBody = async (req) => {
+const parseBody = async (req) => {
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
   if (chunks.length === 0) return {}
@@ -122,13 +123,35 @@ export function healthPayloadOf({ ok, name, phase, dataDir, capabilities, notes 
   }
 }
 
-export function createRouter({ ctx, name, getService, resolver, store, capabilities, dataDir }) {
+class SubprocessUnavailableError extends Error {}
+
+export function createRouter({ ctx, name, getService: ensureService, resolver, store, capabilities, dataDir }) {
+  // 通道可能在等待请求体、工作区或初始化时被撤销。初始化会回灌记录，工作区读取也可能迁移。
+  function requireSubprocess() {
+    if (capabilities?.().spawnProcess === false) throw new SubprocessUnavailableError()
+  }
+
+  async function getService() {
+    requireSubprocess()
+    const service = await ensureService()
+    requireSubprocess()
+    return service
+  }
+
+  async function readBody(req) {
+    const body = await parseBody(req)
+    requireSubprocess()
+    return body
+  }
+
   // 请求身份 → 工作区
   async function workspaceOf(req) {
-    return resolver.resolve({
+    const resolved = await resolver.resolve({
       sessionId: header(req, SESSION_HEADER),
       workspaceId: header(req, WORKSPACE_HEADER),
     })
+    requireSubprocess()
+    return resolved
   }
 
   const routes = [
@@ -136,15 +159,16 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
       method: 'GET',
       path: ROUTES.health,
       handle: async (req, res) => {
+        const current = capabilities()
         sendJson(
           res,
           200,
           healthPayloadOf({
             ok: true,
             name,
-            phase: 'execution',
+            phase: current.spawnProcess ? 'execution' : 'health',
             dataDir,
-            capabilities: capabilities(),
+            capabilities: current,
             notes: resolver.notes(),
           }),
         )
@@ -474,7 +498,6 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
           return
         }
         const revision = url.searchParams.get('expectedRevision')
-        const service = await getService()
         // editor=true 是编辑器的删除:载荷里的基准在同一把锁内校验,成功返回继续保存用的 base;
         // 其余调用方(面板与 Agent)走原删除,载荷不参与
         if (url.searchParams.get('editor') === 'true') {
@@ -483,6 +506,7 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
             sendJson(res, 200, { ok: false, code: 'config/invalid', reason: body === null ? 'invalid-json' : 'invalid-base', parameter: 'base' })
             return
           }
+          const service = await getService()
           sendJson(res, 200, await service.deleteConfigEditor({
             workspace: resolved.workspace,
             configId,
@@ -491,6 +515,7 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
           }))
           return
         }
+        const service = await getService()
         const result = await service.deleteConfig({
           workspace: resolved.workspace,
           configId,
@@ -1089,8 +1114,8 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
       method: 'POST',
       path: ROUTES.runRestart,
       handle: async (req, res, { runId }) => {
-        const service = await getService()
         const body = await readBody(req)
+        const service = await getService()
         const result = await service.restart(runId, { panelCancel: body?.cancelRestart === true })
         sendJson(res, 200, { ...result, runId })
       },
@@ -1108,13 +1133,13 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
       method: 'DELETE',
       path: ROUTES.run,
       handle: async (req, res, { runId }) => {
-        const service = await getService()
         const body = await readBody(req)
         // 清理是删记录:必须显式确认,与 Agent 路径同一条规则
         if (body?.confirm !== true) {
           sendJson(res, 200, { ok: false, code: 'run/clear-rejected', reason: 'confirm-required', runId })
           return
         }
+        const service = await getService()
         const result = await service.clear(runId)
         sendJson(res, 200, { ...result, runId })
       },
@@ -1162,9 +1187,11 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
         return
       }
       try {
+        if (found.route.path !== ROUTES.health) requireSubprocess()
         await found.route.handle(req, res, { ...found.params, url })
       } catch (error) {
         if (!res.headersSent) {
+          if (error instanceof SubprocessUnavailableError) return sendJson(res, 200, subprocessUnavailable())
           sendJson(res, 500, { ok: false, code: 'internal', message: String(error?.message ?? error) })
         }
       }

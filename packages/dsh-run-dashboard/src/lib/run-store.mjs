@@ -80,7 +80,7 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
   }
 
   // 落盘:读盘合并 → 整文件原子替换。串行化,否则后完成的会用旧快照覆盖新结果
-  async function persistOnce(firstClearId) {
+  async function persistOnce(firstClearId, restart) {
     const previous = persistChain
     let release
     persistChain = new Promise((resolve) => {
@@ -115,6 +115,13 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
       for (const record of memory) byId.set(record.runId, record)
       const pending = byId.get(firstClearId)
       if (pending) byId.set(firstClearId, { ...pending, cleared: true })
+      // 重启意图先写盘，不能让退出回调在写入成功前看到它。
+      if (restart) {
+        const current = records.get(restart.runId)
+        if (current?.state === 'running' && current.runSeq === restart.runSeq) {
+          byId.set(current.runId, { ...current, ...restart.patch })
+        }
+      }
       const finalRecords = [...byId.values()]
       const result = await writeRuns(dataDir, finalRecords, writes.signal)
       if (result.ok === false) {
@@ -215,8 +222,8 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
     // 落盘。调用方按第一次尝试的结果决定成败;失败之后再调一次就是重试。
     // 拉起之前的事务用 persist 的返回决定事务成败,拉起之后的每一次状态变化也调它,
     // 失败一次成功一次就追上
-    async persist(firstClearId) {
-      const run = persistOnce(firstClearId).then((result) => {
+    async persist(firstClearId, restart) {
+      const run = persistOnce(firstClearId, restart).then((result) => {
         lastPersist = result
         return result
       })

@@ -194,7 +194,7 @@ const LOG_QUERY_FIELDS = Object.freeze({
   afterByte: FIELD('afterByte', 'integer', '字节游标，至少 0；与 beforeLine 互斥。', { min: 0, legacy: true }),
   beforeLine: FIELD('beforeLine', 'integer', '向上翻页的行游标，至少 1；与 afterByte 互斥。', { min: 1, legacy: true }),
   limitLines: FIELD('limitLines', 'integer', '单页最多行数，至少 1；超过上限按上限处理。', { min: 1, legacy: true }),
-  runSeq: FIELD('runSeq', 'integer', '期望的运行代次，至少 1。', { min: 1, legacy: true }),
+  runSeq: FIELD('runSeq', 'integer', '当前运行代次，至少 1；传 afterByte 或 beforeLine 时必填，首次读取时可省略。', { min: 1, legacy: true }),
 })
 
 const RUN_QUERY_FIELDS = Object.freeze({
@@ -472,7 +472,8 @@ function normalizeActionCall(tool, action, args) {
   return { invalid: internalError('action', `不认识的动作名: ${action}`) }
 }
 
-const QUERY_DESCRIPTION_RUN = 'URL 查询串：key=value&key2=value2（URLSearchParams 解析）。每个动作只接受白名单字段；start/restart/exec 不接受任何字段（exec 的命令对象放 data）；help 只接受 target；list 支持 state/configId/lang/limit/offset；log 支持 afterByte/beforeLine/limitLines/runSeq；stop 支持 force；run.clear/run.abandon 支持 confirm；scan 支持 part/group/lang/limit/offset；sdks 支持 type/source/available/limit/offset；environments 支持 section/limit/offset。未声明的字段、重复字段与非法值会被拒绝；详情以 action=help 为准。'
+const LOG_CURSOR_RULE = 'afterByte 与 beforeLine 互斥，使用任一游标必须带当前运行的 runSeq'
+const QUERY_DESCRIPTION_RUN = `URL 查询串：key=value&key2=value2（URLSearchParams 解析）。每个动作只接受白名单字段；start/restart/exec 不接受任何字段（exec 的命令对象放 data）；help 只接受 target；list 支持 state/configId/lang/limit/offset；log 支持 limitLines，${LOG_CURSOR_RULE}；stop 支持 force；run.clear/run.abandon 支持 confirm；scan 支持 part/group/lang/limit/offset；sdks 支持 type/source/available/limit/offset；environments 支持 section/limit/offset。未声明的字段、重复字段与非法值会被拒绝；详情以 action=help 为准。`
 const QUERY_DESCRIPTION_CONFIG = 'URL 查询串：key=value&key2=value2（URLSearchParams 解析）。每个动作只接受白名单字段；help 只接受 target；scan 支持 part/group/lang/limit/offset；sdks 支持 type/source/available/limit/offset；environments 支持 section/limit/offset；config.save/config.delete/config.duplicate 支持 expectedRevision。配置文件内容与命令字段必须放 data，不放 query；未声明的字段、重复字段与非法值会被拒绝；详情以 action=help 为准。'
 
 const RUN_TOOL_DESCRIPTION = [
@@ -485,10 +486,18 @@ const RUN_TOOL_DESCRIPTION = [
   '工作区由当前会话自动获取，不接受 workspace 参数；只能操作当前工作区。被拒绝的请求不产生 runId、不改变徽章、不触碰日志文件。',
 ].join('')
 
+const DEFAULT_GROUP_RULE = '默认归 byAi：忽略大小写查找同名分组，存在则复用其实际拼写，否则补建。scan 精确筛选时用返回的 config.group。'
+const UPDATE_GROUP_RULE = '更新时只有省略 group 才保留原分组。'
+const CONFIG_GROUP_RULE = `新建省略 group 时及 config.duplicate 的副本${DEFAULT_GROUP_RULE}${UPDATE_GROUP_RULE}`
+const DELETE_CLEANUP_RULE = 'ok:true 仅表示配置已删除；如有 cleanupFailures，须复核各项的 runId 和失败原因，确认后仅用 runner_run 的 run.clear（id=runId，query=confirm=true）重试清理，不重复删除配置。'
+
 const CONFIG_TOOL_DESCRIPTION = [
   '运行看板：查看当前会话工作区的扫描分段、SDK 条目与环境探测，并保存、删除、复制配置。',
   `动作: ${CONFIG_TOOL_ACTIONS.join(' / ')}。`,
-  '新增并运行配置：用 config.save；data 必填对象至少 { label, command }（均为非空字符串），命令参数放 args（字符串数组）；options 可带 cwd、env；configId 可省略，自动生成。新建且未提供 group 时默认归 byAi（并补建分组），更新已有配置时不改 group；config.duplicate 的副本默认归 byAi。保存成功后把返回的 config.configId 作为 id，调用 runner_run 的 start 启动，再用 start 返回的 runId 作为 id 调 runner_run 的 log 读日志。',
+  '用 config.save 保存配置：data 至少含 { label, command }（均为非空字符串），参数放 args（字符串数组）；options 可带 cwd、env；省略 configId 自动生成。',
+  CONFIG_GROUP_RULE,
+  '保存成功后把返回的 config.configId 作为 id，调用 runner_run 的 start 启动，再用 start 返回的 runId 作为 id 调 runner_run 的 log 读日志。',
+  `config.delete 返回 ${DELETE_CLEANUP_RULE}`,
   '只要一次性执行、不保存配置时，改用 runner_run 的 exec；它只在当前进程的 byAiOnce 分组留下只读临时任务，重启不恢复。',
   '顶层只保留 action、id、query、data：id 是配置目标（config.delete/config.duplicate），query 是动作控制/筛选参数，data 只承载写负载（config.save 的配置内容对象、config.duplicate 的 {label}）。不接受 params、configId、runId 等旧字段。',
   '工作区由当前会话自动获取，不接受 workspace 参数；只能操作当前工作区。',
@@ -525,7 +534,7 @@ function configParameterSpec() {
     [DATA_PARAM]: {
       type: 'object',
       additionalProperties: true,
-      description: '写操作负载：config.save 的配置内容对象（必填，至少含 label 与 command，命令参数放 args，省略 configId 自动生成；新建未提供 group 时默认归 byAi，更新已有配置不改 group；成功后把返回的 config.configId 作为 runner_run start 的 id）；config.duplicate 的 { label }（可选，副本默认归 byAi）；其他动作不接受 data。',
+      description: `config.save 必填配置对象（至少含 label 与 command，命令参数放 args，省略 configId 自动生成）。${UPDATE_GROUP_RULE}config.duplicate 可选 { label }；其他动作不接受 data。`,
     },
   }
 }
@@ -594,8 +603,12 @@ const ACTION_DOCS = Object.freeze({
     },
     log: {
       id: { required: true, description: '要读取日志的运行记录 id（非空字符串）。' },
-      description: '读取指定运行记录的日志页，默认只返回一页；游标、翻页方向与行数上限放在 query。',
-      examples: [{ action: 'log', id: '<runId>', query: 'limitLines=100&runSeq=2' }],
+      description: `首次读取不带游标。续读时在 query 中用 nextByte 作为 afterByte，向上翻页用 firstLine 作为 beforeLine；${LOG_CURSOR_RULE}。遇到 log/invalid-cursor 时重新无游标读取。`,
+      examples: [
+        { action: 'log', id: '<runId>', query: 'limitLines=100' },
+        { action: 'log', id: '<runId>', query: 'afterByte=1024&runSeq=2' },
+        { action: 'log', id: '<runId>', query: 'beforeLine=101&runSeq=2' },
+      ],
     },
     'run.clear': {
       id: { required: true, description: '要清理的运行记录 id（非空字符串）。' },
@@ -648,7 +661,7 @@ const ACTION_DOCS = Object.freeze({
           { name: 'args', type: 'string-array', required: false, description: '可选，命令参数字符串数组；不要把参数并进 command，也不要另造字段。' },
           { name: 'options', type: 'object', required: false, description: '可选：{ cwd?: 工作目录, env?: { 名称: 字符串值 } }。' },
           { name: 'targetId', type: 'string', required: false, description: '可选，运行目标 id；省略为本机。' },
-          { name: 'group', type: 'string', required: false, description: '可选，看板分组；新建且未提供时默认 byAi，更新已有配置时不改。' },
+          { name: 'group', type: 'string', required: false, description: `可选，看板分组。新建省略时${DEFAULT_GROUP_RULE}${UPDATE_GROUP_RULE}` },
           { name: 'hidden', type: 'boolean', required: false, description: '可选，是否在看板隐藏。' },
           { name: 'order', type: 'integer', required: false, description: '可选，排序值。' },
           { name: 'build', type: 'object', required: false, description: '可选，构建步骤。' },
@@ -660,7 +673,7 @@ const ACTION_DOCS = Object.freeze({
           { name: 'hooks', type: 'array', required: false, description: '可选，启动前钩子数组；元素为对象，kind 取 build、reference 或 script，字段随 kind 不同。' },
         ],
       },
-      description: '新增或更新一个可反复运行的配置。配置内容对象放 data，不用 params 或 configuration；expectedRevision 放 query。新建未提供 group 时默认归 byAi 并补建分组；更新已有配置时未提供字段保持原值（含 group）。成功后从返回的 config.configId 取 id，调用 runner_run 的 start 启动，之后把 start 返回的 runId 作为 id 调 runner_run 的 log 读日志。',
+      description: `新增或更新一个可反复运行的配置。配置内容对象放 data，不用 params 或 configuration；expectedRevision 放 query。新建省略 group 时${DEFAULT_GROUP_RULE}${UPDATE_GROUP_RULE}成功后从返回的 config.configId 取 id，调用 runner_run 的 start 启动，之后把 start 返回的 runId 作为 id 调 runner_run 的 log 读日志。`,
       examples: [
         { action: 'config.save', data: { label: 'web-dev', command: 'npm', args: ['run', 'dev'] } },
         { action: 'config.save', data: { configId: 'demo', label: 'demo-service', command: 'node', args: ['server.js'], options: { cwd: 'packages/app' } }, query: 'expectedRevision=0' },
@@ -668,7 +681,7 @@ const ACTION_DOCS = Object.freeze({
     },
     'config.delete': {
       id: { required: true, description: '要删除的配置 id（非空字符串）。' },
-      description: '删除配置；expectedRevision 放 query，不接受 data。',
+      description: `删除配置；expectedRevision 放 query，不接受 data。${DELETE_CLEANUP_RULE}`,
       examples: [{ action: 'config.delete', id: '<configId>', query: 'expectedRevision=1' }],
     },
     'config.duplicate': {
@@ -678,7 +691,7 @@ const ACTION_DOCS = Object.freeze({
         description: '可选负载对象，只允许 label 字段（新名称）；其他字段会被拒绝。',
         fields: [{ name: 'label', type: 'string', required: false, description: '可选，复制后的新名称。' }],
       },
-      description: '复制配置；副本默认归 byAi 分组；新名称放 data.label，expectedRevision 放 query。',
+      description: `复制配置；新名称放 data.label，expectedRevision 放 query。副本${DEFAULT_GROUP_RULE}`,
       examples: [{ action: 'config.duplicate', id: '<configId>', data: { label: 'copy' }, query: 'expectedRevision=2' }],
     },
   },
@@ -733,9 +746,9 @@ function helpResult(tool, target) {
       '顶层字段只有 action、id、query、data；data 用于 runner_run 的 exec（一次性命令对象）与 runner_config 的 config.save/config.duplicate。旧字段 params、configId、runId、force、confirm、expectedRevision、label、options、configuration 一律拒绝。',
       tool === 'config'
         ? '新增并运行常驻配置：config.save 的 data 至少 { label: 非空字符串, command: 非空字符串 }，参数放 args 字符串数组；成功后取返回的 config.configId 作为 id，调用 runner_run 的 start，之后把 start 返回的 runId 作为 log 的 id 读日志。只想一次性执行用 runner_run 的 exec。'
-        : '添加并运行常驻配置：先用 runner_config 的 config.save（data 至少 { label, command }，参数放 args；新建未提供 group 默认归 byAi，复制默认归 byAi），再把返回的 config.configId 作为 id 调用 start，之后把 start 返回的 runId 作为 log 的 id 读日志。一次性执行用 exec，不保存配置、不产生运行记录；当前进程内看板在 byAiOnce 分组显示只读临时任务，重启不恢复。',
+        : `添加并运行常驻配置：先用 runner_config 的 config.save（data 至少 { label, command }，参数放 args），再把返回的 config.configId 作为 id 调用 start，之后把 start 返回的 runId 作为 log 的 id 读日志。${CONFIG_GROUP_RULE}一次性执行用 exec，不保存配置、不产生运行记录；当前进程内看板在 byAiOnce 分组显示只读临时任务，重启不恢复。`,
       tool === 'config'
-        ? '新建配置未提供 group 时默认归 byAi 并补建分组；更新已有配置时不改 group；config.duplicate 的副本默认归 byAi。'
+        ? CONFIG_GROUP_RULE
         : 'exec 成功只在当前进程的 byAiOnce 分组留下只读临时任务，不写配置文件、任务文件或运行记录，重启不恢复。',
       'query 用 URL 参数格式；每个动作的白名单以本帮助的 query.fields 为准，未声明的字段、重复字段、格式错误与非法值会被拒绝。',
       '工作区由工具从当前会话自动获取，不接受 workspace 参数；只能操作当前工作区。',

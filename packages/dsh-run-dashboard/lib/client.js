@@ -23,6 +23,7 @@
     fieldSectionsOf: () => fieldSectionsOf,
     mountOverlay: () => mountOverlay,
     openConfigEditor: () => openConfigEditor,
+    orderDrafts: () => orderDrafts,
     placeholderOf: () => placeholderOf,
     recheckBeforeOverwrite: () => recheckBeforeOverwrite,
     reloadEditor: () => reloadEditor,
@@ -33,6 +34,7 @@
     submitOverwrite: () => submitOverwrite,
     submitRebuild: () => submitRebuild,
     submitSave: () => submitSave,
+    switchDraft: () => switchDraft,
     systemTargetSuggestionsOf: () => systemTargetSuggestionsOf,
     targetSuggestionsOf: () => targetSuggestionsOf,
     toolbarOf: () => toolbarOf,
@@ -368,6 +370,138 @@
   }
   var FORBIDDEN_ACTIONS = Object.freeze(["run", "restart", "open-log", "delete"]);
 
+  // src/lib/order.mjs
+  var ORDER_STEP = 1e3;
+  var SAFE_MIN = Number.MIN_SAFE_INTEGER;
+  var SAFE_MAX = Number.MAX_SAFE_INTEGER;
+  var isSafeInt = (value) => Number.isInteger(value) && value >= SAFE_MIN && value <= SAFE_MAX;
+  function buildUnits({ configs, groups }) {
+    const byGroup = /* @__PURE__ */ new Map();
+    for (const group of groups) byGroup.set(group.name, []);
+    const ungrouped = [];
+    for (const config of configs) {
+      const name = config.group ?? null;
+      if (name === null) ungrouped.push(config);
+      else if (byGroup.has(name)) byGroup.get(name).push(config);
+      else ungrouped.push(config);
+    }
+    const units = [];
+    for (const config of ungrouped) {
+      units.push({ kind: "config", key: config.order, config, group: null });
+    }
+    for (const [name, members] of byGroup) {
+      const group = groups.find((g) => g.name === name);
+      const key = members.length > 0 ? Math.min(...members.map((m) => m.order)) : group.lastOrder;
+      units.push({ kind: "group", key, name, members, group });
+    }
+    return sortUnits(units);
+  }
+  function sortUnits(units) {
+    return [...units].sort((a, b) => {
+      const aEmpty = a.kind === "group" && a.members.length === 0 && a.group.lastOrder === null;
+      const bEmpty = b.kind === "group" && b.members.length === 0 && b.group.lastOrder === null;
+      if (aEmpty !== bEmpty) return aEmpty ? -1 : 1;
+      if (aEmpty && bEmpty) {
+        const ca = a.group.createdSeq ?? 0;
+        const cb = b.group.createdSeq ?? 0;
+        if (ca !== cb) return ca - cb;
+        return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+      }
+      if (a.key !== b.key) return a.key < b.key ? -1 : 1;
+      if (a.kind !== b.kind) return a.kind === "config" ? -1 : 1;
+      if (a.kind === "config") return a.config.configId < b.config.configId ? -1 : 1;
+      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+    });
+  }
+  function unitsAreSpaced(units) {
+    let prev = null;
+    for (const unit of units) {
+      if (prev !== null) {
+        if (!isSafeInt(unit.key)) return false;
+        if (unit.key - prev <= 1) return false;
+      } else if (!isSafeInt(unit.key)) return false;
+      prev = unit.key;
+    }
+    return true;
+  }
+  function renumberAll(units) {
+    const configOrder = /* @__PURE__ */ new Map();
+    const groupOrder = /* @__PURE__ */ new Map();
+    let index = 0;
+    for (const unit of units) {
+      const key = index * ORDER_STEP;
+      if (unit.kind === "config") configOrder.set(unit.config.configId, key);
+      else if (unit.members.length === 0) groupOrder.set(unit.name, key);
+      index += 1;
+    }
+    return { configOrder, groupOrder };
+  }
+  function spreadInRange(lo, hi, count) {
+    const span = hi - lo;
+    if (count <= 0) return [];
+    if (!isSafeInt(lo) || !isSafeInt(hi) || span <= count) return null;
+    if (span < count * 2) return null;
+    const step = Math.floor(span / (count + 1));
+    if (step < 1) return null;
+    const out = [];
+    for (let i = 1; i <= count; i += 1) out.push(lo + step * i);
+    return out;
+  }
+  function midpointKey(a, b) {
+    if (!isSafeInt(a) || !isSafeInt(b)) return null;
+    if (b - a <= 1) return null;
+    return Math.floor((a + b) / 2);
+  }
+  function spreadInsideGroup({ units, groupName, memberCount }) {
+    const index = units.findIndex((u) => u.kind === "group" && u.name === groupName);
+    if (index < 0) return { ok: false, reason: "group-not-found" };
+    const unit = units[index];
+    const prev = index > 0 ? units[index - 1].key : null;
+    const next = index + 1 < units.length ? units[index + 1].key : null;
+    const center = unit.members.length === 0 ? unit.group.lastOrder ?? 0 : unit.key;
+    const lo = prev !== null ? prev : center - ORDER_STEP * (memberCount + 1);
+    const hi = next !== null ? next : center + ORDER_STEP * (memberCount + 1);
+    const orders = spreadInRange(lo, hi, memberCount);
+    if (orders === null) return { ok: false, reason: "range-too-tight" };
+    return { ok: true, orders, index };
+  }
+  function shiftGroup({ unit, newKey }) {
+    const oldKey = unit.key;
+    const delta = newKey - oldKey;
+    return unit.members.map((member) => ({ configId: member.configId, order: member.order + delta }));
+  }
+  function keyAtSeriesEnd({ units, atStart }) {
+    if (units.length === 0) return 0;
+    const edge = atStart ? units[0].key : units[units.length - 1].key;
+    const next = atStart ? edge - ORDER_STEP : edge + ORDER_STEP;
+    return isSafeInt(next) ? next : null;
+  }
+  function applyOrderBatch({ configs, groups }, { orders, groupOrders = [] }) {
+    const wanted = new Map(orders.map((item) => [item.configId, item]));
+    const moved = /* @__PURE__ */ new Set();
+    const nextConfigs = configs.map((item) => {
+      const patch = wanted.get(item.configId);
+      if (!patch) return item;
+      const next = { ...item, order: patch.order };
+      if (patch.group !== void 0 && patch.group !== (item.group ?? null)) {
+        moved.add(item.group);
+        moved.add(patch.group);
+        if (patch.group === null) delete next.group;
+        else next.group = patch.group;
+      }
+      return next;
+    });
+    const positions = new Map(groupOrders.map((item) => [item.name, item.lastOrder]));
+    const nextGroups = groups.map((group) => {
+      if (positions.has(group.name)) return { ...group, lastOrder: positions.get(group.name) };
+      if (!moved.has(group.name)) return group;
+      const current = nextConfigs.filter((item) => item.group === group.name);
+      const members = current.length ? current : configs.filter((item) => item.group === group.name);
+      return { ...group, lastOrder: Math.min(...members.map((item) => item.order)) };
+    });
+    return { configs: nextConfigs, groups: nextGroups };
+  }
+
   // src/client-editor.js
   var PACKAGE_NAME = "@mzzsfy/dsh-run-dashboard";
   var STYLE_ID = "rd-editor-style";
@@ -526,6 +660,9 @@
 .rd-editor__shade { position: absolute; inset: 0; z-index: 4; display: grid; place-items: center; background: color-mix(in srgb, var(--rd-text) 20%, transparent); padding: 16px; }
 .rd-editor__delete { display: grid; gap: 12px; width: min(360px, 100%); max-height: 100%; overflow: auto; min-width: 0; padding: 20px; background: var(--rd-bg-panel); border: 1px solid var(--rd-line); border-radius: var(--dsw-radius-md); box-shadow: var(--rd-shadow-overlay); overflow-wrap: anywhere; }
 .rd-editor__delete strong { font-size: 15px; }
+.rd-editor__delete.rd-editor__leave { width: min(420px, 100%); }
+.rd-editor__leave .rd-editor__discard { color: var(--rd-err); border-color: transparent; }
+.rd-editor__leave .rd-editor__discard:hover:enabled { background: var(--dsw-alias-interactive-bg-hover-danger); }
 .rd-editor__delete #rd-delete-note { color: var(--rd-text-2); }
 .rd-editor__delete .rd-button { min-height: 32px; padding-inline: 14px; }
 .rd-editor__delete [data-role=editor-delete-confirm] { color: var(--rd-err); border-color: currentColor; }
@@ -647,7 +784,7 @@
   async function openConfigEditor({ entry, configId, request }) {
     const payload = await request("/editor");
     if (payload?.ok !== true) {
-      return { ok: false, code: payload?.code ?? "internal", reason: payload?.reason ?? null };
+      return { ok: false, code: payload?.code ?? "internal", reason: payload?.reason ?? null, message: payload?.message };
     }
     const state = openedState(payload, { mode: entry === "manage" ? "edit" : "create" });
     const withSettings = { ...state, settingsCorrupted: payload.settingsCorrupted === true };
@@ -667,8 +804,10 @@
     if (draft === null) return { ok: false, failure: { kind: "field", parameter: "label", reason: "empty", locked: false } };
     const mode = action === SAVE_ACTION.SAVE_AS ? "save-as" : action === SAVE_ACTION.CREATE ? "create" : "update";
     const configuration = payloadOfDraft(draft);
+    const stored = state.configs?.find((item) => item.configId === draft.configId);
+    const orders = state.orders?.map((item) => item.configId === draft.configId && draft.order != null ? { ...item, order: draft.order } : item);
+    if (draft.order != null && draft.order !== stored?.order && !orders?.some((item) => item.configId === draft.configId)) configuration.order = draft.order;
     if (mode === "update") {
-      const stored = state.configs?.find((item) => item.configId === draft.configId);
       if (stored?.sdkProfileId && !draft.sdkProfileId) configuration.sdkProfileId = null;
       if (draft.sdkId === null || draft.sdkId === "" || stored?.sdkId && configuration.sdkId === void 0) {
         configuration.sdkId = "";
@@ -679,7 +818,7 @@
       body: JSON.stringify({
         mode,
         configuration,
-        orders: state.orders,
+        orders,
         base: state.base,
         missingConfigId: draft.configId,
         overwrite
@@ -853,10 +992,60 @@
       openLog: null
     };
   }
+  function originalDraft(state) {
+    const draft = draftOf(state.configs.find((item) => item.configId === state.selectedId));
+    draft.order = state.orders?.find((item) => item.configId === state.selectedId)?.order ?? draft.order;
+    return draft;
+  }
+  var draftText = (draft) => JSON.stringify({
+    ...draft,
+    targetId: draft.targetId || "",
+    sdkId: draft.sdkId ?? null,
+    envLines: draft.envLines.filter((row) => row.key || row.value)
+  });
+  function updatedDrafts(state) {
+    const selected = state.drafts.get(state.selectedId);
+    const draftDirty = !!selected && draftText(selected) !== draftText(originalDraft(state));
+    return { ...state, importSuccess: 0, draftDirty, dirty: draftDirty || Boolean(state.orders?.length) };
+  }
   function editDraft(state, configId, patch) {
-    const draft = state.drafts.get(configId);
+    const draft = state.selectedId === configId ? state.drafts.get(configId) : void 0;
     if (draft === void 0) return state;
-    return { ...state, drafts: new Map(state.drafts).set(configId, applyEdit(draft, patch)), dirty: true };
+    return updatedDrafts({ ...state, drafts: new Map(state.drafts).set(configId, applyEdit(draft, patch)) });
+  }
+  function orderDrafts(state, ids) {
+    const drafts = /* @__PURE__ */ new Map();
+    const orders = [];
+    for (const id of ids) {
+      const draft = state.drafts.get(id);
+      if (draft.configId == null) drafts.set(id, draft);
+      else {
+        const order = (orders.length + 1) * ORDER_STEP;
+        orders.push({ configId: id, order });
+        drafts.set(id, { ...draft, order });
+      }
+    }
+    return updatedDrafts({ ...state, drafts, orders });
+  }
+  function switchDraft(state, selectedId) {
+    const drafts = new Map(state.drafts);
+    if (state.selectedId === NEW_DRAFT_KEY) drafts.delete(NEW_DRAFT_KEY);
+    else if (state.selectedId != null) drafts.set(state.selectedId, originalDraft(state));
+    const creating = selectedId === NEW_DRAFT_KEY;
+    if (creating) drafts.set(selectedId, newDraft());
+    if (!drafts.has(selectedId)) return state;
+    return {
+      ...state,
+      drafts,
+      selectedId,
+      mode: creating ? "create" : "edit",
+      draftDirty: false,
+      dirty: Boolean(state.orders?.length),
+      importSuccess: 0,
+      saveError: state.readOnly ? state.saveError : null,
+      conflict: resetConflicts(),
+      banner: null
+    };
   }
   function reorderDraft(configs, configId, toIndex) {
     const list2 = [...configs];
@@ -3829,6 +4018,7 @@ ${confirmOverwriteText({
       const [changeType, setChangeType] = useState(null);
       const [envHint, setEnvHint] = useState(null);
       const [deletion, setDeletion] = useState(null);
+      const [leave, setLeave] = useState(null);
       const [configFilter, setConfigFilter] = useState("");
       const [scanGroupOptions, setScanGroupOptions] = useState({ ...DEFAULT_SCAN_GROUP_OPTIONS });
       const [scanCollapsed, setScanCollapsed] = useState([]);
@@ -3855,6 +4045,7 @@ ${confirmOverwriteText({
         target2?.focus();
       };
       const restoreListFocus = hooks.useRef?.(false);
+      const leaveTrigger = hooks.useRef?.(null);
       const dismissDelete = () => {
         if (restoreListFocus) restoreListFocus.current = true;
         setDeletion(null);
@@ -3871,6 +4062,16 @@ ${confirmOverwriteText({
       }, []);
       useEffect?.(() => {
         const root = dialog?.current;
+        if (leave) {
+          root?.querySelector('[data-role="editor-leave-cancel"]')?.focus();
+          return;
+        }
+        if (leaveTrigger?.current && !busy) {
+          const trigger = leaveTrigger.current;
+          leaveTrigger.current = null;
+          if (trigger.isConnected) trigger.focus();
+          else focusSelected();
+        }
         if (!deletion && restoreListFocus?.current) {
           restoreListFocus.current = false;
           focusSelected();
@@ -3878,7 +4079,10 @@ ${confirmOverwriteText({
         if (menuOpen) root?.querySelector(".rd-editor__more-menu button:enabled")?.focus({ preventScroll: true });
         if (deletion) root?.querySelector('[data-role="editor-delete-cancel"]')?.focus();
         if (closeConfirm || reloadConfirm) root?.querySelector(".rd-editor-close-cancel, .rd-editor-reload-cancel")?.focus();
-      }, [menuOpen, closeConfirm, reloadConfirm, deletion]);
+      }, [menuOpen, closeConfirm, reloadConfirm, deletion, leave, busy]);
+      useEffect?.(() => {
+        if (selectedId === NEW_DRAFT_KEY) dialog?.current?.querySelector('[data-field="command"]')?.focus();
+      }, [selectedId]);
       useEffect?.(() => {
         if (!scanOpen) return void 0;
         const panel = dialog?.current?.querySelector(".rd-editor__scan");
@@ -3898,7 +4102,7 @@ ${confirmOverwriteText({
         if (!doc?.addEventListener) return void 0;
         const onKey = (event) => {
           if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
-          const root = scanOpen ? dialog?.current?.querySelector(".rd-editor__scan") : deletion ? dialog?.current?.querySelector(".rd-editor__delete") : dialog?.current;
+          const root = scanOpen ? dialog?.current?.querySelector(".rd-editor__scan") : deletion || leave ? dialog?.current?.querySelector('[role="alertdialog"]') : dialog?.current;
           if (event.key === "Tab" && root) {
             const tabbable = [...root.querySelectorAll("button:enabled, input:enabled, select:enabled, textarea:enabled, summary")].filter((node) => node.getClientRects().length && !node.closest("[hidden]"));
             const first = tabbable[0] ?? root;
@@ -3910,6 +4114,12 @@ ${confirmOverwriteText({
             return;
           }
           if (event.key !== "Escape") return;
+          if (leave) {
+            event.preventDefault();
+            event.stopPropagation();
+            setLeave(null);
+            return;
+          }
           if (event.target?.getAttribute?.("data-role") === "editor-config-filter") {
             event.preventDefault();
             event.stopPropagation();
@@ -3955,7 +4165,7 @@ ${confirmOverwriteText({
         };
         doc.addEventListener("keydown", onKey, true);
         return () => doc.removeEventListener("keydown", onKey, true);
-      }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, changeType, selectedId, configFilter, scanOpen, scanBusy, onScanClose, onScanFilter]);
+      }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, leave, changeType, selectedId, configFilter, scanOpen, scanBusy, onScanClose, onScanFilter]);
       const draft = selectedId === null ? void 0 : state.drafts.get(selectedId);
       const disabled = busy === true || state.readOnly === true;
       const rows = [...state.drafts.entries()].map(([id, value]) => {
@@ -4169,10 +4379,26 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const icon = (name) => hooks.toolIcon?.(name);
       const persisted = draft?.configId != null;
       const selectedLabel = rows.find((item) => item.id === selectedId)?.row.label ?? "";
-      const create = () => {
-        onCreate?.();
-        dialog?.current?.querySelector('[data-field="command"]')?.focus();
+      const saveAction = state.mode === "create" ? SAVE_ACTION.CREATE : SAVE_ACTION.UPDATE;
+      const switchTo = (id) => {
+        if (id === NEW_DRAFT_KEY) onCreate?.();
+        else onSelect(id);
       };
+      const requestSwitch = (id, trigger) => {
+        if (busy || leave) return false;
+        if (id === selectedId && id !== NEW_DRAFT_KEY) return true;
+        setCloseConfirm(false);
+        setReloadConfirm(false);
+        if (state.draftDirty) {
+          setMenuOpen(null);
+          if (leaveTrigger) leaveTrigger.current = trigger ?? dialog?.current?.querySelector('[data-editor-action="new"]');
+          setLeave({ id, label: id === NEW_DRAFT_KEY ? "新建配置" : rows.find((item) => item.id === id)?.row.label });
+          return false;
+        }
+        switchTo(id);
+        return true;
+      };
+      const create = () => requestSwitch(NEW_DRAFT_KEY);
       const remove = () => setDeletion({ id: selectedId, name: state.configs?.find((item) => item.configId === selectedId)?.label || selectedLabel, persisted });
       const copy = () => onDuplicate(selectedId);
       const scanReason = scanDisabledReason({ dirty: state.dirty === true, readOnly: state.readOnly === true, busy: busy === true, scanBusy });
@@ -4231,9 +4457,10 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             className: "rd-editor__switch",
             value: selectedId ?? "",
             "aria-label": "切换配置",
+            disabled: busy,
             onChange: (event) => {
               setConfigFilter("");
-              onSelect(event.currentTarget.value);
+              requestSwitch(event.currentTarget.value, event.currentTarget);
             }
           }, rows.map(({ id, row }) => h("option", { key: id, value: id }, row.label || "未命名配置"))) : null,
           h("span", { key: "title", className: "rd-editor__title", title: state.workspace?.path ?? "" }, "运行配置"),
@@ -4332,7 +4559,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             onContextMenu: (event) => {
               event.preventDefault();
               if (disabled) return;
-              if (selectedId !== id) onSelect(id);
+              if (selectedId !== id && !requestSwitch(id, event.currentTarget.querySelector("button"))) return;
               setMenuOpen("list");
             },
             onDragStart: (event) => {
@@ -4361,12 +4588,20 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             className: "rd-editor__row-label",
             "aria-pressed": id === selectedId ? "true" : "false",
             title: row.hidden ? `${row.label}（已隐藏）` : row.label,
-            onClick: () => onSelect(id)
+            disabled: busy,
+            onClick: (event) => {
+              if (selectedId !== id) requestSwitch(id, event.currentTarget);
+            }
           }, row.label),
           row.hidden ? h("span", { className: "rd-editor__hidden", title: "已隐藏" }, icon("hidden")) : null
         ));
       }
       const rightChildren = [];
+      if (state.cleanupNotice) rightChildren.push(h("div", {
+        key: "cleanup",
+        className: "rd-editor__banner",
+        role: "alert"
+      }, state.cleanupNotice));
       if (banner !== null) {
         rightChildren.push(bannerNodeOf(h, {
           banner,
@@ -4420,7 +4655,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             onClick: () => state.dirty === true ? setCloseConfirm(true) : onClose?.()
           }, icon("close") ?? "×"),
           menu("detail", [
-            { id: "save", label: "保存", glyph: "save", run: () => onSave(state.mode === "create" ? SAVE_ACTION.CREATE : SAVE_ACTION.UPDATE) },
+            { id: "save", label: "保存", glyph: "save", run: () => onSave(saveAction) },
             ...persisted ? [listActions[2]] : []
           ])
         ]));
@@ -4432,7 +4667,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           type: "button",
           className: "rd-button rd-button-primary rd-editor-save",
           disabled: disabled || draft === void 0,
-          onClick: () => onSave(state.mode === "create" ? SAVE_ACTION.CREATE : SAVE_ACTION.UPDATE)
+          onClick: () => onSave(saveAction)
         }, busy === true ? "保存中" : "保存"),
         h("button", {
           key: "cancel",
@@ -4497,8 +4732,46 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         onSelectGroup: onScanGroupToggle
       }) : null;
       return h("div", { key: "dialog", ref: dialog, tabIndex: -1, className: "rd-editor", role: "dialog", "aria-modal": true, "aria-label": "配置编辑器" }, [
-        h("div", { key: "left", inert: deletion || scanNode ? true : void 0, className: "rd-editor__left" }, leftChildren),
-        h("div", { key: "right", inert: deletion || scanNode ? true : void 0, className: "rd-editor__right" }, rightChildren),
+        h("div", { key: "left", inert: deletion || leave || scanNode ? true : void 0, className: "rd-editor__left" }, leftChildren),
+        h("div", { key: "right", inert: deletion || leave || scanNode ? true : void 0, className: "rd-editor__right" }, rightChildren),
+        leave ? h(
+          "div",
+          { key: "leave", className: "rd-editor__shade" },
+          h(
+            "div",
+            { className: "rd-editor__delete rd-editor__leave", role: "alertdialog", "aria-modal": true, "aria-labelledby": "rd-leave-title", "aria-describedby": "rd-leave-note" },
+            h("strong", { id: "rd-leave-title" }, `「${selectedLabel}」有未保存的改动`),
+            h("div", { id: "rd-leave-note" }, `切换到「${leave.label}」前，是否保存当前配置？`),
+            h(
+              "div",
+              { className: "rd-confirm__actions" },
+              h("button", {
+                type: "button",
+                className: "rd-button rd-button-primary",
+                disabled,
+                onClick: () => {
+                  setLeave(null);
+                  onSave(saveAction, leave.id);
+                }
+              }, "保存并切换"),
+              h("button", {
+                type: "button",
+                className: "rd-button rd-editor__discard",
+                disabled: busy,
+                onClick: () => {
+                  setLeave(null);
+                  switchTo(leave.id);
+                }
+              }, "放弃并切换"),
+              h("button", {
+                type: "button",
+                className: "rd-button",
+                "data-role": "editor-leave-cancel",
+                onClick: () => setLeave(null)
+              }, "取消")
+            )
+          )
+        ) : null,
         deletion ? h(
           "div",
           { key: "delete", className: "rd-editor__shade" },
@@ -7719,7 +7992,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     const reason = typeof result?.reason === "string" && result.reason !== "" ? result.reason : null;
     return reason ?? "配置文件写入失败";
   }
-  function clearDeletedFailureText({ cleared = 0, failed = 0, result = null }) {
+  function cleanupFailureReason(result) {
     let reason = null;
     if (result?.code === "network") reason = "网络连接失败，请重新加载工作区确认结果";
     else if (result?.code === "http") reason = `服务端返回 HTTP ${result.status}`;
@@ -7727,10 +8000,14 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     else if (result?.code === "config/corrupted") reason = "配置读取损坏";
     else if (result?.code === "state/read-failed") reason = "工作区状态读取失败，请重新加载后再试";
     else if (result?.reason === "log-remove-failed") reason = "原始日志文件删除失败";
+    else if (result?.reason === "write-failed") reason = "运行记录文件写入失败";
     else if (result?.reason === "not-clearable") reason = "记录状态已变化，不能清理";
     else if (typeof result?.reason === "string" && result.reason !== "") reason = result.reason;
     else if (typeof result?.code === "string" && result.code !== "") reason = result.code;
-    if (reason === null) reason = "未知原因";
+    return reason ?? "未知原因";
+  }
+  function clearDeletedFailureText({ cleared = 0, failed = 0, result = null }) {
+    const reason = cleanupFailureReason(result);
     return cleared > 0 ? `已清理 ${cleared} 条已删除配置的记录，${failed} 条清理失败（${reason}）。` : `清理已删除配置失败：${failed} 条未清理（${reason}）。`;
   }
   var BADGE_WORD = Object.freeze({ 准备中: "准备中", 运行中: "运行中", 已停止: "已停止" });
@@ -8936,138 +9213,6 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     };
   }
 
-  // src/lib/order.mjs
-  var ORDER_STEP = 1e3;
-  var SAFE_MIN = Number.MIN_SAFE_INTEGER;
-  var SAFE_MAX = Number.MAX_SAFE_INTEGER;
-  var isSafeInt = (value) => Number.isInteger(value) && value >= SAFE_MIN && value <= SAFE_MAX;
-  function buildUnits({ configs, groups }) {
-    const byGroup = /* @__PURE__ */ new Map();
-    for (const group of groups) byGroup.set(group.name, []);
-    const ungrouped = [];
-    for (const config of configs) {
-      const name = config.group ?? null;
-      if (name === null) ungrouped.push(config);
-      else if (byGroup.has(name)) byGroup.get(name).push(config);
-      else ungrouped.push(config);
-    }
-    const units = [];
-    for (const config of ungrouped) {
-      units.push({ kind: "config", key: config.order, config, group: null });
-    }
-    for (const [name, members] of byGroup) {
-      const group = groups.find((g) => g.name === name);
-      const key = members.length > 0 ? Math.min(...members.map((m) => m.order)) : group.lastOrder;
-      units.push({ kind: "group", key, name, members, group });
-    }
-    return sortUnits(units);
-  }
-  function sortUnits(units) {
-    return [...units].sort((a, b) => {
-      const aEmpty = a.kind === "group" && a.members.length === 0 && a.group.lastOrder === null;
-      const bEmpty = b.kind === "group" && b.members.length === 0 && b.group.lastOrder === null;
-      if (aEmpty !== bEmpty) return aEmpty ? -1 : 1;
-      if (aEmpty && bEmpty) {
-        const ca = a.group.createdSeq ?? 0;
-        const cb = b.group.createdSeq ?? 0;
-        if (ca !== cb) return ca - cb;
-        return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
-      }
-      if (a.key !== b.key) return a.key < b.key ? -1 : 1;
-      if (a.kind !== b.kind) return a.kind === "config" ? -1 : 1;
-      if (a.kind === "config") return a.config.configId < b.config.configId ? -1 : 1;
-      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
-    });
-  }
-  function unitsAreSpaced(units) {
-    let prev = null;
-    for (const unit of units) {
-      if (prev !== null) {
-        if (!isSafeInt(unit.key)) return false;
-        if (unit.key - prev <= 1) return false;
-      } else if (!isSafeInt(unit.key)) return false;
-      prev = unit.key;
-    }
-    return true;
-  }
-  function renumberAll(units) {
-    const configOrder = /* @__PURE__ */ new Map();
-    const groupOrder = /* @__PURE__ */ new Map();
-    let index = 0;
-    for (const unit of units) {
-      const key = index * ORDER_STEP;
-      if (unit.kind === "config") configOrder.set(unit.config.configId, key);
-      else if (unit.members.length === 0) groupOrder.set(unit.name, key);
-      index += 1;
-    }
-    return { configOrder, groupOrder };
-  }
-  function spreadInRange(lo, hi, count) {
-    const span = hi - lo;
-    if (count <= 0) return [];
-    if (!isSafeInt(lo) || !isSafeInt(hi) || span <= count) return null;
-    if (span < count * 2) return null;
-    const step = Math.floor(span / (count + 1));
-    if (step < 1) return null;
-    const out = [];
-    for (let i = 1; i <= count; i += 1) out.push(lo + step * i);
-    return out;
-  }
-  function midpointKey(a, b) {
-    if (!isSafeInt(a) || !isSafeInt(b)) return null;
-    if (b - a <= 1) return null;
-    return Math.floor((a + b) / 2);
-  }
-  function spreadInsideGroup({ units, groupName, memberCount }) {
-    const index = units.findIndex((u) => u.kind === "group" && u.name === groupName);
-    if (index < 0) return { ok: false, reason: "group-not-found" };
-    const unit = units[index];
-    const prev = index > 0 ? units[index - 1].key : null;
-    const next = index + 1 < units.length ? units[index + 1].key : null;
-    const center = unit.members.length === 0 ? unit.group.lastOrder ?? 0 : unit.key;
-    const lo = prev !== null ? prev : center - ORDER_STEP * (memberCount + 1);
-    const hi = next !== null ? next : center + ORDER_STEP * (memberCount + 1);
-    const orders = spreadInRange(lo, hi, memberCount);
-    if (orders === null) return { ok: false, reason: "range-too-tight" };
-    return { ok: true, orders, index };
-  }
-  function shiftGroup({ unit, newKey }) {
-    const oldKey = unit.key;
-    const delta = newKey - oldKey;
-    return unit.members.map((member) => ({ configId: member.configId, order: member.order + delta }));
-  }
-  function keyAtSeriesEnd({ units, atStart }) {
-    if (units.length === 0) return 0;
-    const edge = atStart ? units[0].key : units[units.length - 1].key;
-    const next = atStart ? edge - ORDER_STEP : edge + ORDER_STEP;
-    return isSafeInt(next) ? next : null;
-  }
-  function applyOrderBatch({ configs, groups }, { orders, groupOrders = [] }) {
-    const wanted = new Map(orders.map((item) => [item.configId, item]));
-    const moved = /* @__PURE__ */ new Set();
-    const nextConfigs = configs.map((item) => {
-      const patch = wanted.get(item.configId);
-      if (!patch) return item;
-      const next = { ...item, order: patch.order };
-      if (patch.group !== void 0 && patch.group !== (item.group ?? null)) {
-        moved.add(item.group);
-        moved.add(patch.group);
-        if (patch.group === null) delete next.group;
-        else next.group = patch.group;
-      }
-      return next;
-    });
-    const positions = new Map(groupOrders.map((item) => [item.name, item.lastOrder]));
-    const nextGroups = groups.map((group) => {
-      if (positions.has(group.name)) return { ...group, lastOrder: positions.get(group.name) };
-      if (!moved.has(group.name)) return group;
-      const current = nextConfigs.filter((item) => item.group === group.name);
-      const members = current.length ? current : configs.filter((item) => item.group === group.name);
-      return { ...group, lastOrder: Math.min(...members.map((item) => item.order)) };
-    });
-    return { configs: nextConfigs, groups: nextGroups };
-  }
-
   // src/client-list/drop.js
   var DRAG_THRESHOLD_PX = 4;
   function dragTravelOf({ last, current, distance = 0 }) {
@@ -9899,6 +10044,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const LOG_RECOVER_PAGE_LINES = 200;
       const LOG_RECOVER_MAX_PAGES = 64;
       const LOG_RECOVER_MAX_FAILURES = 3;
+      const SELECTED_RETRY_MIN_MS = 1e3;
+      const SELECTED_RETRY_MAX_MS = 30 * SELECTED_RETRY_MIN_MS;
       const LINE_SCAN_CHUNK = 64 * 1024;
       const STATE_LABEL = {
         queued: "排队中",
@@ -11576,25 +11723,31 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const utf8BytesOf = (text3) => new TextEncoder().encode(String(text3 ?? "")).length;
       function rowsOfPage(page) {
         const source = page?.lines ?? [];
-        const rows = source.map((line) => ({
-          line: line.line,
-          text: stripTrailingCr(line.text),
-          byteStart: line.byteStart,
-          ended: String(line.text).endsWith("\n"),
-          // 日志行自带 stream('stderr' 上错误色);旧响应不带 stream 时保持普通色
-          stream: line.stream === "stderr" ? "stderr" : line.stream === "stdout" ? "stdout" : null
-        }));
-        for (const cut of Array.isArray(page?.truncated) ? page.truncated : []) {
-          if (cut === null || typeof cut !== "object") continue;
-          const row = rows.find((item) => item.byteStart === cut.byteOffset) ?? null;
-          if (row !== null) row.truncated = cut;
-        }
-        return rows;
+        const cuts = Array.isArray(page?.truncated) ? page.truncated : [];
+        return source.map((line, index) => {
+          const byteEnd = source[index + 1]?.byteStart ?? page.nextByte;
+          const truncated = cuts.find((cut) => cut?.byteOffset === line.byteStart);
+          return {
+            line: line.line,
+            // 切口的 CR 仍是行内正文，不能当作 CRLF 去掉。
+            text: truncated ? line.text : stripTrailingCr(line.text),
+            ...truncated && { truncated },
+            byteStart: line.byteStart,
+            byteEnd,
+            ended: index + 1 < source.length || String(line.text).endsWith("\n") || byteEnd > line.byteStart + utf8BytesOf(line.text),
+            stream: line.stream === "stderr" ? "stderr" : line.stream === "stdout" ? "stdout" : null
+          };
+        });
       }
       function joinByLine(previous, next) {
         const byLine = /* @__PURE__ */ new Map();
-        for (const row of previous ?? []) byLine.set(row.line, row);
-        for (const row of next ?? []) byLine.set(row.line, row);
+        const add = (row) => {
+          const prefix = byLine.get(row.line);
+          const contiguous = prefix?.ended === false && typeof prefix.byteEnd === "number" && prefix.byteEnd === row.byteStart;
+          byLine.set(row.line, contiguous ? { ...row, byteStart: prefix.byteStart, text: prefix.text + row.text } : row);
+        };
+        previous?.forEach(add);
+        next?.forEach(add);
         return [...byLine.values()].sort((left, right) => left.line - right.line);
       }
       const betweenLines = (rows, lower, upper) => (rows ?? []).filter((row) => row.line > lower && (upper === null || row.line < upper));
@@ -11638,8 +11791,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (anchorRow !== null && anchorRow.byteStart !== anchor.lineStart) return { step: "truncated", runSeq: pageSeq };
         const firstRow = rows[0] ?? null;
         if (firstRow === null) return { step: "same-generation", truncated: false };
-        if (firstRow.line <= anchor.line + 1) return { step: "same-generation", truncated: false };
-        return { step: "catchup", untilLine: firstRow.line };
+        if (firstRow.line > anchor.line + 1 || firstRow.byteStart > anchor.endByte) return { step: "catchup", untilLine: firstRow.line };
+        return { step: "same-generation", truncated: false };
       }
       function catchupReachesPage(rows, untilLine) {
         if (untilLine === null) return true;
@@ -11802,54 +11955,38 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (index < 0) return { hit: false, holes: [...holes ?? []] };
         return { hit: true, holes: holes.filter((_, at) => at !== index) };
       }
-      function codeUnitSafeCut(text3, cutChars) {
-        const chars = [...String(text3 ?? "")];
-        if (cutChars <= 0) return chars.join("");
-        const kept = chars.slice(Math.max(0, cutChars));
-        return kept.join("");
+      function codeUnitSafeCut(text3, cutBytes) {
+        const value = String(text3 ?? "");
+        if (!(cutBytes > 0)) return value;
+        const bytes = new TextEncoder().encode(value);
+        if (cutBytes >= bytes.length) return "";
+        while (cutBytes > 0 && (bytes[cutBytes] & 192) === 128) cutBytes--;
+        return new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes.subarray(cutBytes));
       }
       function tailPositionOf(lines) {
         const rows = lines ?? [];
         const last = rows[rows.length - 1];
         if (last === void 0) return 0;
+        if (typeof last.byteEnd === "number") return last.byteEnd;
         const end = last.byteStart + utf8BytesOf(last.text);
         return last.ended === false ? end : end + 1;
       }
-      function appendLogText(lines, text3, startByte = null, fromCursor = false) {
-        const merged = (lines ?? []).map((row) => ({ ...row }));
+      function appendLogText(lines, text3, startByte = null) {
+        const merged = [...lines ?? []];
         const parts = String(text3 ?? "").split("\n");
-        const lastAtEntry = merged[merged.length - 1];
-        let freshAtEnd = false;
-        if (fromCursor === false && lastAtEntry !== void 0 && lastAtEntry.ended === true) {
-          const nextLine = lastAtEntry.line + 1;
-          merged.push({
-            line: nextLine,
-            text: "",
-            byteStart: lastAtEntry.byteStart + utf8BytesOf(lastAtEntry.text) + 1,
-            ended: false
-          });
-          freshAtEnd = true;
-        }
-        if (merged.length === 0) {
-          merged.push({ line: 1, text: "", byteStart: typeof startByte === "number" ? startByte : 0, ended: false });
-        }
-        if (fromCursor) {
-          merged[merged.length - 1] = { ...merged[merged.length - 1], ended: true };
-          merged.push({ line: merged[merged.length - 1].line + 1, text: "", byteStart: startByte ?? tailPositionOf(merged), ended: false });
-        } else if (freshAtEnd === true && parts.length > 0 && parts[0] === "") {
-          parts.shift();
-        }
+        const previousEnd = tailPositionOf(merged);
+        let position = startByte ?? previousEnd;
+        let line = merged.at(-1)?.line ?? 0;
         for (let index = 0; index < parts.length; index += 1) {
           const part = parts[index];
-          const tail = merged[merged.length - 1];
-          merged[merged.length - 1] = { ...tail, text: `${tail.text}${part}` };
-          if (index < parts.length - 1) {
-            merged[merged.length - 1] = { ...merged[merged.length - 1], ended: true };
-            merged.push({ line: tail.line + 1, text: "", byteStart: tailPositionOf(merged), ended: false });
-          }
+          const ended = index < parts.length - 1;
+          if (!ended && !part) break;
+          const tail = index === 0 && position === previousEnd && merged.at(-1)?.ended === false ? merged.pop() : { line: ++line, text: "", byteStart: position };
+          position += utf8BytesOf(part) + Number(ended);
+          const value = tail.text + part;
+          if (value !== "") merged.push({ ...tail, text: ended ? stripTrailingCr(value) : value, byteEnd: position, ended });
         }
-        const kept = merged.filter((row) => row.text !== "");
-        return kept.length > LOG_MAX_LINES ? kept.slice(-LOG_MAX_LINES) : kept;
+        return merged.length > LOG_MAX_LINES ? merged.slice(-LOG_MAX_LINES) : merged;
       }
       const stripTrailingCr = (text3) => {
         if (typeof text3 !== "string") return "";
@@ -12083,7 +12220,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const [capGap, setCapGap] = useState(false);
         const flowRef = useRef(null);
         const pendingFrames = useRef([]);
-        const openingRef = useRef(0);
+        const openingRef = useRef(null);
         const goneRef = useRef(false);
         const aliveRef = useRef(true);
         const searchRef = useRef(searchState);
@@ -12133,21 +12270,34 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const fromCursor = frame.startByte <= before;
           const end = typeof frame.endByte === "number" ? frame.endByte : before + utf8BytesOf(text3);
           cursor.current = floor !== null && end > floor ? floor : end;
-          setLines((previous) => appendLogText(previous, text3, fromCursor ? before : frame.startByte, previous.length > 0));
+          setLines((previous) => appendLogText(previous, text3, fromCursor ? before : frame.startByte));
+        }, []);
+        const cancelOpening = useCallback(() => {
+          if (!openingRef.current) return;
+          openingRef.current.abort();
+          openingRef.current = null;
+          setInFlight((count) => count - 1);
         }, []);
         const reload = useCallback(async () => {
           if (noRecord === true) return;
           if (pageSession.replayPending === true) return;
-          openingRef.current += 1;
+          cancelOpening();
+          const opening = new AbortController();
+          openingRef.current = opening;
           setInFlight((count) => count + 1);
           let result;
           try {
-            result = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`);
+            result = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`, { signal: opening.signal });
+          } catch (error2) {
+            if (opening.signal.aborted) return;
+            throw error2;
           } finally {
-            openingRef.current = Math.max(0, openingRef.current - 1);
-            setInFlight((count) => count - 1);
+            if (openingRef.current === opening) {
+              openingRef.current = null;
+              setInFlight((count) => count - 1);
+            }
           }
-          if (!aliveRef.current || seqOrderOf(result.runSeq, seqRef.current) === "stale") return;
+          if (opening.signal.aborted || !aliveRef.current || seqOrderOf(result.runSeq, seqRef.current) === "stale") return;
           if (result.ok === false) {
             if (RECOVER_GONE.includes(result.code)) {
               goneRef.current = true;
@@ -12192,10 +12342,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           pendingFrames.current = [];
           for (const frame of pending) {
             if (frame.runSeq !== seqRef.current) continue;
-            if (typeof frame.startByte === "number" && frame.startByte < cursor.current) continue;
             takeOutput(frame);
           }
-        }, [runId, noRecord, clearGaps, takeOutput]);
+        }, [runId, noRecord, clearGaps, takeOutput, cancelOpening]);
         const loadEarlier = useCallback(async () => {
           if (upInFlight.current || atStartRef.current) return;
           const first = linesRef.current[0];
@@ -12255,13 +12404,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             };
             const failed = (code) => {
               if (!current()) return;
-              if (code === "log/unreadable" && recoveryRef.current.progress === RECOVER.retry) flushStaged();
+              if (recoveryRef.current.progress === RECOVER.retry) flushStaged();
               setError(code ?? "log/unreadable");
               recoveryRef.current = recoveryAfterFailure(recoveryRef.current, triggeredBy);
             };
             try {
               recoveryRef.current = recoveryOnDisconnect(recoveryRef.current, linesRef.current, seqRef.current);
-              const { anchor } = recoveryRef.current;
+              const anchor = recoveryRef.current.anchor ?? (loaded ? { runSeq: seqRef.current, line: 0, lineStart: 0, endByte: 0 } : null);
+              const partial = linesRef.current.at(-1)?.ended === false;
               let page;
               try {
                 page = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`);
@@ -12306,7 +12456,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               if (outcome.step === "catchup") {
                 recoveryRef.current = { ...recoveryRef.current, progress: RECOVER.catchup, untilLine: outcome.untilLine };
                 const inserted = [];
-                let from = anchor.endByte;
+                let from = partial ? anchor.lineStart : anchor.endByte;
                 let pages = 0;
                 let hole = false;
                 let joined = false;
@@ -12338,36 +12488,26 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                     untilLine: outcome.untilLine,
                     pageFirstByte: caught.firstLineByte
                   });
-                  if (picked.continuation !== null) {
-                    const tail2 = picked.continuation;
-                    setLines(
-                      (previous) => previous.map(
-                        (row) => row.line === anchor.line ? { ...row, text: `${row.text}${tail2.text}`, ended: true } : row
-                      )
-                    );
-                    linesRef.current = linesRef.current.map(
-                      (row) => row.line === anchor.line ? { ...row, text: `${row.text}${tail2.text}`, ended: true } : row
-                    );
-                  }
+                  if (picked.continuation !== null) inserted.push(picked.continuation);
                   inserted.push(...picked.rows);
                   const stop2 = catchupEndOf({ reached: joined, hole, pages });
                   if (stop2.done) {
                     if (stop2.reason === "hole") setCatchupGap({ afterLine: anchor.line, beforeLine: outcome.untilLine });
                     if (stop2.reason === "cap") setCapGap(true);
-                    const covered = new Set(inserted.map((row) => row.line));
-                    rows = rows.filter((row) => !covered.has(row.line));
-                    rows = joinByLine(inserted, rows);
                     break;
                   }
                   const advanced = typeof caught.nextByte === "number" ? caught.nextByte : from;
                   if (advanced <= from) break;
                   from = advanced;
                 }
+                rows = joinByLine(inserted, rows);
               }
-              const shown = joinByLine(linesRef.current, rows);
+              const shown = end < cursor.current ? linesRef.current : joinByLine(linesRef.current, rows);
               linesRef.current = shown;
               setLines(shown);
-              cursor.current = end;
+              cursor.current = Math.max(cursor.current, end);
+              openedClearedRef.current = page.cleared === true || openedClearedRef.current;
+              setLoaded(true);
               if (stopped()) readFloor.current = Math.max(readFloor.current, end);
               flushStaged();
               recoveryRef.current = { ...recoveryState(), failures: fromConnection ? 0 : recoveryRef.current.failures };
@@ -12376,7 +12516,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               if (flowRef.current === token) flowRef.current = null;
             }
           },
-          [runId, catchupPage, reload, takeOutput]
+          [runId, catchupPage, reload, takeOutput, loaded]
         );
         const [viewBottom, setViewBottom] = useState(true);
         const [clearedView, setClearedView] = useState(false);
@@ -12616,7 +12756,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               return;
             }
             if (kind !== "output" || stopped()) return;
-            if (openingRef.current > 0) {
+            if (openingRef.current !== null) {
               pendingFrames.current.push(frame);
               return;
             }
@@ -12633,7 +12773,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             const trigger = recoverTriggerOf({
               cursor: cursor.current,
               startByte: frame.startByte,
-              opening: openingRef.current > 0,
+              opening: openingRef.current !== null,
               progress: recoveryRef.current.progress,
               flow: flowRef.current !== null,
               failures: recoveryRef.current.failures
@@ -12658,49 +12798,61 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         handleFrameRef.current = handleFrame;
         scheduleRecoveryRef.current = (triggeredBy, fromConnection = false) => {
           if (flowRef.current !== null) return;
+          if (fromConnection && openingRef.current) {
+            cancelOpening();
+            for (const frame of pendingFrames.current) stageOrDeliver(frame);
+            pendingFrames.current = [];
+          }
           const token = /* @__PURE__ */ Symbol();
           flowRef.current = token;
           void Promise.resolve().then(() => runRecovery(token, triggeredBy, fromConnection));
         };
         const seqForStream = typeof runSeq === "number" ? runSeq : null;
         const gate = pageSession.replayGate;
-        const [dropped, setDropped] = useState(0);
         useEffect(() => {
-          if (pageSession.replayPending === true) return void 0;
-          if (noRecord === true) return void 0;
-          let opened = false;
-          let closed = false;
+          if (pageSession.replayPending || noRecord) return void 0;
+          let disposed = false;
+          let timer = null;
+          let delay = SELECTED_RETRY_MIN_MS;
+          let close = null;
           const drop = () => {
-            if (closed) return;
-            closed = true;
-            close();
+            disposed = true;
+            if (timer !== null) clearTimeout(timer);
+            close?.();
+          };
+          const connect = (reconnecting) => {
+            timer = null;
+            if (disposed || pageSession.replayPending || gate !== pageSession.replayGate || goneRef.current) return;
+            const url = frameStreamUrl({ runId, runSeq: seqForStream, atByte: cursor.current });
+            const current = () => !disposed && close === disconnect;
+            const disconnect = openFrameStream(url, {
+              frame: (frame) => {
+                if (!current()) return;
+                if (frame?.kind === "output") delay = SELECTED_RETRY_MIN_MS;
+                handleFrameRef.current(frame);
+              },
+              open: () => {
+                if (current() && reconnecting) scheduleRecoveryRef.current("connection", true);
+              },
+              error: () => {
+                if (!current()) return;
+                close = null;
+                disconnect();
+                if (pageSession.replayPending || goneRef.current) return;
+                flowRef.current = null;
+                timer = setTimeout(() => connect(true), delay);
+                delay = Math.min(SELECTED_RETRY_MAX_MS, delay * 2);
+              }
+            });
+            close = disconnect;
           };
           pageSession.dropSelected = drop;
-          const url = frameStreamUrl({ runId, runSeq: seqForStream, atByte: cursor.current });
-          const close = openFrameStream(url, {
-            frame: (frame) => {
-              if (!closed) handleFrameRef.current(frame);
-            },
-            open: () => {
-              if (opened) scheduleRecoveryRef.current("connection", true);
-              opened = true;
-            },
-            error: () => {
-              if (closed) return;
-              closed = true;
-              close();
-              if (recoveryRef.current.progress === RECOVER.idle) {
-                recoveryRef.current = recoveryOnDisconnect(recoveryRef.current, linesRef.current, seqRef.current);
-              }
-              if (pageSession.replayPending === true) setDropped((value) => value + 1);
-            }
-          });
+          connect(false);
           return () => {
-            closed = true;
-            close();
+            drop();
             if (pageSession.dropSelected === drop) pageSession.dropSelected = null;
           };
-        }, [runId, noRecord, seqForStream, gate, dropped]);
+        }, [runId, noRecord, seqForStream, gate]);
         useEffect(() => {
           aliveRef.current = true;
           goneRef.current = false;
@@ -12725,6 +12877,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           }
           return () => {
             aliveRef.current = false;
+            openingRef.current?.abort();
           };
         }, [runId, noRecord, reload, clearGaps]);
         const lastGate = useRef(pageSession.replayPending ? null : gate);
@@ -13032,12 +13185,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             const probed = boundWorkspace === null ? probeTarget : { target: boundWorkspace, hint: { workspaceId: boundWorkspace.workspaceId ?? boundWorkspace.id, title: boundWorkspace.title } };
             if (generation !== pageGeneration) return;
             const hinted = boundWorkspace ?? probed.target ?? (probeTarget.target === null ? pageSession.hostWorkspace : null);
-            const target = hinted === null ? null : { id: hinted.workspaceId, path: hinted.path, title: hinted.title };
-            pageSession.hostWorkspace = target === null ? null : { ...target, workspaceId: target.id, staleRefresh: pageSession.hostWorkspace?.staleRefresh === true };
+            const target = hinted === null ? null : { id: hinted.workspaceId ?? hinted.id, path: hinted.path, title: hinted.title };
+            if (boundWorkspace === null) pageSession.hostWorkspace = target === null ? null : { ...target, workspaceId: target.id, staleRefresh: pageSession.hostWorkspace?.staleRefresh === true };
             const plan2 = planTargetRead({ target, loaded: pageSession.state.loaded });
             if (plan2.action !== "read") {
-              const globalRuns = pageSession.state.loaded === null ? readRunsResponse(await fetchJson("/runs").catch(() => ({ ok: false, code: "network" })), probed.hint) : null;
+              const body = pageSession.state.loaded === null ? await fetchJson("/runs").catch(() => ({ ok: false, code: "network" })) : null;
               if (current()) {
+                if (channelUnavailable(body)) return;
+                const globalRuns = readRunsResponse(body, probed.hint);
                 pageSession.state = applyReadResult(pageSession.state, { target: probed.target, scan: null, runs: null });
                 if (globalRuns?.ok) {
                   pageSession.state = { ...pageSession.state, runs: globalRuns.runs, runsLoaded: true, preparing: globalRuns.preparing ?? null };
@@ -13049,12 +13204,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             }
             const readId = probed.hint.workspaceId ?? target?.id ?? null;
             const scanBody = await fetchJson(probe === true ? "/scan?probe=1" : "/scan", null, readId).catch((error) => ({ ok: false, code: "network", reason: String(error?.message ?? error) }));
-            if (current() === false) return;
+            if (current() === false || channelUnavailable(scanBody)) return;
             const [runsBody, settingsBody] = await Promise.all([
               fetchJson("/runs", null, readId).catch((error) => ({ ok: false, code: "network", reason: String(error?.message ?? error) })),
               fetchJson("/settings").catch((error) => ({ ok: false, code: "network", reason: String(error?.message ?? error) }))
             ]);
-            if (current() === false) return;
+            if (current() === false || channelUnavailable(runsBody) || channelUnavailable(settingsBody)) return;
             const settingsCorrupted = settingsBody?.code === "store/corrupted" && settingsBody.store === "settings";
             const settingsPath = settingsCorrupted && typeof settingsBody.path === "string" && settingsBody.path !== "" ? settingsBody.path : null;
             const readSettings = settingsBody?.ok === true || settingsCorrupted;
@@ -13070,7 +13225,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               runs: pageSession.state.runs,
               loadedPath: pageSession.state.loaded?.path ?? null
             });
-            if (clearFeedback === true) pageSession.notices = [];
+            if (clearFeedback === true) pageSession.notices = boundWorkspace ? pageSession.notices.filter((item) => item.kind === "clearDeleted") : [];
             else pageSession.notices = pageSession.notices.filter((item) => item.kind === "reject" && item.rejectId !== rejectToken);
             if (clearFeedback === true || pageSession.rejectToken === rejectToken) pageSession.rejected = null;
             pageSession.runsReady = true;
@@ -13227,6 +13382,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             offWorkspace?.();
           };
         }, []);
+        function channelUnavailable(body) {
+          if (body?.ok !== false || body.reason !== "subprocess-unavailable") return false;
+          pageSession.state = { ...pageSession.state, notice: body.message, staleError: body.reason };
+          bump();
+          return true;
+        }
         const reloadRef = useRef(reload);
         reloadRef.current = reload;
         const moreRef = useRef(null);
@@ -13512,6 +13673,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         };
         const renderEditorOverlayRef = useRef(() => {
         });
+        const switchEditorDraft = (id) => {
+          const now = pageSession.editorState;
+          if (!now || pageSession.editorBusy || now.readOnly && id === NEW_DRAFT_KEY) return;
+          pageSession.editorState = switchDraft(now, id);
+          renderEditorOverlayRef.current();
+        };
         renderEditorOverlayRef.current = () => {
           const host = pageSession.editorHost;
           const current = pageSession.editorState;
@@ -13555,43 +13722,22 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               pageSession.editorState = { ...latest, targets: payload.targets ?? [], sdks: payload.sdks ?? [], sdkProfiles: payload.sdkProfiles ?? [], settingsCorrupted: false };
               renderEditorOverlayRef.current();
             },
-            onCreate: () => {
-              const now = pageSession.editorState;
-              if (!now || now.readOnly || pageSession.editorBusy) return;
-              const drafts = new Map(now.drafts);
-              if (!drafts.has(NEW_DRAFT_KEY)) drafts.set(NEW_DRAFT_KEY, newDraft());
-              pageSession.editorState = { ...now, drafts, selectedId: NEW_DRAFT_KEY, mode: "create", saveError: null, importSuccess: 0 };
-              renderEditorOverlayRef.current();
-            },
+            onCreate: () => switchEditorDraft(NEW_DRAFT_KEY),
             onDelete: deleteEditorConfig,
             onEdit: (configId, patch) => {
               const now = pageSession.editorState;
-              const draft = now?.drafts.get(configId);
-              if (draft === void 0 || now.selectedId !== configId) return;
-              const drafts = new Map(now.drafts);
-              drafts.set(configId, applyEdit(draft, patch));
-              pageSession.editorState = { ...now, drafts, dirty: true, edited: new Set(now.edited).add(configId), importSuccess: 0 };
-              pageSession.editorRenderQueued = false;
+              if (!now || pageSession.editorBusy || now.readOnly) return;
+              pageSession.editorState = editDraft(now, configId, patch);
               renderEditorOverlayRef.current();
             },
-            onSelect: (configId) => {
-              const now = pageSession.editorState;
-              if (now === null || pageSession.editorBusy) return;
-              const selected = now.drafts.get(configId);
-              if (!selected) return;
-              pageSession.editorState = { ...now, selectedId: configId, mode: selected.configId == null ? "create" : "edit" };
-              pageSession.editorRenderQueued = false;
-              renderEditorOverlayRef.current();
-            },
-            onSave: (action) => void submitEditorSave(action),
+            onSelect: switchEditorDraft,
+            onSave: (action, nextId) => void submitEditorSave(action, nextId),
             onReorder: (source, target, after) => {
               const now = pageSession.editorState;
               if (source === target || now?.drafts.get(source)?.configId == null || now.drafts.get(target)?.configId == null) return;
               const ids = [...now.drafts.keys()].filter((id) => id !== source);
               ids.splice(ids.indexOf(target) + Number(after), 0, source);
-              const drafts = new Map(ids.map((id) => [id, now.drafts.get(id)]));
-              const orders = [...drafts.values()].filter((row) => row.configId != null).map(({ configId }, index) => ({ configId, order: (index + 1) * 1e3 }));
-              pageSession.editorState = { ...now, drafts, orders, dirty: true };
+              pageSession.editorState = orderDrafts(now, ids);
               pageSession.editorRenderQueued = false;
               renderEditorOverlayRef.current();
             },
@@ -13607,7 +13753,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               scheduleOverlayRender();
             },
             onDuplicate: (configId) => void duplicateConfig(configId),
-            onOverwrite: () => void submitEditorOverwrite(),
+            onOverwrite: () => void submitEditorSave(null, null, true),
             onReload: () => {
               const now = pageSession.editorState;
               if (now === null) return;
@@ -13650,69 +13796,53 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (generation !== pageGeneration) return;
           bump();
         };
-        const submitEditorSave = async (action) => {
-          const current = pageSession.editorState;
+        const submitEditorSave = async (action, nextId = null, overwrite = false) => {
+          let current = pageSession.editorState;
           const bound = current?.boundWorkspace ?? null;
-          if (current === null || bound === null || current.readOnly === true) return;
+          if (current === null || bound === null || current.readOnly || pageSession.editorBusy) return;
           const generation = pageGeneration;
+          const request = (path, init) => fetchJson(path, init, bound.id);
           pageSession.editorBusy = true;
           renderEditorOverlayRef.current();
           try {
-            const result = await submitSave({
-              state: current,
-              action,
-              request: (path, init) => fetchJson(path, init, bound.id)
-            });
+            if (overwrite) {
+              const checked = await recheckBeforeOverwrite({ state: current, request });
+              if (generation !== pageGeneration) return;
+              if (!checked.ok) {
+                pageSession.editorState = applySaveFailure(current, { kind: "internal", text: checked.reason ?? "保存失败" });
+                return;
+              }
+              current = checked.state;
+            }
+            const result = overwrite ? await submitOverwrite({ state: current, request }) : await submitSave({ state: current, action, request });
             if (generation !== pageGeneration) return;
             if (result.ok !== true) {
               pageSession.editorState = applySaveFailure(current, result.failure ?? result.result ?? null);
               return;
             }
-            pageSession.editorState = null;
-            pageSession.editorScan = null;
-            pageSession.dropSelected?.();
-            await closeEditorAfterWrite(bound, generation);
-          } finally {
-            if (generation === pageGeneration) {
-              pageSession.editorBusy = false;
-              renderEditorOverlayRef.current();
-            }
-          }
-        };
-        const submitEditorOverwrite = async () => {
-          const current = pageSession.editorState;
-          const bound = current?.boundWorkspace ?? null;
-          if (current === null || bound === null) return;
-          const generation = pageGeneration;
-          pageSession.editorBusy = true;
-          renderEditorOverlayRef.current();
-          try {
-            const checked = await recheckBeforeOverwrite({
-              state: current,
-              request: (path, init) => fetchJson(path, init, bound.id)
-            });
-            if (generation !== pageGeneration) return;
-            if (checked.ok !== true) {
-              pageSession.editorState = applySaveFailure(current, {
-                kind: "internal",
-                text: checked.reason ?? "保存失败",
-                locked: false
-              });
-              return;
-            }
-            const result = await submitOverwrite({
-              state: checked.state,
-              request: (path, init) => fetchJson(path, init, bound.id)
-            });
-            if (generation !== pageGeneration) return;
-            if (result.ok !== true) {
-              pageSession.editorState = applySaveFailure(checked.state, result.failure ?? result.result ?? null);
+            if (nextId !== null) {
+              const opened = await openConfigEditor({
+                entry: nextId === NEW_DRAFT_KEY ? "toolbar" : "manage",
+                configId: nextId,
+                request
+              }).catch(() => null);
+              if (generation !== pageGeneration) return;
+              if (!opened?.ok || !opened.state.base || opened.state.selectedId !== nextId) {
+                pageSession.editorState = applySaveFailure({ ...current, readOnly: true, dirty: false, draftDirty: false }, {
+                  kind: "internal",
+                  text: "当前配置已保存，但无法切换。请关闭并重新打开编辑器。"
+                });
+                return;
+              }
+              pageSession.editorState = { ...opened.state, boundWorkspace: bound, cleanupNotice: current.cleanupNotice };
               return;
             }
             pageSession.editorState = null;
             pageSession.editorScan = null;
-            pageSession.dropSelected?.();
             await closeEditorAfterWrite(bound, generation);
+          } catch {
+            if (generation !== pageGeneration || !pageSession.editorState) return;
+            pageSession.editorState = applySaveFailure(current, { kind: "internal", text: "保存失败，请检查连接后重试。" });
           } finally {
             if (generation === pageGeneration) {
               pageSession.editorBusy = false;
@@ -13722,6 +13852,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         };
         const deleteEditorConfig = async (id) => {
           const current = pageSession.editorState;
+          const host = pageSession.editorHost;
           const bound = current?.boundWorkspace;
           const draft = current?.drafts.get(id);
           if (!bound || !draft || current.selectedId !== id || current.readOnly || pageSession.editorBusy) return "当前配置不能删除";
@@ -13740,27 +13871,33 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 return `删除失败：${result?.detail || result?.reason || result?.code || "请重试"}`;
               }
             }
-            if (pageSession.editorState !== current) return null;
-            const drafts = new Map(current.drafts);
+            const latest = pageSession.editorState;
+            if (pageSession.editorHost !== host || latest?.boundWorkspace !== bound || latest.selectedId !== id) return null;
+            const drafts = new Map(latest.drafts);
             const index = [...drafts.keys()].indexOf(id);
             drafts.delete(id);
             if (drafts.size === 0) drafts.set(NEW_DRAFT_KEY, newDraft());
             const selectedId = [...drafts.keys()][Math.min(index, drafts.size - 1)];
-            const edited = new Set(current.edited);
-            edited.delete(id);
-            const orders = current.orders?.filter((item) => item.configId !== id);
+            const orders = latest.orders?.filter((item) => item.configId !== id);
+            let cleanupNotice = latest.cleanupNotice;
+            if (result?.cleanupFailures?.length) {
+              const failures = result.cleanupFailures.map((item) => `${item.runId}（${cleanupFailureReason(item)}）`).join("、");
+              cleanupNotice = `配置已删除，以下运行记录未清理：${failures}。关闭编辑器后，可在看板「更多」中选择「清理已删除配置」重试。`;
+              pushNotice(cleanupNotice, { kind: "clearDeleted" });
+            }
             pageSession.editorState = {
-              ...current,
+              ...latest,
               drafts,
               selectedId,
-              edited,
               orders,
-              dirty: edited.size > 0 || Boolean(orders?.length),
+              draftDirty: false,
+              dirty: Boolean(orders?.length),
+              cleanupNotice,
               mode: drafts.get(selectedId).configId == null ? "create" : "edit",
-              configs: current.configs.filter((item) => item.configId !== id),
+              configs: latest.configs.filter((item) => item.configId !== id),
               saveError: null,
-              revision: result?.revision ?? current.revision,
-              base: result?.base ?? current.base
+              revision: result?.revision ?? latest.revision,
+              base: result?.base ?? latest.base
             };
             return null;
           } catch (error) {
@@ -13824,6 +13961,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             });
             if (generation !== pageGeneration) return;
             if (opened.ok !== true) {
+              if (channelUnavailable(opened)) return;
               pageSession.state = { ...pageSession.state, staleError: opened.reason ?? opened.code ?? "editor/open-failed" };
               return;
             }
@@ -13978,6 +14116,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               bump();
             }
             if (result?.ok !== true) {
+              if (channelUnavailable(result)) return result;
               if (WRITE_ACTIONS.has(action) === false) {
                 reject({ configId: args.configId, label: args.label }, result ?? { code: "internal" });
               }
@@ -15298,7 +15437,7 @@ ${state.loaded.path ?? ""}`;
                     }, "复制路径")
                   ])
                 ]) : null,
-                state.loaded === null ? h("div", { className: "rd-empty", "data-role": "no-workspace" }, "打开一个工作区后点重新加载") : null,
+                state.loaded === null && state.staleError !== "subprocess-unavailable" ? h("div", { className: "rd-empty", "data-role": "no-workspace" }, "打开一个工作区后点重新加载") : null,
                 listSearchEmpty ? h("div", { className: "rd-empty rd-list-search-empty", "data-role": "list-search-empty" }, [
                   h("div", { key: "text" }, "没有匹配的运行配置"),
                   h("button", {

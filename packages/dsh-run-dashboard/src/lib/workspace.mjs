@@ -19,11 +19,13 @@ import { join, resolve } from 'node:path'
 import { configsFingerprintOf, digestOfConfig, semanticKeyOfConfig, semanticKeyOfTask, taskFileFingerprintOf, taskLabelOf } from './config-task.mjs'
 import {
   emptyLedger,
+  ledgerToDisk,
   readSupplement,
   retiredIdsOf,
   storageWritableOf,
   supplementPathOf,
   validateConfigId,
+  validateLedgerShape,
   vscodeDirProbe,
   writeSupplement,
   writeFailReasonOf,
@@ -43,17 +45,12 @@ export const SCAN_ATTEMPTS = 3
 
 const locksByWorkspace = new Map()
 
-// 锁键:同一个工作区的不同拼写落同一个键,不同工作区绝不合并。
-// Windows 上路径大小写与分隔符不区分,折叠后才是「同一个工作区」;POSIX 上大小写是两个不同的目录,
-// 只做 resolve 归一、保留大小写——全路径 toLowerCase 会让 /ws/App 与 /ws/app 共享锁与 seq。
-const isWindows = process.platform === 'win32'
-const lockKeyOf = (workspace) => {
-  const normalized = resolve(String(workspace ?? '')).replace(/[\\/]+$/, '')
-  return isWindows ? normalized.replace(/\\/g, '/').toLowerCase() : normalized
-}
+// 状态按登记路径隔离；Windows 上大小写不同的路径可以串行写，但不能共用退役队列和序号。
+const workspaceKey = workspace => resolve(String(workspace ?? ''))
 
 function lockOf(workspace) {
-  const key = lockKeyOf(workspace)
+  const path = workspaceKey(workspace)
+  const key = process.platform === 'win32' ? path.toLowerCase() : path
   let state = locksByWorkspace.get(key)
   if (state === undefined) {
     state = { tail: Promise.resolve(), depth: 0, phase: 'idle', epoch: 0 }
@@ -280,7 +277,7 @@ export function createWorkspaceStore({
 
   function deferRetirement(workspace, configId) {
     if (!workspace || !configId) return
-    const key = lockKeyOf(workspace)
+    const key = workspaceKey(workspace)
     if (!pendingRetirements.has(key)) pendingRetirements.set(key, new Set())
     pendingRetirements.get(key).add(configId)
   }
@@ -295,20 +292,20 @@ export function createWorkspaceStore({
 
   // seq 倒退检测:相等不算倒退(另一进程可能刚到同一个值)
   function seqRegressedOf(workspace, revision) {
-    const previous = lastSeq.get(lockKeyOf(workspace))
+    const previous = lastSeq.get(workspaceKey(workspace))
     return previous !== undefined && typeof revision === 'number' && revision < previous
   }
 
   function rememberSeq(workspace, revision) {
     if (typeof revision !== 'number') return
-    const key = lockKeyOf(workspace)
+    const key = workspaceKey(workspace)
     // 用户移除整个 txn 后从 1 重新起算；记录最后一次实际提交，不取历史最大值。
     lastSeq.set(key, revision)
   }
 
   // 「锁内一次完整读取」:形状、迁移状态、对账、seq 都判完,给调用方一个可信快照或一个明确异常
   async function loadLocked(workspace, { notes = [], flush = true } = {}) {
-    const key = lockKeyOf(workspace)
+    const key = workspaceKey(workspace)
     const pending = flush && pendingRetirements.get(key)
     const batch = pending ? [...pending] : []
     const loaded = await loadOnce(workspace)
@@ -527,16 +524,9 @@ export function createWorkspaceStore({
   // r24 的豁免只免除「旧归属」,不免除最终候选:新增/复制的配置同样要在落盘后指得准,
   // 否则两条配置指向同一条任务、或指向内容不同的任务,写盘时就分不清该改哪条。
   // 候选任务文件 = 本次写进去的那份(投影事务)或磁盘上那份(账本事务)
-  function landedTaskLabelsOf(configs, tasksText, loaded) {
+  function landedTaskLabelsOf(configs, candidateTasks, rewrites) {
     // 只有投影事务才比对内容:任务文件跟着这次提交一起重写,配置与任务必然一致。
     // 账本事务不动任务文件,此刻任务里还是旧内容(改命令正是这种),拿它比会把每次改命令都判成损坏
-    const rewrites = typeof tasksText === 'string'
-    let candidateTasks = loaded.tasks.tasks
-    if (rewrites === true) {
-      const parsed = parseTasksText(tasksText)
-      if (parsed.ok === false) return { ok: false, detail: 'candidate-tasks-unparseable' }
-      candidateTasks = Array.isArray(parsed.value?.tasks) ? parsed.value.tasks : []
-    }
     for (const config of configs ?? []) {
       const label = taskLabelOf(config)
       if (label === '') continue
@@ -613,6 +603,11 @@ export function createWorkspaceStore({
       // 用户把任务改名了:候选文件里先把 taskLabel 改成那个任务现在的名字(r24 L193 第二种情形)
       if (checked.adoptTaskLabel !== undefined) checkedLedger.configs[index] = { ...config, task: { ...(config.task ?? {}), taskLabel: checked.adoptTaskLabel } }
     }
+    const projection = typeof tasksText === 'string' ? parseTasksText(tasksText) : null
+    if (projection && (!projection.ok || (projection.value.tasks !== undefined && !Array.isArray(projection.value.tasks)))) {
+      return { ok: false, code: 'config/invalid', reason: projection.reason ?? 'shape-invalid', detail: 'candidate-tasks-unparseable' }
+    }
+    const candidateTasks = projection ? projection.value.tasks ?? [] : loaded.tasks.tasks
     // 最终候选的唯一归属:两条配置的 taskLabel 指向同一个名字就是不合法,
     // 不论它们各自的 digest 对得上谁 —— 写盘只按名字定位,重名等于两条配置抢一条任务
     if (checkedLedger !== null) {
@@ -627,9 +622,10 @@ export function createWorkspaceStore({
       // 本次明确申报例外的配置(新建/复制/重建):它们的 taskLabel 由这次写盘按新任务名写入,
       // 候选唯一性只在「非例外」的配置之间判 —— 例外配置自己带来的新任务名不参与抢
       const regular = checkedLedger.configs.filter((config) => exemptOf(exempt, config, beforeConfigs) === null)
-      const landed = landedTaskLabelsOf(regular, tasksText, loaded)
+      const landed = landedTaskLabelsOf(regular, candidateTasks, projection !== null)
       if (landed.ok === false) return { ok: false, code: 'config/corrupted', reason: 'taskLabel-mismatch', detail: landed.detail }
     }
+    const candidateFingerprint = taskFileFingerprintOf(candidateTasks)
     if (ledger !== null) {
       const groups = checkedLedger.groups ?? []
       // txn 契约(r24 L140):{ seq, state:"committed", tasksDigest, configsDigest }。
@@ -637,22 +633,23 @@ export function createWorkspaceStore({
       const txn = {
         seq: (loaded.revision ?? 0) + 1,
         state: 'committed',
-        tasksDigest: taskFileFingerprintOf(loaded.tasks.tasks),
+        tasksDigest: candidateFingerprint,
         configsDigest: configsFingerprintOf({ configs: checkedLedger.configs ?? [], groups }),
       }
       ledger = { ...checkedLedger, groups, txn }
+      // 先按读取规则验证即将落盘的形态，避免投影已经替换才发现账本不可读。
+      const candidate = validateLedgerShape(ledgerToDisk(ledger))
+      if (!candidate.ok) return { ok: false, code: 'config/invalid', reason: candidate.reason, detail: candidate.detail }
     }
     // 投影事务:任务文件先落盘,再落补充文件(第 3 节「写盘的通用规则」)。
     // 事务开始前先把任务文件的原样记下来:恢复写回去的是**原始字节**,不是按内存账本重新生成
     // ——重新生成会把用户在 VS Code 里刚加的、还没被读取到的内容抹掉
-    let tasksDigest = null
     const tasksBefore = loaded.tasksText ?? null
     let tasksWritten = false
-    if (typeof tasksText === 'string') {
+    if (projection) {
       // r24 L143:候选任务文件的语义指纹与磁盘上现有的相等就跳过这个文件的写入。
       // 账本事务(隐藏、排序、分组、改 targetId、改生命周期字段)本来不该重写任务文件;
       // 调用方算出的候选与磁盘语义相同时不写,就没有「写完一个、另一个还没写」的崩溃窗口
-      const candidateFingerprint = fingerprintOfTasksText(tasksText)
       // 指纹相等还不够:version 补齐与 type 修回不在指纹口径里(见 needsProjectionNormalization)。
       // 候选与**磁盘**两侧都必须已经规范化完毕才允许跳过只查候选的话,
       // 「磁盘上 version 缺失 / type 被改、候选已修好」会因为任务指纹恰好相等而被判定无需写,
@@ -660,22 +657,15 @@ export function createWorkspaceStore({
       // 两侧认的 DSH 任务名不同:候选看这次提交后的配置,磁盘看磁盘上原账本
       const candidateLabels = managedTaskLabels(ledger ?? loaded.ledger)
       const diskLabels = managedTaskLabels(loaded.ledger)
-      const projectionNormalized = needsProjectionNormalization(tasksText, candidateLabels) === false && needsProjectionNormalization(loaded.tasksText ?? '', diskLabels) === false
-      if (candidateFingerprint !== null && projectionNormalized && (loaded.tasksText ?? null) !== null && candidateFingerprint === taskFileFingerprintOf(loaded.tasks.tasks)) {
-        tasksDigest = candidateFingerprint
-      } else {
+      const projectionNormalized = !needsProjectionNormalization(projection, candidateLabels) && !needsProjectionNormalization(parseTasksText(tasksBefore ?? ''), diskLabels)
+      if (!projectionNormalized || candidateFingerprint !== taskFileFingerprintOf(loaded.tasks.tasks)) {
         const written = await writeTasksAtomic(workspace, tasksText, afterTasksReplace)
         if (written.ok === false) return writeFailureOf(written)
         tasksWritten = true
-        tasksDigest = candidateFingerprint ?? taskFileFingerprintOf([])
       }
     }
     if (ledger !== null) {
-      const next = {
-        ...ledger,
-        txn: { ...ledger.txn, tasksDigest: tasksDigest ?? taskFileFingerprintOf(loaded.tasks.tasks) },
-      }
-      const written = await writeSupplement(workspace, next)
+      const written = await writeSupplement(workspace, ledger)
       if (written.ok === false) {
         // 补充文件写不进去:任务文件退回这次事务之前的样子,不留半件(r24 L194)。
         // 恢复前先重读:事务期间被外部改过就不覆盖,用户的改动留在盘上。
@@ -691,29 +681,17 @@ export function createWorkspaceStore({
         }
         return writeFailureOf(written)
       }
-      rememberSeq(workspace, next.txn.seq)
-      return { ok: true, revision: next.txn.seq, configs: next.configs, groups: next.groups }
+      rememberSeq(workspace, ledger.txn.seq)
+      return { ok: true, revision: ledger.txn.seq, configs: ledger.configs, groups: ledger.groups }
     }
     return { ok: true, revision: loaded.revision }
-  }
-
-  // 任务文件原子替换:先写同目录临时文件,再重命名
-  // 写任务文件(原子替换)。afterReplace 是测试用的注入点:在「任务文件已换、补充文件还没写」
-  // 这个真实缝隙里插一段外部改动,用来验证恢复语义;生产不传
-  // 候选任务文本的语义指纹:解析不出来时给 null(那时不能拿它比,必须照常写)
-  function fingerprintOfTasksText(text) {
-    const parsed = parseTasksText(text)
-    if (parsed.ok === false) return null
-    return taskFileFingerprintOf(Array.isArray(parsed.value?.tasks) ? parsed.value.tasks : [])
   }
 
   // 任务文件里是否还有必须由写盘补上的投影规范化(r24 L130 顶层 version、L129 DSH 任务的 type)。
   // 这两项都不在 taskFileFingerprintOf 的口径里(指纹只取 tasks 数组,type 也不是声明字段),
   // 所以「指纹相等」不能推出「规范化已完成」——跳写判据必须额外问这一句,否则
   // 「version 缺失/不是字符串」「type 被改」会永远落不了盘:每次保存都判相等、每次都跳过。
-  function needsProjectionNormalization(text, dshLabels) {
-    const parsed = parseTasksText(text)
-    // 解析不出来注定要写(上面指纹为 null 的分支),这里只关心「能解析但没规范化」
+  function needsProjectionNormalization(parsed, dshLabels) {
     if (parsed.ok === false) return true
     const value = parsed.value
     if (!isPlainObject(value)) return true
@@ -733,6 +711,7 @@ export function createWorkspaceStore({
     return new Set(configs.map((config) => taskLabelOf(config)).filter((label) => label !== ''))
   }
 
+  // 原子替换后、写账本前可注入外部改动，验证失败回滚不会覆盖用户内容。
   async function writeTasksAtomic(workspace, text, afterReplace = null) {
     const file = tasksPathOf(workspace)
     const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
@@ -802,7 +781,7 @@ export function createWorkspaceStore({
     // Agent:不进锁。一组里两组读取的语义指纹都对上才采信,最多三次(第 8 节 L698)。
     // 采信之后直接用这一组的解析结果投影,不再复读:复读等于多开一个竞态窗口,也违反「严格两组」的读取契约
     async scan(workspace, { onGroupRead = null, onRead = null } = {}) {
-      if (pendingRetirements.has(lockKeyOf(workspace))) {
+      if (pendingRetirements.has(workspaceKey(workspace))) {
         const flushed = await store.read(workspace)
         if (!flushed.ok) return flushed
       }
@@ -968,7 +947,7 @@ export function createWorkspaceStore({
     writable: async (workspace) => await storageWritableOf(workspace),
 
     // 进程内记录的上一次提交 seq:与 store.write 共用同一份
-    lastSeqOf: (workspace) => lastSeq.get(lockKeyOf(workspace)) ?? null,
+    lastSeqOf: (workspace) => lastSeq.get(workspaceKey(workspace)) ?? null,
     rememberSeq: (workspace, revision) => rememberSeq(workspace, revision),
 
     configIdValid: (id) => validateConfigId(id).ok,

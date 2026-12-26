@@ -203,6 +203,7 @@ function terminateChild(child) {
 
 export function createOnceRunner({
   spawnProcess,
+  checkSpawn,
   materializeInvocation,
   dropScriptFile,
   platform = process.platform,
@@ -247,6 +248,9 @@ export function createOnceRunner({
     let child = null
     let keepActive = false
     try {
+      // 准备脚本期间通道可能已撤销；拒绝也要走下面的脚本清理。
+      const rejection = checkSpawn?.()
+      if (rejection) return rejection
       try {
         child = spawnProcess({
           argv: materialized.argv,

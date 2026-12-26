@@ -350,7 +350,7 @@ test('ACC-TARGET-10 承载失联保持 live，恢复发现残留转 cleanup，�
     mode = 'missing'
     assert.equal((await service.retryCleanupNow(runId)).state, 'failed-exit')
   }, async (_, args) => {
-    if (mode === 'present') return { stdout: '[]' }
+    if (mode === 'present') return { stdout: JSON.stringify([{ Name: `/${args.at(-1)}`, State: { Running: false, Status: 'exited' } }]) }
     if (mode === 'offline') throw Object.assign(new Error('timeout'), { killed: true })
     throw Object.assign(new Error('absent'), { code: 1, stderr: `Error: No such container: ${args.at(-1)}` })
   })

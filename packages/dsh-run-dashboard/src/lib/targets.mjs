@@ -327,18 +327,36 @@ export function stopCarrierArgv({ target, instance, force = true }) {
   return null
 }
 
-// 承载是否真的消失了:docker / wslc 的 inspect 查不到这个名字就是清掉了。
-// 容器类目标才需要问;其余目标没有可查的承载
+// 密码 SSH 的控制通道只收短回执，不传配置、环境或健康检查日志。
+const INSPECT_FORMAT = '[{"Name":{{json .Name}},"State":{"Status":{{json .State.Status}},"Running":{{.State.Running}},"Paused":{{.State.Paused}},"Restarting":{{.State.Restarting}},"Pid":{{.State.Pid}}}}]'
+
 export function carrierInspectArgv({ target, instance }) {
   if (typeof instance !== 'string' || instance === '') return null
   if (target.type === 'ssh') return remoteControlArgv(target, sshHostControl(instance, 'inspect'))
   const name = containerNameOf(instance)
   if (target.type === 'docker-remote') {
-    return remoteControlArgv(target, `docker inspect ${posixQuote(name)}`)
+    const format = target.server?.auth === 'password' ? ` --format ${posixQuote(INSPECT_FORMAT)}` : ''
+    return remoteControlArgv(target, `docker inspect${format} ${posixQuote(name)}`)
   }
   if (target.type === 'docker-local') return ['docker', 'inspect', name]
   if (target.type === 'wslc') return ['wslc', 'inspect', name]
   return null
+}
+
+// 命令成功只表示查到了对象。只有本实例已退出，才允许按残留处理。
+export function containerInspectState(result, instance) {
+  if (typeof instance !== 'string' || !instance || typeof result?.stdout !== 'string') return 'unknown'
+  let rows
+  try { rows = JSON.parse(result.stdout) } catch { return 'unknown' }
+  if (!Array.isArray(rows) || rows.length !== 1) return 'unknown'
+  const { Name: name, State: state } = rows[0] ?? {}
+  const expected = containerNameOf(instance)
+  if (name !== `/${expected}` && name !== expected) return 'unknown'
+  if (state?.Running === true) return 'live'
+  if (state?.Running !== false || state.Status !== 'exited') return 'unknown'
+  const { Paused = false, Restarting = false, Pid = 0 } = state
+  if (Paused !== false || Restarting !== false || Pid !== 0) return 'unknown'
+  return 'dirty'
 }
 
 export const isContainerTargetType = (type) => type === 'wslc' || type === 'docker-local' || type === 'docker-remote'

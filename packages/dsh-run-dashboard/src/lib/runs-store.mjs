@@ -6,6 +6,7 @@ import { readFile, writeFile, mkdir, rename, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
 import { recordFromDisk, recordToDisk } from './record.mjs'
+import { isContainerTargetType } from './targets.mjs'
 
 export const RUNS_FILE = 'runs.json'
 export const RUNS_VERSION = 1
@@ -54,6 +55,13 @@ export async function readRuns(dataDir) {
   const seenRunIds = new Set()
   // 本机卸载回执不属于运行记录的公开字段。只认同一次启动、同一代的未确认记录。
   const exits = new Map()
+  // 日志归属随启动冻结，不是当前配置的属性。内部索引不进入运行摘要。
+  const containers = new Map()
+  if (Array.isArray(raw.containerLogs)) {
+    for (const item of raw.containerLogs) {
+      if (typeof item?.runId === 'string') containers.set(item.runId, item)
+    }
+  }
   if (Array.isArray(raw.localExits)) {
     for (const item of raw.localExits) {
       if (typeof item?.runId === 'string') exits.set(item.runId, item)
@@ -71,6 +79,10 @@ export async function readRuns(dataDir) {
       continue
     }
     seenRunIds.add(parsed.record.runId)
+    const container = containers.get(parsed.record.runId)
+    if (container?.runSeq === parsed.record.runSeq && container.startedAt === parsed.record.startedAt && isContainerTargetType(container.type)) {
+      parsed.record.containerLogType = container.type
+    }
     const receipt = exits.get(parsed.record.runId)
     if (parsed.record.state === 'stop-unconfirmed-live' && receipt?.runSeq === parsed.record.runSeq &&
         parsed.record.startedAt !== null && receipt.startedAt === parsed.record.startedAt) {
@@ -99,6 +111,8 @@ export async function writeRuns(dataDir, records, signal) {
   const file = runsPathOf(dataDir)
   await mkdir(dirname(file), { recursive: true })
   const payload = { version: RUNS_VERSION, runs: records.map(recordToDisk) }
+  const containerLogs = records.filter(record => record.containerLogType)
+  if (containerLogs.length) payload.containerLogs = containerLogs.map(({ runId, runSeq, startedAt, containerLogType: type }) => ({ runId, runSeq, startedAt, type }))
   const localExits = records.filter(record => record.state === 'stop-unconfirmed-live' &&
     record.startedAt && record.localExitSeq === record.runSeq)
   if (localExits.length) payload.localExits = localExits.map(({ runId, runSeq, startedAt }) => ({ runId, runSeq, startedAt }))

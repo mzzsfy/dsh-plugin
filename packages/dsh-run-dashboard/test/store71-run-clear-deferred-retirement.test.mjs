@@ -12,6 +12,26 @@ import { createSettingsStore } from '../src/lib/settings.mjs'
 
 const MIGRATED = { sourceFingerprint: null, completedAt: '2026-01-01T00:00:00.000Z', globalIds: [] }
 
+test('P1-07 读取另一个已登记目录不会冲刷本工作区的待退役编号', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-retire-scope-'))
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }))
+  const owner = join(root, 'App')
+  const other = process.platform === 'win32' ? join(root, 'app') : `${owner}\\`
+  await mkdir(owner)
+  await mkdir(other, { recursive: true })
+  const store = createWorkspaceStore({ dataDir: join(root, 'data') })
+  store.deferRetirement(owner, 'owner-only')
+  // 即使测试卷本身不区分大小写，也能检查是否在另一登记项上误写了文件。
+  const scanned = await store.scan(other)
+  assert.equal(scanned.ok, true, JSON.stringify(scanned))
+  assert.deepEqual(scanned.retiredIds ?? [], [])
+  assert.equal(store.lastSeqOf(other), null)
+  await assert.rejects(readFile(join(other, '.vscode', 'dsh-tasks.json')), { code: 'ENOENT' })
+  const loaded = await store.read(owner)
+  assert.deepEqual(loaded.retiredIds, ['owner-only'])
+  assert.equal(store.lastSeqOf(other), null)
+})
+
 test('ACC-STORE-71 run.clear 登记的待退役在下一次读该工作区时进 retiredIds', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-store71-'))
   const workspace = join(dir, 'ws')

@@ -18,7 +18,7 @@ import { resolveConfigTarget, resolveTarget } from './targets.mjs'
 import { sdkToolsAvailable } from './sdk-runtime.mjs'
 import { serverIdOf } from './docker-servers.mjs'
 import { environmentTargetsOf } from './settings.mjs'
-import { digestOfTask, emptyLedger, normalizeConfig, readSupplement, retiredIdsOf, storageWritableOf, SUPPLEMENT_VERSION, validateConfigId, withGroupMetadata, writeSupplement, WRITE_PERMISSION_CODES } from './ledger.mjs'
+import { digestOfTask, emptyLedger, groupByName, normalizeConfig, readSupplement, retiredIdsOf, storageWritableOf, SUPPLEMENT_VERSION, validateConfigId, withGroupMetadata, writeSupplement, WRITE_PERMISSION_CODES } from './ledger.mjs'
 import { defaultOrderFor } from './order.mjs'
 import { validateBuildShape } from './prepare.mjs'
 import { TASKS_FILE, VSCODE_DIR, parseTasksText } from './jsonc.mjs'
@@ -1064,8 +1064,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       if (checked.ok === false) {
         return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: 'taskLabel-mismatch', detail: '补充文件里的 taskLabel 与任务文件对不上' }
       }
-      // 第二种情形(用户改了任务名)认回来的名字就是那个任务现在的名字:
-      // 写盘时按它去擦旧块,否则旧名字的任务会留在文件里,下次读取又认不回来
+      // 用户在文件里改过任务名时，按认领到的名字定位原块。
       renameFrom = checked.by === 'digest' ? checked.taskLabel : null
     }
 
@@ -1081,7 +1080,16 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     return { ok: true, committed, finalConfigs, selfConfig, renameFrom }
   }
 
+  function groupPlan(ledger, ensureGroup) {
+    const groups = ledger.groups ?? []
+    if (typeof ensureGroup !== 'string') return { groups }
+    const next = withGroupMetadata(groups, ensureGroup)
+    return { groups: next, name: groupByName(next, ensureGroup).name }
+  }
+
   async function buildAndCommit({ ws, loaded, settingsLoaded, configuration, mode, existing, configId, requestedId, overwrite, expectedRevision, storeCommit = null, orders = null, ensureGroup = null }) {
+    const group = groupPlan(loaded.ledger, existing === null ? ensureGroup : null)
+    if (group.name !== undefined) configuration = { ...configuration, group: group.name }
     const planned = planCommittedConfiguration({ loaded, configuration, mode, existing, configId, requestedId, overwrite, expectedRevision, orders })
     if (planned.ok === false) return planned
     const { committed, finalConfigs, selfConfig, renameFrom } = planned
@@ -1099,13 +1107,10 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     const rewritten = tasksPlan ?? rewritePlan({ loaded, committed, existing, renameFrom })
     if (rewritten.ok === false) return { ok: false, code: rewritten.code ?? ERR.INTERNAL, reason: rewritten.reason }
 
-    const nextGroups = existing === null && typeof ensureGroup === 'string'
-      ? withGroupMetadata(loaded.ledger.groups ?? [], ensureGroup)
-      : loaded.ledger.groups ?? []
     const ledgerNext = ledgerNextOf({
       ledger: loaded.ledger,
       configs: finalConfigs,
-      groups: nextGroups,
+      groups: group.groups,
       retiredIds: retiredIdsOf(loaded.ledger),
       seq: seq.seq,
       tasksText: rewritten.text,
@@ -1146,15 +1151,13 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     if (original?.options?.cwd === '${workspaceFolder}' && projected.options.cwd === undefined && !existing.task?.options?.cwd) {
       projected.options.cwd = original.options.cwd
     }
-    const newBlocks = new Map([[committed.label, projected]])
-    const remove = new Set()
-    if (existing !== null && taskLabelOf(existing) !== committed.label) remove.add(taskLabelOf(existing))
-    if (typeof renameFrom === 'string' && renameFrom !== committed.label) remove.add(renameFrom)
+    const sourceLabel = renameFrom ?? taskLabelOf(existing) ?? committed.label
+    const newBlocks = new Map([[sourceLabel, projected]])
     // r24 L165 / L181-182:对账判出的「任务缺失、按副本重建」先记在内存里,
     // 在下一次成功保存时随保存一起写盘。别的配置缺的那条任务不属于这次保存的任务,
     // 但增量必须跟着落盘,否则它永远只是每次读取都重算一遍的结论,磁盘上的缺口一直补不上
-    const pending = [{ label: committed.label, task: taskOfConfig(committed) }, ...rebuildPendingsOf({ loaded, skip: new Set([committed.configId]) })]
-    return rewriteTasks(loaded.tasksText, { newBlocks, remove, pending, managed: new Set(loaded.ledger.configs.map(taskLabelOf)) })
+    const pending = [{ label: committed.label, task: projected }, ...rebuildPendingsOf({ loaded, skip: new Set([committed.configId]) })]
+    return rewriteTasks(loaded.tasksText, { newBlocks, pending, managed: new Set(loaded.ledger.configs.map(taskLabelOf)) })
   }
 
   // 批量新增的任务投影:所有新配置一次改写,并沿用单条保存补建缺失任务的口径。
@@ -1197,7 +1200,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     return missingTaskConfigs({ loaded, skip }).map((config) => ({ label: taskLabelOf(config), task: taskOfConfig(config) }))
   }
 
-  // 覆盖:磁盘上的用户任务原样保留,DSH 任务整体替换为当前草稿。
+  // 覆盖只写当前草稿，不按旧账本重新生成相邻任务。
   // 哪些名字算 DSH 任务、哪些名字已被用户任务占用,由 editor-util.planOverwrite 判定。
   function overwritePlan({ loaded, committed, existing = null }) {
     // 任务文件读不出来(有语法错误、或根本没有这个文件):按账本重建,
@@ -1211,36 +1214,32 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       const text = rebuildTasksFile([taskOfConfig(committed)])
       return { ok: true, text, appended: [committed.label], keepNames: [], restored: [], rebuilt: true }
     }
-    const drafts = [committed]
+    // 与原位写入一致：只有同名首条参与归属判定，后续用户任务既不替换也不阻止首条改名。
+    const firstByLabel = new Map()
+    for (const task of loaded.tasks) {
+      if (typeof task?.label === 'string' && !firstByLabel.has(task.label)) firstByLabel.set(task.label, task)
+    }
+    const sourceLabel = taskLabelOf(existing) ?? committed.label
     const plan = planOverwrite({
-      tasks: loaded.tasks,
+      tasks: firstByLabel.values(),
       configs: loaded.ledger.configs,
-      drafts,
+      // 草稿可能已有编辑器打开时从任务文件读到的新参数，按原任务名核对其内容。
+      drafts: [{ ...committed, taskLabel: sourceLabel }],
       // 账本配置与草稿的任务在 task 副本里(走 digestOfConfig),磁盘任务块是平铺形态(走 digestOfTask)
       digestOf: (item) => (isPlainObject(item?.task) ? digestOfConfig(item) : digestOfTask(item)),
     })
     // 名字被用户任务占着的那些:即使落在 newBlocks 里也不替换
     const keepNames = new Set(plan.protectedLabels)
-    // 任务块按磁盘上现有的名字写,另加本次这条的新名字:
-    // 改过名的配置旧块按旧名字找,新名字没有旧块时按 pending 追加
-    const newBlocks = new Map()
-    for (const config of loaded.ledger.configs) newBlocks.set(taskLabelOf(config), taskOfConfig(config))
-    newBlocks.set(committed.label, taskOfConfig(committed))
-    // 草稿里没有的配置不删:覆盖只负责把「本次写回的这条」按草稿写回,
-    // 其余 DSH 任务要么原样保留(认得出),要么被用户任务占着(keepNames 里点名)
-    const remove = new Set()
-    // 改名后覆盖:旧名那条块不再属于任何配置,删掉它,否则旧名任务残留(r24 L726「编辑器里改名后覆盖不残留旧名任务」)
-    if (existing !== null) {
-      const oldLabel = taskLabelOf(existing)
-      if (oldLabel !== committed.label && keepNames.has(oldLabel) === false) remove.add(oldLabel)
-    }
-    const restored = loaded.ledger.configs.filter((config) => loaded.tasks.some((task) => task?.label === taskLabelOf(config)) === false)
+    // 无法确认原块归属时拒绝改名，不能保留旧块再追加丢失扩展的副本。
+    if (keepNames.has(sourceLabel)) return { ok: false, code: ERR.CONFIG_CONFLICT, reason: 'taskLabel-mismatch' }
+    const projected = taskOfConfig(committed)
+    const newBlocks = new Map([[sourceLabel, projected]])
+    const restored = loaded.ledger.configs.filter(config => !firstByLabel.has(taskLabelOf(config)))
     const written = rewriteTasks(loaded.tasksText ?? '', {
       newBlocks,
-      remove,
       keepNames,
-      pending: [{ label: committed.label, task: taskOfConfig(committed) }],
-      bindUntitled: true,
+      managed: new Set(loaded.ledger.configs.map(taskLabelOf)),
+      pending: [{ label: committed.label, task: projected }],
     })
     if (written.ok === false) return written
     return { ...written, keepNames: [...keepNames], restored: restored.map((config) => config.label) }
@@ -1314,6 +1313,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
 
       // 副本排在原配置之后:hidden 不继承,其余字段(分组、lifecycle、targetId)继承。
       // task 副本要整块换成新任务名 —— 展开 ...source 会把它一起带过来,那样副本与原配置指着同一条任务
+      const group = groupPlan(loaded.ledger, ensureGroup)
       const copy = normalizeConfig({
         ...source,
         ...((dirtySdk ?? source).sdkId ? { targetId: null } : {}),
@@ -1321,7 +1321,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
         task: { ...(source.task ?? {}), taskLabel: decided.label },
         // dirty 复制的派生命令落在 task 副本里:normalizeConfig 只从副本收任务字段
         ...(dirtySdk !== null ? { ...dirtySdk, task: { ...(source.task ?? {}), taskLabel: decided.label, command: dirtySdk.command, args: Array.isArray(dirtySdk.args) ? [...dirtySdk.args] : [] } } : {}),
-        ...(typeof groupOverride === 'string' ? { group: groupOverride } : {}),
+        group: group.name ?? (typeof groupOverride === 'string' ? groupOverride : source.group),
         configId: id.configId,
         label: decided.label,
         taskLabel: decided.label,
@@ -1352,13 +1352,10 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
           pending: [{ label: copy.label, task: taskOfConfig(copy) }, ...rebuildPendingsOf({ loaded, skip: new Set() })],
         })
       if (rewritten.ok === false) return { ok: false, code: rewritten.code ?? ERR.INTERNAL, reason: rewritten.reason }
-      const nextGroups = typeof ensureGroup === 'string'
-        ? withGroupMetadata(loaded.ledger.groups ?? [], ensureGroup)
-        : loaded.ledger.groups ?? []
       const ledgerNext = ledgerNextOf({
         ledger: loaded.ledger,
         configs: nextConfigs,
-        groups: nextGroups,
+        groups: group.groups,
         retiredIds: retiredIdsOf(loaded.ledger),
         seq: seq.seq,
         tasksText: rewritten.text,

@@ -10,6 +10,7 @@ import {
   ENV_EDITOR_HELP,
   ENV_EDITOR_LABEL,
   FIELDS_OF_SECTION,
+  NEW_DRAFT_KEY,
   NO_SELECTION_TEXT,
   SAVE_ACTION,
   fieldErrorOf,
@@ -880,7 +881,7 @@ function actionButtonOf(h, { action, busy, disabled, selectedId, onSave, onReloa
  * 编辑器视图组件。手势全部回给调用方,组件自己不保存状态:
  *   onEdit(configId, patch)  改草稿
  *   onSelect(configId)       切草稿
- *   onSave(action)           保存
+ *   onSave(action, nextId)   保存；指定目标时成功后切换，否则关闭
  *   onCancel()               取消
  *   onDuplicate(configId)    复制
  *   onClose()                关闭遮罩
@@ -914,6 +915,7 @@ export function createEditorView(h, hooks = {}) {
     const [changeType, setChangeType] = useState(null)
     const [envHint, setEnvHint] = useState(null)
     const [deletion, setDeletion] = useState(null)
+    const [leave, setLeave] = useState(null)
     const [configFilter, setConfigFilter] = useState('')
     const [scanGroupOptions, setScanGroupOptions] = useState({ ...DEFAULT_SCAN_GROUP_OPTIONS })
     const [scanCollapsed, setScanCollapsed] = useState([])
@@ -937,6 +939,7 @@ export function createEditorView(h, hooks = {}) {
       target?.focus()
     }
     const restoreListFocus = hooks.useRef?.(false)
+    const leaveTrigger = hooks.useRef?.(null)
     const dismissDelete = () => {
       if (restoreListFocus) restoreListFocus.current = true
       setDeletion(null)
@@ -951,6 +954,16 @@ export function createEditorView(h, hooks = {}) {
     }, [])
     useEffect?.(() => {
       const root = dialog?.current
+      if (leave) {
+        root?.querySelector('[data-role="editor-leave-cancel"]')?.focus()
+        return
+      }
+      if (leaveTrigger?.current && !busy) {
+        const trigger = leaveTrigger.current
+        leaveTrigger.current = null
+        if (trigger.isConnected) trigger.focus()
+        else focusSelected()
+      }
       if (!deletion && restoreListFocus?.current) {
         restoreListFocus.current = false
         focusSelected()
@@ -958,7 +971,10 @@ export function createEditorView(h, hooks = {}) {
       if (menuOpen) root?.querySelector('.rd-editor__more-menu button:enabled')?.focus({ preventScroll: true })
       if (deletion) root?.querySelector('[data-role="editor-delete-cancel"]')?.focus()
       if (closeConfirm || reloadConfirm) root?.querySelector('.rd-editor-close-cancel, .rd-editor-reload-cancel')?.focus()
-    }, [menuOpen, closeConfirm, reloadConfirm, deletion])
+    }, [menuOpen, closeConfirm, reloadConfirm, deletion, leave, busy])
+    useEffect?.(() => {
+      if (selectedId === NEW_DRAFT_KEY) dialog?.current?.querySelector('[data-field="command"]')?.focus()
+    }, [selectedId])
     useEffect?.(() => {
       if (!scanOpen) return undefined
       const panel = dialog?.current?.querySelector('.rd-editor__scan')
@@ -977,7 +993,7 @@ export function createEditorView(h, hooks = {}) {
       if (!doc?.addEventListener) return undefined
       const onKey = (event) => {
         if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
-        const root = scanOpen ? dialog?.current?.querySelector('.rd-editor__scan') : deletion ? dialog?.current?.querySelector('.rd-editor__delete') : dialog?.current
+        const root = scanOpen ? dialog?.current?.querySelector('.rd-editor__scan') : deletion || leave ? dialog?.current?.querySelector('[role="alertdialog"]') : dialog?.current
         if (event.key === 'Tab' && root) {
           const tabbable = [...root.querySelectorAll('button:enabled, input:enabled, select:enabled, textarea:enabled, summary')]
             .filter(node => node.getClientRects().length && !node.closest('[hidden]'))
@@ -990,6 +1006,12 @@ export function createEditorView(h, hooks = {}) {
           return
         }
         if (event.key !== 'Escape') return
+        if (leave) {
+          event.preventDefault()
+          event.stopPropagation()
+          setLeave(null)
+          return
+        }
         if (event.target?.getAttribute?.('data-role') === 'editor-config-filter') {
           event.preventDefault()
           event.stopPropagation()
@@ -1025,7 +1047,7 @@ export function createEditorView(h, hooks = {}) {
       }
       doc.addEventListener('keydown', onKey, true)
       return () => doc.removeEventListener('keydown', onKey, true)
-    }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, changeType, selectedId, configFilter, scanOpen, scanBusy, onScanClose, onScanFilter])
+    }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, leave, changeType, selectedId, configFilter, scanOpen, scanBusy, onScanClose, onScanFilter])
     const draft = selectedId === null ? undefined : state.drafts.get(selectedId)
     const disabled = busy === true || state.readOnly === true
     const rows = [...state.drafts.entries()].map(([id, value]) => {
@@ -1197,10 +1219,26 @@ export function createEditorView(h, hooks = {}) {
     const icon = name => hooks.toolIcon?.(name)
     const persisted = draft?.configId != null
     const selectedLabel = rows.find(item => item.id === selectedId)?.row.label ?? ''
-    const create = () => {
-      onCreate?.()
-      dialog?.current?.querySelector('[data-field="command"]')?.focus()
+    const saveAction = state.mode === 'create' ? SAVE_ACTION.CREATE : SAVE_ACTION.UPDATE
+    const switchTo = id => {
+      if (id === NEW_DRAFT_KEY) onCreate?.()
+      else onSelect(id)
     }
+    const requestSwitch = (id, trigger) => {
+      if (busy || leave) return false
+      if (id === selectedId && id !== NEW_DRAFT_KEY) return true
+      setCloseConfirm(false)
+      setReloadConfirm(false)
+      if (state.draftDirty) {
+        setMenuOpen(null)
+        if (leaveTrigger) leaveTrigger.current = trigger ?? dialog?.current?.querySelector('[data-editor-action="new"]')
+        setLeave({ id, label: id === NEW_DRAFT_KEY ? '新建配置' : rows.find(item => item.id === id)?.row.label })
+        return false
+      }
+      switchTo(id)
+      return true
+    }
+    const create = () => requestSwitch(NEW_DRAFT_KEY)
     const remove = () => setDeletion({ id: selectedId, name: state.configs?.find(item => item.configId === selectedId)?.label || selectedLabel, persisted })
     const copy = () => onDuplicate(selectedId)
     const scanReason = scanDisabledReason({ dirty: state.dirty === true, readOnly: state.readOnly === true, busy: busy === true, scanBusy })
@@ -1238,10 +1276,10 @@ export function createEditorView(h, hooks = {}) {
     const leftChildren = [
       h('div', { key: 'head', className: 'rd-editor__head' }, [
         rows.length > 1 ? h('select', {
-          key: 'switch', className: 'rd-editor__switch', value: selectedId ?? '', 'aria-label': '切换配置',
+          key: 'switch', className: 'rd-editor__switch', value: selectedId ?? '', 'aria-label': '切换配置', disabled: busy,
           onChange: event => {
             setConfigFilter('')
-            onSelect(event.currentTarget.value)
+            requestSwitch(event.currentTarget.value, event.currentTarget)
           },
         }, rows.map(({ id, row }) => h('option', { key: id, value: id }, row.label || '未命名配置'))) : null,
         h('span', { key: 'title', className: 'rd-editor__title', title: state.workspace?.path ?? '' }, '运行配置'),
@@ -1329,7 +1367,7 @@ export function createEditorView(h, hooks = {}) {
           onContextMenu: event => {
             event.preventDefault()
             if (disabled) return
-            if (selectedId !== id) onSelect(id)
+            if (selectedId !== id && !requestSwitch(id, event.currentTarget.querySelector('button'))) return
             setMenuOpen('list')
           },
           onDragStart: event => {
@@ -1355,13 +1393,17 @@ export function createEditorView(h, hooks = {}) {
         h('button', {
           key: 'label', type: 'button', className: 'rd-editor__row-label',
           'aria-pressed': id === selectedId ? 'true' : 'false', title: row.hidden ? `${row.label}（已隐藏）` : row.label,
-          onClick: () => onSelect(id),
+          disabled: busy,
+          onClick: event => { if (selectedId !== id) requestSwitch(id, event.currentTarget) },
         }, row.label),
         row.hidden ? h('span', { className: 'rd-editor__hidden', title: '已隐藏' }, icon('hidden')) : null,
       ))
     }
 
     const rightChildren = []
+    if (state.cleanupNotice) rightChildren.push(h('div', {
+      key: 'cleanup', className: 'rd-editor__banner', role: 'alert',
+    }, state.cleanupNotice))
     // 保存结果与外部修改都落在这一条横幅上:一次只有一条,文案与出口由 bannerOf 给
     if (banner !== null) {
       // 重新加载要二次确认:第一次点击只弹确认,确认之后才调 onReload
@@ -1417,7 +1459,7 @@ export function createEditorView(h, hooks = {}) {
           onClick: () => (state.dirty === true ? setCloseConfirm(true) : onClose?.()),
         }, icon('close') ?? '×'),
         menu('detail', [
-          { id: 'save', label: '保存', glyph: 'save', run: () => onSave(state.mode === 'create' ? SAVE_ACTION.CREATE : SAVE_ACTION.UPDATE) },
+          { id: 'save', label: '保存', glyph: 'save', run: () => onSave(saveAction) },
           ...(persisted ? [listActions[2]] : []),
         ]),
       ]))
@@ -1429,7 +1471,7 @@ export function createEditorView(h, hooks = {}) {
         type: 'button',
         className: 'rd-button rd-button-primary rd-editor-save',
         disabled: disabled || draft === undefined,
-        onClick: () => onSave(state.mode === 'create' ? SAVE_ACTION.CREATE : SAVE_ACTION.UPDATE),
+        onClick: () => onSave(saveAction),
       }, busy === true ? '保存中' : '保存'),
       h('button', {
         key: 'cancel',
@@ -1500,8 +1542,19 @@ export function createEditorView(h, hooks = {}) {
       })
       : null
     return h('div', { key: 'dialog', ref: dialog, tabIndex: -1, className: 'rd-editor', role: 'dialog', 'aria-modal': true, 'aria-label': '配置编辑器' }, [
-      h('div', { key: 'left', inert: deletion || scanNode ? true : undefined, className: 'rd-editor__left' }, leftChildren),
-      h('div', { key: 'right', inert: deletion || scanNode ? true : undefined, className: 'rd-editor__right' }, rightChildren),
+      h('div', { key: 'left', inert: deletion || leave || scanNode ? true : undefined, className: 'rd-editor__left' }, leftChildren),
+      h('div', { key: 'right', inert: deletion || leave || scanNode ? true : undefined, className: 'rd-editor__right' }, rightChildren),
+      leave ? h('div', { key: 'leave', className: 'rd-editor__shade' },
+        h('div', { className: 'rd-editor__delete rd-editor__leave', role: 'alertdialog', 'aria-modal': true, 'aria-labelledby': 'rd-leave-title', 'aria-describedby': 'rd-leave-note' },
+          h('strong', { id: 'rd-leave-title' }, `「${selectedLabel}」有未保存的改动`),
+          h('div', { id: 'rd-leave-note' }, `切换到「${leave.label}」前，是否保存当前配置？`),
+          h('div', { className: 'rd-confirm__actions' },
+            h('button', { type: 'button', className: 'rd-button rd-button-primary', disabled,
+              onClick: () => { setLeave(null); onSave(saveAction, leave.id) } }, '保存并切换'),
+            h('button', { type: 'button', className: 'rd-button rd-editor__discard', disabled: busy,
+              onClick: () => { setLeave(null); switchTo(leave.id) } }, '放弃并切换'),
+            h('button', { type: 'button', className: 'rd-button', 'data-role': 'editor-leave-cancel',
+              onClick: () => setLeave(null) }, '取消')))) : null,
       deletion ? h('div', { key: 'delete', className: 'rd-editor__shade' },
         h('div', { className: 'rd-editor__delete', role: 'alertdialog', 'aria-modal': true, 'aria-labelledby': 'rd-delete-title', 'aria-describedby': 'rd-delete-note' },
           h('strong', { id: 'rd-delete-title' }, `${deletion.persisted ? '删除配置' : '丢弃草稿'}「${deletion.name}」？`),

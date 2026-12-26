@@ -359,7 +359,7 @@ test('ACC-LIFE-16 重启停止段:按钮文案「取消重启」,点击后意图
   assert.ok(fixture.service.processes.handleOf(runId)?.forceSent === true || ['stopped', 'stop-unconfirmed-live', 'stop-unconfirmed-cleanup'].includes(fixture.service.recordOf(runId)?.state), '再次点击后强停已经发出')
 
   // 放行退出:强停已超时，未取得退出码统一归一为 -1，按异常退出落 failed-exit 且不进准备段
-  runningChild.release({ code: 0 })
+  runningChild.release({ code: null })
   await waitTerminal(fixture.service, runId)
   await pump.flush()
   const record = fixture.service.recordOf(runId)

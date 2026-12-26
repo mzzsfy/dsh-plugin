@@ -23,7 +23,7 @@ import {
   createSettingsSection,
   targetPayloadOf,
 } from './client-settings-view.js'
-import { applyEdit, closedEditorPlan, draftOf, NEW_DRAFT_KEY, newDraft, REBUILD_CONFIRM_TEXT } from './editor-page.js'
+import { closedEditorPlan, draftOf, NEW_DRAFT_KEY, newDraft, REBUILD_CONFIRM_TEXT } from './editor-page.js'
 import {
   defaultSelectedKeys,
   scanFailureText,
@@ -36,6 +36,7 @@ import {
 import {
   badgeClassOfRun,
   badgeTextOfRun,
+  cleanupFailureReason,
   clearDeletedFailureText,
   failureTitleOf,
   IDLE_PREFIX,
@@ -190,6 +191,8 @@ window.__ModuleLoader__.load({
     const LOG_RECOVER_MAX_PAGES = 64
     // 由帧触发的自动恢复连续失败到这个次数就停手,等用户重新打开日志;连接事件触发的恢复不计数
     const LOG_RECOVER_MAX_FAILURES = 3
+    const SELECTED_RETRY_MIN_MS = 1000
+    const SELECTED_RETRY_MAX_MS = 30 * SELECTED_RETRY_MIN_MS
     // 一跳时补读定位某一行行首的扫描块大小
     const LINE_SCAN_CHUNK = 64 * 1024
 
@@ -1928,32 +1931,36 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
     // 每行的行首字节由位置推出。区间为空时第一行从 startByte 起
     const utf8BytesOf = (text) => new TextEncoder().encode(String(text ?? '')).length
 
-    // 读取响应里的行:按字节切出来的每一行都以换行收尾,只有文件末行可能没有。
-    // 行内文本只留正文(去掉换行与行尾 \r);ended 记录这一行在文件里是否已经写完整
+    // 读取协议不把 LF 放进正文。按源字节边界判定末行是否写完，保留 CRLF 的真实宽度。
     function rowsOfPage(page) {
       const source = page?.lines ?? []
-      const rows = source.map((line) => ({
-        line: line.line,
-        text: stripTrailingCr(line.text),
-        byteStart: line.byteStart,
-        ended: String(line.text).endsWith('\n'),
-        // 日志行自带 stream('stderr' 上错误色);旧响应不带 stream 时保持普通色
-        stream: line.stream === 'stderr' ? 'stderr' : (line.stream === 'stdout' ? 'stdout' : null),
-      }))
-      // 单行超过保留窗口被截短:保留行首那一段,行内显示 truncated 局部标记(L599)
-      for (const cut of Array.isArray(page?.truncated) ? page.truncated : []) {
-        if (cut === null || typeof cut !== 'object') continue
-        const row = rows.find((item) => item.byteStart === cut.byteOffset) ?? null
-        if (row !== null) row.truncated = cut
-      }
-      return rows
+      const cuts = Array.isArray(page?.truncated) ? page.truncated : []
+      return source.map((line, index) => {
+        const byteEnd = source[index + 1]?.byteStart ?? page.nextByte
+        const truncated = cuts.find(cut => cut?.byteOffset === line.byteStart)
+        return {
+          line: line.line,
+          // 切口的 CR 仍是行内正文，不能当作 CRLF 去掉。
+          text: truncated ? line.text : stripTrailingCr(line.text),
+          ...(truncated && { truncated }),
+          byteStart: line.byteStart,
+          byteEnd,
+          ended: index + 1 < source.length || String(line.text).endsWith('\n') || byteEnd > line.byteStart + utf8BytesOf(line.text),
+          stream: line.stream === 'stderr' ? 'stderr' : (line.stream === 'stdout' ? 'stdout' : null),
+        }
+      })
     }
 
-    // 两段行相接:以行号为键合并,新来的优先(同一行号以这一次的为准),按行号排序
+    // 超预算的同一行会分多页返回。只拼接字节连续的未完行，保留末段的结束位置和截短状态；重读整行仍以新页为准。
     function joinByLine(previous, next) {
       const byLine = new Map()
-      for (const row of previous ?? []) byLine.set(row.line, row)
-      for (const row of next ?? []) byLine.set(row.line, row)
+      const add = row => {
+        const prefix = byLine.get(row.line)
+        const contiguous = prefix?.ended === false && typeof prefix.byteEnd === 'number' && prefix.byteEnd === row.byteStart
+        byLine.set(row.line, contiguous ? { ...row, byteStart: prefix.byteStart, text: prefix.text + row.text } : row)
+      }
+      previous?.forEach(add)
+      next?.forEach(add)
       return [...byLine.values()].sort((left, right) => left.line - right.line)
     }
 
@@ -2014,9 +2021,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       if (anchorRow !== null && anchorRow.byteStart !== anchor.lineStart) return { step: 'truncated', runSeq: pageSeq }
       const firstRow = rows[0] ?? null
       if (firstRow === null) return { step: 'same-generation', truncated: false }
-      // 重拉结果第一行就是锚点行的下一行,或锚点行本身还在里面:中间没有未送达区间
-      if (firstRow.line <= anchor.line + 1) return { step: 'same-generation', truncated: false }
-      return { step: 'catchup', untilLine: firstRow.line }
+      // 即使行号相邻，断线前的半行也可能多出一截，不能把缺失的字节当作已读。
+      if (firstRow.line > anchor.line + 1 || firstRow.byteStart > anchor.endByte) return { step: 'catchup', untilLine: firstRow.line }
+      return { step: 'same-generation', truncated: false }
     }
 
     // 补读的一页是否已经与重拉结果接上:行号不小于重拉结果第一行就算接上
@@ -2248,64 +2255,43 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
     }
 
     // 输出帧与已显示内容重叠时掐掉重叠段:切点落在多字节字符中间就退到该字符起点
-    function codeUnitSafeCut(text, cutChars) {
-      const chars = [...String(text ?? '')]
-      if (cutChars <= 0) return chars.join('')
-      // 按码点计:从字符串尾部数已显示的字符数,不落在半个字符上
-      const kept = chars.slice(Math.max(0, cutChars))
-      return kept.join('')
+    function codeUnitSafeCut(text, cutBytes) {
+      const value = String(text ?? '')
+      if (!(cutBytes > 0)) return value
+      const bytes = new TextEncoder().encode(value)
+      if (cutBytes >= bytes.length) return ''
+      while (cutBytes > 0 && (bytes[cutBytes] & 0xc0) === 0x80) cutBytes--
+      return new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes.subarray(cutBytes))
     }
 
-    // 区间里的一行只存正文(换行符与行尾 \r 都不在文本里),它在文件里占的字节是正文加一个换行。
     // 已显示内容的末尾字节位置:末行还没写完时是正文末尾,写完时是换行之后
     function tailPositionOf(lines) {
       const rows = lines ?? []
       const last = rows[rows.length - 1]
       if (last === undefined) return 0
+      if (typeof last.byteEnd === 'number') return last.byteEnd
       const end = last.byteStart + utf8BytesOf(last.text)
-      return last.ended === false ? end : end + 1    }
+      return last.ended === false ? end : end + 1
+    }
 
-    // 帧携带的文本按行并入已加载区间:末尾不足一行的片段留在最后一行,后续帧接在它后面。
-    // 行号从区间最后一行的行号顺延;fromCursor 为真表示这一帧从已显示内容的末尾起,首段另起一行
-    function appendLogText(lines, text, startByte = null, fromCursor = false) {
-      const merged = (lines ?? []).map((row) => ({ ...row }))
+    // 帧边界不等于行边界。连续帧续写半行，换行或空洞后才另起一行。
+    function appendLogText(lines, text, startByte = null) {
+      const merged = [...(lines ?? [])]
       const parts = String(text ?? '').split('\n')
-      const lastAtEntry = merged[merged.length - 1]
-      // 续接进已经换行收尾的末行时另起一行;末行还没写完(常见于帧首)才接着写
-      let freshAtEnd = false
-      if (fromCursor === false && lastAtEntry !== undefined && lastAtEntry.ended === true) {
-        const nextLine = lastAtEntry.line + 1
-        merged.push({
-          line: nextLine,
-          text: '',
-          byteStart: lastAtEntry.byteStart + utf8BytesOf(lastAtEntry.text) + 1,
-          ended: false,
-        })
-        freshAtEnd = true
-      }
-      if (merged.length === 0) {
-        merged.push({ line: 1, text: '', byteStart: typeof startByte === 'number' ? startByte : 0, ended: false })
-      }
-      // 帧的首段续在最后一行,还是从新的一行起
-      if (fromCursor) {
-        merged[merged.length - 1] = { ...merged[merged.length - 1], ended: true }
-        merged.push({ line: merged[merged.length - 1].line + 1, text: '', byteStart: startByte ?? tailPositionOf(merged), ended: false })
-      } else if (freshAtEnd === true && parts.length > 0 && parts[0] === '') {
-        // 文本以换行开头:新开的空行不占行,后面的段照常接上
-        parts.shift()
-      }
+      const previousEnd = tailPositionOf(merged)
+      let position = startByte ?? previousEnd
+      let line = merged.at(-1)?.line ?? 0
       for (let index = 0; index < parts.length; index += 1) {
         const part = parts[index]
-        const tail = merged[merged.length - 1]
-        merged[merged.length - 1] = { ...tail, text: `${tail.text}${part}` }
-        // 除最后一段之外都以换行收尾:这一行写完,下一段从下一行号起
-        if (index < parts.length - 1) {
-          merged[merged.length - 1] = { ...merged[merged.length - 1], ended: true }
-          merged.push({ line: tail.line + 1, text: '', byteStart: tailPositionOf(merged), ended: false })
-        }
+        const ended = index < parts.length - 1
+        if (!ended && !part) break
+        const tail = index === 0 && position === previousEnd && merged.at(-1)?.ended === false
+          ? merged.pop() : { line: ++line, text: '', byteStart: position }
+        position += utf8BytesOf(part) + Number(ended)
+        const value = tail.text + part
+        if (value !== '') merged.push({ ...tail, text: ended ? stripTrailingCr(value) : value, byteEnd: position, ended })
       }
-      const kept = merged.filter((row) => row.text !== '')
-      return kept.length > LOG_MAX_LINES ? kept.slice(-LOG_MAX_LINES) : kept
+      return merged.length > LOG_MAX_LINES ? merged.slice(-LOG_MAX_LINES) : merged
     }
 
     // ---------- 组件 ----------
@@ -2637,8 +2623,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const flowRef = useRef(null)
       // 打开类读取在途落了帧:等它返回再决定那几帧算不算漏掉
       const pendingFrames = useRef([])
-      // 在途的打开类读取数:重拉也是打开类,它不压加载标记但要管首帧的判断
-      const openingRef = useRef(0)
+      // 打开与重连都读取日志末尾，旧打开请求不得覆盖后来的恢复结果。
+      const openingRef = useRef(null)
       const goneRef = useRef(false)
       const aliveRef = useRef(true)
       // 浅搜索:关键词、三个选项与当前命中活在同一个状态对象里,跨「已清空」与内容变化保留,
@@ -2697,25 +2683,38 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const fromCursor = frame.startByte <= before
         const end = typeof frame.endByte === 'number' ? frame.endByte : before + utf8BytesOf(text)
         cursor.current = floor !== null && end > floor ? floor : end
-        setLines((previous) => appendLogText(previous, text, fromCursor ? before : frame.startByte, previous.length > 0))
+        setLines((previous) => appendLogText(previous, text, fromCursor ? before : frame.startByte))
       }, [])
 
+      const cancelOpening = useCallback(() => {
+        if (!openingRef.current) return
+        openingRef.current.abort()
+        openingRef.current = null
+        setInFlight(count => count - 1)
+      }, [])
       const reload = useCallback(async () => {
         // 选中的是没有记录的配置:日志区显示「配置尚无记录」,没有任何可读的内容
         if (noRecord === true) return
         // 全局对账没完成前不补读:重放一结束 effect 会重跑,那时再按锚点恢复
         if (pageSession.replayPending === true) return
         // 打开日志:不带游标,读末尾一百行。它是矩阵事件,阶梯与「已到开头」一起重置
-        openingRef.current += 1
+        cancelOpening()
+        const opening = new AbortController()
+        openingRef.current = opening
         setInFlight((count) => count + 1)
         let result
         try {
-          result = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`)
+          result = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`, { signal: opening.signal })
+        } catch (error) {
+          if (opening.signal.aborted) return
+          throw error
         } finally {
-          openingRef.current = Math.max(0, openingRef.current - 1)
-          setInFlight((count) => count - 1)
+          if (openingRef.current === opening) {
+            openingRef.current = null
+            setInFlight(count => count - 1)
+          }
         }
-        if (!aliveRef.current || seqOrderOf(result.runSeq, seqRef.current) === 'stale') return
+        if (opening.signal.aborted || !aliveRef.current || seqOrderOf(result.runSeq, seqRef.current) === 'stale') return
         if (result.ok === false) {
           if (RECOVER_GONE.includes(result.code)) {
             goneRef.current = true
@@ -2764,10 +2763,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         pendingFrames.current = []
         for (const frame of pending) {
           if (frame.runSeq !== seqRef.current) continue
-          if (typeof frame.startByte === 'number' && frame.startByte < cursor.current) continue
           takeOutput(frame)
         }
-      }, [runId, noRecord, clearGaps, takeOutput])
+      }, [runId, noRecord, clearGaps, takeOutput, cancelOpening])
 
       // 向上加载一页:只有在途没有别的向上加载、且没到开头时才发
       const loadEarlier = useCallback(async () => {
@@ -2839,14 +2837,16 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           }
           const failed = (code) => {
             if (!current()) return
-            if (code === 'log/unreadable' && recoveryRef.current.progress === RECOVER.retry) flushStaged()
+            if (recoveryRef.current.progress === RECOVER.retry) flushStaged()
             setError(code ?? 'log/unreadable')
             recoveryRef.current = recoveryAfterFailure(recoveryRef.current, triggeredBy)
           }
           try {
             // 第 1 步:锚点取已加载区间最后一行,进度置「重拉中」
             recoveryRef.current = recoveryOnDisconnect(recoveryRef.current, linesRef.current, seqRef.current)
-            const { anchor } = recoveryRef.current
+            // 已经读过的空日志有明确断点；首次打开尚未返回时则只需要读尾页。
+            const anchor = recoveryRef.current.anchor ?? (loaded ? { runSeq: seqRef.current, line: 0, lineStart: 0, endByte: 0 } : null)
+            const partial = linesRef.current.at(-1)?.ended === false
             let page
             try {
               page = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`)
@@ -2895,7 +2895,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               // 第 5 步:补读锚点行之后、重拉结果第一行之前的那一段
               recoveryRef.current = { ...recoveryRef.current, progress: RECOVER.catchup, untilLine: outcome.untilLine }
               const inserted = []
-              let from = anchor.endByte
+              // 从普通半行中间请求会被服务端顺延到下一行；从行首重读并按行号替换。
+              let from = partial ? anchor.lineStart : anchor.endByte
               let pages = 0
               let hole = false
               let joined = false
@@ -2927,39 +2928,28 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                   untilLine: outcome.untilLine,
                   pageFirstByte: caught.firstLineByte,
                 })
-                if (picked.continuation !== null) {
-                  // 锚点行还没写完:续接片段接回它的末尾,已显示的那一行也随之补上
-                  const tail = picked.continuation
-                  setLines((previous) =>
-                    previous.map((row) =>
-                      row.line === anchor.line ? { ...row, text: `${row.text}${tail.text}`, ended: true } : row,
-                    ),
-                  )
-                  linesRef.current = linesRef.current.map((row) =>
-                    row.line === anchor.line ? { ...row, text: `${row.text}${tail.text}`, ended: true } : row,
-                  )
-                }
+                if (picked.continuation !== null) inserted.push(picked.continuation)
                 inserted.push(...picked.rows)
                 const stop = catchupEndOf({ reached: joined, hole, pages })
                 if (stop.done) {
                   if (stop.reason === 'hole') setCatchupGap({ afterLine: anchor.line, beforeLine: outcome.untilLine })
                   if (stop.reason === 'cap') setCapGap(true)
-                  // 重拉结果里被补读覆盖的行不再重复插入:同一行号以重拉结果为准
-                  const covered = new Set(inserted.map((row) => row.line))
-                  rows = rows.filter((row) => !covered.has(row.line))
-                  rows = joinByLine(inserted, rows)
                   break
                 }
                 const advanced = typeof caught.nextByte === 'number' ? caught.nextByte : from
                 if (advanced <= from) break
                 from = advanced
               }
+              rows = joinByLine(inserted, rows)
             }
             // 第 7 步:先显示重拉结果与补读行,再放出暂存帧,最后清失败标记。同步流程里做完
-            const shown = joinByLine(linesRef.current, rows)
+            // 运行中的文件快照可能落后于已送达的缓冲区输出，不能用旧尾行回退游标。
+            const shown = end < cursor.current ? linesRef.current : joinByLine(linesRef.current, rows)
             linesRef.current = shown
             setLines(shown)
-            cursor.current = end
+            cursor.current = Math.max(cursor.current, end)
+            openedClearedRef.current = page.cleared === true || openedClearedRef.current
+            setLoaded(true)
             if (stopped()) readFloor.current = Math.max(readFloor.current, end)
             flushStaged()
             recoveryRef.current = { ...recoveryState(), failures: fromConnection ? 0 : recoveryRef.current.failures }
@@ -2968,7 +2958,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (flowRef.current === token) flowRef.current = null
           }
         },
-        [runId, catchupPage, reload, takeOutput],
+        [runId, catchupPage, reload, takeOutput, loaded],
       )
 
       const [viewBottom, setViewBottom] = useState(true)
@@ -3255,7 +3245,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           }
           if (kind !== 'output' || stopped()) return
           // 打开类读取在途时先攒着:它的内容有打开响应带回来,这几帧不当作漏掉
-          if (openingRef.current > 0) {
+          if (openingRef.current !== null) {
             pendingFrames.current.push(frame)
             return
           }
@@ -3272,7 +3262,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const trigger = recoverTriggerOf({
             cursor: cursor.current,
             startByte: frame.startByte,
-            opening: openingRef.current > 0,
+            opening: openingRef.current !== null,
             progress: recoveryRef.current.progress,
             flow: flowRef.current !== null,
             failures: recoveryRef.current.failures,
@@ -3300,60 +3290,66 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       // 同步接收本轮剩余帧后才开始恢复。旧请求完成时不能解锁或覆盖下一次恢复。
       scheduleRecoveryRef.current = (triggeredBy, fromConnection = false) => {
         if (flowRef.current !== null) return
+        if (fromConnection && openingRef.current) {
+          cancelOpening()
+          for (const frame of pendingFrames.current) stageOrDeliver(frame)
+          pendingFrames.current = []
+        }
         const token = Symbol()
         flowRef.current = token
         void Promise.resolve().then(() => runRecovery(token, triggeredBy, fromConnection))
       }
 
       // 订阅选中记录的帧流,位置带当前代次与已显示内容末尾字节。
-      // 断线由 EventSource 自带重连;每次连接重建都重带位置,断开的那一刻按锚点恢复
+      // 原生重连会复用旧地址。选中流单独退避，每次重建都用当前游标。
       const seqForStream = typeof runSeq === 'number' ? runSeq : null
       // 全局对账没完成前不建选中流:重放期间列表与代次都可能变,先连上只会拿旧位置补读。
       // 闸门对象挂在页面会话上,重放一结束(无论成败)就换新对象,这个 effect 重跑一次、只建一条连接
       const gate = pageSession.replayGate
-      const [dropped, setDropped] = useState(0)
-      // 全局对账没完成前不建连接:重放期间列表与代次都可能变,先连上只会拿旧位置补读。
-      // 依赖里的 gate 可能是旧值,建连接前现查一次页面会话
       useEffect(() => {
-        if (pageSession.replayPending === true) return undefined
-        // 没有记录就没有可订阅的流
-        if (noRecord === true) return undefined
-        let opened = false
-        let closed = false
+        if (pageSession.replayPending || noRecord) return undefined
+        let disposed = false
+        let timer = null
+        let delay = SELECTED_RETRY_MIN_MS
+        let close = null
         const drop = () => {
-          if (closed) return
-          closed = true
-          close()
+          disposed = true
+          if (timer !== null) clearTimeout(timer)
+          close?.()
         }
-        // 全局断线时由面板调用:立刻断开,之后这个连接的帧一概不投
+        const connect = reconnecting => {
+          timer = null
+          if (disposed || pageSession.replayPending || gate !== pageSession.replayGate || goneRef.current) return
+          const url = frameStreamUrl({ runId, runSeq: seqForStream, atByte: cursor.current })
+          const current = () => !disposed && close === disconnect
+          const disconnect = openFrameStream(url, {
+            frame: frame => {
+              if (!current()) return
+              if (frame?.kind === 'output') delay = SELECTED_RETRY_MIN_MS
+              handleFrameRef.current(frame)
+            },
+            open: () => {
+              if (current() && reconnecting) scheduleRecoveryRef.current('connection', true)
+            },
+            error: () => {
+              if (!current()) return
+              close = null
+              disconnect()
+              if (pageSession.replayPending || goneRef.current) return
+              flowRef.current = null
+              timer = setTimeout(() => connect(true), delay)
+              delay = Math.min(SELECTED_RETRY_MAX_MS, delay * 2)
+            },
+          })
+          close = disconnect
+        }
         pageSession.dropSelected = drop
-        const url = frameStreamUrl({ runId, runSeq: seqForStream, atByte: cursor.current })
-        const close = openFrameStream(url, {
-          frame: (frame) => { if (!closed) handleFrameRef.current(frame) },
-          open: () => {
-            // 第一次连上是订阅本身;此后再连上是连接事件,它触发的恢复不受连续失败上限约束
-            if (opened) scheduleRecoveryRef.current('connection', true)
-            opened = true
-          },
-          error: () => {
-            if (closed) return
-            // 断开的连接不再投帧:它的残留输出不属于重建后的那条订阅
-            closed = true
-            close()
-            // 连接断开那一刻记下锚点、进度置「重拉中」,等重连成功后重拉
-            if (recoveryRef.current.progress === RECOVER.idle) {
-              recoveryRef.current = recoveryOnDisconnect(recoveryRef.current, linesRef.current, seqRef.current)
-            }
-            // 全局对账还没完成就断开:什么都不做,等闸门放开后由 effect 重建唯一的连接
-            if (pageSession.replayPending === true) setDropped((value) => value + 1)
-          }
-        })
+        connect(false)
         return () => {
-          closed = true
-          close()
+          drop()
           if (pageSession.dropSelected === drop) pageSession.dropSelected = null
         }
-      }, [runId, noRecord, seqForStream, gate, dropped])
+      }, [runId, noRecord, seqForStream, gate])
 
       // 打开日志:进入面板、切换记录、代次切换都走这一条,它也是矩阵事件
       useEffect(() => {
@@ -3380,6 +3376,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }
         return () => {
           aliveRef.current = false
+          openingRef.current?.abort()
         }
       }, [runId, noRecord, reload, clearGaps])
 
@@ -3727,14 +3724,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const probed = boundWorkspace === null ? probeTarget : { target: boundWorkspace, hint: { workspaceId: boundWorkspace.workspaceId ?? boundWorkspace.id, title: boundWorkspace.title } }
           if (generation !== pageGeneration) return
           const hinted = boundWorkspace ?? probed.target ?? (probeTarget.target === null ? pageSession.hostWorkspace : null)
-          const target = hinted === null ? null : { id: hinted.workspaceId, path: hinted.path, title: hinted.title }
-          pageSession.hostWorkspace = target === null ? null : { ...target, workspaceId: target.id, staleRefresh: pageSession.hostWorkspace?.staleRefresh === true }
+          const target = hinted === null ? null : { id: hinted.workspaceId ?? hinted.id, path: hinted.path, title: hinted.title }
+          // 绑定读取只更新看板内容，不把编辑器的工作区当作宿主当前会话。
+          if (boundWorkspace === null) pageSession.hostWorkspace = target === null ? null : { ...target, workspaceId: target.id, staleRefresh: pageSession.hostWorkspace?.staleRefresh === true }
           const plan = planTargetRead({ target, loaded: pageSession.state.loaded })
           if (plan.action !== 'read') {
-            const globalRuns = pageSession.state.loaded === null
-              ? readRunsResponse(await fetchJson('/runs').catch(() => ({ ok: false, code: 'network' })), probed.hint)
-              : null
+            const body = pageSession.state.loaded === null ? await fetchJson('/runs').catch(() => ({ ok: false, code: 'network' })) : null
             if (current()) {
+              if (channelUnavailable(body)) return
+              const globalRuns = readRunsResponse(body, probed.hint)
               pageSession.state = applyReadResult(pageSession.state, { target: probed.target, scan: null, runs: null })
               if (globalRuns?.ok) {
                 pageSession.state = { ...pageSession.state, runs: globalRuns.runs, runsLoaded: true, preparing: globalRuns.preparing ?? null }
@@ -3747,12 +3745,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const readId = probed.hint.workspaceId ?? target?.id ?? null
           // 仅展开与手动重载要求探测；先等当前工作区的探测结束，再读取运行快照。
           const scanBody = await fetchJson(probe === true ? '/scan?probe=1' : '/scan', null, readId).catch((error) => ({ ok: false, code: 'network', reason: String(error?.message ?? error) }))
-          if (current() === false) return
+          if (current() === false || channelUnavailable(scanBody)) return
           const [runsBody, settingsBody] = await Promise.all([
             fetchJson('/runs', null, readId).catch((error) => ({ ok: false, code: 'network', reason: String(error?.message ?? error) })),
             fetchJson('/settings').catch((error) => ({ ok: false, code: 'network', reason: String(error?.message ?? error) })),
           ])
-          if (current() === false) return
+          if (current() === false || channelUnavailable(runsBody) || channelUnavailable(settingsBody)) return
           const settingsCorrupted = settingsBody?.code === 'store/corrupted' && settingsBody.store === 'settings'
           const settingsPath = settingsCorrupted && typeof settingsBody.path === 'string' && settingsBody.path !== ''
             ? settingsBody.path
@@ -3772,7 +3770,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             loadedPath: pageSession.state.loaded?.path ?? null,
           })
           // 动作未受理时刷新只核对记录，操作反馈留到另一次重新读取
-          if (clearFeedback === true) pageSession.notices = []
+          if (clearFeedback === true) pageSession.notices = boundWorkspace ? pageSession.notices.filter(item => item.kind === 'clearDeleted') : []
           else pageSession.notices = pageSession.notices.filter(item => item.kind === 'reject' && item.rejectId !== rejectToken)
           if (clearFeedback === true || pageSession.rejectToken === rejectToken) pageSession.rejected = null
           pageSession.runsReady = true
@@ -3934,6 +3932,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           offWorkspace?.()
         }
       }, [])
+      function channelUnavailable(body) {
+        if (body?.ok !== false || body.reason !== 'subprocess-unavailable') return false
+        pageSession.state = { ...pageSession.state, notice: body.message, staleError: body.reason }
+        bump()
+        return true
+      }
       const reloadRef = useRef(reload)
       reloadRef.current = reload
       const moreRef = useRef(null)
@@ -4227,6 +4231,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       }
       const renderEditorOverlayRef = useRef(() => {
       })
+      const switchEditorDraft = id => {
+        const now = pageSession.editorState
+        if (!now || pageSession.editorBusy || (now.readOnly && id === NEW_DRAFT_KEY)) return
+        pageSession.editorState = editorHalf.switchDraft(now, id)
+        renderEditorOverlayRef.current()
+      }
       renderEditorOverlayRef.current = () => {
         const host = pageSession.editorHost
         const current = pageSession.editorState
@@ -4271,43 +4281,22 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             pageSession.editorState = { ...latest, targets: payload.targets ?? [], sdks: payload.sdks ?? [], sdkProfiles: payload.sdkProfiles ?? [], settingsCorrupted: false }
             renderEditorOverlayRef.current()
           },
-          onCreate: () => {
-            const now = pageSession.editorState
-            if (!now || now.readOnly || pageSession.editorBusy) return
-            const drafts = new Map(now.drafts)
-            if (!drafts.has(NEW_DRAFT_KEY)) drafts.set(NEW_DRAFT_KEY, newDraft())
-            pageSession.editorState = { ...now, drafts, selectedId: NEW_DRAFT_KEY, mode: 'create', saveError: null, importSuccess: 0 }
-            renderEditorOverlayRef.current()
-          },
+          onCreate: () => switchEditorDraft(NEW_DRAFT_KEY),
           onDelete: deleteEditorConfig,
           onEdit: (configId, patch) => {
             const now = pageSession.editorState
-            const draft = now?.drafts.get(configId)
-            if (draft === undefined || now.selectedId !== configId) return
-            const drafts = new Map(now.drafts)
-            drafts.set(configId, applyEdit(draft, patch))
-            pageSession.editorState = { ...now, drafts, dirty: true, edited: new Set(now.edited).add(configId), importSuccess: 0 }
-            pageSession.editorRenderQueued = false
+            if (!now || pageSession.editorBusy || now.readOnly) return
+            pageSession.editorState = editorHalf.editDraft(now, configId, patch)
             renderEditorOverlayRef.current()
           },
-          onSelect: (configId) => {
-            const now = pageSession.editorState
-            if (now === null || pageSession.editorBusy) return
-            const selected = now.drafts.get(configId)
-            if (!selected) return
-            pageSession.editorState = { ...now, selectedId: configId, mode: selected.configId == null ? 'create' : 'edit' }
-            pageSession.editorRenderQueued = false
-            renderEditorOverlayRef.current()
-          },
-          onSave: (action) => void submitEditorSave(action),
+          onSelect: switchEditorDraft,
+          onSave: (action, nextId) => void submitEditorSave(action, nextId),
           onReorder: (source, target, after) => {
             const now = pageSession.editorState
             if (source === target || now?.drafts.get(source)?.configId == null || now.drafts.get(target)?.configId == null) return
             const ids = [...now.drafts.keys()].filter(id => id !== source)
             ids.splice(ids.indexOf(target) + Number(after), 0, source)
-            const drafts = new Map(ids.map(id => [id, now.drafts.get(id)]))
-            const orders = [...drafts.values()].filter(row => row.configId != null).map(({ configId }, index) => ({ configId, order: (index + 1) * 1000 }))
-            pageSession.editorState = { ...now, drafts, orders, dirty: true }
+            pageSession.editorState = editorHalf.orderDrafts(now, ids)
             pageSession.editorRenderQueued = false
             renderEditorOverlayRef.current()
           },
@@ -4323,7 +4312,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             scheduleOverlayRender()
           },
           onDuplicate: (configId) => void duplicateConfig(configId),
-          onOverwrite: () => void submitEditorOverwrite(),
+          onOverwrite: () => void submitEditorSave(null, null, true),
           onReload: () => {
             const now = pageSession.editorState
             if (now === null) return
@@ -4366,72 +4355,53 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (generation !== pageGeneration) return
         bump()
       }
-      const submitEditorSave = async (action) => {
-        const current = pageSession.editorState
+      const submitEditorSave = async (action, nextId = null, overwrite = false) => {
+        let current = pageSession.editorState
         const bound = current?.boundWorkspace ?? null
-        if (current === null || bound === null || current.readOnly === true) return
+        if (current === null || bound === null || current.readOnly || pageSession.editorBusy) return
         const generation = pageGeneration
+        const request = (path, init) => fetchJson(path, init, bound.id)
         pageSession.editorBusy = true
         renderEditorOverlayRef.current()
         try {
-          const result = await editorHalf.submitSave({
-            state: current,
-            action,
-            request: (path, init) => fetchJson(path, init, bound.id)
-          })
-          // 写盘已经发生,但这一轮界面已经不在了:结果不再往会话里写
+          if (overwrite) {
+            const checked = await editorHalf.recheckBeforeOverwrite({ state: current, request })
+            if (generation !== pageGeneration) return
+            if (!checked.ok) {
+              pageSession.editorState = editorHalf.applySaveFailure(current, { kind: 'internal', text: checked.reason ?? '保存失败' })
+              return
+            }
+            current = checked.state
+          }
+          const result = overwrite
+            ? await editorHalf.submitOverwrite({ state: current, request })
+            : await editorHalf.submitSave({ state: current, action, request })
           if (generation !== pageGeneration) return
           if (result.ok !== true) {
             pageSession.editorState = editorHalf.applySaveFailure(current, result.failure ?? result.result ?? null)
             return
           }
-          pageSession.editorState = null
-          pageSession.editorScan = null
-          pageSession.dropSelected?.()
-          await closeEditorAfterWrite(bound, generation)
-        } finally {
-          if (generation === pageGeneration) {
-            pageSession.editorBusy = false
-            renderEditorOverlayRef.current()
-          }
-        }
-      }
-      const submitEditorOverwrite = async () => {
-        const current = pageSession.editorState
-        const bound = current?.boundWorkspace ?? null
-        if (current === null || bound === null) return
-        const generation = pageGeneration
-        pageSession.editorBusy = true
-        renderEditorOverlayRef.current()
-        try {
-          // 覆盖的统一规则(r24 L228-230):每次覆盖都以「最后一次选择覆盖那一刻重读磁盘」为基准
-          const checked = await editorHalf.recheckBeforeOverwrite({
-            state: current,
-            request: (path, init) => fetchJson(path, init, bound.id)
-          })
-          if (generation !== pageGeneration) return
-          if (checked.ok !== true) {
-            pageSession.editorState = editorHalf.applySaveFailure(current, {
-              kind: 'internal',
-              text: checked.reason ?? '保存失败',
-              locked: false
-            })
-            return
-          }
-          const result = await editorHalf.submitOverwrite({
-            state: checked.state,
-            request: (path, init) => fetchJson(path, init, bound.id)
-          })
-          if (generation !== pageGeneration) return
-          // 覆盖「以这一刻为基准」:保存继续用重读后的基准,失败也带上重读出来的轮次
-          if (result.ok !== true) {
-            pageSession.editorState = editorHalf.applySaveFailure(checked.state, result.failure ?? result.result ?? null)
+          if (nextId !== null) {
+            // 保存回执不含完整基准，不能把下一次修改建立在旧任务快照上。
+            const opened = await editorHalf.openConfigEditor({
+              entry: nextId === NEW_DRAFT_KEY ? 'toolbar' : 'manage', configId: nextId, request,
+            }).catch(() => null)
+            if (generation !== pageGeneration) return
+            if (!opened?.ok || !opened.state.base || opened.state.selectedId !== nextId) {
+              pageSession.editorState = editorHalf.applySaveFailure({ ...current, readOnly: true, dirty: false, draftDirty: false }, {
+                kind: 'internal', text: '当前配置已保存，但无法切换。请关闭并重新打开编辑器。',
+              })
+              return
+            }
+            pageSession.editorState = { ...opened.state, boundWorkspace: bound, cleanupNotice: current.cleanupNotice }
             return
           }
           pageSession.editorState = null
           pageSession.editorScan = null
-          pageSession.dropSelected?.()
           await closeEditorAfterWrite(bound, generation)
+        } catch {
+          if (generation !== pageGeneration || !pageSession.editorState) return
+          pageSession.editorState = editorHalf.applySaveFailure(current, { kind: 'internal', text: '保存失败，请检查连接后重试。' })
         } finally {
           if (generation === pageGeneration) {
             pageSession.editorBusy = false
@@ -4441,6 +4411,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       }
       const deleteEditorConfig = async (id) => {
         const current = pageSession.editorState
+        const host = pageSession.editorHost
         const bound = current?.boundWorkspace
         const draft = current?.drafts.get(id)
         if (!bound || !draft || current.selectedId !== id || current.readOnly || pageSession.editorBusy) return '当前配置不能删除'
@@ -4459,20 +4430,26 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               return `删除失败：${result?.detail || result?.reason || result?.code || '请重试'}`
             }
           }
-          if (pageSession.editorState !== current) return null
-          const drafts = new Map(current.drafts)
+          // 上传设置刷新只替换环境目录，仍属于同一编辑器和同一删除目标。
+          const latest = pageSession.editorState
+          if (pageSession.editorHost !== host || latest?.boundWorkspace !== bound || latest.selectedId !== id) return null
+          const drafts = new Map(latest.drafts)
           const index = [...drafts.keys()].indexOf(id)
           drafts.delete(id)
           if (drafts.size === 0) drafts.set(NEW_DRAFT_KEY, newDraft())
           const selectedId = [...drafts.keys()][Math.min(index, drafts.size - 1)]
-          const edited = new Set(current.edited)
-          edited.delete(id)
-          const orders = current.orders?.filter(item => item.configId !== id)
+          const orders = latest.orders?.filter(item => item.configId !== id)
+          let cleanupNotice = latest.cleanupNotice
+          if (result?.cleanupFailures?.length) {
+            const failures = result.cleanupFailures.map(item => `${item.runId}（${cleanupFailureReason(item)}）`).join('、')
+            cleanupNotice = `配置已删除，以下运行记录未清理：${failures}。关闭编辑器后，可在看板「更多」中选择「清理已删除配置」重试。`
+            pushNotice(cleanupNotice, { kind: 'clearDeleted' })
+          }
           pageSession.editorState = {
-            ...current, drafts, selectedId, edited, orders, dirty: edited.size > 0 || Boolean(orders?.length),
+            ...latest, drafts, selectedId, orders, draftDirty: false, dirty: Boolean(orders?.length), cleanupNotice,
             mode: drafts.get(selectedId).configId == null ? 'create' : 'edit',
-            configs: current.configs.filter(item => item.configId !== id), saveError: null,
-            revision: result?.revision ?? current.revision, base: result?.base ?? current.base,
+            configs: latest.configs.filter(item => item.configId !== id), saveError: null,
+            revision: result?.revision ?? latest.revision, base: result?.base ?? latest.base,
           }
           return null
         } catch (error) {
@@ -4541,6 +4518,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           // 会话已经结束或换了一轮:不改会话、不挂遮罩、不渲染
           if (generation !== pageGeneration) return
           if (opened.ok !== true) {
+            if (channelUnavailable(opened)) return
             pageSession.state = { ...pageSession.state, staleError: opened.reason ?? opened.code ?? 'editor/open-failed' }
             return
           }
@@ -4705,6 +4683,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             bump()
           }
           if (result?.ok !== true) {
+            if (channelUnavailable(result)) return result
             if (WRITE_ACTIONS.has(action) === false) {
               reject({ configId: args.configId, label: args.label }, result ?? { code: 'internal' })
             }
@@ -6122,7 +6101,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 ]),
               ])
               : null,
-            state.loaded === null
+            state.loaded === null && state.staleError !== 'subprocess-unavailable'
               ? h('div', { className: 'rd-empty', 'data-role': 'no-workspace' }, '打开一个工作区后点重新加载')
               : null,
             listSearchEmpty

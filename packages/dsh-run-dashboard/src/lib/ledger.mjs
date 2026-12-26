@@ -7,7 +7,7 @@
 import { access, constants, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
-import { configOfFlat, flatConfigOf, sdkIdOf, sdkMetaOf, taskCopyOf } from './config-task.mjs'
+import { configOfFlat, flatConfigOf, normalizeName, sdkIdOf, sdkMetaOf, taskCopyOf } from './config-task.mjs'
 import { SUPPLEMENT_FILE, VSCODE_DIR, parseTasksText } from './jsonc.mjs'
 import { ORDER_STEP } from './order.mjs'
 // 生命周期字段的形状校验与写入路径共用同一套(第 5 节的唯一出处)
@@ -140,10 +140,15 @@ export function validateGroupName(rawName) {
   return { ok: true, name }
 }
 
-// 补一条分组元数据:已存在则原样返回,不覆盖折叠态与创建顺序。
+export function groupByName(groups, name) {
+  const key = normalizeName(name)
+  return groups.find(item => normalizeName(item.name) === key)
+}
+
+// 持久分组与读取采用同一判重口径；临时分组只在内存中按展示名叠加。
 export function withGroupMetadata(groups, name, { ephemeral = false } = {}) {
   const items = Array.isArray(groups) ? groups : []
-  if (items.some((item) => item?.name === name)) return items
+  if (ephemeral ? items.some(item => item.name === name) : groupByName(items, name)) return items
   const maxSeq = items.reduce((max, item) => (
     Number.isInteger(item?.createdSeq) ? Math.max(max, item.createdSeq) : max
   ), 0)
@@ -443,7 +448,7 @@ export function validateLedgerShape(raw, options = {}) {
       if (named.ok === false) {
         return { ok: false, reason: 'shape-invalid', detail: `groups[${index}].name 不合法: ${named.reason}` }
       }
-      const lower = named.name.toLowerCase()
+      const lower = normalizeName(named.name)
       if (seenNames.has(lower)) {
         return { ok: false, reason: 'duplicate-entry', detail: `组名重复(不区分大小写): ${named.name}` }
       }

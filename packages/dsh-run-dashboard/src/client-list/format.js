@@ -107,8 +107,7 @@ export function undoTextOf(result) {
   return reason ?? '配置文件写入失败'
 }
 
-// 批量清理的失败提示:说明已清理多少条,以及一条可理解的失败原因
-export function clearDeletedFailureText({ cleared = 0, failed = 0, result = null }) {
+export function cleanupFailureReason(result) {
   let reason = null
   if (result?.code === 'network') reason = '网络连接失败，请重新加载工作区确认结果'
   else if (result?.code === 'http') reason = `服务端返回 HTTP ${result.status}`
@@ -116,10 +115,16 @@ export function clearDeletedFailureText({ cleared = 0, failed = 0, result = null
   else if (result?.code === 'config/corrupted') reason = '配置读取损坏'
   else if (result?.code === 'state/read-failed') reason = '工作区状态读取失败，请重新加载后再试'
   else if (result?.reason === 'log-remove-failed') reason = '原始日志文件删除失败'
+  else if (result?.reason === 'write-failed') reason = '运行记录文件写入失败'
   else if (result?.reason === 'not-clearable') reason = '记录状态已变化，不能清理'
   else if (typeof result?.reason === 'string' && result.reason !== '') reason = result.reason
   else if (typeof result?.code === 'string' && result.code !== '') reason = result.code
-  if (reason === null) reason = '未知原因'
+  return reason ?? '未知原因'
+}
+
+// 批量清理的失败提示:说明已清理多少条,以及一条可理解的失败原因
+export function clearDeletedFailureText({ cleared = 0, failed = 0, result = null }) {
+  const reason = cleanupFailureReason(result)
   return cleared > 0
     ? `已清理 ${cleared} 条已删除配置的记录，${failed} 条清理失败（${reason}）。`
     : `清理已删除配置失败：${failed} 条未清理（${reason}）。`

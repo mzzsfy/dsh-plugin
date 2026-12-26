@@ -35,7 +35,7 @@ export const timingsFor = (targetType) => STOP_TIMINGS[targetType] ?? STOP_TIMIN
  * 进程管理器。持有 runId → 运行实例的映射,负责拉起与停止。
  * 所有对外的动作都返回结构化结果,不抛出。
  */
-export function createProcessManager({ spawnProcess, resolveExecutable, carrierProbe, hasInstance, timings = timingsFor, onOutput, onExit, onWriterState, onFileReplaced }) {
+export function createProcessManager({ spawnProcess, resolveExecutable, carrierProbe, hasInstance, timings = timingsFor, onOutput, onExit, onAutoForceFailed, onWriterState, onFileReplaced }) {
   /** @type {Map<string, object>} */
   const handles = new Map()
 
@@ -157,7 +157,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
 
   // 拉一个进程。返回 { ok, pid } 或 { ok:false, reason }
   // invocation 由 targets.mjs 组装:{kind, argv, env, cwd},五种目标同一条路径
-  async function start({ runId, logFile, invocation, targetType, stopCarrier, carrierInstance, target, canStart }) {
+  async function start({ runId, logFile, invocation, targetType, stopCarrier, carrierInstance, target, canStart, onExitCode }) {
     if (handles.has(runId)) return { ok: false, reason: 'already-running' }
     const file = logFile
     // 准备阶段已经开过 writer 就接管它,保证整轮输出写进同一个位置
@@ -214,7 +214,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
       forceStage: 0,
       // 强制停止在途:同一时刻只允许一条,后来的调用并进这一条
       stopping: null,
-      // 强制停止信号有没有发出去过:超时自动升级与 stop 调用几乎同时到达时的仲裁看它
+      // 是否尝试过强制停止，不能据此判断请求仍在执行。
       forceSent: false,
       graceTimer: null,
       observation: new AbortController(),
@@ -252,6 +252,8 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
       if (handle.exited) return
       handle.exited = true
       handle.exitCode = code
+      // 先把退出事实交给本轮绑定，关闭日志期间就可能有并发探测。
+      onExitCode?.(code)
       notifyProbes(handle, { state: 'exited', code })
       clearTimeout(handle.graceTimer)
       handle.graceTimer = null
@@ -327,23 +329,32 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     handle.stopRequested = true
     handle.forceStage = 0
     const timing = validTiming(timings(handle.targetType))
+    // 等承载回执或调用终止回调期间，显式强停可能已接管，不能再补发信号或重开计时。
+    const superseded = () => handle.forceSent || handle.exited || handleOf(runId) !== handle
     try {
       // 容器类目标先按名字销毁承载:只杀本地客户端断的只是连接,容器还在目标里跑
       if (handle.stopCarrier !== undefined) {
         await handle.stopCarrier(false)
+        if (superseded()) return { ok: true }
       }
       // 直连主机的会话还要接收远程退出回执，不能用切断连接代替发送信号。
       if (handle.targetType !== 'ssh') terminateChild(handle.child)
     } catch (error) {
+      if (superseded()) return { ok: true }
       return { ok: false, reason: 'signal-failed', detail: String(error?.message ?? error) }
     }
     // 超时自动升级为强制停止。这一条不取消重启意图,重启事务继续等旧实例退出
     // 截止时刻同时记在句柄上:调用方要在阻塞到期那一刻判断升级有没有发生
-    if (handle.exited || handleOf(runId) !== handle) return { ok: true }
+    if (superseded()) return { ok: true }
     handle.gracefulDeadline = Date.now() + timing.gracefulMs
     handle.graceTimer = setTimeout(() => {
       handle.gracefulDeadline = null
-      if (handleOf(runId) === handle) void forceStop(runId)
+      if (handleOf(runId) !== handle) return
+      void forceStop(runId).then(result => {
+        // 自动升级没有等待结果的调用方。旧进程已退出或已换代时，迟到的失败不再生效。
+        if (result.ok || handle.exited || handleOf(runId) !== handle) return
+        return onAutoForceFailed?.(runId, { handle, result })
+      }).catch(error => process.emitWarning(error))
     }, timing.gracefulMs)
     handle.graceTimer.unref?.()
     return { ok: true }
@@ -356,10 +367,12 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     const handle = handleOf(runId)
     if (handle === null) return { ok: false, reason: 'not-running' }
     if (handle.stopping !== null) return handle.stopping
-    const inFlight = runForceStop(runId, handle)
-    handle.stopping = inFlight
+    // 先登记再发信号，终止回调同步重入时也只能加入这次操作。
+    const inFlight = Promise.withResolvers()
+    handle.stopping = inFlight.promise
+    inFlight.resolve(runForceStop(runId, handle))
     try {
-      return await inFlight
+      return await inFlight.promise
     } finally {
       handle.stopping = null
     }
@@ -369,6 +382,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     handle.forceStage += 1
     clearTimeout(handle.graceTimer)
     handle.graceTimer = null
+    handle.gracefulDeadline = null
     try {
       handle.forceSent = true
       if (handle.stopCarrier !== undefined) {
@@ -519,7 +533,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     probeExit,
     carrierState,
     // 强制停止在途?(alreadyStopping 的判据:不用等,已经在强制停止)
-    isStoppingByForce: (runId) => handleOf(runId)?.forceSent === true,
+    isStoppingByForce: (runId) => handleOf(runId)?.stopping != null,
     stopDeadlineOf: (runId) => handleOf(runId)?.gracefulDeadline ?? null,
     abandon,
     stopAll,
