@@ -22,6 +22,7 @@ function loadClient(React, fetchImpl) {
     React,
     document: globalThis.document,
     MutationObserver: globalThis.MutationObserver,
+    AbortSignal,
     fetch: fetchImpl,
     setTimeout, clearTimeout, setInterval, clearInterval, TextDecoder, TextEncoder,
   })

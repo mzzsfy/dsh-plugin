@@ -68,16 +68,16 @@ test('runId 隔离与批次生命周期:登记互斥、重测替换、全部终�
   assert.doesNotMatch(source, /Math\.random\(\)\.toString\(36\)/)
 })
 
-test('浮层只列当前 provider 的模型', () => {
+test('浮层接收当前 provider，供应商分组默认只展开本次入口', () => {
   assert.match(source, /providerId: provider\.provider/)
-  assert.match(source, /entry\.provider === providerId/)
+  assert.match(source, /provider === providerId/)
 })
 
 test('识别历史走宿主后端持久化,不使用浏览器 localStorage', () => {
   assert.doesNotMatch(source, /localStorage/)
   assert.match(source, /HISTORY_PATH = '\/api\/dsh-llm-pi-gateway\/fingerprint\/history'/)
   assert.match(source, /writeHistory\(/)
-  assert.match(source, /history: historyOfProvider\(body\.history, provider\.provider\)/)
+  assert.match(source, /history: flattenHistory\(body\.history\)/)
 })
 
 test('模型列表搜索:按 id 子串过滤,不截断模型数量', () => {

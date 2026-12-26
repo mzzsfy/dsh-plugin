@@ -10,6 +10,7 @@ const SNAPSHOT_PATH = '/api/dsh-llm-pi-gateway/fingerprint'
 const IDENTIFY_PATH = '/api/dsh-llm-pi-gateway/fingerprint/identify'
 const REFRESH_PATH = '/api/dsh-llm-pi-gateway/fingerprint/refresh'
 const HISTORY_PATH = '/api/dsh-llm-pi-gateway/fingerprint/history'
+const MONITOR_PATH = '/api/dsh-llm-pi-gateway/fingerprint/monitor'
 
 function makeReq({ method = 'GET', url = SNAPSHOT_PATH, headers = {}, body } = {}) {
   const req = new EventEmitter()
@@ -107,9 +108,10 @@ test('宿主拒绝时，全部指纹入口都先检查授权，不读取请求�
     return { kind: 'deny', status: 401 }
   } })
   registerFingerprintRoutes(ctx, makeDeps({ identify: assert.fail, refresh: assert.fail, providersFor: assert.fail }))
-  for (const url of [SNAPSHOT_PATH, IDENTIFY_PATH, REFRESH_PATH, HISTORY_PATH]) {
+  const writes = [IDENTIFY_PATH, REFRESH_PATH, HISTORY_PATH, MONITOR_PATH]
+  for (const [url, method] of [[SNAPSHOT_PATH, 'GET'], [MONITOR_PATH, 'GET'], ...writes.map(path => [path, 'POST'])]) {
     const res = makeRes()
-    const req = makeReq({ url, method: url === SNAPSHOT_PATH ? 'GET' : 'POST' })
+    const req = makeReq({ url, method })
     req[Symbol.asyncIterator] = assert.fail
     await server.handler(url)(req, res)
     assert.equal(res.status, 401, url)
@@ -162,7 +164,76 @@ test('注销器释放全部路由注册', () => {
   const ctx = makeCtx({ server })
   const dispose = registerFingerprintRoutes(ctx, makeDeps())
   dispose()
-  assert.deepEqual(server.disposed.sort(), [SNAPSHOT_PATH, IDENTIFY_PATH, REFRESH_PATH, HISTORY_PATH].sort())
+  assert.deepEqual(server.disposed.sort(), [SNAPSHOT_PATH, IDENTIFY_PATH, REFRESH_PATH, HISTORY_PATH, MONITOR_PATH].sort())
+})
+
+test('巡检接口: 只接受明确开关、合法间隔及官方目录里的模型，路由移除后仍可停止和查询', async () => {
+  const server = makeServer()
+  const saved = []
+  let available = true
+  registerFingerprintRoutes(makeCtx({ server }), makeDeps({
+    monitor: { configure: async row => saved.push(row), snapshot: () => saved.slice(-1) },
+    monitorRoute: async (p, m) => available && p === 'echo' && m === 'a/b' ? {} : null,
+  }))
+  const send = async (body, extra) => {
+    const res = makeRes()
+    await server.handler(MONITOR_PATH)(makeReq({ url: MONITOR_PATH, method: body ? 'POST' : 'GET', body,
+      headers: { 'content-type': 'application/json', ...extra } }), res)
+    return res
+  }
+  const config = { provider: 'echo', model: 'a/b', enabled: true }
+  for (const patch of [{ enabled: 1 }, { intervalMinutes: 0 }, { intervalMinutes: 1.5 }, { intervalMinutes: 1441 },
+    { reasoningEffort: 'high' }, { model: ' a' }, { model: '' }, { enabled: undefined }, { changes: [] }]) {
+    assert.equal((await send({ ...config, ...patch })).status, 400)
+  }
+  assert.equal((await send(config, { origin: 'https://other.invalid', host: 'local.invalid' })).status, 403)
+  assert.equal((await send(config, { 'content-type': 'text/plain' })).status, 400)
+  assert.equal((await send({ ...config, model: 'missing' })).status, 404)
+  assert.deepEqual(saved, [])
+  const res = await send(config)
+  assert.equal(res.status, 200)
+  assert.deepEqual(JSON.parse(res.body).monitors, [{ ...config, intervalMinutes: 1, reasoningEffort: 'off' }])
+  available = false
+  assert.equal((await send({ ...config, enabled: false })).status, 200)
+  assert.equal(JSON.parse((await send()).body).monitors[0].enabled, false)
+  const targets = [{ provider: 'one', model: 'm' }, { provider: 'two', model: 'm' }]
+  for (const stop of [[], [targets[0], { ...targets[1], enabled: true }], Array(201).fill(targets[0])]) {
+    assert.equal((await send({ stop })).status, 400)
+  }
+  assert.equal(saved.length, 2)
+  assert.equal((await send({ stop: targets })).status, 200)
+  assert.deepEqual(saved.slice(2), targets.map(row => ({ ...row, enabled: false })))
+})
+
+test('两个窗口的启停交错：停止提交后，先前还在查目录的开启不能复活巡检', async () => {
+  const server = makeServer()
+  const started = Promise.withResolvers(), lookup = Promise.withResolvers()
+  const writes = []
+  registerFingerprintRoutes(makeCtx({ server }), makeDeps({
+    monitor: { configure: async row => writes.push(row.enabled), snapshot: () => [] },
+    monitorRoute: () => { started.resolve(); return lookup.promise },
+  }))
+  const send = async enabled => {
+    const res = makeRes()
+    await server.handler(MONITOR_PATH)(makeReq({ url: MONITOR_PATH, method: 'POST',
+      headers: { 'content-type': 'application/json' }, body: { provider: 'echo', model: 'm', enabled } }), res)
+    return res.status
+  }
+  const early = send(true)
+  await started.promise
+  assert.equal(await send(false), 200)
+  lookup.resolve({})
+  assert.equal(await early, 409)
+  assert.deepEqual(writes, [false])
+})
+
+test('巡检已占用同一模型时手动识别不另发挑战', async () => {
+  const server = makeServer()
+  registerFingerprintRoutes(makeCtx({ server }), makeDeps({ active: new Set(['echo/m']), identify: assert.fail }))
+  const res = makeRes()
+  await server.handler(IDENTIFY_PATH)(makeReq({ url: IDENTIFY_PATH, method: 'POST',
+    headers: { 'content-type': 'application/json' }, body: { provider: 'echo', model: 'm' } }), res)
+  assert.equal(res.status, 409)
 })
 
 test('识别路由:注入 identify 时校验 provider/model 并透传结果', async () => {
@@ -187,6 +258,15 @@ test('识别路由:注入 identify 时校验 provider/model 并透传结果', as
   assert.equal(calls.length, 1)
   assert.equal(calls[0].req.provider, 'echo-openai')
   assert.equal(calls[0].route.provider, 'echo-openai')
+})
+
+test('拒绝与模型路径冲突的供应商标识，不得误向同名前缀站点发问', async () => {
+  const server = makeServer()
+  registerFingerprintRoutes(makeCtx({ server }), makeDeps({ identify: assert.fail }))
+  const res = makeRes()
+  await server.handler(IDENTIFY_PATH)(makeReq({ url: IDENTIFY_PATH, method: 'POST',
+    headers: { 'content-type': 'application/json' }, body: { provider: 'echo/other', model: 'm' } }), res)
+  assert.equal(res.status, 400)
 })
 
 test('识别路由:拒绝批次请求，不发起计费调用', async () => {
@@ -303,6 +383,7 @@ test('识别路由:SSE 的 sample 事件带首字与吞吐,结果事件带首字
   assert.equal(sample.outputTokens, 30)
   assert.equal(sample.elapsedMs, 850)
   const result = payloadOf('result')
+  assert.ok(Number.isFinite(result.finishedAt))
   assert.equal(result.ttftMs, 100)
   assert.equal(result.speed, 40)
 })

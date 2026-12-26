@@ -5,12 +5,15 @@
 // (0.1.7+ 宿主设置页模型新增因此原生完好)。
 
 import z from '@deepseek-ai/schemastery'
+import { createChangeNotifier, setupCommonTools } from '@mzzsfy/dsh-common-tools/host'
 import { createMarkerInject, sweepRegisteredAdapters } from './decorator.mjs'
 import { createModelFingerprint } from './fingerprint.mjs'
 import { resolveProbeCall as resolveProbeCallFor } from './probe-call.mjs'
 import { identifyModel, refreshDetector, detectorBuiltAt } from './dubias.mjs'
 import { registerFingerprintRoutes } from './routes.mjs'
 import { createHistoryStore } from './history.mjs'
+import { createMonitor } from './monitor.mjs'
+import { notifyChange } from './monitor-notify.mjs'
 
 export const name = 'llm-pi-gateway'
 
@@ -46,7 +49,7 @@ function officialProviders(llm) {
   const providers = new Set()
   if (!(llm?.directory instanceof Map)) return providers
   for (const entry of llm.directory.values()) {
-    if (entry?.settingsNs === 'llm-pi-ai' && typeof entry.provider === 'string') providers.add(entry.provider)
+    if (entry?.settingsNs === 'llm-pi-ai' && typeof entry.provider === 'string' && !entry.provider.includes('/')) providers.add(entry.provider)
   }
   return providers
 }
@@ -88,34 +91,53 @@ export async function apply(ctx, config) {
   const warnOnce = (provider, message) => ctx.logger?.warn?.(message)
   const injectOptions = createMarkerInject(() => markerConfig, warnOnce)
   const fingerprint = createModelFingerprint()
+  const resolveCall = (provider, model) => officialProviders(llm).has(provider) ? resolveProbeCallFor(llm, provider, model) : null
+  const monitorRoute = async (provider, model) => {
+    if (!officialProviders(llm).has(provider)) return null
+    const models = await llm.listModels(provider)
+    return models.some(item => item.id === model) ? resolveCall(provider, model) : null
+  }
+  const running = new Set()
+  const bus = typeof ctx.get('webServer')?.register === 'function' ? setupCommonTools(ctx) : null
   const history = createHistoryStore(ctx.storageDomain)
+  const updates = createChangeNotifier(() => bus.publish({ type: 'refresh' }))
+  const monitor = bus && createMonitor({
+    history, active: running, resolveCall: monitorRoute, refresh: updates.refresh,
+    notify: change => notifyChange(change, { publish: bus.publish, warn: message => ctx.logger?.warn?.(message) }),
+  })
   let active = true
   const isActive = () => active
   const sweep = () => sweepRegisteredAdapters(llm, injectOptions, isActive, fingerprint.observeStream)
-  const swept = sweep()
-  if (swept === 0) ctx.logger?.warn?.('llm-pi-gateway: apply 时无官方 adapter(等 llm/adapters-updated 兜底)')
-  const offSweep = ctx.on('llm/adapters-updated', sweep, { global: true })
-  // 标记缓存键含 prefix,volatile 节写经 markerConfig 对后续请求立即生效,无需清缓存
-  const offUpdate = ctx.on('loader/volatile-update', () => { markerConfig = readMarker() })
-  const disposeRoutes = registerFingerprintRoutes(ctx, {
-    fingerprint,
-    history,
-    providersFor: () => directoryModels(llm),
-    resolveCall: (provider, model) => (officialProviders(llm).has(provider) ? resolveProbeCallFor(llm, provider, model) : null),
-    identify: (req, route, hooks) => identifyModel(req, route, hooks),
-    refresh: () => refreshDetector(),
-    builtAt: () => detectorBuiltAt(),
-  })
-  ctx.fiber.effect(() => () => {
+  let offSweep, offUpdate, disposeRoutes
+  async function dispose() {
+    if (!active) return
     active = false
+    const pending = monitor?.dispose()
+    updates.dispose()
     offSweep?.()
     offUpdate?.()
-    disposeRoutes()
-  })
-  // 历史域由本插件打开、本插件关闭:dispose 时释放后端单元
-  ctx.fiber.effect(() => () => {
-    void history.close()
-  })
+    disposeRoutes?.()
+    await pending
+    await history.close()
+  }
+  try {
+    ctx.fiber.effect(() => dispose)
+    await history.ready
+    if (!active) return
+    disposeRoutes = registerFingerprintRoutes(ctx, {
+      fingerprint, history, providersFor: () => directoryModels(llm),
+      resolveCall, active: running, monitor, monitorRoute,
+      identify: identifyModel, refresh: refreshDetector, builtAt: detectorBuiltAt,
+    })
+    if (!sweep()) ctx.logger?.warn?.('llm-pi-gateway: apply 时无官方 adapter(等 llm/adapters-updated 兜底)')
+    offSweep = ctx.on('llm/adapters-updated', sweep, { global: true })
+    offUpdate = ctx.on('loader/volatile-update', () => { markerConfig = readMarker() })
+    // 只有停用入口已可用、清理已挂载，才恢复持久化的计费任务。
+    monitor?.restore()
+  } catch (error) {
+    await dispose()
+    throw error
+  }
   ctx.logger?.info?.('llm-pi-gateway: 装饰器就绪(官方行自服务,Anthropic 标记与 Chat 会话头注入,模型指纹观测开启)')
   return undefined
 }

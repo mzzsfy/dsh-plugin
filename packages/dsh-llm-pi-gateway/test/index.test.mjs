@@ -5,6 +5,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { apply, Config, inject } from '../src/index.js'
 import { deriveMarker } from '../src/marker.mjs'
+import { setDetectorForTest } from '../src/dubias.mjs'
+import { setImmediate as settle } from 'node:timers/promises'
 
 const OFFICIAL_PROVIDER = 'echo-anthropic'
 
@@ -184,6 +186,96 @@ test('apply 时无官方 adapter 仅告警,adapters-updated 补扫后注入', as
   harness.emit('llm/adapters-updated')
   host.adapter.streamWithSnapshot({ sessionId: 'session-a' }, { models: host.models })
   assert.match(host.consumed[0].options.metadata.user_id, /^late:/)
+})
+
+test('巡检入口注册失败回滚所有路由、历史域和计费调度', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 })
+  const { llm } = makeHost()
+  const { ctx, storageDomain } = makeHarness(llm)
+  storageDomain.rows.set(`${OFFICIAL_PROVIDER}/m`, { provider: OFFICIAL_PROVIDER, model: 'm', enabled: true,
+    match: null, changes: [], intervalMinutes: 1, reasoningEffort: 'off' })
+  let probes = 0
+  llm.listModels = async () => { probes++; return [] }
+  const paths = new Set()
+  ctx.webServer = { register({ path }) {
+    if (path.endsWith('/monitor')) throw new Error('conflict')
+    paths.add(path)
+    return () => paths.delete(path)
+  }, registerUpgrade() { return () => {} } }
+  ctx.get = name => ctx[name]
+  ctx.fiber.entry = { options: { name: '@mzzsfy/dsh-llm-pi-gateway' } }
+  ctx.effect = ctx.fiber.effect
+  await assert.rejects(apply(ctx), /conflict/)
+  t.mock.timers.tick(60 * 1000)
+  await settle()
+  assert.equal(probes, 0)
+  assert.equal(paths.size, 0)
+  assert.deepEqual(storageDomain.closed, ['llm_pi_gateway_fingerprint'])
+})
+
+test('宿主装配：零页面时仍调度官方路由，目录移除不再发问，插件重载恢复，停用后不再恢复', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 })
+  t.after(() => setDetectorForTest(null))
+  const host = makeHost()
+  const harness = makeHarness(host.llm)
+  const { ctx } = harness
+  const routes = new Map()
+  ctx.webServer = { register({ path, handler }) { routes.set(path, handler); return () => routes.delete(path) },
+    registerUpgrade() { return () => {} } }
+  ctx.get = name => ctx[name]
+  ctx.fiber.entry = { options: { name: '@mzzsfy/dsh-llm-pi-gateway' } }
+  ctx.effect = ctx.fiber.effect
+  const model = 'echo/model'
+  let calls = 0
+  host.llm.listModels = async () => [{ id: model }]
+  host.adapter.stream = async function* () {
+    calls++
+    yield { type: 'text-delta', text: '1,2,3' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+  setDetectorForTest({
+    sdk: { generateChallenges: () => [{ prompt: 'test', expected_count: 3 }], parseNumbers: text => text.split(',') },
+    loaded: { analyze: () => ({ decision: 'scored', used_outputs: 3, prediction: 'x' }) },
+  })
+  const url = '/api/dsh-llm-pi-gateway/fingerprint/monitor'
+  async function request(enabled) {
+    const payload = Buffer.from(JSON.stringify({ provider: OFFICIAL_PROVIDER, model, enabled }))
+    let body
+    await routes.get(url)({ url, method: enabled == null ? 'GET' : 'POST', headers: { 'content-type': 'application/json' },
+      async *[Symbol.asyncIterator]() { yield payload },
+    }, { writeHead(status) { assert.equal(status, 200) }, end(value) { body = JSON.parse(value) } })
+    return body.monitors[0]
+  }
+  const tick = async (ms = 60 * 1000) => { t.mock.timers.tick(ms); await settle() }
+  t.after(() => harness.dispose())
+  await apply(ctx)
+  assert.ok(routes.has(url))
+  host.llm.directory.set('ambiguous', { provider: `${OFFICIAL_PROVIDER}/extra`, settingsNs: 'llm-pi-ai' })
+  const snapshot = url.slice(0, url.lastIndexOf('/'))
+  await routes.get(snapshot)({ url: snapshot, method: 'GET', headers: {} }, {
+    writeHead(status) { assert.equal(status, 200) },
+    end(value) { assert.deepEqual(JSON.parse(value).providers.map(item => item.provider), [OFFICIAL_PROVIDER]) },
+  })
+  await request(true)
+  await tick(0); await tick(); await tick()
+  assert.equal(calls, 3)
+  assert.equal((await request()).match.id, 'x')
+  host.llm.listModels = async () => []
+  await tick()
+  assert.equal(calls, 3)
+  harness.dispose()
+  assert.ok(!routes.has(url))
+  await tick()
+  host.llm.listModels = async () => [{ id: model }]
+  await apply(ctx)
+  await tick()
+  assert.equal(calls, 4)
+  await request(false)
+  harness.dispose()
+  await tick()
+  await apply(ctx)
+  await tick()
+  assert.equal(calls, 4)
 })
 
 test('dispose 后停止注入并注销监听,同进程 reapply 以新配置恢复', async () => {

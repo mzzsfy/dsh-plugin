@@ -2,12 +2,20 @@
 // 路由复用宿主连接闸门,不新增认证层;写请求走宿主闸门 + 同源 + JSON 三重闸门。
 
 import { errorMessageOf } from './dubias.mjs'
+import { z } from 'zod'
+import { interruptible } from './identify-run.mjs'
+import { DIRECTORY_TIMEOUT_MS } from './monitor.mjs'
+import { monitorConfig } from './history.mjs'
 import { withRouteGate } from './route-gate.mjs'
 
 const ROUTE_PREFIX = '/api/dsh-llm-pi-gateway/fingerprint'
 const IDENTIFY_ROUTE = `${ROUTE_PREFIX}/identify`
 const REFRESH_ROUTE = `${ROUTE_PREFIX}/refresh`
 const HISTORY_ROUTE = `${ROUTE_PREFIX}/history`
+const MONITOR_ROUTE = `${ROUTE_PREFIX}/monitor`
+const MAX_STOPS = 200
+const stopTarget = monitorConfig.pick({ provider: true, model: true }).strict()
+const monitorRequest = z.union([monitorConfig.strict(), z.object({ stop: z.array(stopTarget).min(1).max(MAX_STOPS) }).strict()])
 const JSON_CONTENT_TYPE = 'application/json; charset=utf-8'
 const SSE_CONTENT_TYPE = 'text/event-stream; charset=utf-8'
 const MAX_BODY_BYTES = 16 * 1024
@@ -46,19 +54,19 @@ function openStream(res, key, signal) {
       onSample: (index, note) => send('sample', { index, ...note }),
     },
     finish(result) {
-      send('result', result)
+      send('result', { ...result, finishedAt: Date.now() })
       send('done')
       res.end()
     },
   }
 }
 
-async function readJsonBody(req) {
+async function readJsonBody(req, limit = MAX_BODY_BYTES) {
   const chunks = []
   let size = 0
   for await (const chunk of req) {
     size += chunk.length
-    if (size > MAX_BODY_BYTES) throw new Error('请求体过大')
+    if (size > limit) throw new Error('请求体过大')
     chunks.push(chunk)
   }
   if (chunks.length === 0) return {}
@@ -72,14 +80,48 @@ async function readJsonBody(req) {
 /**
  * 注册指纹路由(仅宿主 web 传输存在时生效)。
  * @param {object} ctx cordis 上下文
- * @param {{fingerprint: object, providersFor: () => object[] | Promise<object[]>, resolveCall: (provider: string, model: string) => object | null, identify?: (req: object, route: object) => Promise<object>, refresh?: () => Promise<object>, history?: object}} deps
+ * @param {{fingerprint: object, providersFor: Function, resolveCall: Function, identify?: Function, refresh?: Function, builtAt?: Function, history?: object, monitor?: object, monitorRoute?: Function, active?: Set<string>}} deps
  * @returns {() => void} 注销器
  */
-export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, resolveCall, identify, refresh, builtAt, history }) {
+export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, resolveCall, identify, refresh, builtAt, history, monitor, monitorRoute, active = new Set() }) {
   const server = typeof ctx?.get === 'function' ? ctx.get('webServer') : undefined
   if (server === undefined || typeof server.register !== 'function') return () => {}
-  const active = new Set()
   const lifetime = new AbortController()
+  const opening = new Map()
+  async function configure(command, res) {
+    const { provider, model, enabled } = command
+    const key = `${provider}/${model}`
+    if (lifetime.signal.aborted) return sendJson(res, 503, { error: '巡检服务已关闭' })
+    if (!enabled) {
+      const targets = command.stop ?? [{ provider, model }]
+      // 先使查目录中的旧开启失效，再一次性入队，不能在批量停用中途穿插旧命令。
+      const results = await Promise.allSettled(targets.map(target => {
+        opening.get(`${target.provider}/${target.model}`)?.abort()
+        return monitor.configure({ ...target, enabled: false })
+      }))
+      if (results.some(result => result.status === 'rejected')) {
+        return sendJson(res, 503, { error: '有巡检未能停止，请刷新检查宿主存储和运行状态' })
+      }
+    } else {
+      opening.get(key)?.abort()
+      const controller = new AbortController()
+      opening.set(key, controller)
+      const signal = AbortSignal.any([lifetime.signal, controller.signal, AbortSignal.timeout(DIRECTORY_TIMEOUT_MS)])
+      try {
+        const route = await interruptible(monitorRoute(provider, model), signal)
+        signal.throwIfAborted()
+        if (res.destroyed) return
+        if (!route) return sendJson(res, 404, { error: '未找到可巡检的官方模型路由' })
+        await monitor.configure(command)
+      } catch {
+        if (controller.signal.aborted) return sendJson(res, 409, { error: '巡检操作已被较新的设置取代' })
+        return sendJson(res, 503, { error: '无法开启巡检，请检查模型目录与宿主存储后重试' })
+      } finally {
+        if (opening.get(key) === controller) opening.delete(key)
+      }
+    }
+    return sendJson(res, 200, { monitors: monitor.snapshot() })
+  }
   const dispatch = async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost')
     if (url.pathname === ROUTE_PREFIX && (req.method === 'GET' || req.method === 'HEAD')) {
@@ -92,6 +134,15 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
         history: history?.snapshot?.() ?? {},
       })
       return
+    }
+    if (url.pathname === MONITOR_ROUTE && (req.method === 'GET' || req.method === 'POST')) {
+      if (!monitor) return sendJson(res, 503, { error: '巡检服务不可用' })
+      if (req.method === 'POST') {
+        const parsed = monitorRequest.safeParse(await readJsonBody(req, MAX_STOPS * 1024).catch(() => null))
+        if (!parsed.success) return sendJson(res, 400, { error: '请检查模型、巡检开关、间隔和思考等级；供应商标识不能含斜杠' })
+        return configure(parsed.data, res)
+      }
+      return sendJson(res, 200, { monitors: monitor.snapshot() })
     }
     if (url.pathname === HISTORY_ROUTE && req.method === 'GET') {
       sendJson(res, 200, { history: history?.snapshot?.() ?? {} })
@@ -127,7 +178,7 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
         if (res.destroyed) return
         if (lifetime.signal.aborted) return sendJson(res, 503, { error: '识别服务已关闭' })
         const { provider, model, reasoningEffort } = body ?? {}
-        if ([provider, model].some(id => typeof id !== 'string' || !id || id.trim() !== id) || body.targets !== undefined) {
+        if (!stopTarget.safeParse({ provider, model }).success || body.targets !== undefined) {
           return sendJson(res, 400, { error: '每次识别须指定一个 provider 和 model' })
         }
         const key = `${provider}/${model}`
@@ -179,10 +230,18 @@ export function registerFingerprintRoutes(ctx, { fingerprint, providersFor, reso
     }
     sendJson(res, 404, { error: 'not found' })
   }
-  const disposers = [ROUTE_PREFIX, IDENTIFY_ROUTE, REFRESH_ROUTE, HISTORY_ROUTE].map((path) =>
-    server.register({ kind: 'exact', path, handler: withRouteGate(ctx, dispatch) }))
-  return () => {
+  const disposers = []
+  function disposeRoutes() {
     lifetime.abort()
-    for (const dispose of disposers) if (typeof dispose === 'function') dispose()
+    for (const dispose of disposers.splice(0)) if (typeof dispose === 'function') dispose()
+  }
+  try {
+    for (const path of [ROUTE_PREFIX, IDENTIFY_ROUTE, REFRESH_ROUTE, HISTORY_ROUTE, MONITOR_ROUTE]) {
+      disposers.push(server.register({ kind: 'exact', path, handler: withRouteGate(ctx, dispatch) }))
+    }
+    return disposeRoutes
+  } catch (error) {
+    disposeRoutes()
+    throw error
   }
 }

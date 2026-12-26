@@ -6,9 +6,26 @@
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { z } from 'zod'
 
-/** 存储域:单表 summaries,键为 `<provider>/<model>`。 */
+/** 手动摘要和巡检状态分表，均以 `<provider>/<model>` 为键。 */
 export const DOMAIN_NAME = 'llm_pi_gateway_fingerprint'
 export const TABLE_NAME = 'summaries'
+export const CHANGE_LIMIT = 100
+const MONITORS = 'monitors'
+const id = z.string().min(1).refine(value => value.trim() === value && !value.includes('\0'))
+export const monitorConfig = z.object({
+  provider: id.refine(value => !value.includes('/')),
+  model: id,
+  enabled: z.boolean(),
+  intervalMinutes: z.number().int().min(1).max(24 * 60).default(1),
+  reasoningEffort: z.enum(['off', 'low']).default('off'),
+})
+const match = z.object({ id: z.string().min(1), name: z.string(), probability: z.number().min(0).max(1).nullable() })
+const metric = z.number().finite().nonnegative().nullable().optional()
+const monitorSchema = monitorConfig.extend({
+  match: match.nullable(),
+  matchedAt: metric, ttftMs: metric, speed: metric,
+  changes: z.array(z.object({ at: z.number(), from: match, to: match })).max(CHANGE_LIMIT),
+})
 
 // 摘要只含展示所需字段,不存挑战全文;at 可空(老记录/异常路径)
 const summarySchema = z.object({
@@ -16,6 +33,7 @@ const summarySchema = z.object({
   failed: z.boolean(),
   verdict: z.string(),
   at: z.number().nullable(),
+  match: match.nullable().optional(), matchedAt: metric, ttftMs: metric, speed: metric,
 })
 
 /** 历史记录域声明:名字只用小写字母数字下划线,版本 1。 */
@@ -24,6 +42,7 @@ export const historyDomain = defineDomain({
   version: 1,
   tables: {
     [TABLE_NAME]: domainTable(summarySchema),
+    [MONITORS]: domainTable(monitorSchema),
   },
 })
 
@@ -35,7 +54,7 @@ function normalizeSummary(value) {
   const failed = value.failed === true
   const verdict = typeof value.verdict === 'string' ? value.verdict : ''
   const at = typeof value.at === 'number' && Number.isFinite(value.at) ? value.at : null
-  return { key, failed, verdict, at }
+  return summarySchema.parse({ ...value, key, failed, verdict, at })
 }
 
 /** 路由键 `<provider>/<model>` 的 provider 部分(第一个斜杠前)。 */
@@ -73,19 +92,38 @@ export function createHistoryStore(facility) {
       const summary = normalizeSummary(value)
       if (summary === null) continue
       const provider = providerOf(key)
-      ;(grouped[provider] ??= {})[key] = summary
+      if (!Object.hasOwn(grouped, provider)) Object.defineProperty(grouped, provider, { value: {}, enumerable: true })
+      grouped[provider][key] = summary
     }
     return grouped
   }
 
-  /** 写入一条摘要(整条替换,不合并);等待域就绪,失败抛给路由层。 */
+  // 上次尝试可失败；跨站对比仍应使用原匹配及原时间，而非本轮错误时间。
+  let pending = Promise.resolve()
+  function save(row) {
+    // 宿主只串行化 put，必须把合并所依赖的 get 也放进同一队列。
+    const write = pending.then(async () => {
+      const last = table.get(row.key)
+      const prior = last?.matchedAt ?? last?.at
+      if (last?.match && !row.failed && row.match && prior > row.at) return last
+      const value = last?.match && row.failed ? {
+        ...row, match: last.match, matchedAt: prior,
+        ttftMs: last.ttftMs ?? null, speed: last.speed ?? null,
+      } : row
+      await table.put(value.key, value)
+      return value
+    })
+    pending = write.catch(() => {})
+    return write
+  }
+
+  /** 写入一条摘要，等待域就绪，失败抛给路由层。 */
   const putSummary = async (summary) => {
     const normalized = normalizeSummary(summary)
     if (normalized === null) throw new Error('摘要缺少 key')
     await ready
     if (table === null) throw new Error('指纹历史域不可用')
-    await table.put(normalized.key, normalized)
-    return normalized
+    return save(normalized)
   }
 
   /** 批量写入摘要:逐条 put,失败即停(域写链串行)。 */
@@ -98,17 +136,25 @@ export function createHistoryStore(facility) {
     }
     await ready
     if (table === null) throw new Error('指纹历史域不可用')
-    for (const summary of normalized) await table.put(summary.key, summary)
+    for (const summary of normalized) await save(summary)
     return normalized
   }
 
   return {
     ready,
     snapshot,
+    monitors: () => domainHandle ? Array.from(domainHandle.table(MONITORS).entries(), ([, row]) => row) : [],
+    async putMonitor(value) {
+      await ready
+      if (!domainHandle) throw new Error('巡检存储不可用')
+      const row = monitorSchema.parse(value)
+      await domainHandle.table(MONITORS).put(`${row.provider}/${row.model}`, row)
+    },
     putSummary,
     putSummaries,
     async close() {
       await ready
+      await pending
       if (domainHandle !== null) await domainHandle.close()
     },
   }

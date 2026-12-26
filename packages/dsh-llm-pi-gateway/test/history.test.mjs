@@ -44,11 +44,11 @@ function makeFacility({ failOpen = false } = {}) {
 
 const SUMMARY = { key: 'echo-openai/m1', failed: false, verdict: 'glm-5.3-flash (62%)', at: 1700000000000 }
 
-test('历史域声明:名字只用小写字母数字下划线,单表 summaries', () => {
+test('历史域声明:手动摘要和巡检记录分表', () => {
   assert.equal(DOMAIN_NAME, 'llm_pi_gateway_fingerprint')
   assert.equal(TABLE_NAME, 'summaries')
   assert.equal(historyDomain.name, DOMAIN_NAME)
-  assert.deepEqual(Object.keys(historyDomain.tables), [TABLE_NAME])
+  assert.deepEqual(Object.keys(historyDomain.tables), [TABLE_NAME, 'monitors'])
 })
 
 test('写入摘要后按 provider 分组读回,字段原样保留', async () => {
@@ -79,6 +79,30 @@ test('同一 provider 连续写入增量更新,旧模型结果不被清掉', asy
   const grouped = store.snapshot()['echo-openai']
   assert.equal(grouped['echo-openai/m2'].verdict, 'claude-x (30%)')
   assert.equal(grouped['echo-openai/m1'].verdict, 'glm-5.3-flash (70%)')
+})
+
+test('两窗口同路由写入，失败不得带着旧快照覆盖尚未完成落盘的成功结果', async () => {
+  const table = makeTable(), entered = Promise.withResolvers(), release = Promise.withResolvers()
+  const store = createHistoryStore({ open: async () => ({ table: () => table }) })
+  const first = { ...SUMMARY, at: 1, match: { id: 'a', name: 'A', probability: null } }
+  const second = { ...first, at: 2, match: { id: 'b', name: 'B', probability: 0.6 }, ttftMs: 26, speed: 42 }
+  await store.putSummary(first)
+  const put = table.put
+  let chain = Promise.resolve()
+  table.put = (key, row) => chain = chain.then(async () => {
+    entered.resolve()
+    await release.promise
+    await put(key, row)
+  })
+  const success = store.putSummary(second)
+  await entered.promise
+  const failure = store.putSummaries([{ ...first, at: 3, failed: true, matchedAt: 1, verdict: '失败' }])
+  await Promise.resolve()
+  release.resolve()
+  await Promise.all([success, failure])
+  assert.deepEqual(table.get(first.key), { ...second, failed: true, matchedAt: 2, at: 3, verdict: '失败' })
+  await store.putSummary(first)
+  assert.equal(table.get(first.key).match.id, 'b')
 })
 
 test('缺 key 拒绝,不污染已存数据', async () => {

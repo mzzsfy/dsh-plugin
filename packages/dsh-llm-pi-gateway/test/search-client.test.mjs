@@ -18,6 +18,7 @@ function loadClient(React, fetchImpl) {
     React,
     document: globalThis.document,
     MutationObserver: globalThis.MutationObserver,
+    AbortSignal,
     fetch: fetchImpl ?? (() => { throw new Error('unexpected fetch') }),
     setTimeout, clearTimeout, setInterval, clearInterval,
   })

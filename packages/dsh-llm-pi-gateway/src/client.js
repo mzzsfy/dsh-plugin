@@ -9,11 +9,18 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     id: '@mzzsfy/dsh-llm-pi-gateway',
     factory(require) {
       const React = require('react')
+      const tools = require('@mzzsfy/dsh-common-tools/client')
       const SLOT_KEY = 'llm-pi-ai'
       const IDENTIFY_PATH = '/api/dsh-llm-pi-gateway/fingerprint/identify'
       const REFRESH_PATH = '/api/dsh-llm-pi-gateway/fingerprint/refresh'
       const SNAPSHOT_PATH = '/api/dsh-llm-pi-gateway/fingerprint'
       const HISTORY_PATH = '/api/dsh-llm-pi-gateway/fingerprint/history'
+      const MONITOR_PATH = `${SNAPSHOT_PATH}/monitor`
+      const DEFAULT_MINUTES = 1
+      const MAX_MINUTES = 24 * 60
+      const MONITOR_TIMEOUT_MS = 15 * 1000
+      const BUS_GRACE_MS = 3 * 1000
+      const STOP_LIMIT = 200
       // 参考库评分要求三条挑战,前端先摆出三个空框,等后端挑战事件填提示词
       const CHALLENGE_COUNT = 3
       // 模型搜索:按模型 id 子串匹配,大小写不敏感,去首尾空白;空查询返回原列表
@@ -64,7 +71,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           position: 'absolute', inset: 0, zIndex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center',
           background: 'color-mix(in srgb, var(--dsw-alias-bg-base) 72%, transparent)', color: TEXT, fontSize: 14,
         },
-        card: { width: 'min(900px,96vw)', maxHeight: '86vh', overflow: 'auto', background: CARD_BG, color: TEXT, borderRadius: RADIUS_LG, padding: 16, boxShadow: 'var(--dsw-shadow-lv3)', border: `0.5px solid ${BORDER}` },
+        card: { boxSizing: 'border-box', width: 'min(1000px,96vw)', maxHeight: '88dvh', overflow: 'auto', background: CARD_BG, color: TEXT, borderRadius: RADIUS_LG, padding: 16, boxShadow: 'var(--dsw-shadow-lv3)', border: `0.5px solid ${BORDER}` },
         head: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 12 },
         title: { fontSize: 16, fontWeight: 600, margin: 0 },
         sub: { fontSize: 12, lineHeight: '18px', color: TEXT_SUB, margin: '0 0 12px' },
@@ -112,7 +119,11 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: 160, overflow: 'auto',
         },
         modelChip: { display: 'inline-flex', alignItems: 'center', gap: 4, marginRight: 8, fontSize: 12 },
-        select: { width: 14, height: 14, margin: 0, cursor: 'pointer' },
+        controls: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+        toolbar: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginBottom: 12 },
+        group: { border: `0.5px solid ${CARD_BORDER}`, borderRadius: RADIUS_MD, marginBottom: 8, overflow: 'hidden' },
+        groupHead: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', width: '100%', gap: 8, border: 0, background: MODAL_BG, color: TEXT, font: 'inherit', fontSize: 13, padding: '8px 12px', cursor: 'pointer', textAlign: 'left', overflowWrap: 'anywhere' },
+        detail: { fontSize: 12, lineHeight: '18px', color: TEXT_SUB, overflowWrap: 'anywhere' },
         selectControl: {
           height: 28, padding: '0 6px', borderRadius: RADIUS_SM, border: `0.5px solid ${BORDER}`,
           background: 'transparent', color: TEXT, font: 'inherit', fontSize: 12, lineHeight: '18px', cursor: 'pointer',
@@ -171,25 +182,36 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       // 上次识别结果摘要:每个模型一行,失败也列出来
       const summaryOf = (run) => {
         const result = run?.result
-        const probability = result?.probability
+        const ranked = result?.decision === 'scored' || result?.decision === 'partial'
+        const probability = result?.decision === 'scored' ? result.probability ?? null : null
         const pct = probability === null || probability === undefined
           ? ''
           : ` (${Math.round(probability * 100)}%)`
-        const failed = result?.predictionName === undefined || result?.predictionName === null
+        const name = result?.predictionName || result?.prediction
+        const failed = !ranked || !name || Boolean(result.error || run.error)
         return {
           key: run.key,
           failed,
           verdict: failed
-            ? ((run?.error ?? result?.error) ? `失败：${run?.error ?? result?.error}` : '失败')
-            : `${result.predictionName}${pct}`,
+            ? ((run?.error ?? result?.error) ? `失败：${run?.error ?? result?.error}` : DECISION_LABELS[result?.decision] ?? '失败')
+            : `${name}${pct}`,
           at: run?.finishedAt ?? run?.startedAt ?? null,
+          ...(!failed && result.prediction && {
+            match: { id: result.prediction, name, probability }, ttftMs: result.ttftMs ?? null, speed: result.speed ?? null,
+          }),
         }
       }
 
       // 终态落卡:解锁该行、反显上次识别,并返回待有序写入的摘要
-      function finalizeRun(state, run, result) {
-        const finished = { ...run, result, finishedAt: Date.now() }
+      function finalizeRun(state, run, result, last) {
+        const finished = { ...run, result, finishedAt: result.finishedAt ?? Date.now() }
         const summary = summaryOf(finished)
+        if (summary.failed && last?.match) {
+          summary.match = last.match
+          summary.matchedAt = last.matchedAt ?? last.at
+          summary.ttftMs = last.ttftMs ?? null
+          summary.speed = last.speed ?? null
+        }
         return {
           state: {
             ...state,
@@ -267,10 +289,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         toolCalls: '工具调用',
       }
       const stopReasonLabel = (reason) => STOP_REASON_LABELS[reason] ?? reason ?? ''
-      const formatElapsed = (ms) => (ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`)
+      const formatElapsed = (ms) => (ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`)
       // 服务端已给出每样本首字与吞吐,汇总卡直接取服务端平均值;缺失按未知显示
       const formatFirstToken = (ms) => (typeof ms === 'number' && Number.isFinite(ms) ? formatElapsed(ms) : '—')
-      const formatThroughput = (speed) => (typeof speed === 'number' && Number.isFinite(speed) ? `${speed} tok/s` : '—')
+      const formatThroughput = (speed) => (Number.isFinite(speed) ? `${Number(speed.toFixed(2))} tok/s` : '—')
 
       // 识别结论的中文标签(decision 是参考库评分口径)
       const DECISION_LABELS = {
@@ -407,102 +429,293 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
             : null)
       }
 
-      function FingerprintBody({ state, providerId, onIdentify, onToggle, onToggleAll, onRefresh, onUpdateLibrary, onReasoningEffortChange }) {
+      const narrowModels = () => window.innerWidth < 720
+      function watchModelWidth(listener) {
+        window.addEventListener?.('resize', listener)
+        return () => window.removeEventListener?.('resize', listener)
+      }
+      const rowKey = entry => `${entry.provider}/${entry.id}`
+      const currentFirst = providerId => (a, b) => Number(b.provider === providerId) - Number(a.provider === providerId)
+
+      function ProviderGroup({ provider, providerId, count, children }) {
         const h = React.createElement
-        const sub = (extra, children) => h('p', { style: { ...UI.sub, ...(extra ?? {}) } }, children)
-        const providers = state.providers ?? []
-        // 浮层挂在某个 provider 的编辑卡上,只列该 provider 的模型
-        const models = providers
-          .filter((entry) => providerId === undefined || entry.provider === providerId)
-          .flatMap((entry) => (entry.models ?? []).map((model) => ({
-            ...model,
-            provider: entry.provider,
-          })))
-        const selected = state.selected ?? new Set()
-        const runs = state.runs ?? []
-        const running = new Set(state.running ?? [])
-        const rowKey = (entry) => `${entry.provider}/${entry.id}`
-        // 搜索按模型 id 子串过滤:几百个模型的渠道也能定位目标
-        const [query, setQuery] = React.useState('')
-        const needle = normalizeModelQuery(query)
-        const visible = filterModels(models, query)
-        // 可点击识别的模型数:排除正在识别的模型(可追加其他模型并行识别)
-        const selectable = visible.filter((entry) => !running.has(rowKey(entry)))
-        const selectableSelected = models.filter(entry => selected.has(rowKey(entry)) && !running.has(rowKey(entry)))
-        const allChecked = selectable.length > 0 && selectable.every(entry => selected.has(rowKey(entry)))
+        const current = provider === providerId
+        const [open, setOpen] = React.useState(current || providerId === undefined)
+        return h('section', { style: UI.group, 'aria-label': provider },
+          h(Button, { style: UI.groupHead, 'aria-expanded': open, onClick: () => setOpen(!open) },
+            h('span', { 'aria-hidden': true }, open ? '▾' : '▸'), h('strong', null, provider),
+            current && h('span', { style: UI.detail }, '当前供应商'),
+            h('span', { style: { ...UI.detail, marginLeft: 'auto' } }, count)),
+          open && children)
+      }
+
+      function EffortSelect({ value, onChange }) {
+        const h = React.createElement
+        return h('label', { style: { ...UI.controls, ...UI.detail } }, '思考等级',
+          h('select', { style: UI.selectControl, value, 'aria-label': '思考等级', onChange: e => onChange?.(e.target.value) },
+            REASONING_EFFORT_OPTIONS.map(option => h('option', { key: option.value, value: option.value }, option.label))))
+      }
+
+      function FingerprintBody(props) {
+        const h = React.createElement
+        const { state, providerId } = props
+        const [view, setView] = React.useState('模型检测')
+        const monitor = useMonitors()
+        const byRoute = React.useMemo(() => new Map(monitor?.monitors?.map(item => [routeKey(item), item])), [monitor?.monitors])
+        const narrow = React.useSyncExternalStore(watchModelWidth, narrowModels)
+        const providers = React.useMemo(() => (state.providers ?? []).filter(entry => entry.models?.length)
+          .sort(currentFirst(providerId)).map(({ provider, models }) => ({
+            provider, models: models.map(model => ({ ...model, provider })),
+          })), [state.providers, providerId])
+        const shared = { ...props, monitor, byRoute, narrow, providers }
+        const views = { '模型检测': ModelView, '巡检管理': ManageView, '同模型对比': CompareView, '变更日志': LogView }
         return h('div', null,
-          state.error && h('p', { style: { ...UI.sub, ...UI.warn }, role: 'alert' }, state.error),
-          sub(null, '「识别」对勾选的模型各发 3 条随机整数挑战（约 300 个整数/条），实时显示每条挑战的提示词与输出，'
-            + '用参考库排序给出最像的模型；排名是证据，不是模型身份证明。'),
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12, flexWrap: 'wrap' } },
-            h(Button, { style: UI.btnSmall, onClick: onRefresh, disabled: state.busy }, '刷新路由'),
-            h(Button, {
-              style: UI.btnSmall,
-              disabled: selectableSelected.length === 0,
-              onClick: () => onIdentify(new Set(selectableSelected.map(rowKey)), state.reasoningEffort),
-            }, `识别所选（${selectableSelected.length}）`),
+          h('nav', { 'aria-label': '指纹检测视图', style: { ...UI.toolbar, background: MODULE_BG, padding: 4, borderRadius: RADIUS_SM } },
+            Object.keys(views).map(name => h(Button, {
+              key: name, 'aria-pressed': view === name, onClick: () => setView(name),
+              style: { ...UI.btnSmall, flex: narrow ? '1 1 40%' : undefined, height: 32, border: 0, fontSize: 13,
+                fontWeight: view === name ? 600 : 400, color: view === name ? TEXT : TEXT_SUB,
+                background: view === name ? CARD_BG : 'transparent' },
+            }, name))),
+          state.error && h('p', { style: UI.sub, role: 'alert' }, state.error),
+          monitor && h(MonitorFeedback, { state: monitor }),
+          !monitor && (view === '巡检管理' || view === '变更日志')
+            ? h('p', { style: UI.sub }, '巡检服务未连接。') : h(views[view], shared),
+          (view === '模型检测' || view === '同模型对比') && (state.runs ?? []).map(run => h(IdentifyRun, { key: run.runId, run })))
+      }
+
+      function latestMatch(manual, monitor) {
+        const at = manual?.matchedAt ?? manual?.at
+        if (monitor?.match && (!manual?.match || (monitor.matchedAt ?? 0) > (at ?? 0))) {
+          return { ...monitor, source: '巡检', at: monitor.matchedAt }
+        }
+        if (manual?.match) return { ...manual, at, source: '手动识别' }
+        return manual && { ...manual, source: '手动识别', match: null }
+      }
+
+      function CompareView({ providers, state, byRoute, onIdentify, onReasoningEffortChange }) {
+        const h = React.createElement
+        const [selection, setSelection] = React.useState('')
+        const groups = React.useMemo(() => {
+          const grouped = new Map()
+          for (const { models } of providers) {
+            for (const entry of models) {
+              if (!grouped.has(entry.id)) grouped.set(entry.id, new Set())
+              grouped.get(entry.id).add(entry.provider)
+            }
+          }
+          return [...grouped].filter(([, sites]) => sites.size > 1)
+        }, [providers])
+        if (state.loading) return h('p', { style: UI.sub }, '正在读取模型目录…')
+        if (!groups.length) return h('p', { style: UI.sub }, '没有跨供应商的同名模型。模型 ID 完全相同时才可对比。')
+        const [model, sites] = groups.find(([id]) => id === selection) ?? groups[0]
+        const keys = [...sites].map(provider => routeKey({ provider, model }))
+        const busy = key => state.running?.includes(key)
+        const measure = list => onIdentify(new Set(list), state.reasoningEffort)
+        const metric = (name, value) => h('div', { style: { ...UI.controls, justifyContent: 'space-between' } },
+          h('span', { style: UI.detail }, name), h('span', { style: { fontVariantNumeric: 'tabular-nums' } }, value))
+        return h('div', null,
+          h('div', { style: UI.toolbar },
+            h('select', { value: model, onChange: e => setSelection(e.target.value), 'aria-label': '对比模型',
+              style: { ...UI.selectControl, minWidth: 0, maxWidth: '100%', flex: '1 1 180px' } },
+            groups.map(([id, providers]) => h('option', { key: id, value: id }, `${id} · ${providers.size} 站`))),
+            h(EffortSelect, { value: state.reasoningEffort, onChange: onReasoningEffortChange }),
+            h(Button, { style: UI.btnSmall, disabled: keys.some(busy), onClick: () => measure(keys) },
+              `复测全部 ${sites.size} 站 · ${sites.size * CHALLENGE_COUNT} 条挑战`)),
+          h('p', { style: UI.sub }, '各站显示最近有效匹配，部分排名没有置信度。复测按请求计费；上游拒绝关闭思考时会重试。'),
+          h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(min(100%, 212px),1fr))', gap: 12 } },
+            [...sites].map((provider, index) => {
+              const key = keys[index]
+              const result = latestMatch(state.history?.[key], byRoute.get(key))
+              const probability = result?.match?.probability
+              return h('article', { key, 'aria-label': key, style: { ...UI.resultCard, display: 'grid', gap: 8, minWidth: 0, overflowWrap: 'anywhere' } },
+                h('strong', null, provider),
+                h('span', { style: UI.detail }, result ? `${result.source} · ${formatTime(result.at) || '时间未知'}` : '暂无结果'),
+                h('div', { style: { fontSize: 16, fontWeight: 600 } }, result?.match?.name || result?.match?.id || result?.verdict || '—'),
+                metric('置信度', probability == null ? '—' : `${Math.round(probability * 100)}%`),
+                metric('首字延迟', formatFirstToken(result?.ttftMs)), metric('平均吞吐', formatThroughput(result?.speed)),
+                state.history?.[key]?.failed && result?.match && h('span', { style: UI.detail }, '上次手动复测失败，保留有效结果'),
+                h(Button, { style: UI.btnSmall, 'aria-label': `复测 ${key} · ${CHALLENGE_COUNT} 条挑战`, disabled: busy(key), onClick: () => measure([key]) },
+                  busy(key) ? '复测中…' : `复测 · ${CHALLENGE_COUNT} 条挑战`))
+            })))
+      }
+
+      const statusFilters = {
+        all: ['全部状态', () => true], running: ['运行中', item => item.enabled],
+        error: ['异常', item => item.enabled && item.error], changed: ['有变更', item => item.changes.length],
+        stopped: ['已停用', item => !item.enabled],
+      }
+      function ManageView({ monitor, providers, providerId, state }) {
+        const h = React.createElement
+        const [status, setStatus] = React.useState('all')
+        const [query, setQuery] = React.useState('')
+        const [confirm, setConfirm] = React.useState(null)
+        const catalog = new Set(providers.flatMap(group => group.models.map(rowKey)))
+        const all = monitor.monitors ?? []
+        const active = all.filter(item => item.enabled)
+        const daily = active.reduce((sum, item) => sum + MAX_MINUTES / item.intervalMinutes, 0)
+        const needle = normalizeModelQuery(query)
+        const rows = all.filter(item => statusFilters[status][1](item) && routeKey(item).toLowerCase().includes(needle))
+          .sort(currentFirst(providerId))
+        const groups = new Map()
+        for (const item of rows) {
+          if (!groups.has(item.provider)) groups.set(item.provider, [])
+          groups.get(item.provider).push(item)
+        }
+        const stop = rows.filter(item => item.enabled).map(({ provider, model }) => ({ provider, model }))
+        const scope = JSON.stringify(stop)
+        const disabled = Boolean(monitor.pending || monitor.error || !stop.length || stop.length > STOP_LIMIT)
+        return h('div', null,
+          monitor.monitors && h('div', { style: UI.toolbar },
+            h('strong', null, `全站运行中 ${active.length}`),
+            h('span', null, `异常 ${active.filter(item => item.error).length}`),
+            h('span', null, `有变更 ${all.filter(item => item.changes.length).length}`),
+            h('span', null, `已停用 ${all.length - active.length}`),
+            h('span', { style: UI.detail }, `预计每天 ${Math.round(daily).toLocaleString('zh-CN')} 条计费请求`),
+            h(NotificationPermission, { state: monitor })),
+          h('div', { style: UI.toolbar },
+            h('input', { style: UI.search, type: 'search', value: query, placeholder: '搜索供应商或模型', 'aria-label': '搜索巡检路由',
+              onChange: e => { setQuery(e.target.value); setConfirm(null) } }),
+            h('select', { style: UI.selectControl, 'aria-label': '巡检状态', value: status,
+              onChange: e => { setStatus(e.target.value); setConfirm(null) } },
+            Object.entries(statusFilters).map(([value, [name]]) => h('option', { key: value, value }, name))),
+            h(Button, { style: UI.btnSmall, disabled, onClick: () => setConfirm(scope) },
+              monitor.pending === '批量停止' ? '停止中…' : `停止筛选结果（${stop.length}）`)),
+          stop.length > STOP_LIMIT && h('p', { style: UI.sub }, `每次最多停止 ${STOP_LIMIT} 个，请缩小筛选范围。`),
+          confirm === scope && h('div', { role: 'alertdialog', 'aria-label': '确认停止筛选结果', style: { ...UI.resultCard, margin: '0 0 12px' } },
+            h('strong', null, `停止以下 ${stop.length} 个巡检？包含折叠组，保留变更日志。`),
+            h('ul', { style: { ...UI.detail, maxHeight: '20dvh', overflow: 'auto', paddingLeft: 16 } },
+              stop.map(item => h('li', { key: routeKey(item) }, routeKey(item)))),
+            h('div', { style: UI.controls },
+              h('button', { type: 'button', style: { ...UI.btnSmall, background: WARN, color: 'var(--dsw-alias-bg-base)' }, disabled,
+                onClick: () => { setConfirm(null); void monitorStore.save({ stop }) } }, '确认停止'),
+              h(Button, { style: UI.btnSmall, onClick: () => setConfirm(null) }, '取消'))),
+          monitor.monitors && !rows.length && h('p', { style: UI.sub }, all.length ? '没有符合筛选条件的巡检。' : '暂无巡检，请在模型检测中按需开启。'),
+          [...groups].map(([provider, items]) => h(ProviderGroup, {
+            key: provider, provider, providerId, count: `${items.length} 项 · 异常 ${items.filter(item => item.enabled && item.error).length}`,
+          }, items.map(item => h('div', { key: routeKey(item), style: {
+            ...UI.controls, alignItems: 'baseline', padding: '8px 12px', borderTop: `0.5px solid ${CARD_BORDER}`,
+          } },
+          h('div', { style: { flex: '1 1 200px', overflowWrap: 'anywhere' } },
+            h('strong', { style: UI.code }, item.model),
+            h('div', { style: UI.detail }, state.catalogReady && !state.loading && !catalog.has(routeKey(item)) && '当前目录未列出 · ',
+              !item.enabled ? '已停用' : item.error ? '异常' : '运行中',
+              item.changes.length > 0 && ` · 最近变更 ${formatTime(item.changes[0].at)}`)),
+          h('div', { style: { flex: '2 1 320px', minWidth: 0 } }, item.enabled
+            ? h(MonitorControls, { state: monitor, item, provider, model: item.model })
+            : h(ChangeLog, { item })))))))
+      }
+
+      function ModelView({ state, monitor, byRoute, providers, narrow, providerId, onIdentify, onToggle, onToggleAll, onRefresh, onUpdateLibrary, onReasoningEffortChange }) {
+        const h = React.createElement
+        const selected = state.selected ?? new Set()
+        const running = new Set(state.running ?? [])
+        const [query, setQuery] = React.useState('')
+        const models = providers.flatMap(entry => entry.models)
+        const visible = providers.map(group => ({ ...group, models: filterModels(group.models, query) })).filter(group => group.models.length)
+        const count = visible.reduce((sum, group) => sum + group.models.length, 0)
+        const chosen = models.map(rowKey).filter(key => selected.has(key) && !running.has(key))
+        return h('div', null,
+          h('div', { style: UI.toolbar },
             h('input', {
-              type: 'search',
-              style: UI.search,
-              value: query,
-              placeholder: '搜索模型名（如 deepseek、claude）',
-              'aria-label': '搜索模型',
-              onChange: (event) => setQuery(event.target.value),
+              type: 'search', style: UI.search, value: query, placeholder: '搜索所有供应商的模型',
+              'aria-label': '搜索模型', onChange: e => setQuery(e.target.value),
             }),
-            h('span', { style: { ...UI.sub, margin: 0 } },
-              needle.length === 0 ? `共 ${models.length} 个模型` : `${visible.length}/${models.length} 个模型`),
-            h('span', { style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 8 } },
-              h('span', { style: { ...UI.sub, margin: 0 } }, '思考等级'),
-              h('select', {
-                style: UI.selectControl,
-                value: state.reasoningEffort,
-                'aria-label': '思考等级',
-                onChange: (event) => onReasoningEffortChange?.(event.target.value),
-              },
-              REASONING_EFFORT_OPTIONS.map((option) => h('option', { key: option.value, value: option.value }, option.label))),
-              h('span', { style: { ...UI.sub, margin: 0 } }, `库版本:${state.builtAt ?? '未知'}`),
-              h(Button, { style: UI.btnSmall, onClick: () => void onUpdateLibrary?.(), disabled: state.busy }, '更新'))),
-          models.length === 0
-            ? sub(null, '未发现可检测的官方模型路由。')
-            : visible.length === 0
-              ? sub(null, `没有匹配「${query.trim()}」的模型。`)
-            : h('table', { style: UI.table },
-              h('thead', null, h('tr', null,
-                h('th', { style: UI.th },
-                  h('input', {
-                    type: 'checkbox',
-                    style: UI.select,
+            h('span', { style: UI.detail }, !normalizeModelQuery(query) ? `共 ${models.length} 个模型` : `${count}/${models.length} 个模型`),
+            h(EffortSelect, { value: state.reasoningEffort, onChange: onReasoningEffortChange }),
+            h(Button, { style: UI.btnSmall, disabled: !chosen.length, onClick: () => onIdentify(new Set(chosen), state.reasoningEffort) },
+              `识别所选（${chosen.length}）`)),
+          h('div', { style: UI.toolbar },
+            h('span', { style: { ...UI.detail, flex: '1 1 320px' } },
+              `手动识别每个模型 ${CHALLENGE_COUNT} 条挑战，按请求计费；上游拒绝关闭思考时会重试。排名不代表身份。`,
+              chosen.length > 0 && h('strong', { style: { color: TEXT } }, `含折叠和筛选外已选项，共 ${chosen.length * CHALLENGE_COUNT} 条挑战。`),
+              monitor && `后台巡检每轮发 1 条，合并最近 ${CHALLENGE_COUNT} 条有效样本。关闭页面仍持续计费，直至停止。`),
+            monitor && h(NotificationPermission, { state: monitor })),
+          state.loading ? h('p', { style: UI.sub }, '正在读取模型目录…')
+            : !models.length ? h('p', { style: UI.sub }, '未发现可检测的官方模型路由。')
+            : !count ? h('p', { style: UI.sub }, `没有匹配「${query.trim()}」的模型。`)
+              : visible.map(({ provider, models }) => h(ProviderGroup, {
+                key: provider, provider, providerId, count: `${models.length} 个模型`,
+              }, h(ModelTable, {
+                visible: models, monitor, byRoute, narrow, selected, running, state, onToggle, onToggleAll, onIdentify,
+              }))),
+          h('div', { style: UI.controls },
+            h(Button, { style: UI.btnSmall, onClick: onRefresh, disabled: state.busy }, '刷新路由'),
+            h('span', { style: UI.detail }, `参考库：${state.builtAt ?? '未知'}`),
+            h(Button, { style: UI.btnSmall, onClick: onUpdateLibrary, disabled: state.busy }, '更新参考库')))
+      }
+
+      function ModelSelection({ checked, disabled, ...props }) {
+        const h = React.createElement
+        const [focus, setFocus] = React.useState(false)
+        return h('label', { className: 'lpg-switch', style: { position: 'relative', display: 'inline-flex', opacity: disabled ? 0.5 : 1 } },
+          h('input', {
+            ...props, type: 'checkbox', checked, disabled, onFocus: () => setFocus(true), onBlur: () => setFocus(false),
+            style: { position: 'absolute', inset: 0, opacity: 0, width: '100%', height: '100%', margin: 0, cursor: disabled ? 'not-allowed' : 'pointer' },
+          }),
+          h('span', { className: 'lpg-switch__track', 'aria-hidden': true, style: {
+            width: 34, height: 19, borderRadius: 999, display: 'flex', alignItems: 'center', pointerEvents: 'none',
+            background: checked ? 'var(--dsw-alias-brand-primary)' : MODULE_BG,
+            outline: focus ? '2px solid var(--dsw-alias-state-business-primary)' : undefined,
+          } }, h('span', { className: 'lpg-switch__thumb', style: {
+            width: 13, height: 13, borderRadius: '50%', background: checked ? 'var(--dsw-alias-bg-base)' : TEXT_SUB,
+            transform: `translateX(${checked ? 18 : 3}px)`, transition: 'transform 0.15s ease',
+          } })))
+      }
+
+      function ModelTable({ visible, monitor, byRoute, narrow, selected, running, state, onToggle, onToggleAll, onIdentify }) {
+        const h = React.createElement
+        const rowStyle = narrow ? {
+          display: 'grid', gridTemplateColumns: 'auto minmax(0, 1fr) auto', alignItems: 'center',
+          gap: 8, padding: '8px 0', borderBottom: `1px solid ${CARD_BORDER}`,
+        } : undefined
+        const cell = narrow ? { minWidth: 0, textAlign: 'left' } : UI.cell
+        const selectable = visible.filter((entry) => !running.has(rowKey(entry)))
+        const allChecked = selectable.length > 0 && selectable.every(entry => selected.has(rowKey(entry)))
+        return h('div', { style: { overflowX: 'auto', padding: narrow ? '0 12px' : 0 } },
+          h('table', { style: { ...UI.table, display: narrow ? 'block' : 'table' } },
+              h('thead', { style: narrow ? { display: 'block' } : undefined }, h('tr', { style: rowStyle },
+                h('th', { style: narrow ? cell : UI.th },
+                  h(ModelSelection, {
                     checked: allChecked,
                     disabled: selectable.length === 0,
-                    'aria-label': '全选',
+                    'aria-label': `全选 ${visible[0].provider} 当前模型`,
                     onChange: () => onToggleAll?.(selectable.map(rowKey), !allChecked),
                   })),
-                h('th', { style: UI.th }, '模型'),
-                h('th', { style: UI.th }, '上次识别'),
-                h('th', { style: UI.th }, '时间'),
-                h('th', { style: UI.th }, '操作'))),
-              h('tbody', null, visible.map((entry) => h('tr', { key: rowKey(entry) },
-                h('td', { style: UI.cell },
-                  h('input', {
-                    type: 'checkbox',
-                    style: UI.select,
+                h('th', { style: narrow ? { ...cell, fontWeight: 400 } : UI.th }, narrow ? '全选当前模型' : '模型'),
+                !narrow && h('th', { style: UI.th }, '上次识别'),
+                !narrow && h('th', { style: UI.th }, '时间'),
+                !narrow && monitor && h('th', { style: UI.th }, '后台巡检'),
+                !narrow && h('th', { style: UI.th }, '操作'))),
+              h('tbody', { style: narrow ? { display: 'block' } : undefined }, visible.map((entry) => h('tr', { key: rowKey(entry), style: rowStyle },
+                h('td', { style: cell },
+                  h(ModelSelection, {
+                    'aria-label': `选择 ${rowKey(entry)}`,
                     checked: selected.has(rowKey(entry)),
                     disabled: running.has(rowKey(entry)),
                     onChange: () => onToggle?.(rowKey(entry)),
                   })),
-                h('td', { style: UI.cell },
-                  h('span', { style: UI.mono }, entry.id)),
-                h('td', { style: UI.cell }, lastVerdictCell((state.history ?? {})[rowKey(entry)])),
-                h('td', { style: UI.cell },
+                h('td', { style: cell },
+                  h('span', { style: { ...UI.mono, overflowWrap: 'anywhere' } }, entry.id)),
+                (!narrow || state.history?.[rowKey(entry)]) && h('td', { style: narrow ? { ...cell, gridColumn: '1 / -1', overflowWrap: 'anywhere' } : cell },
+                  narrow && h('span', { style: UI.detail }, `上次识别 ${formatTime(state.history[rowKey(entry)].at)}`),
+                  lastVerdictCell(state.history?.[rowKey(entry)])),
+                !narrow && h('td', { style: cell },
                   h('span', { style: { ...UI.notice, margin: 0 } },
                     formatTime((state.history ?? {})[rowKey(entry)]?.at))),
-                h('td', { style: UI.cell },
+                monitor && h('td', { style: narrow ? { ...cell, gridColumn: '1 / -1' } : { ...cell, width: '36%', minWidth: 192 } },
+                  narrow && h('span', { style: UI.detail }, '后台巡检'),
+                  h(MonitorControls, {
+                    state: monitor, item: byRoute.get(rowKey(entry)), provider: entry.provider, model: entry.id,
+                    reasoningEffort: state.reasoningEffort,
+                  })),
+                h('td', { style: narrow ? { ...cell, gridArea: '1 / 3' } : cell },
                   h(Button, {
-                    style: UI.btnSmall,
+                    style: { ...UI.btnSmall, whiteSpace: 'nowrap' },
+                    'aria-label': `识别 ${rowKey(entry)}`,
                     disabled: running.has(rowKey(entry)),
                     onClick: () => onIdentify(new Set([rowKey(entry)]), state.reasoningEffort),
-                  }, running.has(rowKey(entry)) ? '识别中…' : '识别')))))),
-          runs.map((run) => h(IdentifyRun, { key: run.runId, run })))
+                  }, running.has(rowKey(entry)) ? '识别中…' : '识别')))))))
       }
 
       // 该模型上一次识别的结论:成功显示「最像模型 (概率)」,失败显示失败原因
@@ -519,6 +732,326 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         const date = new Date(at)
         const pad = (value) => String(value).padStart(2, '0')
         return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+      }
+
+      const routeKey = ({ provider, model }) => `${provider}/${model}`
+      async function readMonitors(lifetime, command) {
+        const options = command ? {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(command),
+        } : {}
+        const request = new AbortController()
+        const abort = () => request.abort(lifetime.reason)
+        lifetime.addEventListener('abort', abort, { once: true })
+        const timer = setTimeout(() => request.abort(new Error('请求超时')), MONITOR_TIMEOUT_MS)
+        const { signal } = request
+        try {
+          const cancelled = new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+          const result = await Promise.race([requestJson(MONITOR_PATH, { ...options, signal }), cancelled])
+          if (!Array.isArray(result?.monitors)) throw new Error('未收到巡检状态')
+          return result.monitors
+        } finally {
+          clearTimeout(timer)
+          lifetime.removeEventListener('abort', abort)
+        }
+      }
+
+      function notifyChange(event) {
+        const { title, body, at } = event
+        if (typeof title !== 'string' || typeof body !== 'string') return
+        try { tools.toast.show(`${title}：${body}`, { kind: 'warn', appearance: 'panel' }) }
+        catch { console.warn('指纹变更页内提示失败') }
+        if (window.Notification?.permission !== 'granted') return
+        try { new window.Notification(title, { body, tag: `fingerprint:${routeKey(event)}:${at}` }) }
+        catch { return false }
+        return true
+      }
+
+      function confirmsIntent(monitors, command) {
+        const enabled = new Set(monitors.filter(item => item.enabled).map(routeKey))
+        return command.enabled ? enabled.has(routeKey(command))
+          : (command.stop ?? [command]).every(item => !enabled.has(routeKey(item)))
+      }
+
+      // 弹窗与全局悬浮窗共用宿主快照；只有活动实例接收推送，末实例退出或换代后丢弃迟到响应。
+      const MONITOR_DISPOSE = 'llm-pi-gateway:monitor-dispose'
+      function createMonitorStore() {
+        const listeners = new Set()
+        const owners = new Set()
+        let state = null, worker = null
+        function publish(next) {
+          state = next
+          for (const listener of listeners) listener()
+        }
+        function start() {
+          window[MONITOR_DISPOSE]?.()
+          const controller = new AbortController()
+          const { signal } = controller
+          let revision = 0, invalidated = false, intent = null
+          const snapshot = tools.createSnapshotRefresh(async () => {
+            clearTimeout(initial)
+            if (state.pending) { invalidated = true; return }
+            const current = revision
+            try {
+              const monitors = await readMonitors(signal)
+              if (signal.aborted || current !== revision) return
+              if (intent && confirmsIntent(monitors, intent)) intent = null
+              publish({ ...state, monitors, error: null, saveError: intent ? state.saveError : null })
+            } catch (error) {
+              if (!signal.aborted && current === revision) publish({ ...state, error: error.message })
+            }
+          })
+          // 总线迟迟未就绪也要恢复计费提示，首连到达后仍按失效协议对账。
+          const initial = setTimeout(snapshot.refresh, BUS_GRACE_MS)
+          // 只在本机用户点击时申请；不等待权限结果就提交巡检命令。
+          async function requestPermission() {
+            if (window.Notification?.permission !== 'default' || state.asking) return
+            publish({ ...state, asking: true })
+            try {
+              await window.Notification.requestPermission()
+              if (!signal.aborted) publish({ ...state, asking: false, permissionFailed: false })
+            } catch {
+              if (!signal.aborted) publish({ ...state, asking: false, permissionFailed: true })
+            }
+          }
+          // 写入返回全表，串行应用；写前已发出的读取不能覆盖新状态。
+          async function save(command) {
+            if (state.pending) return
+            if (command.enabled) void requestPermission()
+            revision += 1
+            intent = null
+            const action = command.stop ? '批量停止' : routeKey(command)
+            publish({ ...state, pending: action, saveError: null })
+            try {
+              const monitors = await readMonitors(signal, command)
+              if (!signal.aborted) publish({ ...state, monitors, pending: null, error: null })
+            } catch (error) {
+              if (signal.aborted) return
+              intent = command
+              publish({ ...state, pending: null, saveError: `${action} 未确认：${error.message}` })
+              invalidated = true
+            }
+            if (invalidated) { invalidated = false; void snapshot.refresh() }
+          }
+          const dispose = () => {
+            clearTimeout(initial)
+            snapshot.dispose()
+            controller.abort()
+            for (const owner of owners) owner.unsubscribe()
+            owners.clear()
+            worker = null
+            publish(null)
+            if (window[MONITOR_DISPOSE] === dispose) delete window[MONITOR_DISPOSE]
+          }
+          worker = { refresh: snapshot.refresh, save, requestPermission, dispose }
+          window[MONITOR_DISPOSE] = dispose
+          publish({ monitors: null, error: null })
+        }
+        function connect(bus) {
+          if (!worker) start()
+          const owner = {}
+          owners.add(owner)
+          const active = () => owners.values().next().value === owner
+          const refresh = () => { if (active()) void worker.refresh() }
+          owner.unsubscribe = bus.subscribe(event => {
+            if (event?.type === 'refresh') refresh()
+            if (active() && event?.type === 'change') {
+              const delivered = notifyChange(event)
+              if (delivered !== undefined) publish({ ...state, notificationFailed: !delivered })
+            }
+          }, { onReset: refresh })
+          return () => {
+            if (!owners.delete(owner)) return
+            owner.unsubscribe()
+            if (!owners.size) worker.dispose()
+          }
+        }
+        return {
+          connect,
+          refresh: () => worker?.refresh(),
+          save: command => worker?.save(command),
+          requestPermission: () => worker?.requestPermission(),
+          read: () => state,
+          subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+        }
+      }
+      const monitorStore = createMonitorStore()
+      const useMonitors = () => React.useSyncExternalStore(monitorStore.subscribe, monitorStore.read)
+
+      function NotificationPermission({ state }) {
+        const h = React.createElement
+        const permission = window.Notification?.permission
+        if (permission === 'granted' && state.notificationFailed) return h('span', { role: 'alert', style: UI.detail },
+          '本机通知发送失败，请检查系统通知设置和浏览器支持')
+        if (permission === 'default') return h(Button, {
+          style: UI.btnSmall, onClick: monitorStore.requestPermission, disabled: state.asking,
+        }, state.asking ? '等待授权…' : state.permissionFailed ? '授权失败，重试' : '允许本机通知')
+        return h('span', { style: UI.detail }, permission === 'granted' ? '本机通知已允许'
+          : permission === 'denied' ? '本机通知被阻止，可在浏览器网站设置中允许' : '当前页面不支持本机通知')
+      }
+
+      function MonitorFeedback({ state }) {
+        const h = React.createElement
+        if (state.error) return h('span', { role: 'alert', style: UI.detail },
+          `巡检状态未知：${state.error} `, h(Button, { style: UI.btnSmall, onClick: monitorStore.refresh }, '重试'))
+        if (state.saveError) return h('span', { role: 'alert', style: UI.detail }, state.saveError)
+        if (!state.monitors) return h(Button, { style: UI.btnSmall, onClick: monitorStore.refresh }, '加载巡检状态')
+        return null
+      }
+
+      const matchLabel = (match, includeId = false) => (match.name || match.id)
+        + (includeId && match.name && match.id !== match.name ? ` [${match.id}]` : '')
+        + (match.probability == null ? '' : ` (${Math.round(match.probability * 100)}%)`)
+
+      function downloadChanges(rows) {
+        const link = document.createElement('a')
+        link.href = URL.createObjectURL(new Blob([JSON.stringify(rows, null, 2)], { type: 'application/json' }))
+        link.download = `fingerprint-changes-${Date.now()}.json`
+        try { link.click() } finally { setTimeout(() => URL.revokeObjectURL(link.href), 0) }
+      }
+
+      function LogView({ monitor }) {
+        const h = React.createElement
+        const [query, setQuery] = React.useState('')
+        const [limit, setLimit] = React.useState(50)
+        const needle = normalizeModelQuery(query)
+        const rows = React.useMemo(() => (monitor.monitors ?? []).flatMap(({ provider, model, changes }) =>
+          changes.map(({ at, from, to }) => ({ provider, model, at, from, to })))
+          .filter(item => !needle || [routeKey(item), item.from.name, item.from.id, item.to.name, item.to.id]
+            .some(value => value.toLowerCase().includes(needle)))
+          .sort((a, b) => b.at - a.at), [monitor.monitors, needle])
+        if (!monitor.monitors) return null
+        return h('div', null,
+          h('div', { style: UI.toolbar },
+            h('input', { type: 'search', style: UI.search, value: query, 'aria-label': '搜索日志', placeholder: '搜索供应商、模型或候选',
+              onChange: e => { setLimit(50); setQuery(e.target.value) } }),
+            h('span', { style: UI.detail }, `${rows.length} 条变更 · 含已停用和已移除路由`),
+            h(Button, { style: UI.btnSmall, disabled: !rows.length, onClick: () => downloadChanges(rows) }, '导出筛选结果 JSON')),
+          !rows.length ? h('p', { style: UI.sub }, needle ? '暂无符合条件的变更。' : '暂无变更，首次匹配只建立基线。')
+            : h('ol', { style: { ...UI.detail, margin: 0, padding: 0, listStyle: 'none' } },
+              rows.slice(0, limit).map(item => h(ChangeItem, { key: `${routeKey(item)}:${item.at}`, item }))),
+          rows.length > limit && h(Button, { style: UI.btnSmall, onClick: () => setLimit(limit + 50) }, '查看更多'))
+      }
+
+      function ChangeItem({ item }) {
+        const h = React.createElement
+        const { at, from, to, provider } = item
+        const time = new Date(at)
+        return h('li', { style: { ...UI.controls, padding: '8px 0', borderBottom: `0.5px solid ${CARD_BORDER}` } },
+          h('time', { dateTime: time.toISOString(), style: { fontVariantNumeric: 'tabular-nums' } }, `${time.getFullYear()}-${formatTime(at)}`),
+          provider && h('strong', { style: { flex: '1 1 160px' } }, routeKey(item)),
+          h('span', { style: { color: TEXT, flex: '2 1 260px' } }, `${matchLabel(from, true)} → ${matchLabel(to, true)}`))
+      }
+
+      function ChangeLog({ item }) {
+        const h = React.createElement
+        const [open, setOpen] = React.useState(false)
+        return h('div', null,
+          h(Button, {
+            style: { ...UI.btnSmall, border: 0, padding: '0 4px', color: TEXT_SUB },
+            'aria-label': `${open ? '收起' : '查看'}变更日志 ${routeKey(item)}`,
+            'aria-expanded': open, onClick: () => setOpen(!open),
+          }, `${open ? '收起' : ''}变更日志（${item.changes.length}）`),
+          open && (item.changes.length === 0 ? '暂无变更' : h('ol', {
+            'aria-label': `${routeKey(item)} 变更日志`,
+            style: { margin: 0, padding: '0 8px', listStyle: 'none', maxHeight: '28dvh', overflow: 'auto', background: MODAL_BG, borderRadius: RADIUS_SM },
+          }, item.changes.map(change => h(ChangeItem, { key: change.at, item: change })))))
+      }
+
+      function MonitorControls({ state, item, provider, model, reasoningEffort }) {
+        const h = React.createElement
+        const [draft, setDraft] = React.useState(null)
+        const minutes = draft ?? item?.intervalMinutes ?? DEFAULT_MINUTES
+        const intervalMinutes = Number(minutes)
+        const valid = Number.isInteger(intervalMinutes) && intervalMinutes >= DEFAULT_MINUTES && intervalMinutes <= MAX_MINUTES
+        const running = item?.enabled
+        const key = routeKey({ provider, model })
+        const errorId = React.useId()
+        const disabled = !state.monitors || Boolean(state.pending) || (!running && !valid)
+        const toggle = () => {
+          if (running) void monitorStore.save({ provider, model, enabled: false })
+          else void monitorStore.save({ provider, model, enabled: true, intervalMinutes, reasoningEffort })
+        }
+        return h('div', { style: UI.detail },
+          h('div', { style: UI.controls },
+            running ? `每 ${item.intervalMinutes} 分钟 · 思考 ${item.reasoningEffort}` : h('label', { style: { ...UI.controls, gap: 4 } },
+              '每', h('input', {
+                type: 'number', min: DEFAULT_MINUTES, max: MAX_MINUTES, step: 1, value: minutes,
+                'aria-label': `${key} 巡检间隔（分钟）`, 'aria-invalid': !valid,
+                'aria-describedby': !valid ? errorId : undefined,
+                style: { ...UI.selectControl, width: 68, boxSizing: 'border-box', cursor: 'text' },
+                disabled: !state.monitors || state.pending === key, onChange: e => setDraft(e.target.value),
+              }), '分钟'),
+            h(Button, { style: { ...UI.btnSmall, ...(disabled && { opacity: 0.5, cursor: 'not-allowed' }) }, disabled, onClick: toggle,
+              'aria-label': `${running ? '停止巡检' : '开启巡检'} ${key}` },
+              state.pending === key ? '保存中…' : running ? '停止巡检' : '开启巡检')),
+          !running && !valid && h('div', { id: errorId, role: 'alert' }, `请输入 ${DEFAULT_MINUTES}–${MAX_MINUTES} 的整数`),
+          running && h('div', null, `样本 ${item.count}/${CHALLENGE_COUNT} · ${item.lastAt ? formatTime(item.lastAt) : '等待首轮'}`,
+            item.match && ` · 上次匹配 ${matchLabel(item.match)}`),
+          running && item.error && h('div', { role: 'alert' }, `本轮失败：${item.error}`),
+          item && h(ChangeLog, { item }))
+      }
+
+      function MonitorFloat() {
+        const state = useMonitors()
+        const active = state?.monitors?.filter(item => item.enabled)
+        if (state?.error && !active?.length) return React.createElement('aside', { style: {
+          position: 'fixed', top: 64, right: 12, maxWidth: 'min(320px, 90vw)', padding: 8, pointerEvents: 'auto',
+          background: CARD_BG, borderRadius: RADIUS_SM, boxShadow: 'var(--dsw-shadow-lv3)',
+        } }, React.createElement(MonitorFeedback, { state }))
+        if (!active?.length) return null
+        return React.createElement(MonitorPanel, { state, active })
+      }
+
+      function MonitorPanel({ state, active }) {
+        const h = React.createElement
+        const [open, setOpen] = React.useState(false)
+        const [left, setLeft] = React.useState(false)
+        const panel = React.useRef(null)
+        React.useEffect(() => {
+          if (!open) return
+          const collapse = event => { if (!panel.current?.contains(event.target)) setOpen(false) }
+          document.addEventListener('pointerdown', collapse, true)
+          return () => document.removeEventListener('pointerdown', collapse, true)
+        }, [open])
+        const latest = Math.max(...active.map(item => item.lastAt ?? 0))
+        const changed = Math.max(...active.map(item => item.changes[0]?.at ?? 0))
+        const warning = state.error || state.saveError || active.some(item => item.error)
+        return h('aside', {
+          'aria-label': '指纹巡检', ref: panel,
+          onKeyDown: event => {
+            if (open && event.key === 'Escape') {
+              event.stopPropagation()
+              setOpen(false)
+              panel.current.querySelector('button').focus()
+            }
+          },
+          style: {
+            position: 'fixed', top: 'calc(64px + env(safe-area-inset-top))',
+            ...(left ? { left: 'max(12px, env(safe-area-inset-left))' } : { right: 'max(12px, env(safe-area-inset-right))' }),
+            pointerEvents: 'auto', zIndex: 15, maxWidth: 'calc(100vw - 24px)', width: open ? 320 : 'max-content',
+            maxHeight: '65dvh', overflow: 'auto', overscrollBehavior: 'contain', boxSizing: 'border-box',
+            fontSize: 12, lineHeight: '18px', color: TEXT, background: CARD_BG, border: `1px solid ${CARD_BORDER}`,
+            borderRadius: RADIUS_SM, boxShadow: 'var(--dsw-shadow-lv3)', overflowWrap: 'anywhere',
+          },
+        },
+        h(Button, {
+          style: { ...UI.btnSmall, width: '100%', height: 'auto', textAlign: 'left', padding: '6px 10px', border: 0 },
+          'aria-expanded': open, onClick: () => setOpen(!open),
+        },
+        h('span', { style: { ...UI.controls, justifyContent: 'space-between' } },
+          h('strong', null, `指纹巡检 ${active.length}`),
+          h('span', { style: UI.badge(warning ? WARN : OK) }, warning ? '有异常' : '运行中'),
+          open ? '收起' : '展开'),
+        h('span', { style: { ...UI.detail, display: 'block' } }, `最近检测 ${latest ? formatTime(latest) : '等待首轮'}`),
+        h('span', { style: UI.detail }, `最近变更 ${changed ? formatTime(changed) : '暂无'}`)),
+        open && h('div', { style: { padding: '0 12px 8px' } },
+          h('div', { style: { ...UI.controls, marginBottom: 8 } },
+            h(NotificationPermission, { state }),
+            h(Button, { style: UI.btnSmall, onClick: () => setLeft(!left) }, left ? '移至右侧' : '移至左侧')),
+          h(MonitorFeedback, { state }),
+          active.map(item => h('section', { key: routeKey(item), style: { paddingTop: 8, borderTop: `1px solid ${CARD_BORDER}` } },
+            h('strong', { style: UI.code }, routeKey(item)),
+            h(MonitorControls, { state, item, provider: item.provider, model: item.model })))))
       }
 
       // 浮层单例:注入按钮在任何位置都能把它打开;每个 provider 卡挂载的 slot 只渲染
@@ -542,24 +1075,35 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       }
 
       // 上次识别摘要由宿主存储域持久化(经 history 路由读写),不落浏览器本地存储
-      const historyOfProvider = (all, provider) => (all ?? {})[provider] ?? {}
+      const flattenHistory = all => Object.fromEntries(Object.values(all ?? {}).flatMap(group => Object.entries(group)))
+      const matchTime = row => row?.match ? row.matchedAt ?? row.at ?? 0 : -1
+      function newer(stored, local) {
+        if (!stored || !local) return stored ?? local
+        if (stored.at !== local.at) return stored.at > local.at ? stored : local
+        return matchTime(stored) > matchTime(local) ? stored : local
+      }
+      function mergeHistory(stored, local) {
+        const result = { ...stored }
+        for (const [key, row] of Object.entries(local)) result[key] = newer(stored[key], row)
+        return result
+      }
       const writeHistory = summary => requestJson(HISTORY_PATH, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ summaries: [summary] }),
       })
 
-      // 请求与写入可跨弹窗存活，最后一个订阅和任务结束后释放挑战内容。
-      const sessions = new Map()
+      // 供应商只决定默认展开项；跨入口重开共享同一组识别，按完整路由互斥。
+      let activeSession = null
       // runId 序号源:单调递增,保证同批各 run 与重测 run 的卡键唯一
       let runSeq = 0
-      function sessionFor(providerId) {
-        if (sessions.has(providerId)) return sessions.get(providerId)
+      function sessionFor() {
+        if (activeSession) return activeSession
         const listeners = new Set()
         const writes = new Map()
         let snapshot = { runs: [], running: [], history: {}, saveError: null }
         const release = () => {
-          if (!listeners.size && !writes.size && !snapshot.running.length) sessions.delete(providerId)
+          if (!listeners.size && !writes.size && !snapshot.running.length && activeSession === session) activeSession = null
         }
         const publish = next => {
           snapshot = next
@@ -568,15 +1112,20 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         const session = {
           read: () => snapshot,
           subscribe(listener) {
-            sessions.set(providerId, session)
+            activeSession = session
             listeners.add(listener)
             return () => { listeners.delete(listener); release() }
           },
           publish,
           save(summary) {
             const key = summary.key
-            // 同模型按完成顺序写入，忽略响应中的整表快照。
+            // 回包只核对本次提交的行，避免别处较新的有效匹配被本页失败快照覆盖。
             const job = (writes.get(key) ?? Promise.resolve()).then(() => writeHistory(summary))
+              .then(({ history }) => {
+                if (snapshot.history[key] !== summary) return
+                const saved = history?.[parseModelKey(key).provider]?.[key]
+                if (newer(saved, summary) !== summary) publish({ ...snapshot, history: { ...snapshot.history, [key]: saved } })
+              })
               .catch(error => {
                 if (snapshot.history[key] === summary) publish({ ...snapshot, saveError: `历史保存失败：${error.message}` })
               }).finally(() => {
@@ -591,27 +1140,29 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 
       function FingerprintModal({ provider, onClose }) {
         const h = React.createElement
-        const session = React.useMemo(() => sessionFor(provider.provider), [provider.provider])
+        const session = React.useMemo(sessionFor, [])
         const live = React.useSyncExternalStore(session.subscribe, session.read)
         const [state, setState] = React.useState({
-          busy: false, providers: [], builtAt: null, updating: false, reasoningEffort: 'off',
+          busy: false, loading: true, providers: [], builtAt: null, updating: false, reasoningEffort: 'off',
           history: {},
           selected: new Set(), error: null, notice: null,
         })
         const load = React.useCallback(async () => {
+          setState(prev => ({ ...prev, loading: true }))
           try {
-            const body = await requestJson(SNAPSHOT_PATH)
+            const body = await requestJson(SNAPSHOT_PATH, { signal: AbortSignal.timeout(MONITOR_TIMEOUT_MS) })
             setState((prev) => ({
               ...prev,
+              loading: false, catalogReady: true,
               providers: body.providers ?? [],
               builtAt: body.builtAt ?? null,
-              history: historyOfProvider(body.history, provider.provider),
+              history: flattenHistory(body.history),
               error: null,
             }))
           } catch (error) {
-            setState((prev) => ({ ...prev, error: error instanceof Error ? error.message : String(error) }))
+            setState((prev) => ({ ...prev, loading: false, catalogReady: false, error: error instanceof Error ? error.message : String(error) }))
           }
-        }, [provider.provider])
+        }, [])
         React.useEffect(() => { void load() }, [load])
         const identify = React.useCallback(async (keys, reasoningEffort) => {
           const prev = session.read()
@@ -655,8 +1206,9 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
                     ? payload?.error ?? '识别流已断开'
                     : '识别流提前结束',
                 }
-              const { state, summary } = finalizeRun(current, run, result)
-              session.publish(state)
+              const last = newer(state.history[run.key], current.history[run.key])
+              const { state: next, summary } = finalizeRun(current, run, result, last)
+              session.publish(next)
               session.save(summary)
               return
             }
@@ -685,7 +1237,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               accept(run.runId, 'stream-error', { error: error?.message ?? String(error) })
             }
           }))
-        }, [session])
+        }, [session, state.history])
         const updateLibrary = React.useCallback(async () => {
           setState((prev) => ({ ...prev, busy: true, updating: true, error: null }))
           try {
@@ -728,7 +1280,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               state: {
                 ...state, ...live, busy,
                 error: state.error ?? live.saveError,
-                history: { ...state.history, ...live.history },
+                history: mergeHistory(state.history, live.history),
               },
               providerId: provider.provider,
               onIdentify: identify,
@@ -814,6 +1366,11 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         inject: ['slots'],
         __testing: { normalizeModelQuery, filterModels, parseModelKey, FingerprintBody, FingerprintModal, FingerprintSlot },
         apply(ctx) {
+          const bus = tools.setupCommonTools(ctx)
+          ctx.effect(() => monitorStore.connect(bus), '指纹巡检快照与通知')
+          ctx.slots.inject('shell.overlay', () => ctx.slots.register(
+            { name: 'shell.overlay', id: 'llm-pi-gateway-monitor' }, MonitorFloat,
+          ))
           // 模型设置页模型卡注入点:key = settingsNs(llm-pi-ai),官方 dispatch 时按该键命中
           ctx.slots.inject('settings.models.provider-card', () =>
             ctx.slots.register(

@@ -1,7 +1,7 @@
 {
   "name": "@mzzsfy/dsh-llm-pi-gateway",
-  "description": "官方 PiAiAdapter 会话标记与模型指纹检测:仅经 adapter 装饰器注入 Anthropic 会话标记与 Chat 会话头,并被动观测流式响应模型指纹;「设置 → 模型」provider 编辑卡提供指纹检测与识别历史;不接管/禁用官方 llm-pi-ai,不注册 provider",
-  "version": "0.13.0",
+  "description": "官方 PiAiAdapter 会话标记与模型指纹检测：保留官方 provider，支持跨供应商对比、后台巡检、变更日志与通知",
+  "version": "0.14.0",
   "type": "module",
   "main": "src/index.js",
   "exports": {
@@ -14,7 +14,8 @@
       "patch": "./cordis.patch.yml"
     },
     "client": {
-      "platform": "web"
+      "platform": "web",
+      "external": ["@mzzsfy/dsh-common-tools/client"]
     },
     "hostMin": "0.2.2-rc.1",
     "compatibility": {
@@ -55,9 +56,11 @@
     "cordis.patch.yml",
     "README.md",
     "兼容性测试.md",
-    "装饰器方案-BDD.md"
+    "装饰器方案-BDD.md",
+    "模型指纹检测-BDD.md"
   ],
   "dependencies": {
+    "@mzzsfy/dsh-common-tools": "^0.5.0",
     "lmfpd-sdk": "^0.2.2"
   }
 }
