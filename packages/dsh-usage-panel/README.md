@@ -169,8 +169,18 @@ node scripts/dev-link.mjs dsh-usage-panel   # 仓库根执行:归一 profile 依
 
 ## 界面自测(独立渲染宿主)
 
+安装仓库根开发依赖后，在包目录执行。夹具在内存中打包，不依赖其他插件的安装目录。
+
+自动化测试默认使用系统 Chrome。没有 Chrome 时，在仓库根执行 `npx playwright install chromium`，并为测试进程设置 `PLAYWRIGHT_BROWSER_CHANNEL=chromium`。
+
 ```sh
-node test/visual-host.mjs --port 0 --fixture quota|balance|plan --width 760
+npm run test:e2e
+```
+
+手动预览只启动本地渲染服务，用浏览器打开输出的地址：
+
+```sh
+node test/visual-host.mjs --port 0 --fixture quota --width 760
 ```
 
 最小宿主桩加载真实的 `src/client.js` 并渲染真实面板组件,自带样式原样生效、不复制任何 CSS 副本;stdout 打印实际端口,浏览器打开即可观察读数行四列对齐、窗口均值与预测行的实际表现。夹具(`quota` / `balance` / `plan`,`plan` 展示 OpenCode Go 的三窗口读数)在进程内按当前时刻生成,不读写任何数据目录。
