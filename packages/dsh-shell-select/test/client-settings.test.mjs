@@ -112,6 +112,40 @@ async function winPage(options = {}) {
   return harness.page()
 }
 
+const visibleText = (p) => p.nodes(p.render()).flatMap(node => node.children.filter(child => typeof child === 'string')).join(' ')
+
+test('SHELL-01 移除默认 pwsh 前后提示直调区别、待保存默认及方言，失败不报告生效', async () => {
+  const p = await winPage({ failSave: true })
+  p.field(p.render(), '客户端 2 默认').props.onChange()
+  assert.match(visibleText(p), /移除默认.*首项/)
+  assert.match(visibleText(p), /移除.*pwsh.*不.*禁止.*直调/)
+  p.field(p.render(), '移除客户端 2').props.onClick()
+  assert.match(visibleText(p), /未保存.*git-bash.*Bash/)
+  assert.match(visibleText(p), /直调.*PowerShell/)
+  assert.equal(p.requests.some(row => row.method === 'POST'), false)
+  await p.button(p.render(), '保存').props.onClick()
+  assert.match(visibleText(p), /保存失败/)
+  assert.doesNotMatch(visibleText(p), /即时生效/)
+})
+
+test('SHELL-04 清空额外规则不代表绕过宿主审批或沙箱', async () => {
+  const p = await winPage()
+  for (const rule of section().deny) p.field(p.render(), '删除规则 1').props.onClick()
+  assert.doesNotMatch(visibleText(p), /执行任意命令/)
+  assert.match(visibleText(p), /审批.*沙箱/)
+  p.button(p.render(), '添加规则').props.onClick()
+  assert.match(visibleText(p), /审批.*沙箱/)
+})
+
+test('SHELL-03 保存后再改默认不保留上次成功提示', async () => {
+  const p = await winPage()
+  p.dirty()
+  await p.button(p.render(), '保存').props.onClick()
+  p.field(p.render(), '客户端 2 默认').props.onChange()
+  assert.doesNotMatch(visibleText(p), /已保存/)
+  assert.match(visibleText(p), /未保存.*pwsh.*PowerShell/)
+})
+
 // Given 插件启用；When 打开设置；Then 页面注册并加载当前配置而非出厂值。
 test('设置入口:注册 Shell 管理并展示当前客户端、默认值与加载状态', async () => {
   const p = await winPage()

@@ -26,6 +26,9 @@ Windows 宿主 shell 链接管:接管根组合中的官方 `pwsh` 工具与执�
 `shell` 工具(官方 `pwsh` 工具逐调用镜像):
 
 - 参数:`command`、`description`、`shell`(客户端 id,缺省用默认)、`timeoutMs`、`workdir`、`run_in_background`,沙箱升权面与官方一致。
+- **换默认客户端**：在「设置 → Shell 管理」检查默认 id 和方言。移除默认项会选中剩余首项，保存成功后只影响未指定客户端的 `shell` 调用。显式选择已删除的 id 会报错，不会转到新默认项。保存失败时草稿仍可修改；若已保存但刷新失败，按页面提示重新加载或重启。
+- **移除 `pwsh` 不会禁止宿主直调**。`shell` 按 id 选择用户配置；宿主直调 `pwsh` 只认 id 和方言均为 `pwsh` 的条目。缺项或同名但方言不同，会按 PowerShell 候选探测；没有候选就报错，绝不把 PowerShell 命令交给默认 Bash。显式指定的 PowerShell 路径失效时直接报错，不换程序。路径探测只检查文件或符号链接，不运行程序验证方言。
+- 清空命令黑名单只移除本插件的额外拦截，不会取消宿主审批或沙箱限制。
 - 模型主描述先说明当前默认 `shell`,再按配置逐项列出客户端 id 与工作环境(WSL 附已配置发行版,不可用项标记 `unavailable`);存在可用 Bash 时统一追加 Windows 路径提示。主描述只讲常规调用,不包含拒绝重试流程;系统提示保留退出失败与 Windows 中断处理纪律,不重复客户端选择和独立进程说明。拒绝返回及权限执行契约不变。
 - 输出标记与官方逐字同构:`[exit code: N]`、`[killed by signal: X]`、`[timed out after …]`、`[sandbox: …]`、截断 spill 提示;terminal 卡退出 pill 照常复原。
 

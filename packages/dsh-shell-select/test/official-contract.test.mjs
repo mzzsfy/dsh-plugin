@@ -7,7 +7,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import ShellSelectExecutor from '../src/executor.mjs'
-import { registerShellTool } from '../src/tool.mjs'
+import { registerShellTool, shellDescription } from '../src/tool.mjs'
+import { buildFaces } from '../src/web-routes.mjs'
 
 function stubReader(text) {
   return { readFrom: () => ({ text, lossy: false, nextOffset: text.length }) }
@@ -71,6 +72,39 @@ function buildExecutor({ defaultId = 'git-bash', deny = [] } = {}) {
 const execFor = (id) => ({ signal: new AbortController().signal, agent: { id, session: { header: { cwd: process.cwd() } } } })
 const EXEC = execFor('agent-0')
 
+test('SHELL-02 pwsh 同名 Bash 只接受显式 shell 选择，不接宿主 PowerShell 直调', async () => {
+  const { executor, stub } = buildExecutor()
+  executor.refresh({ shells: [{ ...SHELLS[1], id: 'pwsh' }], default: 'pwsh' })
+  assert.equal(executor.entryFor('pwsh').kind, 'bash')
+  const spec = executor.resolve({ command: 'Get-Date' })
+  executor.detect = () => [{ kind: 'pwsh', path: process.execPath }]
+  const execution = await executor.execute(spec)
+  await execution.result()
+  assert.deepEqual(stub.calls[0].argv.slice(1, 5), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command'])
+})
+
+test('SHELL-02 移除 pwsh 且没有候选：拒绝直调，不回落 Bash', async () => {
+  const { executor, stub } = buildExecutor()
+  executor.refresh({ shells: [SHELLS[1]], default: 'git-bash' })
+  executor.detect = () => []
+  await assert.rejects(executor.execute(executor.resolve({ command: 'Get-Date' })), /PowerShell/)
+  assert.equal(stub.calls.length, 0)
+})
+
+test('SHELL-03 显式失效路径设置和工具说明同报不可用，直调不执行替代程序', async () => {
+  const { executor, ctx, stub } = buildExecutor()
+  const path = process.execPath + '.missing'
+  const value = { shells: [{ ...SHELLS[0], path }], default: 'pwsh' }
+  executor.refresh(value)
+  const faces = buildFaces(ctx, { describe: () => [{ ns: 'shell-select', value }] })
+  assert.equal(faces.readConfig().shells[0].path, path)
+  assert.equal(faces.listShells().shells[0].available, false)
+  assert.match(shellDescription({ executor }), /pwsh — PowerShell \(unavailable\)/)
+  assert.throws(() => executor.entryFor('pwsh'), /no executable/)
+  await assert.rejects(executor.execute(executor.resolve({ command: 'Get-Date' })), /no executable/)
+  assert.equal(stub.calls.length, 0)
+})
+
 test('execute 契约钉死 pwsh:default=git-bash 时仍走 pwsh argv', async () => {
   const { executor, stub } = buildExecutor({ defaultId: 'git-bash' })
   const handle = await executor.execute(executor.resolve({ command: 'Get-Date', workdir: process.cwd() }))
@@ -91,6 +125,10 @@ test('配置删除 pwsh 条目:契约现场探测仍走 pwsh,不落默认客户�
   const { executor, stub } = buildExecutor({ defaultId: 'git-bash' })
   executor.refresh({ shells: SHELLS.filter((entry) => entry.id !== 'pwsh'), default: 'git-bash' })
   assert.throws(() => executor.entryFor('pwsh'), /pwsh/)
+  executor.detect = kinds => {
+    assert.deepEqual(kinds, ['pwsh'])
+    return [{ kind: 'pwsh', path: process.execPath }]
+  }
   const entry = executor.contractEntry()
   assert.equal(entry.kind, 'pwsh')
   const handle = await executor.execute(executor.resolve({ command: 'Get-Date', workdir: process.cwd() }))

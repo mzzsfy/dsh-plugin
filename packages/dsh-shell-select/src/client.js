@@ -677,7 +677,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    const SHELL_KINDS = { pwsh: 'PowerShell', bash: 'POSIX bash(git bash / msys2 / cygwin)', cmd: 'CMD', wsl: 'WSL bash' }
+    const SHELL_KINDS = { pwsh: 'PowerShell', bash: 'POSIX Bash (Git Bash / MSYS2 / Cygwin)', cmd: 'CMD', wsl: 'WSL Bash' }
 
     function argsTextOf(args) {
       return args.map((arg) => {
@@ -796,6 +796,7 @@ window.__ModuleLoader__.load({
 
       const editForm = (update) => {
         if (busy) return
+        setNotice('')
         setForm((current) => ({ ...update(current), dirty: true }))
       }
       const patchEntry = (key, changes) => editForm((current) => ({
@@ -891,9 +892,12 @@ window.__ModuleLoader__.load({
         h('div', { role: notice ? 'alert' : 'status', className: 'sls-hint' }, notice || '加载中…'), notice ? reload : null)
 
       const activeRules = form.rules.filter((rule) => rule.value !== '').length
+      const selected = form.entries.find(entry => entry.id === form.defaultId && entry.id.trim() !== '')
       return h('div', { className: 'sls-card', 'aria-busy': busy },
         h('div', { className: 'sls-row' }, h('span', { className: 'sls-hint' },
-          '命令行客户端清单。路径留空自动探测;模型可通过工具的 shell 参数选择任一条目,缺省用默认。')),
+          'shell 未指定客户端时使用默认项。移除默认项会选中剩余首项，保存前请核对方言。路径留空自动探测。')),
+        h('div', { className: 'sls-hint' }, '移除 pwsh 后，shell 不能再按该 id 选择，但不会禁止宿主直调 pwsh。直调只用 PowerShell，缺项时自动探测；找不到或指定路径失效则报错。'),
+        h('div', { className: 'sls-hint', role: 'status' }, (form.dirty ? '未保存 · ' : '') + (selected ? `默认：${selected.id}（${SHELL_KINDS[selected.kind]}）` : '请选择默认客户端')),
         form.entries.map((entry, index) => {
           const input = (label, name, placeholder, type = 'input') => h(type, {
             className: 'sls-input sls-input--wide' + (name === 'argsText' || name === 'envText' ? ' sls-args' : ''),
@@ -949,7 +953,8 @@ window.__ModuleLoader__.load({
           h('div', { className: 'sls-rules__head' }, h('span', { className: 'sls-rules__title' }, '命令黑名单'),
             h('span', { className: 'sls-badge' + (activeRules > 0 ? ' sls-badge--ok' : ' sls-badge--bad') }, activeRules > 0 ? activeRules + ' 条规则' : '未生效')),
           h('span', { className: 'sls-rules__note' }, '每条规则为一条正则,对整条命令全文匹配(大小写不敏感),命中即拒,无豁免;精细放行写在模式内用前瞻,如 rm -rf\\s+(?!\\S*node_modules)。'),
-          form.rules.length === 0 ? h('span', { className: 'sls-rules__note' }, '未配置,命中拦截不生效,模型可执行任意命令。') : form.rules.map((rule, index) => {
+          activeRules === 0 ? h('span', { className: 'sls-rules__note' }, '未配置有效规则时，本插件不额外拦截命令。宿主审批和沙箱策略仍适用。') : null,
+          form.rules.map((rule, index) => {
             const issue = denyPatternIssue(rule.value)
             const errorId = `sls-${rule.key}-error`
             return h('div', { className: 'sls-rule' + (issue !== undefined ? ' sls-rule--bad' : ''), key: rule.key },
@@ -965,7 +970,6 @@ window.__ModuleLoader__.load({
         h('div', { className: 'sls-row' },
           h('button', { type: 'button', className: 'sls-btn', disabled: busy, onClick: addEntry }, '添加客户端'),
           h('span', { style: { flex: 1 } }),
-          form.dirty ? h('span', { className: 'sls-hint' }, '有未保存改动') : null,
           reload,
           h('button', { type: 'button', className: 'sls-btn sls-btn--primary', disabled: busy || !form.dirty, onClick: save }, '保存')),
         notice ? h('div', { role: notice.includes('失败') ? 'alert' : 'status', className: 'sls-hint' }, notice) : null,
