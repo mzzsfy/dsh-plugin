@@ -461,7 +461,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       function FingerprintBody(props) {
         const h = React.createElement
         const { state, providerId } = props
-        const [view, setView] = React.useState('模型检测')
+        const [view, setView] = React.useState(props.initialView ?? '模型检测')
         const monitor = useMonitors()
         const byRoute = React.useMemo(() => new Map(monitor?.monitors?.map(item => [routeKey(item), item])), [monitor?.monitors])
         const narrow = React.useSyncExternalStore(watchModelWidth, narrowModels)
@@ -584,6 +584,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
             h('span', null, `有变更 ${all.filter(item => item.changes.length).length}`),
             h('span', null, `已停用 ${all.length - active.length}`),
             h('span', { style: UI.detail }, `预计每天 ${Math.round(daily).toLocaleString('zh-CN')} 条计费请求`),
+            active.length > 0 && h(Button, { style: UI.btnSmall,
+              disabled: !monitor.floatHidden && Boolean(monitor.error || monitor.saveError || monitor.pending),
+              onClick: () => monitorStore.hideFloat(!monitor.floatHidden) },
+              monitor.floatHidden ? '显示悬浮窗' : '本页隐藏悬浮窗'),
             h(NotificationPermission, { state: monitor })),
           h('div', { style: UI.toolbar },
             h('input', { style: UI.search, type: 'search', value: query, placeholder: '搜索供应商或模型', 'aria-label': '搜索巡检路由',
@@ -818,6 +822,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         const owners = new Set()
         let state = null, worker = null
         function publish(next) {
+          if (next?.floatHidden && !next.error && !next.monitors?.some(item => item.enabled)) next.floatHidden = false
           state = next
           for (const listener of listeners) listener()
         }
@@ -916,6 +921,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         }
         return {
           connect,
+          hideFloat: hidden => { if (state) publish({ ...state, floatHidden: hidden }) },
+          setDialogOpen: open => { if (state) publish({ ...state, dialogOpen: open }) },
           refresh: () => worker?.refresh(),
           save: command => worker?.save(command),
           verification: (key, passed) => worker?.verification(key, passed),
@@ -1046,68 +1053,171 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           item?.changes.length > 0 && h(ChangeLog, { item }))
       }
 
-      function MonitorFloat() {
-        const state = useMonitors()
-        const active = state?.monitors?.filter(item => item.enabled)
-        if (state?.error && !active?.length) return React.createElement('aside', { style: {
-          position: 'fixed', top: 64, right: 12, maxWidth: 'min(320px, 90vw)', padding: 8, pointerEvents: 'auto',
-          background: CARD_BG, borderRadius: RADIUS_SM, boxShadow: 'var(--dsw-shadow-lv3)',
-        } }, React.createElement(MonitorFeedback, { state }))
-        if (!active?.length) return null
-        return React.createElement(MonitorPanel, { state, active })
+      const DOCK_KEY = 'llm-pi-gateway:monitor-dock'
+      const DOCK_HEIGHT = 36, DOCK_GAP = 8, DRAG_THRESHOLD = 6, KEY_STEP = 10
+      const clampPercent = value => Math.max(0, Math.min(100, value))
+
+      function readDock() {
+        try {
+          const saved = JSON.parse(window.sessionStorage.getItem(DOCK_KEY))
+          if (Number.isFinite(saved?.y)) return { left: saved.left === true, y: clampPercent(saved.y) }
+        } catch { /* 浏览器可能禁用存储 */ }
+        return { left: false, y: 30 }
       }
 
-      function MonitorPanel({ state, active }) {
+      // 只在松手后记住停靠边和相对高度；拖动中的点击不能穿透到入口或任务。
+      function useMonitorDock(rail, toggle) {
+        const [dock, setDock] = React.useState(readDock)
+        const drag = React.useRef(null)
+        const suppress = React.useRef(false)
+        function place(next) {
+          setDock(next)
+          try { window.sessionStorage.setItem(DOCK_KEY, JSON.stringify(next)) } catch { /* 仍可在当前页面操作 */ }
+        }
+        function move(event, finish) {
+          const start = drag.current
+          if (!start || start.id !== event.pointerId) return
+          const dx = event.clientX - start.x, dy = event.clientY - start.y
+          if (Math.hypot(dx, dy) >= DRAG_THRESHOLD) suppress.current = true
+          if (finish) drag.current = null
+          if (!suppress.current) return
+          const y = clampPercent(start.origin.y + dy / start.height * 100)
+          if (finish) place({ left: event.clientX < window.innerWidth / 2, y })
+          else setDock({ left: start.origin.left, y, dx: Math.max(start.min, Math.min(start.max, dx)) })
+        }
+        function cancel(event) {
+          if (drag.current?.id !== event.pointerId) return
+          setDock(drag.current.origin)
+          drag.current = null
+        }
+        return { ...dock, events: {
+          onPointerDown(event) {
+            if (event.button !== 0 || event.isPrimary === false || drag.current) return
+            suppress.current = false
+            const box = event.currentTarget.getBoundingClientRect()
+            drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, origin: dock,
+              height: rail.current.getBoundingClientRect().height || window.innerHeight,
+              min: DOCK_GAP - box.left, max: window.innerWidth - DOCK_GAP - box.right }
+            event.currentTarget.setPointerCapture?.(event.pointerId)
+          },
+          onPointerMove: event => move(event, false), onPointerUp: event => move(event, true),
+          onPointerCancel: cancel, onLostPointerCapture: cancel,
+          onClick(event) { if (!suppress.current || event.detail === 0) toggle() },
+          onKeyDown(event) {
+            if (event.altKey || event.metaKey || event.ctrlKey || drag.current) return
+            const { left, y } = dock
+            if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') place({ left: event.key === 'ArrowLeft', y })
+            else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') place({ left, y: clampPercent(y + (event.key === 'ArrowUp' ? -KEY_STEP : KEY_STEP)) })
+            else return
+            event.preventDefault()
+            event.stopPropagation()
+          },
+        } }
+      }
+
+      function MonitorFloat() {
+        const state = useMonitors()
+        const [manage, setManage] = React.useState(null)
+        const returning = React.useRef(false)
+        if (manage) return React.createElement(FingerprintModal, {
+          provider: { provider: manage }, initialView: '巡检管理',
+          onClose: () => { returning.current = !state?.floatHidden && state?.monitors?.some(item => item.enabled); setManage(null) },
+        })
+        const active = state?.monitors?.filter(item => item.enabled) ?? []
+        if (state?.dialogOpen || state?.floatHidden || (!active.length && !state?.error)) return null
+        return React.createElement(MonitorPanel, { state, active, returning, onManage: () => setManage(active[0].provider) })
+      }
+
+      function MonitorPanel({ state, active, returning, onManage }) {
         const h = React.createElement
         const [open, setOpen] = React.useState(false)
-        const [left, setLeft] = React.useState(false)
-        const panel = React.useRef(null)
+        const rail = React.useRef(null), trigger = React.useRef(null)
+        const { left, y, dx, events } = useMonitorDock(rail, () => setOpen(value => !value))
+        React.useEffect(() => {
+          if (returning.current) { returning.current = false; trigger.current?.focus() }
+        }, [returning])
+        const side = left ? 'left' : 'right'
+        const faults = active.filter(item => item.error).length
+        const unknown = Boolean(state.error || state.saveError)
+        const label = unknown ? '巡检状态未知' : faults ? `巡检 ${active.length} · ${faults} 异常` : `巡检 ${active.length}`
+        const close = () => { setOpen(false); trigger.current?.focus() }
         React.useEffect(() => {
           if (!open) return
-          const collapse = event => { if (!panel.current?.contains(event.target)) setOpen(false) }
+          const collapse = event => { if (!rail.current?.contains(event.target)) setOpen(false) }
           document.addEventListener('pointerdown', collapse, true)
           return () => document.removeEventListener('pointerdown', collapse, true)
         }, [open])
-        const latest = Math.max(...active.map(item => item.lastAt ?? 0))
-        const changed = Math.max(...active.map(item => item.changes[0]?.at ?? 0))
-        const warning = state.error || state.saveError || active.some(item => item.error)
+        const above = y > 50
+        const available = above ? y : 100 - y
+        const inset = DOCK_HEIGHT / 2 + DOCK_GAP
+        const surface = { pointerEvents: 'auto', background: CARD_BG, color: TEXT, border: `1px solid ${CARD_BORDER}`,
+          boxSizing: 'border-box', boxShadow: 'var(--dsw-shadow-lv3)', position: 'absolute', [side]: 0 }
         return h('aside', {
-          'aria-label': '指纹巡检', ref: panel,
-          onKeyDown: event => {
-            if (open && event.key === 'Escape') {
-              event.stopPropagation()
-              setOpen(false)
-              panel.current.querySelector('button').focus()
-            }
-          },
-          style: {
-            position: 'fixed', top: 'calc(64px + env(safe-area-inset-top))',
-            ...(left ? { left: 'max(12px, env(safe-area-inset-left))' } : { right: 'max(12px, env(safe-area-inset-right))' }),
-            pointerEvents: 'auto', zIndex: 15, maxWidth: 'calc(100vw - 24px)', width: open ? 320 : 'max-content',
-            maxHeight: '65dvh', overflow: 'auto', overscrollBehavior: 'contain', boxSizing: 'border-box',
-            fontSize: 12, lineHeight: '18px', color: TEXT, background: CARD_BG, border: `1px solid ${CARD_BORDER}`,
-            borderRadius: RADIUS_SM, boxShadow: 'var(--dsw-shadow-lv3)', overflowWrap: 'anywhere',
-          },
+          'aria-label': '指纹巡检', ref: rail,
+          onKeyDown: event => { if (open && event.key === 'Escape') { event.stopPropagation(); close() } },
+          style: { position: 'fixed', pointerEvents: 'none', zIndex: 15, width: 0,
+            [side]: `max(${DOCK_GAP}px, env(safe-area-inset-${side}))`,
+            top: `calc(${inset}px + env(safe-area-inset-top))`, bottom: `calc(${inset}px + env(safe-area-inset-bottom))` },
         },
-        h(Button, {
-          style: { ...UI.btnSmall, width: '100%', height: 'auto', textAlign: 'left', padding: '6px 10px', border: 0 },
-          'aria-expanded': open, onClick: () => setOpen(!open),
+        h('button', {
+          ...events, ref: trigger, type: 'button', 'aria-expanded': open,
+          'aria-label': `${open ? '收起' : '展开'}指纹${label}，可拖动或用方向键移动`,
+          style: { ...UI.btnSmall, ...surface, display: 'inline-flex', alignItems: 'center', gap: 6,
+            top: `${y}%`, transform: `translate(${dx ?? 0}px, -50%)`, height: DOCK_HEIGHT, borderRadius: DOCK_HEIGHT / 2,
+            touchAction: 'none', cursor: dx == null ? 'grab' : 'grabbing', userSelect: 'none', whiteSpace: 'nowrap', fontWeight: 500 },
         },
-        h('span', { style: { ...UI.controls, justifyContent: 'space-between' } },
-          h('strong', null, `指纹巡检 ${active.length}`),
-          h('span', { style: UI.badge(warning ? WARN : OK) }, warning ? '有异常' : '运行中'),
-          open ? '收起' : '展开'),
-        h('span', { style: { ...UI.detail, display: 'block' } }, `最近检测 ${latest ? formatTime(latest) : '等待首轮'}`),
-        h('span', { style: UI.detail }, `最近变更 ${changed ? formatTime(changed) : '暂无'}`)),
-        open && h('div', { style: { padding: '0 12px 8px' } },
-          h('div', { style: { ...UI.controls, marginBottom: 8 } },
-            h(NotificationPermission, { state }),
-            h(Button, { style: UI.btnSmall, onClick: () => setLeft(!left) }, left ? '移至右侧' : '移至左侧')),
-          h(MonitorFeedback, { state }),
-          active.map(item => h('section', { key: routeKey(item), style: { paddingTop: 8, borderTop: `1px solid ${CARD_BORDER}` } },
-            h('strong', { style: UI.code }, routeKey(item)),
-            h(MonitorControls, { state, item, provider: item.provider, model: item.model })))))
+        h('span', { 'aria-hidden': true, style: { width: 7, height: 7, borderRadius: '50%', background: unknown || faults ? WARN : OK } }),
+        label, h('span', { 'aria-hidden': true, style: { color: TEXT_SUB } }, open ? '收起' : above ? '▴' : '▾')),
+        open && h('div', { style: { ...surface, visibility: dx == null ? 'visible' : 'hidden',
+          [above ? 'bottom' : 'top']: `calc(${100 - available}% + ${inset}px)`,
+          width: `min(336px, calc(100vw - ${2 * DOCK_GAP}px - env(safe-area-inset-left) - env(safe-area-inset-right)))`,
+          maxHeight: `min(460px, calc(${available}% - ${DOCK_GAP}px))`, overflowY: 'auto', overscrollBehavior: 'contain',
+          overflowWrap: 'anywhere', fontSize: 12, lineHeight: '18px', borderRadius: RADIUS_MD, padding: 12 } },
+        h(MonitorOverview, { state, active, onManage, trigger })))
       }
+
+      const MonitorOverview = React.memo(function MonitorOverview({ state, active, onManage, trigger }) {
+        const h = React.createElement
+        const [confirm, setConfirm] = React.useState(null)
+        const finishConfirm = () => { setConfirm(null); trigger.current?.focus() }
+        const latest = Math.max(0, ...active.map(item => item.lastAt ?? 0))
+        const changed = Math.max(0, ...active.map(item => item.changes[0]?.at ?? 0))
+        const hide = () => {
+          monitorStore.hideFloat(true)
+          tools.toast.show('已在本页隐藏。巡检仍在运行，可从「巡检管理」恢复显示。')
+        }
+        return h(React.Fragment, null,
+          h('div', { style: { ...UI.controls, justifyContent: 'space-between' } },
+            h('strong', { style: { fontSize: 14 } }, '指纹巡检'),
+            active.length > 0 && h(Button, { style: UI.btnSmall, onClick: onManage }, '巡检管理')),
+          h(MonitorFeedback, { state }),
+          active.length > 0 && h('div', { style: { ...UI.detail, margin: '6px 0 10px' } },
+            h('div', null, `最近检测 ${latest ? formatTime(latest) : '等待首轮'}`),
+            h('div', null, `最近变更 ${changed ? formatTime(changed) : '暂无'}`)),
+          active.map(item => {
+            const key = routeKey(item)
+            const stop = () => { finishConfirm(); void monitorStore.save({ provider: item.provider, model: item.model, enabled: false }) }
+            return h('section', { key, style: { padding: '10px 0', borderTop: `1px solid ${CARD_BORDER}` } },
+              h('strong', { style: UI.code }, key),
+              h('div', { style: UI.detail }, `每 ${item.intervalMinutes} 分钟 · `,
+                item.match ? `上次匹配 ${matchLabel(item.match)}` : `积累样本 ${item.count}/${CHALLENGE_COUNT}`),
+              item.error && h('div', { role: 'alert' }, `本轮异常：${item.error}`),
+              confirm === key ? h('div', { role: 'alertdialog', 'aria-label': `确认停止 ${key}` },
+                h('p', { style: UI.notice }, `停止 ${key} 的巡检？已保存的变更日志会保留。`),
+                h('div', { style: UI.controls },
+                  h(Button, { style: UI.btnSmall, autoFocus: true, onClick: finishConfirm }, '取消'),
+                  h('button', { type: 'button', disabled: Boolean(state.pending), style: { ...UI.btnSmall, background: WARN, color: 'var(--dsw-alias-bg-base)' }, onClick: stop }, '确认停止')))
+                : h('div', { style: { ...UI.controls, justifyContent: 'space-between' } },
+                  item.changes.length > 0 && h(ChangeLog, { item }),
+                  h(Button, { style: { ...UI.btnSmall, marginLeft: 'auto', border: 0, color: TEXT_SUB },
+                    disabled: Boolean(state.pending), 'aria-label': `停止巡检 ${key}`, onClick: () => setConfirm(key) },
+                  state.pending === key ? '停止中…' : '停止巡检')))
+          }),
+          active.length > 0 && !state.error && !state.saveError && h('div', {
+            style: { ...UI.controls, paddingTop: 8, borderTop: `1px solid ${CARD_BORDER}`, justifyContent: 'space-between' },
+          }, h('span', { style: UI.detail }, '拖动入口可换位置'),
+          h(Button, { style: { ...UI.btnSmall, color: TEXT_SUB }, onClick: hide, disabled: Boolean(state.pending) }, '本页隐藏')))
+      })
 
       // 浮层单例:注入按钮在任何位置都能把它打开;每个 provider 卡挂载的 slot 只渲染
       // 自己 provider 命中的那一次,避免重复挂载多个弹窗
@@ -1193,8 +1303,12 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         return session
       }
 
-      function FingerprintModal({ provider, onClose }) {
+      function FingerprintModal({ provider, onClose, initialView }) {
         const h = React.createElement
+        React.useEffect(() => {
+          monitorStore.setDialogOpen(true)
+          return () => monitorStore.setDialogOpen(false)
+        }, [])
         const session = React.useMemo(sessionFor, [])
         const live = React.useSyncExternalStore(session.subscribe, session.read)
         const [state, setState] = React.useState({
@@ -1327,12 +1441,14 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           setState((prev) => ({ ...prev, reasoningEffort: value }))
         }, [])
         const busy = state.updating || live.running.length > 0
-        return h('div', { style: UI.modal, role: 'dialog', 'aria-modal': 'true', onClick: onClose, 'aria-busy': busy },
+        return h('div', { style: { ...UI.modal, pointerEvents: 'auto' }, role: 'dialog', 'aria-modal': 'true', onClick: onClose, 'aria-busy': busy,
+          onKeyDown: event => { if (event.key === 'Escape') { event.stopPropagation(); onClose() } } },
           h('div', { style: UI.card, onClick: (event) => event.stopPropagation() },
             h('div', { style: UI.head },
-              h('h3', { style: UI.title }, `模型指纹检测 · ${provider.displayName ?? provider.provider ?? ''}`),
-              h(Button, { style: UI.btnSmall, onClick: onClose }, '关闭')),
+              h('h3', { style: UI.title }, initialView ? '模型指纹检测' : `模型指纹检测 · ${provider.displayName ?? provider.provider ?? ''}`),
+              h(Button, { style: UI.btnSmall, onClick: onClose, autoFocus: Boolean(initialView) }, '关闭')),
             h(FingerprintBody, {
+              initialView,
               state: {
                 ...state, ...live, busy,
                 error: state.error ?? live.saveError,
