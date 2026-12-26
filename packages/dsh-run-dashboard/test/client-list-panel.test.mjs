@@ -306,15 +306,18 @@ test('列表区:终态菜单只留一个日志文件入口，彻底清空日志�
   assert.deepEqual(JSON.parse(String(del.body)), { confirm: true }, '带确认体')
 })
 
-test('列表区:其他工作区的分组头带两个数,「显示已停止」打开后列出已停止记录', async (t) => {
+test('列表区:其他工作区只显示一个默认收起的入口，计运行任务总数，展开逐行标明来源', async (t) => {
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
     workspaces: workspacesState(WS_A, WS_B),
     routes: makeRoutes({
       configs: [config('c1', 1000)],
       runs: [
+        record('run-a', 'c1', 'running'),
         record('run-b1', 'cb1', 'running', '/work/b'),
         record('run-b2', 'cb2', 'stopped', '/work/b'),
+        record('run-b3', 'cb3', 'running', '/work/b'),
+        record('run-c1', 'cb1', 'running', '/work/c'),
       ],
     }),
   })
@@ -322,25 +325,55 @@ test('列表区:其他工作区的分组头带两个数,「显示已停止」打
   await plugin.refresh()
   await plugin.click(plugin.document.querySelector('.rd-ball'))
   const head = () => plugin.document.querySelector('[data-role="other-header"]')
-  assert.ok(head() !== null, '底部出现其他工作区分组头')
-  assert.match(head().textContent ?? '', /工作区 B，1 个运行中/, '标题带运行数')
+  assert.equal(plugin.document.querySelectorAll('[data-role="other-header"]').length, 1)
+  assert.equal(head().querySelector('.rd-group__title').textContent, '其他工作区(3)')
+  assert.equal(head().getAttribute('aria-expanded'), 'false')
+  assert.equal(head().tagName, 'BUTTON')
+  assert.equal(plugin.document.querySelector('[data-role="show-stopped"], [data-role="zeroed-groups"]'), null)
+  assert.equal(head().querySelector('input, .rd-switch'), null)
   const otherRun = () => plugin.document.querySelector('.rd-row[data-run-id="run-b1"]')
+  assert.equal(otherRun(), null)
+  const before = plugin.calls.length
+  await plugin.click(head())
+  assert.equal(head().getAttribute('aria-expanded'), 'true')
+  assert.equal(plugin.document.querySelectorAll('.rd-row[data-kind="other"]').length, 3)
+  assert.equal(otherRun().querySelector('.rd-row__workspace').textContent, WS_B.title)
+  assert.equal(plugin.document.querySelector('[data-run-id="run-c1"] .rd-row__workspace').textContent, 'c')
+  assert.equal(plugin.document.querySelector('[data-run-id="run-c1"] .rd-row__workspace').title, '/work/c')
   assert.equal(otherRun()?.classList.contains('rd-row--grouped'), true, '其他工作区分组内的行带层级标记')
   assert.equal(plugin.document.querySelector('.rd-row[data-config-id="c1"]')?.classList.contains('rd-row--grouped'), false, '未分组行不带层级标记')
   assert.equal(plugin.dom.window.getComputedStyle(otherRun()).paddingLeft, '24px', '其他工作区分组内的行同样缩进')
-  // 已停止的记录默认不显示
-  assert.doesNotMatch(plugin.document.querySelector('.rd-list-pane').textContent ?? '', /cb2/)
-  await plugin.click(head().querySelector('[data-role="show-stopped"]'))
-  await plugin.refresh()
-  assert.match(plugin.document.querySelector('.rd-list-pane').textContent ?? '', /cb2/, '打开「显示已停止」后已停止行出现')
-  // 分组头折叠/展开:第一次点击收起,不改变运行记录的状态
-  const before = head().getAttribute('aria-expanded')
-  assert.equal(before, 'true', '默认展开')
+  assert.equal(plugin.document.querySelector('.rd-row[data-run-id="run-b2"]'), null)
+  await plugin.typeInto(plugin.document.querySelector('[data-role="list-search-input"]'), '无匹配')
+  assert.ok(otherRun(), '当前工作区搜索不改变其他工作区的展开和结果')
   await plugin.click(head())
   assert.equal(head().getAttribute('aria-expanded'), 'false', '点分组头收起')
-  assert.match(head().textContent ?? '', /工作区 B，1 个运行中/, '标题不因折叠改变')
+  assert.equal(otherRun(), null)
+  assert.equal(head().querySelector('.rd-group__title').textContent, '其他工作区(3)')
+  assert.equal(plugin.calls.length, before, '展开、折叠与搜索不发请求')
   await plugin.click(head())
-  assert.equal(head().getAttribute('aria-expanded'), 'true', '再点展开')
+  await plugin.click(plugin.document.querySelector('.rd-float-close'))
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  assert.equal(head().getAttribute('aria-expanded'), 'false', '重开面板仍默认收起')
+})
+
+test('列表区:仅待确认也能展开，同名工作区可区分，状态变化更新运行数', async t => {
+  const pending = record('p1', 'api', 'stop-unconfirmed-live', '/a/service')
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A),
+    routes: makeRoutes({ runs: [pending, record('p2', 'api', 'stop-unconfirmed-cleanup', '/b/service')] }),
+  })
+  t.after(() => plugin.dispose())
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  const head = () => plugin.document.querySelector('[data-role="other-header"]')
+  assert.equal(head().querySelector('.rd-group__title').textContent, '其他工作区(0)')
+  assert.match(head().textContent, /2 个待确认/)
+  await plugin.click(head())
+  assert.deepEqual([...plugin.document.querySelectorAll('.rd-row__workspace')].map(node => node.textContent).sort(), ['service（a）', 'service（b）'])
+  await plugin.emitFrame({ kind: 'state', ...pending, state: 'running', runSeq: 2 })
+  assert.equal(head().querySelector('.rd-group__title').textContent, '其他工作区(1)')
+  assert.match(head().textContent, /1 个待确认/)
+  assert.equal(head().getAttribute('aria-expanded'), 'true')
 })
 
 test('列表区:展开分组内的行缩进并带浅底,与未分组行区分', async (t) => {
@@ -1098,6 +1131,7 @@ test('列表区:其他工作区的行点「运行」置灰且悬停写明原因;
   await plugin.click(plugin.document.querySelector('.rd-ball'))
   const head = plugin.document.querySelector('[data-role="other-header"]')
   assert.ok(head !== null, '分组头出现')
+  await plugin.click(head)
   const row = [...plugin.document.querySelectorAll('.rd-row')].find((node) => node.getAttribute('data-kind') === 'other')
   assert.ok(row !== undefined, '其他工作区的行出现')
   await plugin.click(row)
@@ -1286,7 +1320,7 @@ test('列表区:选中隐藏配置的已确认终态记录,关掉开关后该行
   assert.equal(hiddenRow(), undefined, '选择离开后临时行收起')
 })
 
-test('列表区:其他工作区归零后分组头离开,「显示已停止」仍可展开已停止行', async (t) => {
+test('列表区:最后一个外区任务停止后不留空入口，再出现时默认收起', async (t) => {
   let running = true
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
@@ -1310,12 +1344,14 @@ test('列表区:其他工作区归零后分组头离开,「显示已停止」仍
   await plugin.click(plugin.document.querySelector('.rd-ball'))
   const head = () => plugin.document.querySelector('[data-role="other-header"]')
   assert.ok(head() !== null, '有运行中实例时分组头在')
-  // 实例停下:归零,分组头留着(出现过之后归零不消失)
+  await plugin.click(head())
   running = false
   await plugin.click(buttonByText(plugin.document, '重新加载工作区'))
-  assert.ok(head() !== null, '归零后分组头不消失')
-  assert.match(head().textContent ?? '', /工作区 B$|工作区 B（|工作区 B\s*显示已停止|工作区 B/, '标题仍在')
+  assert.equal(head(), null)
   assert.doesNotMatch(plugin.document.querySelector('.rd-list-pane').textContent ?? '', /cb1\b/, '已停止行默认不显示')
+  running = true
+  await plugin.click(buttonByText(plugin.document, '重新加载工作区'))
+  assert.equal(head().getAttribute('aria-expanded'), 'false')
 })
 
 test('列表区:右键「隐藏」直接改配置元数据,只带 hidden 与当前版本', async (t) => {

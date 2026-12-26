@@ -1,78 +1,23 @@
 // 列表区的会话状态(页面会话级,刷新即丢)与「行归属汇总」。
 //
-// 这里只放纯数据与纯函数:开关、折叠标记、归零顺序、出现过的工作区都与 React 无关,
-// 组件只负责按它们渲染。归属判据统一是「记录里的 workspace 等于已加载工作区的当前工作区路径」。
+// 归属判据统一是「记录里的 workspace 等于已加载工作区的当前工作区路径」。
 
-import { idleRowOf, otherWorkspaceCounts } from './format.js'
+import { idleRowOf } from './format.js'
 import { dockerServerFailureText } from '../client-docker-servers.js'
-import { ANOMALY, blocksRow, configRowVisibility, otherWorkspaceRowVisibility } from './visibility.js'
-import { isConfirmedTerminal } from '../lib/state.mjs'
+import { ANOMALY, blocksRow, configRowVisibility } from './visibility.js'
+import { countsAsPendingConfirmation, countsAsRunning, isConfirmedTerminal } from '../lib/state.mjs'
 import { onceRecord } from '../model/once.js'
 
 export function createListState() {
   return {
     // 「显示全部隐藏配置」:只管当前已加载工作区,切到另一工作区时关闭
     showHidden: false,
-    // 其他工作区的「显示已停止」,按工作区路径各自独立
-    showStopped: new Map(),
     // 进程内一次性任务分组的本地折叠;不写入账本
     ephemeralCollapsed: new Set(),
-    // 其他工作区分组头的「已收起」标记,按工作区路径记;初值是没有标记(展开)
-    collapsed: new Map(),
     // 已加载工作区的用户分组折叠:只兜住「列表里出现的其他工作区」的分组,
     // 当前工作区的分组折叠走账本持久化(writeGroupCollapsed),这里只是视图态
     wsCollapsed: new Map(),
-    // 归零分组头的出现顺序:路径数组,队首是最早归零的那个
-    zeroOrder: [],
-    // 出现过分组头的其他工作区:出现过之后归零不消失,页面会话结束才清
-    seen: new Set(),
-    // 本页面会话里当过已加载工作区的工作区路径
-    wasLoaded: new Set(),
-    // 「显示已停止」的分组头展开条(「还有 N 个工作区已全部停止」)是否展开
-    zeroedBarOpen: false,
   }
-}
-
-// 一个工作区成为已加载工作区:它的折叠标记作废,分组头与「出现过」资格一并消失,
-// 变回其他工作区时按「第一次出现」处理
-export function noteLoaded(list, path) {
-  if (typeof path !== 'string' || path === '') return list
-  if (list.wasLoaded.has(path) === true && list.collapsed.has(path) === false) return list
-  const wasLoaded = new Set(list.wasLoaded)
-  wasLoaded.add(path)
-  const collapsed = new Map(list.collapsed)
-  collapsed.delete(path)
-  const zeroOrder = list.zeroOrder.filter((item) => item !== path)
-  const showStopped = new Map(list.showStopped)
-  showStopped.delete(path)
-  return { ...list, wasLoaded, collapsed, zeroOrder, showStopped }
-}
-
-// 归零集合的一次重算(集合每次变化都调用):
-//   zeroed  :此刻运行数与待确认数都为 0 的工作区路径(与「显示已停止」开关无关)
-//   present :此刻有分组头可显示的工作区路径
-// 队首是最早归零的。新归零的排到队尾;脱离归零集合(又有运行中或待确认)的删掉,重新归零按新时刻排队
-export function refreshZeroOrder(list, { zeroed, present }) {
-  const zeroSet = new Set([...zeroed].filter((path) => present.has(path)))
-  const kept = list.zeroOrder.filter((path) => zeroSet.has(path))
-  const added = [...zeroSet].filter((path) => kept.includes(path) === false)
-  return { ...list, zeroOrder: [...kept, ...added] }
-}
-
-// 页面会话里「出现过」的资格:分组头第一次出现就记一笔,归零之后不会因为集合变化丢失
-export function noteSeen(seen, path) {
-  if (seen.has(path)) return seen
-  const next = new Set(seen)
-  next.add(path)
-  return next
-}
-
-// 布尔集合的切换(开关与折叠标记共用):返回新集合,不改原 Map
-export function toggledMap(map, key) {
-  const next = new Map(map)
-  if (next.has(key)) next.delete(key)
-  else next.set(key, true)
-  return next
 }
 
 // 列表区顶部同类提示的收纳阈值:超过 5 条收进「还有 N 条」
@@ -156,10 +101,11 @@ export function rejectOf({ configId, label, result }) {
  *   anomaly   :已加载工作区异常态
  *   list      :createListState() 的实例
  *   selected  :{ workspacePath, runId, configId } | null
- * 返回 { configRows, orphans, others, missingCount }:
+ * 返回 { configRows, orphans, others, otherCounts, missingCount }:
  *   configRows :[{ kind, config, record, recordId, visible, temp, nameOfRecord, inGroup, renamed }]
  *   orphans    :[{ record, visible: true, nameOfRecord }]
- *   others     :[{ path, records: [{ record, visible, temp }], counts }]
+ *   others     :[{ path, records: [{ record, temp }] }]，仅含可见的外区任务
+ *   otherCounts:运行数与待确认数分开汇总，不计临时保留的选择
  *   missingCount:关键字段缺失或重复、不显示行的记录数
  */
 export function listPlanOf({ loaded, configs = [], runs = [], anomaly = ANOMALY.NONE, list, selected = null }) {
@@ -168,6 +114,10 @@ export function listPlanOf({ loaded, configs = [], runs = [], anomaly = ANOMALY.
   const recordOfConfig = new Map()
   const orphanRecords = []
   const groups = new Map()
+  const otherCounts = { running: 0, pending: 0 }
+  const selectedRunId = selected?.runId ?? null
+  const selectedConfigId = selected?.configId ?? null
+  const selectedHit = (runId) => selectedRunId !== null && selectedRunId === runId
   const seenRunIds = new Set()
   let missingCount = 0
   for (const record of runs ?? []) {
@@ -197,13 +147,16 @@ export function listPlanOf({ loaded, configs = [], runs = [], anomaly = ANOMALY.
       recordOfConfig.set(configId, record)
       continue
     }
-    if (groups.has(owner) === false) groups.set(owner, [])
-    groups.get(owner).push(record)
+    // 已选任务停止后，保留这一行及其日志，改选后再移除。
+    const running = countsAsRunning(record.state)
+    const pending = countsAsPendingConfirmation(record.state)
+    const temp = !running && !pending
+    if (temp && (selected?.workspacePath !== owner || !selectedHit(runId))) continue
+    if (running) otherCounts.running += 1
+    if (pending) otherCounts.pending += 1
+    if (!groups.has(owner)) groups.set(owner, { path: owner, records: [] })
+    groups.get(owner).records.push({ record, temp })
   }
-
-  const selectedRunId = selected?.runId ?? null
-  const selectedConfigId = selected?.configId ?? null
-  const selectedHit = (runId) => selectedRunId !== null && selectedRunId === runId
 
   const configRows = (configs ?? []).map((config) => {
     const record = config.ephemeral === true ? onceRecord(config, workspacePath) : recordOfConfig.get(config.configId) ?? null
@@ -236,22 +189,7 @@ export function listPlanOf({ loaded, configs = [], runs = [], anomaly = ANOMALY.
 
   const orphans = orphanRecords.map((record) => ({ record, visible: true, nameOfRecord: false, temp: false }))
 
-  const others = [...groups.entries()].map(([path, records]) => {
-    const elsewhere = workspacePath === null || selected?.workspacePath !== workspacePath
-    const rows = records.map((record) => {
-      const plan = otherWorkspaceRowVisibility({ record, showStopped: list?.showStopped?.get(path) === true })
-      const temp = plan.show === false && elsewhere === true && selectedHit(record.runId) === true
-      return { record, visible: plan.show === true || temp === true, temp }
-    })
-    return {
-      path,
-      records: rows,
-      // 两个数只数普通行:临时显示的行不计入
-      counts: otherWorkspaceCounts(rows.filter((row) => row.temp === false).map((row) => row.record)),
-      hasTemp: rows.some((row) => row.temp === true),
-    }
-  })
-  return { configRows, orphans, others, missingCount }
+  return { configRows, orphans, others: [...groups.values()], otherCounts, missingCount }
 }
 
 /** 已删除配置的孤儿记录清理计划:只有已确认终态的记录能被清理,其余留给用户处理 */

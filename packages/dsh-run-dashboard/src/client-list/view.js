@@ -1,10 +1,10 @@
-// 列表区的 React 视图:态栏(两个开关)、三维一组的行(配置/记录/孤儿/其他工作区)、
+// 列表区的 React 视图:隐藏配置开关、列表行(配置/记录/孤儿/其他工作区)、
 // 其他工作区分组头、行右键菜单、删除与清理的二次确认。
 //
 // 视图只拿现成的模型与回调,不自己判可见性与按钮取值(那些在 visibility.js / menu.js);
 // 也不发请求:请求由面板的 runAction 统一发,失败就回滚并给「本次操作已撤销」。
 
-import { listText } from './format.js'
+import { listText, otherWorkspaceNameOf, otherWorkspaceSuffixes } from './format.js'
 
 const stop = (event) => {
   event?.stopPropagation?.()
@@ -32,24 +32,6 @@ export function createListView({ React }) {
     )
   }
 
-  // 其他工作区分组头的「显示已停止」:按工作区各自独立
-  function ShowStoppedToggle({ checked, onChange }) {
-    return h(
-      'label',
-      { className: 'rd-switch rd-group__switch' },
-      h('input', {
-        type: 'checkbox',
-        'data-role': 'show-stopped',
-        'aria-label': listText.showStopped,
-        checked: checked === true,
-        onClick: stop,
-        onChange: (event) => onChange(event.target.checked === true),
-      }),
-      h('span', { className: 'rd-switch__track' }, h('span', { className: 'rd-switch__thumb' })),
-      h('span', { className: 'rd-switch__label' }, listText.showStopped),
-    )
-  }
-
   // 行的标识:记录行取 runId,配置行取 configId(没有记录的配置行不冒充 runId)
   const idOfRow = (row) => row.record?.runId ?? row.config?.configId ?? null
 
@@ -65,6 +47,7 @@ export function createListView({ React }) {
     if (row.hidden === true) classes.push('rd-row--hidden')
     if (row.grouped === true) classes.push('rd-row--grouped')
     const title = row.title ?? row.label
+    const label = h('span', { className: 'rd-row__label', title: row.labelTitle ?? title }, row.label)
     return h(
       'div',
       {
@@ -103,7 +86,10 @@ export function createListView({ React }) {
         },
       },
       record ? h('span', { className: 'rd-badge ' + row.badgeClass, title: row.badgeText, 'aria-label': row.badgeText }, h('span', { className: 'rd-dot' }), h('span', { className: 'rd-badge__text' }, row.badgeText)) : h('span', { className: 'rd-badge rd-badge--idle', 'aria-hidden': 'true' }, h('span', { className: 'rd-dot' })),
-      h('span', { className: 'rd-row__label', title: row.labelTitle ?? title }, row.label),
+      row.kind === 'other'
+        ? h('span', { className: 'rd-row__origin' }, label,
+          h('span', { className: 'rd-row__workspace', title: record.workspace }, row.workspaceName))
+        : label,
       row.kind === 'orphan' && !row.inGroup && record?.group
         ? h('span', { className: 'rd-row__aux', title: `原分组：${record.group}` }, record.group) : null,
       row.aux === null || row.aux === undefined ? null : h('span', { className: 'rd-row__aux' }, row.aux),
@@ -213,33 +199,40 @@ export function createListView({ React }) {
           }))
   }
 
-  // 其他工作区分组头:标题两个数 + 开关;右键只有「移除空分组」
-  function OtherHeader({ group, collapsed, onToggle, onShowStopped, onMenu }) {
-    return h(
-      'div',
+  function OtherTasks({ groups, counts, workspaces, rowNodeOf }) {
+    const [expanded, setExpanded] = React.useState(false)
+    const header = h(
+      'button',
       {
+        type: 'button',
         className: 'rd-group rd-group--other',
         'data-role': 'other-header',
-        'data-workspace': group.path,
-        role: 'button',
-        tabIndex: 0,
-        'aria-expanded': collapsed !== true,
-        title: collapsed === true ? '展开分组' : '收起分组',
-        onClick: () => onToggle(group),
-        onKeyDown: (event) => {
-          if (event.key !== 'Enter' && event.key !== ' ') return
-          event.preventDefault()
-          onToggle(group)
-        },
-        onContextMenu: (event) => {
-          event.preventDefault()
-          onMenu(group, event)
-        },
+        'aria-expanded': expanded,
+        title: `${expanded ? '收起' : '展开'}其他工作区，${counts.running} 个运行中`,
+        onClick: () => setExpanded(open => !open),
       },
-      h('span', { className: 'rd-group__caret', 'aria-hidden': 'true' }, collapsed === true ? '▸' : '▾'),
-      h('span', { className: 'rd-group__title', title: group.title }, group.title),
-      h(ShowStoppedToggle, { checked: group.showStopped === true, onChange: (value) => onShowStopped(value) }),
+      h('span', { className: 'rd-group__caret', 'aria-hidden': 'true' }, expanded ? '▾' : '▸'),
+      h('span', { className: 'rd-group__title' }, `其他工作区(${counts.running})`),
+      counts.pending > 0 ? h('span', { className: 'rd-warn' }, `${counts.pending} 个待确认`) : null,
     )
+    if (!expanded) return header
+
+    const byPath = new Map(workspaces.map(item => [item.path, item]))
+    const named = groups.map(group => ({
+      ...group,
+      name: otherWorkspaceNameOf(byPath.get(group.path) ?? group),
+    })).sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN') || a.path.localeCompare(b.path))
+    const suffixes = otherWorkspaceSuffixes(named)
+    const rows = named.flatMap(({ path, name, records }) => {
+      const suffix = suffixes.get(path)
+      const workspaceName = suffix ? `${name}（${suffix}）` : name
+      return records.map(({ record, temp }) => rowNodeOf({
+        kind: 'other', record, temp, workspaceName, grouped: true,
+        label: record.configLabel ?? record.configId,
+      }))
+    })
+    return h(React.Fragment, null, header,
+      h('div', { className: 'rd-list rd-list--other', role: 'listbox', 'aria-label': '其他工作区' }, rows))
   }
 
   // 右键菜单:按六种行取值;「打开菜单那一下」不换选择,点菜单项才换。
@@ -478,5 +471,5 @@ export function createListView({ React }) {
     )
   }
 
-  return { ShowHiddenToggle, ShowStoppedToggle, Row, OtherHeader, Menu, Confirm }
+  return { ShowHiddenToggle, Row, OtherTasks, Menu, Confirm }
 }

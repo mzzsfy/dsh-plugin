@@ -8,7 +8,7 @@
 export const RUNNING_STATE = 'running'
 export const isRunningState = (state) => state === RUNNING_STATE
 
-// 两种未确认态:标题第二个数就数它们
+// 待确认任务单独提示，不加入运行数
 export const UNCONFIRMED_STATES = Object.freeze(['stop-unconfirmed-live', 'stop-unconfirmed-cleanup'])
 const UNCONFIRMED_SET = new Set(UNCONFIRMED_STATES)
 export const isUnconfirmedState = (state) => UNCONFIRMED_SET.has(state)

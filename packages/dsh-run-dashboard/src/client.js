@@ -43,15 +43,12 @@ import {
   isIdleRunId,
   listText,
   orphanLabelOf,
-  otherWorkspaceNameOf,
-  otherWorkspaceSuffixes,
-  otherWorkspaceTitle,
   undoTextOf,
 } from './client-list/format.js'
 import { nextSelection, rejectOf, selectionOf } from './client-list/state.js'
 import { anomalyOf, buttonTableOf, grayReasonsOf, groupHeaderMenuOf, isRecordLevel, logMenuOf, rowMenuOf } from './client-list/menu.js'
-import { createListState, listPlanOf, noteLoaded, noteSeen, orphanCleanupOf, packNotices, refreshZeroOrder, toggledMap } from './client-list/state.js'
-import { ANOMALY, otherWorkspaceHeaderVisible, splitZeroedGroups, workspaceExpandedOf } from './client-list/visibility.js'
+import { createListState, listPlanOf, orphanCleanupOf, packNotices } from './client-list/state.js'
+import { ANOMALY } from './client-list/visibility.js'
 import { createListView } from './client-list/view.js'
 import { detailLinesOf } from './client-list/detail.js'
 import { dropEndNotice, endNoticeOf, packEndNotices, pruneEndNotices, recordEndNotice } from './client-list/end-notice.js'
@@ -761,8 +758,11 @@ ${SCAN_KIND_TONE_RULES}
 .rd-group:hover { background: var(--rd-bg-hover); }
 .rd-group__title { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rd-group[aria-busy="true"] { opacity: 0.6; cursor: progress; }
-.rd-group--other { cursor: default; }
-.rd-group--zeroed { cursor: pointer; color: var(--rd-text-3); }
+.rd-group--other { flex: none; border: 0; background: transparent; text-align: start; font-family: inherit; }
+.rd-group--other:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: -2px; }
+.rd-row__origin { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.rd-row__origin .rd-row__label { flex: none; line-height: 18px; }
+.rd-row__workspace { font-size: 11px; line-height: 16px; color: var(--rd-text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rd-group__caret { width: 12px; flex: 0 0 auto; font-size: 11px; color: var(--rd-text-3); text-align: center; }
 .rd-group__count { font-size: 11px; color: var(--rd-text-3); font-variant-numeric: tabular-nums; }
 .rd-row .rd-row__more { order: 4; margin-left: auto; flex: 0 0 28px; height: 28px; padding: 0; background: transparent; border: none; border-radius: var(--dsw-radius-sm); color: var(--rd-text-2); font: 600 16px/1 system-ui; cursor: pointer; }
@@ -772,6 +772,7 @@ ${SCAN_KIND_TONE_RULES}
 .rd-row .rd-detail__actions { order: 3; min-width: 32px; overflow-x: auto; flex-wrap: nowrap; scrollbar-width: thin; margin-inline-start: auto; }
 .rd-row .rd-detail__actions > .rd-button__wrap { flex-shrink: 0; }
 .rd-list .rd-row { gap: 4px; padding-inline: 6px 2px; height: 34px; font-size: 13px; }
+.rd-list--other .rd-row { height: 40px; }
 .rd-list-pane .rd-row--grouped { padding-left: 24px; }
 .rd-row--selected .rd-row__label { font-weight: 600; }
 .rd-row .rd-detail__actions .rd-icon-button:enabled { color: var(--rd-ok); }
@@ -1239,6 +1240,7 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-panel[data-layout="columns"] .rd-workspace { padding: 0 6px 0 12px; min-height: 28px; border-color: var(--rd-line); }
 .rd-panel[data-layout="columns"] .rd-listbar { padding-inline: 12px; }
 .rd-panel[data-layout="columns"] .rd-list { padding-inline: 8px; }
+.rd-panel[data-layout="columns"] .rd-group--other { margin-inline: 8px; }
 .rd-splitter[aria-orientation="vertical"] { width: 8px; height: auto; cursor: col-resize; background-size: 1px 100%; }
 .rd-splitter[aria-orientation="vertical"]::after { width: 3px; height: 32px; }
 .rd-splitter:focus-visible::after { outline: 2px solid var(--rd-accent); outline-offset: 2px; }
@@ -3613,8 +3615,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         replayGate: {},
         // 重放序号:晚到的旧重放结果按它丢弃
         replayToken: 0,
-        // 列表区的页面会话级状态:两个开关、其他工作区分组头的折叠标记、归零顺序与资格
-        // (见 createListState)。当前工作区的用户分组折叠另走账本持久化
+        // 当前工作区的用户分组折叠另走账本持久化
         list: createListState(),
         // 当前工作区的配置列表搜索词;切换已加载工作区时清空
         listQuery: '',
@@ -3658,8 +3659,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       if (workspace === null) return { target: null, hint: { workspaceId: null } }
       return { target: { ...workspace, workspaceId: workspace.id }, hint: { workspaceId: workspace.id, title: workspace.title } }
     }
-    // 列表区视图:行、两个开关、其他工作区分组头、右键菜单、二次确认。纯展示,不发请求
-    const { ShowHiddenToggle, OtherHeader, Row, Menu, Confirm } = createListView({ React })
+    const { ShowHiddenToggle, OtherTasks, Row, Menu, Confirm } = createListView({ React })
     const Panel = ({ barProps, dragTitle, closePanel, width, height }) => {
       const [version, bump] = useReducer((value) => value + 1, 0)
       const [logActions, setLogActions] = useState(null)
@@ -5265,9 +5265,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       })
       // 读取失败提示:标题 + 具体原因 + 恢复入口(第 2/3/5 节)
       const readFailure = readFailureOf({ anomaly, loadFailure: state.loadFailure, detail: state.loadDetail })
-      // 一个工作区成为已加载工作区:它的「已收起」标记作废,归零资格一并清掉
-      const noted = noteLoaded(pageSession.list, state.loaded?.path ?? null)
-      if (noted !== pageSession.list) pageSession.list = { ...noted, opened: pageSession.list.opened }
       // 记录传全局的那一份:listPlanOf 自己按已加载工作区路径分成主列表与「其他工作区」
       const plan = listPlanOf({
         loaded: state.loaded,
@@ -5282,65 +5279,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         && state.storeCorrupted === false
         && (displayConfigs.length > 0 || plan.orphans.length > 0)
       const listSearch = createListSearch(showListSearch ? listQuery : '')
-      const workspaceItems = pageSession.workspaces?.list?.getSnapshot?.()?.items ?? []
-      const otherNames = plan.others.map((group) => ({
-        path: group.path,
-        name: otherWorkspaceNameOf(workspaceItems.find((item) => item.path === group.path) ?? { path: group.path }),
-      }))
-      const suffixes = otherWorkspaceSuffixes(otherNames)
-      // 归零:运行数与待确认数都是 0 的分组头。它与「显示已停止」开关无关(L88)
-      const zeroedPaths = new Set(
-        plan.others.filter((group) => group.counts.running + group.counts.pending === 0).map((group) => group.path),
-      )
-      const presentPaths = new Set(plan.others.map((group) => group.path))
-      const zeroNext = refreshZeroOrder(pageSession.list, { zeroed: zeroedPaths, present: presentPaths })
-      // 分组头出现过就记一笔:归零后不消失;成为已加载工作区时资格清掉(noteLoaded)
-      let seenNext = new Set(zeroNext.seen ?? [])
-      for (const group of plan.others) {
-        const hasCounts = group.counts.running + group.counts.pending > 0
-        if (hasCounts || group.hasTemp === true) seenNext = noteSeen(seenNext, group.path)
-      }
-      for (const path of [...seenNext]) if (presentPaths.has(path) === false) seenNext.delete(path)
-      if (
-        zeroNext.zeroOrder.join('/') !== pageSession.list.zeroOrder.join('/')
-        || [...seenNext].join('/') !== [...(pageSession.list.seen ?? [])].join('/')
-      ) {
-        pageSession.list = { ...pageSession.list, zeroOrder: zeroNext.zeroOrder, seen: seenNext }
-      }
-      const currentList = pageSession.list
-      const zeroedSplit = splitZeroedGroups({ zeroOrder: currentList.zeroOrder })
-      const allOtherGroups = plan.others
-        .map((group) => {
-          const counts = group.counts
-          const name = otherNames.find((item) => item.path === group.path)?.name ?? group.path
-          const headerShown = otherWorkspaceHeaderVisible({
-            counts,
-            showStopped: currentList.showStopped.get(group.path) === true,
-            reverted: currentList.wasLoaded.has(group.path),
-            temp: group.hasTemp,
-            seen: currentList.seen?.has(group.path) === true,
-          })
-          const recent = zeroedSplit.keep.includes(group.path)
-          const folded = zeroedSplit.collapsed.includes(group.path)
-          const suffix = suffixes.get(group.path) ?? null
-          return {
-            path: group.path,
-            name,
-            title: otherWorkspaceTitle(suffix === null ? name : `${name}（${suffix}）`, counts),
-            records: group.records,
-            showStopped: currentList.showStopped.get(group.path) === true,
-            // 展开当且仅当没有「已收起」标记;选择带来的临时展开不改标记
-            collapsed: workspaceExpandedOf({ collapsed: currentList.collapsed.has(group.path), temp: group.hasTemp }) === false,
-            // 归零过的分组头只有最近归零的三个常驻;更早的收进收纳条,展开时也列出来
-            shown: headerShown && (folded === false || currentList.zeroedBarOpen === true),
-            folded,
-            counts,
-          }
-        })
-        .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN') || a.path.localeCompare(b.path))
-      const otherGroups = allOtherGroups.filter((group) => group.shown)
-      const foldedGroups = allOtherGroups.filter((group) => group.folded === true && group.shown === false)
-      const foldedCount = foldedGroups.length
       // 列表区顶部四类提示:固定顺序 异常态 → 计数 → 对账 → 操作反馈,同类 5 条上限与收纳
       const noticeAreas = noticeAreasOf({
         state,
@@ -5928,49 +5866,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const row = rowByConfig.get(unit.config.configId)
         return row === undefined || matchedConfigRows.has(row) === false ? [] : [rowNodeOf(row)]
       })
-      const groupNodesOf = (group) => {
-        const head = h(OtherHeader, {
-          key: `other-${group.path}`,
-          group: { path: group.path, title: group.title, showStopped: group.showStopped },
-          collapsed: group.collapsed,
-          onToggle: () => {
-            // 唯一的写入点:用户点分组头
-            pageSession.list = { ...pageSession.list, collapsed: toggledMap(pageSession.list.collapsed, group.path) }
-            bump()
-          },
-          onShowStopped: (value) => {
-            const showStopped = new Map(pageSession.list.showStopped)
-            if (value === true) showStopped.set(group.path, true)
-            else showStopped.delete(group.path)
-            pageSession.list = { ...pageSession.list, showStopped }
-            bump()
-          },
-          onMenu: null,
-        })
-        if (group.collapsed) return [head]
-        const rowNodes = group.records
-          .filter((item) => item.visible === true)
-          // 临时显示的行放在该分组内部:活动态行在前、已确认终态行在后
-          .sort((a, b) => (a.temp === true ? 1 : 0) - (b.temp === true ? 1 : 0))
-          .map((item) => rowNodeOf({
-            kind: 'other',
-            key: `other-${group.path}-${item.record.runId}`,
-            record: item.record,
-            config: null,
-            label: item.record.configLabel ?? item.record.configId,
-            hidden: false,
-            temp: item.temp === true,
-            inGroup: null,
-            selected: selectionHit(item.record),
-            grouped: true,
-          }))
-        return [head, ...rowNodes]
-      }
-      const otherNodes = otherGroups.flatMap(groupNodesOf)
-      // 收纳条展开期间:被收纳的归零分组头按归零顺序接在最近三个之后
-      const foldedNodes = currentList.zeroedBarOpen === true
-        ? foldedGroups.flatMap(groupNodesOf)
-        : []
       const storeCorrupted = state.storeCorrupted === true
       // 损坏时「新建配置」入口如果本来该出现(零配置)就留着但置灰,悬停新文案(L82);
       // 零配置空态标题不显示
@@ -6112,7 +6007,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             h('summary', { className: 'rd-float-reload', title: '更多', 'aria-label': '更多' }, toolIcon('more')),
             h('div', { className: 'rd-listbar' },
               showHiddenToggle ? h(ShowHiddenToggle, {
-                checked: currentList.showHidden === true,
+                checked: pageSession.list.showHidden === true,
                 onChange: value => {
                   pageSession.list = { ...pageSession.list, showHidden: value }
                   bump()
@@ -6312,26 +6207,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               ])
               : null,
           ),
-          storeCorrupted ? null : otherNodes,
-          storeCorrupted ? null : foldedNodes,
-          foldedCount > 0 && storeCorrupted !== true
-            ? h('div', {
-              className: 'rd-group rd-group--zeroed',
-              'data-role': 'zeroed-groups',
-              role: 'button',
-              tabIndex: 0,
-              'aria-expanded': currentList.zeroedBarOpen === true,
-              onClick: () => {
-                pageSession.list = { ...pageSession.list, zeroedBarOpen: currentList.zeroedBarOpen !== true }
-                bump()
-              },
-              onKeyDown: (event) => {
-                if (event.key !== 'Enter' && event.key !== ' ') return
-                event.preventDefault()
-                pageSession.list = { ...pageSession.list, zeroedBarOpen: currentList.zeroedBarOpen !== true }
-                bump()
-              },
-            }, currentList.zeroedBarOpen === true ? listText.collapseZeroedGroups : listText.stoppedGroups(foldedCount))
+          !storeCorrupted && plan.others.length > 0
+            ? h(OtherTasks, {
+              key: listSearchWorkspace,
+              groups: plan.others,
+              counts: plan.otherCounts,
+              workspaces: pageSession.workspaces?.list?.getSnapshot?.()?.items ?? [],
+              rowNodeOf,
+            })
             : null,
         ),
         h('div', {

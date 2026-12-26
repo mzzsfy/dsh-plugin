@@ -288,8 +288,8 @@ test('结束提示:文件级损坏期间不给,目标不可访问期间照常给
   assert.equal(noticeTexts(plugin.document).length, 1, '目标不可访问期间照常给结束提示')
 })
 
-test('页面会话清空:结束提示、已提示记录与其他工作区的已收起标记一起清空', async (t) => {
-  const plugin = await openHidden([record('r1', 'c1', 'running')])
+test('页面会话清空:结束提示与已提示记录清空，其他工作区恢复默认收起', async (t) => {
+  const plugin = await openHidden([record('r1', 'c1', 'running'), record('r2', 'c2', 'running', { workspace: WS_B.path })])
   t.after(() => plugin.dispose())
   await plugin.refresh()
   await plugin.click(plugin.document.querySelector('.rd-ball'))
@@ -298,14 +298,17 @@ test('页面会话清空:结束提示、已提示记录与其他工作区的已�
   const session = plugin.pageSession
   assert.equal(session.endNotices.length, 1)
   assert.equal(session.endShown.size, 1)
-  session.list = { ...session.list, collapsed: new Map([['/work/b', true]]) }
+  const header = () => plugin.document.querySelector('[data-role="other-header"]')
+  await plugin.click(header())
+  assert.equal(header().getAttribute('aria-expanded'), 'true')
   // 结束这一轮页面会话,同一个 factory 再 apply 一次
   plugin.teardown()
   plugin.exports.apply(plugin.ctx)
   await plugin.refresh()
   assert.deepEqual(session.endNotices, [], '结束提示随页面会话清空')
   assert.equal(session.endShown.size, 0, '已提示记录随页面会话清空')
-  assert.equal(session.list.collapsed.size, 0, '其他工作区的已收起标记随页面会话清空')
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  assert.equal(header().getAttribute('aria-expanded'), 'false')
 })
 
 test('收起再展开:结束提示与已提示记录另起一份', async (t) => {

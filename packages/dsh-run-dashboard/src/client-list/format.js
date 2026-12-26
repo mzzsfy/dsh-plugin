@@ -1,7 +1,7 @@
 // 列表区的文案与派生形态(需求第 2 节、第 6 节)。
 //
 // 这里只做「输入状态 → 显示什么」的纯转换,不碰 React、不发请求:
-//   分组头标题两个数的四格写法、同名工作区的最短路径后缀、行上的徽章辅助标记、
+//   同名工作区的最短路径后缀、行上的徽章辅助标记、
 //   无记录配置的占位记录形态、写盘失败的回滚提示。
 
 import { auxiliaryMarkOf, badgeOf, hasFailureMark, isNormalStop } from '../lib/state.mjs'
@@ -37,12 +37,8 @@ export function idleRowOf(config) {
 // r24 正文写了措辞的一律照抄;没写措辞的按同一句式补齐,集中在这一张表里改
 export const listText = Object.freeze({
   showHidden: '显示全部隐藏配置',
-  showStopped: '显示已停止',
   ephemeral: '临时',
-  stoppedGroups: (count) => `还有 ${count} 个工作区已全部停止`,
   clearDeletedUnavailable: '已删除配置的记录尚未确认结束，暂无可清理记录',
-  // 收纳条展开之后它自己变成「收起」
-  collapseZeroedGroups: '收起',
   expand: '展开',
   collapse: '收起',
   menu: Object.freeze({
@@ -182,28 +178,6 @@ const FAILURE_TEXT = Object.freeze({
 export const failureTitleOf = (state) =>
   state !== undefined && state !== null && hasFailureMark(state) ? FAILURE_TEXT[state] ?? '运行失败' : null
 
-// 其他工作区分组头的两个数(r24 L86):运行数只数 running,待确认数数两种未确认态。
-// 临时显示的行不计入,所以调用方只传入按可见性总表会作为普通行出现的记录
-export function otherWorkspaceCounts(records) {
-  let running = 0
-  let pending = 0
-  for (const record of records ?? []) {
-    if (record?.state === 'running') running += 1
-    else if (record?.state === 'stop-unconfirmed-live' || record?.state === 'stop-unconfirmed-cleanup') pending += 1
-  }
-  return { running, pending }
-}
-
-// 分组头标题的四格写法(r24 L86):两个数按零与非零组合成四种,都为 0 时只有名字
-export function otherWorkspaceTitle(name, counts) {
-  const running = counts?.running ?? 0
-  const pending = counts?.pending ?? 0
-  if (running > 0 && pending > 0) return `${name}，${running} 个运行中，${pending} 个待确认`
-  if (running > 0) return `${name}，${running} 个运行中`
-  if (pending > 0) return `${name}，${pending} 个待确认`
-  return name
-}
-
 // 路径分段:两种分隔符都算,盘符与空段在规整时去掉
 export function pathSegments(path) {
   if (typeof path !== 'string' || path.trim() === '') return []
@@ -231,9 +205,13 @@ export function otherWorkspaceSuffixes(workspaces) {
     for (let take = 1; take <= depth; take += 1) {
       const suffixes = remainders.map((segments) => segments.slice(Math.max(0, segments.length - take)).join('/'))
       if (new Set(suffixes).size === remainders.length) {
-        items.forEach((item, index) => out.set(item.path, suffixes[index]))
+        items.forEach((item, index) => out.set(item.path, suffixes[index] || item.path))
         break
       }
+    }
+    // 仅盘符不同、或同一父目录内使用相同别名，父目录后缀无法消歧。
+    if (!out.has(items[0].path)) {
+      for (const item of items) out.set(item.path, item.path)
     }
   }
   return out

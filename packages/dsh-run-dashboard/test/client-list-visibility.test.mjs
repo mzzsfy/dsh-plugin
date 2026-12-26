@@ -1,4 +1,4 @@
-// 列表区纯逻辑:可见性总表、其他工作区分组头、按钮表与右键菜单、临时显示、归零收纳。
+// 列表区纯逻辑:可见性总表、其他工作区汇总、按钮表与右键菜单、临时显示。
 //
 // 这些函数决定「哪些行出现、每行给什么按钮与菜单项」,面板只负责把它们画出来,
 // 所以这里按需求第 2 节与第 6 节的表格逐格断言,不碰 DOM。
@@ -12,10 +12,8 @@ import {
   failureTitleOf,
   idleRowOf,
   listText,
-  otherWorkspaceCounts,
   otherWorkspaceNameOf,
   otherWorkspaceSuffixes,
-  otherWorkspaceTitle,
   undoTextOf,
 } from '../src/client-list/format.js'
 import {
@@ -24,14 +22,10 @@ import {
   blocksRow,
   configRowVisibility,
   isNotWritable,
-  otherWorkspaceHeaderVisible,
-  otherWorkspaceRowVisibility,
-  splitZeroedGroups,
   temporaryVisibility,
-  workspaceExpandedOf,
 } from '../src/client-list/visibility.js'
 import { buttonTableOf, grayReasonsOf, groupHeaderMenuOf, rowMenuOf } from '../src/client-list/menu.js'
-import { createListState, listPlanOf, nextSelection, noteLoaded, packNotices, refreshZeroOrder, toggledMap } from '../src/client-list/state.js'
+import { createListState, listPlanOf, nextSelection, packNotices } from '../src/client-list/state.js'
 
 const config = (configId, patch = {}) => ({ configId, name: configId, order: 1000, group: null, hidden: false, ...patch })
 const record = (runId, configId, state, workspace = '/work/a', patch = {}) => ({ runId, configId, workspace, state, runSeq: 1, ...patch })
@@ -62,14 +56,7 @@ test('徽章文字:未确认态与停止处理中带那句辅助标记', () => {
   assert.equal(failureTitleOf('running'), null)
 })
 
-test('分组头标题四格:两个数都为 0 时只写名称', () => {
-  assert.equal(otherWorkspaceTitle('服务', { running: 2, pending: 1 }), '服务，2 个运行中，1 个待确认')
-  assert.equal(otherWorkspaceTitle('服务', { running: 2, pending: 0 }), '服务，2 个运行中')
-  assert.equal(otherWorkspaceTitle('服务', { running: 0, pending: 1 }), '服务，1 个待确认')
-  assert.equal(otherWorkspaceTitle('服务', { running: 0, pending: 0 }), '服务')
-})
-
-test('分组头两个数:运行数只数 running,待确认数数两种未确认态', () => {
+test('外区汇总:运行数只数 running，待确认数单列，不显示未选中的过渡态和终态', () => {
   const records = [
     record('r1', 'c1', 'running', '/work/b'),
     record('r2', 'c2', 'stopping', '/work/b'),
@@ -78,9 +65,10 @@ test('分组头两个数:运行数只数 running,待确认数数两种未确认�
     record('r5', 'c5', 'queued', '/work/b'),
     record('r6', 'c6', 'stopped', '/work/b'),
   ]
-  assert.deepEqual(otherWorkspaceCounts(records), { running: 1, pending: 2 })
-  // 只有 stop-unconfirmed-cleanup 的工作区也有数
-  assert.deepEqual(otherWorkspaceCounts([records[3]]), { running: 0, pending: 1 })
+  const { others, otherCounts } = listPlanOf({ loaded: loadedA, runs: records })
+  assert.deepEqual(otherCounts, { running: 1, pending: 2 })
+  assert.deepEqual(others[0].records.map(row => row.record.runId), ['r1', 'r3', 'r4'])
+  assert.deepEqual(listPlanOf({ loaded: loadedA, runs: [records[3]] }).otherCounts, { running: 0, pending: 1 })
 })
 
 test('同名其他工作区附最短路径后缀;不重名的不附', () => {
@@ -103,6 +91,14 @@ test('同名工作区末段也相同:继续往上取直到能区分', () => {
   ]
   const suffixes = otherWorkspaceSuffixes(items)
   assert.deepEqual([...suffixes.values()].sort(), ['one', 'two'])
+})
+
+test('同名外区只差盘符或使用了相同别名时，保留能辨别归属的路径', () => {
+  for (const pair of [['C:/work/api', 'D:/work/api'], ['/apps/front', '/apps/back']]) {
+    const suffixes = otherWorkspaceSuffixes(pair.map(path => ({ path, name: 'api' })))
+    assert.equal(suffixes.size, pair.length)
+    assert.notEqual(suffixes.get(pair[0]), suffixes.get(pair[1]))
+  }
 })
 
 test('其他工作区名字优先取宿主快照的 title,没有时退回路径末段', () => {
@@ -160,15 +156,6 @@ test('第 0 条:迁移失败时全部记录行显示且显示名退回 configId'
   assert.equal(blocksRow({ record: record('r1', 'c1', 'stopped'), anomaly: ANOMALY.MIGRATION_FAILED }), false)
 })
 
-test('第 4 条:其他工作区 running 与两种未确认态始终显示,其余看「显示已停止」', () => {
-  assert.equal(otherWorkspaceRowVisibility({ record: record('r1', 'c1', 'running', '/work/b') }).show, true)
-  assert.equal(otherWorkspaceRowVisibility({ record: record('r1', 'c1', 'stop-unconfirmed-live', '/work/b') }).show, true)
-  assert.equal(otherWorkspaceRowVisibility({ record: record('r1', 'c1', 'stop-unconfirmed-cleanup', '/work/b') }).show, true)
-  assert.equal(otherWorkspaceRowVisibility({ record: record('r1', 'c1', 'queued', '/work/b') }).show, false)
-  assert.equal(otherWorkspaceRowVisibility({ record: record('r1', 'c1', 'stopped', '/work/b') }).show, false)
-  assert.equal(otherWorkspaceRowVisibility({ record: record('r1', 'c1', 'stopped', '/work/b'), showStopped: true }).show, true)
-})
-
 // ---------- 归属汇总 ----------
 
 test('归属:记录按工作区路径分派,孤儿记录落在已加载工作区之外的记录数组里', () => {
@@ -197,18 +184,19 @@ test('归属:工作区字段缺失的记录不显示行,计入缺失计数', () 
   assert.equal(plan.others.length, 0)
 })
 
-test('归属:已加载工作区为空时全部记录都属于其他工作区', () => {
+test('归属:没有已加载工作区时全部运行中记录都属于其他工作区，已停止的不留空组', () => {
   const plan = listPlanOf({
     loaded: null,
     configs: [],
-    runs: [record('r1', 'c1', 'running', '/work/a'), record('r2', 'c2', 'stopped', '/work/b')],
+    runs: [record('r1', 'c1', 'running', '/work/a'), record('r2', 'c2', 'running', '/work/b'), record('r3', 'c3', 'stopped', '/work/c')],
     list: listOf(),
   })
   assert.equal(plan.configRows.length, 0)
   assert.deepEqual(plan.others.map((group) => group.path).sort(), ['/work/a', '/work/b'])
+  assert.equal(plan.otherCounts.running, 2)
 })
 
-test('临时显示:选中的其他工作区已停止记录不看「显示已停止」也出现,且不计入分组头两个数', () => {
+test('临时显示:选中的外区已停止记录仍可见，不计入运行数和待确认数', () => {
   const plan = listPlanOf({
     loaded: { id: 'w-b', path: '/work/b', title: '工作区 B' },
     configs: [],
@@ -219,9 +207,8 @@ test('临时显示:选中的其他工作区已停止记录不看「显示已停�
   const group = plan.others.find((item) => item.path === '/work/a')
   const row = group.records.find((item) => item.record.runId === 'r1')
   assert.equal(row.temp, true, '选中的那条临时显示')
-  assert.equal(group.records.find((item) => item.record.runId === 'r2').visible, false, '没选中的那条照常收起')
-  assert.deepEqual(group.counts, { running: 0, pending: 0 }, '临时显示的行不计入两个数')
-  assert.equal(otherWorkspaceTitle('工作区 A', group.counts), '工作区 A', '两个数都为 0 时标题不带数字')
+  assert.equal(group.records.length, 1, '没选中的那条不列出')
+  assert.deepEqual(plan.otherCounts, { running: 0, pending: 0 })
 })
 
 test('临时显示:选中的隐藏配置的已确认终态记录在开关关闭时出现', () => {
@@ -266,60 +253,20 @@ test('临时显示:临时可见性只对不可见的行成立,分组折叠时要
   assert.deepEqual(temporaryVisibility({ normalVisible: false, groupCollapsed: false }), { temp: true, expandGroup: false })
 })
 
-// ---------- 分组头 ----------
-
-test('分组头出现条件:数大于 0、开关打开、变回其他工作区且还有记录、选择指向它', () => {
-  assert.equal(otherWorkspaceHeaderVisible({ counts: { running: 1, pending: 0 } }), true)
-  assert.equal(otherWorkspaceHeaderVisible({ counts: { running: 0, pending: 0 } }), false)
-  assert.equal(otherWorkspaceHeaderVisible({ counts: { running: 0, pending: 0 }, showStopped: true }), true)
-  assert.equal(otherWorkspaceHeaderVisible({ counts: { running: 0, pending: 0 }, reverted: true }), true)
-  assert.equal(otherWorkspaceHeaderVisible({ counts: { running: 0, pending: 0 }, temp: true }), true)
-  // 出现过之后归零不消失
-  assert.equal(otherWorkspaceHeaderVisible({ counts: { running: 0, pending: 0 }, seen: true }), true)
-  assert.equal(otherWorkspaceHeaderVisible({ counts: { running: 0, pending: 0 }, seen: false }), false)
+test('外区汇总:同一运行标识只数一次，工作区切换后不再统计新主区的任务', () => {
+  const runs = [record('r1', 'api', 'running'), record('r2', 'api', 'running', '/work/b'), record('r3', 'web', 'running', '/work/b')]
+  const fromA = listPlanOf({ loaded: loadedA, runs: [...runs, runs[1]] })
+  assert.deepEqual(fromA.otherCounts, { running: 2, pending: 0 })
+  assert.equal(fromA.missingCount, 1)
+  const fromB = listPlanOf({ loaded: { path: '/work/b' }, runs })
+  assert.deepEqual(fromB.otherCounts, { running: 1, pending: 0 })
+  assert.deepEqual(fromB.others.map(group => group.path), ['/work/a'])
 })
 
-test('分组头展开当且仅当没有已收起标记;选择带来的临时展开不改标记', () => {
-  assert.equal(workspaceExpandedOf({ collapsed: false }), true)
-  assert.equal(workspaceExpandedOf({ collapsed: true }), false)
-  assert.equal(workspaceExpandedOf({ collapsed: true, temp: true }), true)
-})
-
-test('折叠标记只由用户点击写入:初值没有标记,切换一次有标记,再切一次回来', () => {
-  let list = createListState()
-  assert.equal(list.collapsed.has('/work/b'), false)
-  list = { ...list, collapsed: toggledMap(list.collapsed, '/work/b') }
-  assert.equal(list.collapsed.get('/work/b'), true)
-  list = { ...list, collapsed: toggledMap(list.collapsed, '/work/b') }
-  assert.equal(list.collapsed.has('/work/b'), false)
-})
-
-test('工作区成为已加载工作区:它的折叠标记作废,归零资格一并清掉', () => {
-  let list = listOf({ collapsed: new Map([['/work/b', true]]), zeroOrder: ['/work/b'] })
-  list = noteLoaded(list, '/work/b')
-  assert.equal(list.collapsed.has('/work/b'), false)
-  assert.equal(list.zeroOrder.includes('/work/b'), false)
-  assert.equal(list.wasLoaded.has('/work/b'), true, '变回其他工作区时按「还有未清理记录」出现')
-})
-
-test('归零收纳:只留最近归零的三个,更早的收进「还有 N 个工作区已全部停止」', () => {
-  const zeroOrder = ['/w1', '/w2', '/w3', '/w4', '/w5']
-  const split = splitZeroedGroups({ zeroOrder })
-  assert.deepEqual(split.keep, ['/w5', '/w4', '/w3'])
-  assert.deepEqual(split.collapsed, ['/w2', '/w1'])
-  assert.equal(split.hiddenCount, 2)
-  assert.equal(listText.stoppedGroups(split.hiddenCount), '还有 2 个工作区已全部停止')
-})
-
-test('归零集合每次变化都重算:新归零的进列表,脱离归零的删掉,重新归零排到队尾', () => {
-  let list = listOf({ zeroOrder: ['/w1', '/w2', '/w3'] })
-  // /w1 又开始运行:脱离归零集合
-  list = refreshZeroOrder(list, { zeroed: new Set(['/w2', '/w3']), present: new Set(['/w1', '/w2', '/w3']) })
-  assert.deepEqual(list.zeroOrder, ['/w2', '/w3'])
-  // /w1 重新归零:按新的归零时刻排到队尾
-  list = refreshZeroOrder(list, { zeroed: new Set(['/w1', '/w2', '/w3']), present: new Set(['/w1', '/w2', '/w3']) })
-  assert.deepEqual(list.zeroOrder, ['/w2', '/w3', '/w1'])
-  assert.deepEqual(splitZeroedGroups({ zeroOrder: list.zeroOrder }).keep, ['/w1', '/w3', '/w2'])
+test('不同工作区里留存的已停止记录再多也不占入口，不匹配归属的选择不能使其出现', () => {
+  const runs = Array.from({ length: 6 }, (_, i) => record(`r${i}`, 'api', 'stopped', `/other/${i}`))
+  const selected = { workspacePath: '/other/1', runId: 'r0' }
+  assert.deepEqual(listPlanOf({ loaded: loadedA, runs, selected }).others, [])
 })
 
 // ---------- 按钮表 ----------

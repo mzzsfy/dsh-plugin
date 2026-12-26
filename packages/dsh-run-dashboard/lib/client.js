@@ -2491,6 +2491,12 @@ ${confirmOverwriteText({
     EXITED_CARRIER_DIRTY: "exited-carrier-dirty",
     FAILED: "probe-failed"
   });
+  function countsAsRunning(state) {
+    return state === "running";
+  }
+  function countsAsPendingConfirmation(state) {
+    return UNCONFIRMED_SET.has(state);
+  }
 
   // src/model/list-search.js
   var IDLE_STATE = "idle";
@@ -7935,12 +7941,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   }
   var listText = Object.freeze({
     showHidden: "显示全部隐藏配置",
-    showStopped: "显示已停止",
     ephemeral: "临时",
-    stoppedGroups: (count) => `还有 ${count} 个工作区已全部停止`,
     clearDeletedUnavailable: "已删除配置的记录尚未确认结束，暂无可清理记录",
-    // 收纳条展开之后它自己变成「收起」
-    collapseZeroedGroups: "收起",
     expand: "展开",
     collapse: "收起",
     menu: Object.freeze({
@@ -8058,23 +8060,6 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     "failed-exit": "异常退出"
   });
   var failureTitleOf = (state) => state !== void 0 && state !== null && hasFailureMark(state) ? FAILURE_TEXT[state] ?? "运行失败" : null;
-  function otherWorkspaceCounts(records) {
-    let running = 0;
-    let pending = 0;
-    for (const record of records ?? []) {
-      if (record?.state === "running") running += 1;
-      else if (record?.state === "stop-unconfirmed-live" || record?.state === "stop-unconfirmed-cleanup") pending += 1;
-    }
-    return { running, pending };
-  }
-  function otherWorkspaceTitle(name, counts) {
-    const running = counts?.running ?? 0;
-    const pending = counts?.pending ?? 0;
-    if (running > 0 && pending > 0) return `${name}，${running} 个运行中，${pending} 个待确认`;
-    if (running > 0) return `${name}，${running} 个运行中`;
-    if (pending > 0) return `${name}，${pending} 个待确认`;
-    return name;
-  }
   function pathSegments(path) {
     if (typeof path !== "string" || path.trim() === "") return [];
     return path.replace(/\\/g, "/").split("/").filter((segment) => segment !== "" && /^[A-Za-z]:$/.test(segment) === false);
@@ -8094,9 +8079,12 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       for (let take = 1; take <= depth; take += 1) {
         const suffixes = remainders.map((segments) => segments.slice(Math.max(0, segments.length - take)).join("/"));
         if (new Set(suffixes).size === remainders.length) {
-          items.forEach((item, index) => out.set(item.path, suffixes[index]));
+          items.forEach((item, index) => out.set(item.path, suffixes[index] || item.path));
           break;
         }
+      }
+      if (!out.has(items[0].path)) {
+        for (const item of items) out.set(item.path, item.path);
       }
     }
     return out;
@@ -8146,30 +8134,6 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     if (isMigrationAnomaly(anomaly)) return false;
     if (record === null || record === void 0) return true;
     return isConfirmedTerminal(record.state) === true;
-  }
-  function otherWorkspaceRowVisibility({ record, showStopped = false }) {
-    const state = record?.state;
-    if (state === "running" || state === "stop-unconfirmed-live" || state === "stop-unconfirmed-cleanup") {
-      return { show: true, reason: "always" };
-    }
-    return showStopped ? { show: true, reason: "shown-stopped" } : { show: false, reason: "stopped-hidden" };
-  }
-  var workspaceExpandedOf = ({ collapsed, temp = false }) => temp === true || collapsed !== true;
-  function otherWorkspaceHeaderVisible({ counts, showStopped = false, reverted = false, temp = false, seen = false }) {
-    if (temp === true) return true;
-    if (reverted === true) return true;
-    if (seen === true) return true;
-    if (showStopped === true) return true;
-    return (counts?.running ?? 0) + (counts?.pending ?? 0) > 0;
-  }
-  var ZEROED_KEEP = 3;
-  function splitZeroedGroups({ zeroOrder = [] }) {
-    const recent = [...zeroOrder].reverse();
-    return {
-      keep: recent.slice(0, ZEROED_KEEP),
-      collapsed: recent.slice(ZEROED_KEEP),
-      hiddenCount: Math.max(0, recent.length - ZEROED_KEEP)
-    };
   }
 
   // src/model/readout.js
@@ -8381,54 +8345,12 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     return {
       // 「显示全部隐藏配置」:只管当前已加载工作区,切到另一工作区时关闭
       showHidden: false,
-      // 其他工作区的「显示已停止」,按工作区路径各自独立
-      showStopped: /* @__PURE__ */ new Map(),
       // 进程内一次性任务分组的本地折叠;不写入账本
       ephemeralCollapsed: /* @__PURE__ */ new Set(),
-      // 其他工作区分组头的「已收起」标记,按工作区路径记;初值是没有标记(展开)
-      collapsed: /* @__PURE__ */ new Map(),
       // 已加载工作区的用户分组折叠:只兜住「列表里出现的其他工作区」的分组,
       // 当前工作区的分组折叠走账本持久化(writeGroupCollapsed),这里只是视图态
-      wsCollapsed: /* @__PURE__ */ new Map(),
-      // 归零分组头的出现顺序:路径数组,队首是最早归零的那个
-      zeroOrder: [],
-      // 出现过分组头的其他工作区:出现过之后归零不消失,页面会话结束才清
-      seen: /* @__PURE__ */ new Set(),
-      // 本页面会话里当过已加载工作区的工作区路径
-      wasLoaded: /* @__PURE__ */ new Set(),
-      // 「显示已停止」的分组头展开条(「还有 N 个工作区已全部停止」)是否展开
-      zeroedBarOpen: false
+      wsCollapsed: /* @__PURE__ */ new Map()
     };
-  }
-  function noteLoaded(list2, path) {
-    if (typeof path !== "string" || path === "") return list2;
-    if (list2.wasLoaded.has(path) === true && list2.collapsed.has(path) === false) return list2;
-    const wasLoaded = new Set(list2.wasLoaded);
-    wasLoaded.add(path);
-    const collapsed = new Map(list2.collapsed);
-    collapsed.delete(path);
-    const zeroOrder = list2.zeroOrder.filter((item) => item !== path);
-    const showStopped = new Map(list2.showStopped);
-    showStopped.delete(path);
-    return { ...list2, wasLoaded, collapsed, zeroOrder, showStopped };
-  }
-  function refreshZeroOrder(list2, { zeroed, present }) {
-    const zeroSet = new Set([...zeroed].filter((path) => present.has(path)));
-    const kept = list2.zeroOrder.filter((path) => zeroSet.has(path));
-    const added = [...zeroSet].filter((path) => kept.includes(path) === false);
-    return { ...list2, zeroOrder: [...kept, ...added] };
-  }
-  function noteSeen(seen, path) {
-    if (seen.has(path)) return seen;
-    const next = new Set(seen);
-    next.add(path);
-    return next;
-  }
-  function toggledMap(map, key) {
-    const next = new Map(map);
-    if (next.has(key)) next.delete(key);
-    else next.set(key, true);
-    return next;
   }
   var NOTICE_KEEP = 5;
   function packNotices(list2, { expanded = /* @__PURE__ */ new Map() } = {}) {
@@ -8478,6 +8400,10 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     const recordOfConfig = /* @__PURE__ */ new Map();
     const orphanRecords = [];
     const groups = /* @__PURE__ */ new Map();
+    const otherCounts = { running: 0, pending: 0 };
+    const selectedRunId = selected?.runId ?? null;
+    const selectedConfigId = selected?.configId ?? null;
+    const selectedHit = (runId) => selectedRunId !== null && selectedRunId === runId;
     const seenRunIds = /* @__PURE__ */ new Set();
     let missingCount = 0;
     for (const record of runs ?? []) {
@@ -8505,12 +8431,15 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         recordOfConfig.set(configId, record);
         continue;
       }
-      if (groups.has(owner) === false) groups.set(owner, []);
-      groups.get(owner).push(record);
+      const running = countsAsRunning(record.state);
+      const pending = countsAsPendingConfirmation(record.state);
+      const temp = !running && !pending;
+      if (temp && (selected?.workspacePath !== owner || !selectedHit(runId))) continue;
+      if (running) otherCounts.running += 1;
+      if (pending) otherCounts.pending += 1;
+      if (!groups.has(owner)) groups.set(owner, { path: owner, records: [] });
+      groups.get(owner).records.push({ record, temp });
     }
-    const selectedRunId = selected?.runId ?? null;
-    const selectedConfigId = selected?.configId ?? null;
-    const selectedHit = (runId) => selectedRunId !== null && selectedRunId === runId;
     const configRows = (configs ?? []).map((config) => {
       const record = config.ephemeral === true ? onceRecord(config, workspacePath) : recordOfConfig.get(config.configId) ?? null;
       const plan = configRowVisibility({ record, config, showHidden: list2?.showHidden === true, anomaly });
@@ -8535,22 +8464,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       };
     });
     const orphans = orphanRecords.map((record) => ({ record, visible: true, nameOfRecord: false, temp: false }));
-    const others = [...groups.entries()].map(([path, records]) => {
-      const elsewhere = workspacePath === null || selected?.workspacePath !== workspacePath;
-      const rows = records.map((record) => {
-        const plan = otherWorkspaceRowVisibility({ record, showStopped: list2?.showStopped?.get(path) === true });
-        const temp = plan.show === false && elsewhere === true && selectedHit(record.runId) === true;
-        return { record, visible: plan.show === true || temp === true, temp };
-      });
-      return {
-        path,
-        records: rows,
-        // 两个数只数普通行:临时显示的行不计入
-        counts: otherWorkspaceCounts(rows.filter((row) => row.temp === false).map((row) => row.record)),
-        hasTemp: rows.some((row) => row.temp === true)
-      };
-    });
-    return { configRows, orphans, others, missingCount };
+    return { configRows, orphans, others: [...groups.values()], otherCounts, missingCount };
   }
   function orphanCleanupOf(orphans = []) {
     const clearableRunIds = [];
@@ -8702,22 +8616,6 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         h("span", { className: "rd-switch__label" }, listText.showHidden)
       );
     }
-    function ShowStoppedToggle({ checked, onChange }) {
-      return h(
-        "label",
-        { className: "rd-switch rd-group__switch" },
-        h("input", {
-          type: "checkbox",
-          "data-role": "show-stopped",
-          "aria-label": listText.showStopped,
-          checked: checked === true,
-          onClick: stop,
-          onChange: (event) => onChange(event.target.checked === true)
-        }),
-        h("span", { className: "rd-switch__track" }, h("span", { className: "rd-switch__thumb" })),
-        h("span", { className: "rd-switch__label" }, listText.showStopped)
-      );
-    }
     const idOfRow = (row) => row.record?.runId ?? row.config?.configId ?? null;
     function Row({ row, onSelect, onAction, onMenu, onRowPointerDown, suppressClick }) {
       const record = row.record;
@@ -8728,6 +8626,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       if (row.hidden === true) classes.push("rd-row--hidden");
       if (row.grouped === true) classes.push("rd-row--grouped");
       const title = row.title ?? row.label;
+      const label = h("span", { className: "rd-row__label", title: row.labelTitle ?? title }, row.label);
       return h(
         "div",
         {
@@ -8764,7 +8663,12 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           }
         },
         record ? h("span", { className: "rd-badge " + row.badgeClass, title: row.badgeText, "aria-label": row.badgeText }, h("span", { className: "rd-dot" }), h("span", { className: "rd-badge__text" }, row.badgeText)) : h("span", { className: "rd-badge rd-badge--idle", "aria-hidden": "true" }, h("span", { className: "rd-dot" })),
-        h("span", { className: "rd-row__label", title: row.labelTitle ?? title }, row.label),
+        row.kind === "other" ? h(
+          "span",
+          { className: "rd-row__origin" },
+          label,
+          h("span", { className: "rd-row__workspace", title: record.workspace }, row.workspaceName)
+        ) : label,
         row.kind === "orphan" && !row.inGroup && record?.group ? h("span", { className: "rd-row__aux", title: `原分组：${record.group}` }, record.group) : null,
         row.aux === null || row.aux === void 0 ? null : h("span", { className: "rd-row__aux" }, row.aux),
         row.failureTitle === null || row.failureTitle === void 0 ? null : h("span", { className: "rd-row__failed", title: row.failureTitle }, "!"),
@@ -8877,31 +8781,46 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         })
       );
     }
-    function OtherHeader({ group, collapsed, onToggle, onShowStopped, onMenu }) {
-      return h(
-        "div",
+    function OtherTasks({ groups, counts, workspaces, rowNodeOf }) {
+      const [expanded, setExpanded] = React.useState(false);
+      const header = h(
+        "button",
         {
+          type: "button",
           className: "rd-group rd-group--other",
           "data-role": "other-header",
-          "data-workspace": group.path,
-          role: "button",
-          tabIndex: 0,
-          "aria-expanded": collapsed !== true,
-          title: collapsed === true ? "展开分组" : "收起分组",
-          onClick: () => onToggle(group),
-          onKeyDown: (event) => {
-            if (event.key !== "Enter" && event.key !== " ") return;
-            event.preventDefault();
-            onToggle(group);
-          },
-          onContextMenu: (event) => {
-            event.preventDefault();
-            onMenu(group, event);
-          }
+          "aria-expanded": expanded,
+          title: `${expanded ? "收起" : "展开"}其他工作区，${counts.running} 个运行中`,
+          onClick: () => setExpanded((open) => !open)
         },
-        h("span", { className: "rd-group__caret", "aria-hidden": "true" }, collapsed === true ? "▸" : "▾"),
-        h("span", { className: "rd-group__title", title: group.title }, group.title),
-        h(ShowStoppedToggle, { checked: group.showStopped === true, onChange: (value) => onShowStopped(value) })
+        h("span", { className: "rd-group__caret", "aria-hidden": "true" }, expanded ? "▾" : "▸"),
+        h("span", { className: "rd-group__title" }, `其他工作区(${counts.running})`),
+        counts.pending > 0 ? h("span", { className: "rd-warn" }, `${counts.pending} 个待确认`) : null
+      );
+      if (!expanded) return header;
+      const byPath = new Map(workspaces.map((item) => [item.path, item]));
+      const named = groups.map((group) => ({
+        ...group,
+        name: otherWorkspaceNameOf(byPath.get(group.path) ?? group)
+      })).sort((a, b) => a.name.localeCompare(b.name, "zh-Hans-CN") || a.path.localeCompare(b.path));
+      const suffixes = otherWorkspaceSuffixes(named);
+      const rows = named.flatMap(({ path, name, records }) => {
+        const suffix = suffixes.get(path);
+        const workspaceName = suffix ? `${name}（${suffix}）` : name;
+        return records.map(({ record, temp }) => rowNodeOf({
+          kind: "other",
+          record,
+          temp,
+          workspaceName,
+          grouped: true,
+          label: record.configLabel ?? record.configId
+        }));
+      });
+      return h(
+        React.Fragment,
+        null,
+        header,
+        h("div", { className: "rd-list rd-list--other", role: "listbox", "aria-label": "其他工作区" }, rows)
       );
     }
     const focusItemsOf = (root) => [...root?.querySelectorAll?.(".rd-menu__item:not(:disabled)") ?? []];
@@ -9128,7 +9047,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         )
       );
     }
-    return { ShowHiddenToggle, ShowStoppedToggle, Row, OtherHeader, Menu, Confirm };
+    return { ShowHiddenToggle, Row, OtherTasks, Menu, Confirm };
   }
 
   // src/client-list/detail.js
@@ -10680,8 +10599,11 @@ ${SCAN_KIND_TONE_RULES}
 .rd-group:hover { background: var(--rd-bg-hover); }
 .rd-group__title { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rd-group[aria-busy="true"] { opacity: 0.6; cursor: progress; }
-.rd-group--other { cursor: default; }
-.rd-group--zeroed { cursor: pointer; color: var(--rd-text-3); }
+.rd-group--other { flex: none; border: 0; background: transparent; text-align: start; font-family: inherit; }
+.rd-group--other:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: -2px; }
+.rd-row__origin { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.rd-row__origin .rd-row__label { flex: none; line-height: 18px; }
+.rd-row__workspace { font-size: 11px; line-height: 16px; color: var(--rd-text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rd-group__caret { width: 12px; flex: 0 0 auto; font-size: 11px; color: var(--rd-text-3); text-align: center; }
 .rd-group__count { font-size: 11px; color: var(--rd-text-3); font-variant-numeric: tabular-nums; }
 .rd-row .rd-row__more { order: 4; margin-left: auto; flex: 0 0 28px; height: 28px; padding: 0; background: transparent; border: none; border-radius: var(--dsw-radius-sm); color: var(--rd-text-2); font: 600 16px/1 system-ui; cursor: pointer; }
@@ -10691,6 +10613,7 @@ ${SCAN_KIND_TONE_RULES}
 .rd-row .rd-detail__actions { order: 3; min-width: 32px; overflow-x: auto; flex-wrap: nowrap; scrollbar-width: thin; margin-inline-start: auto; }
 .rd-row .rd-detail__actions > .rd-button__wrap { flex-shrink: 0; }
 .rd-list .rd-row { gap: 4px; padding-inline: 6px 2px; height: 34px; font-size: 13px; }
+.rd-list--other .rd-row { height: 40px; }
 .rd-list-pane .rd-row--grouped { padding-left: 24px; }
 .rd-row--selected .rd-row__label { font-weight: 600; }
 .rd-row .rd-detail__actions .rd-icon-button:enabled { color: var(--rd-ok); }
@@ -11158,6 +11081,7 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-panel[data-layout="columns"] .rd-workspace { padding: 0 6px 0 12px; min-height: 28px; border-color: var(--rd-line); }
 .rd-panel[data-layout="columns"] .rd-listbar { padding-inline: 12px; }
 .rd-panel[data-layout="columns"] .rd-list { padding-inline: 8px; }
+.rd-panel[data-layout="columns"] .rd-group--other { margin-inline: 8px; }
 .rd-splitter[aria-orientation="vertical"] { width: 8px; height: auto; cursor: col-resize; background-size: 1px 100%; }
 .rd-splitter[aria-orientation="vertical"]::after { width: 3px; height: 32px; }
 .rd-splitter:focus-visible::after { outline: 2px solid var(--rd-accent); outline-offset: 2px; }
@@ -13165,8 +13089,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           replayGate: {},
           // 重放序号:晚到的旧重放结果按它丢弃
           replayToken: 0,
-          // 列表区的页面会话级状态:两个开关、其他工作区分组头的折叠标记、归零顺序与资格
-          // (见 createListState)。当前工作区的用户分组折叠另走账本持久化
+          // 当前工作区的用户分组折叠另走账本持久化
           list: createListState(),
           // 当前工作区的配置列表搜索词;切换已加载工作区时清空
           listQuery: "",
@@ -13206,7 +13129,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (workspace === null) return { target: null, hint: { workspaceId: null } };
         return { target: { ...workspace, workspaceId: workspace.id }, hint: { workspaceId: workspace.id, title: workspace.title } };
       }
-      const { ShowHiddenToggle, OtherHeader, Row, Menu, Confirm } = createListView({ React });
+      const { ShowHiddenToggle, OtherTasks, Row, Menu, Confirm } = createListView({ React });
       const Panel = ({ barProps, dragTitle, closePanel, width, height }) => {
         const [version, bump] = useReducer((value) => value + 1, 0);
         const [logActions, setLogActions] = useState(null);
@@ -14749,8 +14672,6 @@ ${state.loaded.path ?? ""}`;
           notWritable: state.notWritable
         });
         const readFailure = readFailureOf({ anomaly, loadFailure: state.loadFailure, detail: state.loadDetail });
-        const noted = noteLoaded(pageSession.list, state.loaded?.path ?? null);
-        if (noted !== pageSession.list) pageSession.list = { ...noted, opened: pageSession.list.opened };
         const plan = listPlanOf({
           loaded: state.loaded,
           configs: displayConfigs,
@@ -14761,58 +14682,6 @@ ${state.loaded.path ?? ""}`;
         });
         const showListSearch = state.loaded !== null && state.storeCorrupted === false && (displayConfigs.length > 0 || plan.orphans.length > 0);
         const listSearch = createListSearch(showListSearch ? listQuery : "");
-        const workspaceItems = pageSession.workspaces?.list?.getSnapshot?.()?.items ?? [];
-        const otherNames = plan.others.map((group) => ({
-          path: group.path,
-          name: otherWorkspaceNameOf(workspaceItems.find((item) => item.path === group.path) ?? { path: group.path })
-        }));
-        const suffixes = otherWorkspaceSuffixes(otherNames);
-        const zeroedPaths = new Set(
-          plan.others.filter((group) => group.counts.running + group.counts.pending === 0).map((group) => group.path)
-        );
-        const presentPaths = new Set(plan.others.map((group) => group.path));
-        const zeroNext = refreshZeroOrder(pageSession.list, { zeroed: zeroedPaths, present: presentPaths });
-        let seenNext = new Set(zeroNext.seen ?? []);
-        for (const group of plan.others) {
-          const hasCounts = group.counts.running + group.counts.pending > 0;
-          if (hasCounts || group.hasTemp === true) seenNext = noteSeen(seenNext, group.path);
-        }
-        for (const path of [...seenNext]) if (presentPaths.has(path) === false) seenNext.delete(path);
-        if (zeroNext.zeroOrder.join("/") !== pageSession.list.zeroOrder.join("/") || [...seenNext].join("/") !== [...pageSession.list.seen ?? []].join("/")) {
-          pageSession.list = { ...pageSession.list, zeroOrder: zeroNext.zeroOrder, seen: seenNext };
-        }
-        const currentList = pageSession.list;
-        const zeroedSplit = splitZeroedGroups({ zeroOrder: currentList.zeroOrder });
-        const allOtherGroups = plan.others.map((group) => {
-          const counts = group.counts;
-          const name = otherNames.find((item) => item.path === group.path)?.name ?? group.path;
-          const headerShown = otherWorkspaceHeaderVisible({
-            counts,
-            showStopped: currentList.showStopped.get(group.path) === true,
-            reverted: currentList.wasLoaded.has(group.path),
-            temp: group.hasTemp,
-            seen: currentList.seen?.has(group.path) === true
-          });
-          const recent = zeroedSplit.keep.includes(group.path);
-          const folded = zeroedSplit.collapsed.includes(group.path);
-          const suffix = suffixes.get(group.path) ?? null;
-          return {
-            path: group.path,
-            name,
-            title: otherWorkspaceTitle(suffix === null ? name : `${name}（${suffix}）`, counts),
-            records: group.records,
-            showStopped: currentList.showStopped.get(group.path) === true,
-            // 展开当且仅当没有「已收起」标记;选择带来的临时展开不改标记
-            collapsed: workspaceExpandedOf({ collapsed: currentList.collapsed.has(group.path), temp: group.hasTemp }) === false,
-            // 归零过的分组头只有最近归零的三个常驻;更早的收进收纳条,展开时也列出来
-            shown: headerShown && (folded === false || currentList.zeroedBarOpen === true),
-            folded,
-            counts
-          };
-        }).sort((a, b) => a.name.localeCompare(b.name, "zh-Hans-CN") || a.path.localeCompare(b.path));
-        const otherGroups = allOtherGroups.filter((group) => group.shown);
-        const foldedGroups = allOtherGroups.filter((group) => group.folded === true && group.shown === false);
-        const foldedCount = foldedGroups.length;
         const noticeAreas = noticeAreasOf({
           state,
           switchNotice: null,
@@ -15361,41 +15230,6 @@ ${state.loaded.path ?? ""}`;
           const row = rowByConfig.get(unit.config.configId);
           return row === void 0 || matchedConfigRows.has(row) === false ? [] : [rowNodeOf(row)];
         });
-        const groupNodesOf = (group) => {
-          const head = h(OtherHeader, {
-            key: `other-${group.path}`,
-            group: { path: group.path, title: group.title, showStopped: group.showStopped },
-            collapsed: group.collapsed,
-            onToggle: () => {
-              pageSession.list = { ...pageSession.list, collapsed: toggledMap(pageSession.list.collapsed, group.path) };
-              bump();
-            },
-            onShowStopped: (value) => {
-              const showStopped = new Map(pageSession.list.showStopped);
-              if (value === true) showStopped.set(group.path, true);
-              else showStopped.delete(group.path);
-              pageSession.list = { ...pageSession.list, showStopped };
-              bump();
-            },
-            onMenu: null
-          });
-          if (group.collapsed) return [head];
-          const rowNodes = group.records.filter((item) => item.visible === true).sort((a, b) => (a.temp === true ? 1 : 0) - (b.temp === true ? 1 : 0)).map((item) => rowNodeOf({
-            kind: "other",
-            key: `other-${group.path}-${item.record.runId}`,
-            record: item.record,
-            config: null,
-            label: item.record.configLabel ?? item.record.configId,
-            hidden: false,
-            temp: item.temp === true,
-            inGroup: null,
-            selected: selectionHit(item.record),
-            grouped: true
-          }));
-          return [head, ...rowNodes];
-        };
-        const otherNodes = otherGroups.flatMap(groupNodesOf);
-        const foldedNodes = currentList.zeroedBarOpen === true ? foldedGroups.flatMap(groupNodesOf) : [];
         const storeCorrupted = state.storeCorrupted === true;
         const emptyState = displayConfigs.length === 0 && state.loaded !== null && anomaly !== ANOMALY.CONFIG_CORRUPTED;
         const { newConfig: newBlocked, editConfig: editBlocked } = grayReasonsOf({ anomaly });
@@ -15530,7 +15364,7 @@ ${state.loaded.path ?? ""}`;
                 "div",
                 { className: "rd-listbar" },
                 showHiddenToggle ? h(ShowHiddenToggle, {
-                  checked: currentList.showHidden === true,
+                  checked: pageSession.list.showHidden === true,
                   onChange: (value) => {
                     pageSession.list = { ...pageSession.list, showHidden: value };
                     bump();
@@ -15723,25 +15557,13 @@ ${state.loaded.path ?? ""}`;
                   ])
                 ]) : null
               ),
-              storeCorrupted ? null : otherNodes,
-              storeCorrupted ? null : foldedNodes,
-              foldedCount > 0 && storeCorrupted !== true ? h("div", {
-                className: "rd-group rd-group--zeroed",
-                "data-role": "zeroed-groups",
-                role: "button",
-                tabIndex: 0,
-                "aria-expanded": currentList.zeroedBarOpen === true,
-                onClick: () => {
-                  pageSession.list = { ...pageSession.list, zeroedBarOpen: currentList.zeroedBarOpen !== true };
-                  bump();
-                },
-                onKeyDown: (event) => {
-                  if (event.key !== "Enter" && event.key !== " ") return;
-                  event.preventDefault();
-                  pageSession.list = { ...pageSession.list, zeroedBarOpen: currentList.zeroedBarOpen !== true };
-                  bump();
-                }
-              }, currentList.zeroedBarOpen === true ? listText.collapseZeroedGroups : listText.stoppedGroups(foldedCount)) : null
+              !storeCorrupted && plan.others.length > 0 ? h(OtherTasks, {
+                key: listSearchWorkspace,
+                groups: plan.others,
+                counts: plan.otherCounts,
+                workspaces: pageSession.workspaces?.list?.getSnapshot?.()?.items ?? [],
+                rowNodeOf
+              }) : null
             ),
             h("div", {
               className: "rd-splitter",

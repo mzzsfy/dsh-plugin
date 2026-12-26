@@ -1,9 +1,4 @@
-// 列表行的可见性总表(需求第 2 节)与其他工作区分组头的判定。
-//
-// 三件事在这里定死,渲染只照结果摆:
-//   1. 一条记录会不会作为普通行出现:先看第 0 条前置例外,再按第 1~4 条判定;
-//   2. 行被选中、按总表却不可见时临时显示的位置与形态;
-//   3. 其他工作区分组头的出现条件、展开条件与归零后的收纳。
+// 已加载工作区的列表行可见性与临时显示。
 //
 // 已加载工作区只认传入的 loaded;它的异常态决定前置例外是否生效。
 
@@ -78,15 +73,6 @@ export function blocksRow({ record, anomaly }) {
   return isConfirmedTerminal(record.state) === true
 }
 
-/** 第 4 条:记录属于其他工作区。running 与两种未确认态始终显示,其余看该工作区的「显示已停止」 */
-export function otherWorkspaceRowVisibility({ record, showStopped = false }) {
-  const state = record?.state
-  if (state === 'running' || state === 'stop-unconfirmed-live' || state === 'stop-unconfirmed-cleanup') {
-    return { show: true, reason: 'always' }
-  }
-  return showStopped ? { show: true, reason: 'shown-stopped' } : { show: false, reason: 'stopped-hidden' }
-}
-
 /**
  * 临时显示:选择指着一条现存记录,而按总表此刻不该显示。
  *   inWorkspace   行不属于已加载工作区(路径不同)
@@ -98,37 +84,4 @@ export function temporaryVisibility({ normalVisible, inWorkspace, groupCollapsed
   if (normalVisible === true) return { temp: false, expandGroup: false }
   if (inWorkspace === true) return { temp: true, expandGroup: false }
   return { temp: true, expandGroup: groupCollapsed === true }
-}
-
-// 分组头展开当且仅当没有「已收起」标记;选择指着组内记录时只作显示上的展开,不改标记
-export const workspaceExpandedOf = ({ collapsed, temp = false }) => temp === true || collapsed !== true
-
-/**
- * 其他工作区分组头的初次出现条件:运行数与待确认数之和大于 0,或它的「显示已停止」打开,
- * 或它变回其他工作区时名下还有未清理记录(出现过的那一档由调用方另行保留)。
- */
-export function otherWorkspaceHeaderVisible({ counts, showStopped = false, reverted = false, temp = false, seen = false }) {
-  if (temp === true) return true
-  if (reverted === true) return true
-  // 出现过之后归零不消失:seen 是本次页面会话里它出现过的记录
-  if (seen === true) return true
-  if (showStopped === true) return true
-  return (counts?.running ?? 0) + (counts?.pending ?? 0) > 0
-}
-
-// 归零分组头最多留最近归零的 3 个
-export const ZEROED_KEEP = 3
-
-/**
- * 归零分组头的收纳:
- *   zeroOrder 按归零先后排队(队首最早),这里每次重算都从它出发
- * 返回 { keep(最近归零的三个), collapsed(更早的), hiddenCount }
- */
-export function splitZeroedGroups({ zeroOrder = [] }) {
-  const recent = [...zeroOrder].reverse()
-  return {
-    keep: recent.slice(0, ZEROED_KEEP),
-    collapsed: recent.slice(ZEROED_KEEP),
-    hiddenCount: Math.max(0, recent.length - ZEROED_KEEP),
-  }
 }

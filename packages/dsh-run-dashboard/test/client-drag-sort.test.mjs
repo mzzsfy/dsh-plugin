@@ -256,6 +256,7 @@ test('不可拖的行:孤儿行、其他工作区的行、临时显示的行按�
   await plugin.click(plugin.document.querySelector('.rd-ball'))
   const otherHead = plugin.document.querySelector('[data-role="other-header"]')
   assert.ok(otherHead !== null, '其他工作区分组头在')
+  await plugin.click(otherHead)
   withRects(plugin, new Map([
     ['c1', { top: 0, bottom: 20 }],
     ['rd-list', { top: 0, bottom: 1000 }],
@@ -273,7 +274,7 @@ test('不可拖的行:孤儿行、其他工作区的行、临时显示的行按�
   assert.equal(orphan.getAttribute('aria-selected'), 'true', '孤儿行点击仍选中')
   // 其他工作区的行:以分组头为落点目标同样零写盘
   const other = [...plugin.document.querySelectorAll('.rd-row')].find((node) => node.getAttribute('data-run-id') === 'r-b')
-  assert.ok(other !== null, '其他工作区的行在')
+  assert.ok(other, '其他工作区的行在')
   await dragRow(plugin, other, { from: 70, moves: [76, 70], to: 70, target: otherHead })
   assert.equal(writes(plugin).length, 0, '其他工作区的行不写盘')
   // 临时显示的行:先选中记录行,再把它的配置改成隐藏 → 行按 temp 留在屏上,按下不拖、不写盘
