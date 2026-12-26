@@ -7,6 +7,7 @@ const PKG_ID = '@mzzsfy/dsh-bug-perf'
 const IFRAME_ID = 'dsh-bug-perf-terminal-width-measure'
 const MEASURE_CLASS = 'xterm-char-measure-element'
 const MEASURE_TEXT = '中'.repeat(32)
+const STORAGE_KEY = 'dsh-bug-perf.terminal-width-measure'
 
 const BASE_COMPUTED = Object.freeze({
   'font-family': 'monospace',
@@ -54,6 +55,30 @@ function createFontSet(families = []) {
   }
 }
 
+function createMemoryStorage() {
+  const values = new Map()
+  const calls = { getItem: 0, setItem: 0 }
+  return {
+    values,
+    calls,
+    throwOnRead: false,
+    throwOnWrite: false,
+    getItem(key) {
+      calls.getItem += 1
+      if (this.throwOnRead) throw new Error('storage read blocked')
+      return values.has(key) ? values.get(key) : null
+    },
+    setItem(key, value) {
+      calls.setItem += 1
+      if (this.throwOnWrite) throw new Error('storage write blocked')
+      values.set(key, String(value))
+    },
+    removeItem(key) {
+      values.delete(key)
+    },
+  }
+}
+
 class FakeStyle {
   constructor() {
     this.values = new Map()
@@ -82,7 +107,7 @@ class FakeStyle {
   }
 }
 
-function createFakeEnv({ fonts = createFontSet(), computedError, frameWidth, mainWidth } = {}) {
+function createFakeEnv({ fonts = createFontSet(), computedError, frameWidth, mainWidth, storage } = {}) {
   const counters = {
     mainReads: [],
     frameReads: [],
@@ -90,6 +115,20 @@ function createFakeEnv({ fonts = createFontSet(), computedError, frameWidth, mai
     mainTextWrites: [],
     createdIframes: 0,
     computedCalls: 0,
+  }
+
+  const querySelectorAllByClass = (root, selector) => {
+    if (!selector.startsWith('.')) return []
+    const className = selector.slice(1)
+    const matches = []
+    const visit = (node) => {
+      for (const child of node.children ?? []) {
+        if (child.classList?.contains(className)) matches.push(child)
+        visit(child)
+      }
+    }
+    visit(root)
+    return matches
   }
 
   class FakeNode {
@@ -104,7 +143,7 @@ function createFakeEnv({ fonts = createFontSet(), computedError, frameWidth, mai
 
     set textContent(value) {
       this._nativeTextContent = value === null ? '' : String(value)
-      counters.mainTextWrites.push({ element: this, value: this._nativeTextContent })
+      if (this.ownerDocument === doc) counters.mainTextWrites.push({ element: this, value: this._nativeTextContent })
     }
   }
 
@@ -199,6 +238,7 @@ function createFakeEnv({ fonts = createFontSet(), computedError, frameWidth, mai
     root.appendChild(body)
     frameDoc.documentElement = root
     frameDoc.body = body
+    frameDoc.querySelectorAll = (selector) => querySelectorAllByClass(root, selector)
     return frameDoc
   }
 
@@ -223,6 +263,7 @@ function createFakeEnv({ fonts = createFontSet(), computedError, frameWidth, mai
   root.appendChild(body)
   doc.documentElement = root
   doc.body = body
+  doc.querySelectorAll = (selector) => querySelectorAllByClass(root, selector)
 
   const win = {
     document: doc,
@@ -238,7 +279,67 @@ function createFakeEnv({ fonts = createFontSet(), computedError, frameWidth, mai
       return { getPropertyValue: (name) => merged[name] ?? '' }
     },
   }
-  return { win, doc, counters, MainElement }
+
+  const timers = new Map()
+  let nextTimerId = 0
+  const timerApi = {
+    pending: () => timers.size,
+    runAll: () => {
+      let count = 0
+      while (timers.size > 0 && count < 100000) {
+        const batch = [...timers.values()]
+        timers.clear()
+        for (const callback of batch) callback()
+        count += batch.length
+      }
+      return count
+    },
+  }
+  win.setTimeout = (callback) => {
+    nextTimerId += 1
+    timers.set(nextTimerId, callback)
+    return nextTimerId
+  }
+  win.clearTimeout = (id) => { timers.delete(id) }
+
+  const idleCallbacks = new Map()
+  let nextIdleId = 0
+  const idleApi = {
+    pending: () => idleCallbacks.size,
+    runAll: ({ timeRemaining = 100, limit = 1000 } = {}) => {
+      let count = 0
+      while (idleCallbacks.size > 0 && count < limit) {
+        const [id, callback] = idleCallbacks.entries().next().value
+        idleCallbacks.delete(id)
+        callback({ didTimeout: false, timeRemaining: () => timeRemaining })
+        count += 1
+      }
+      return count
+    },
+  }
+  win.requestIdleCallback = (callback) => {
+    nextIdleId += 1
+    idleCallbacks.set(nextIdleId, callback)
+    return nextIdleId
+  }
+  win.cancelIdleCallback = (id) => { idleCallbacks.delete(id) }
+
+  const listeners = new Map()
+  win.addEventListener = (type, callback) => {
+    if (!listeners.has(type)) listeners.set(type, new Set())
+    listeners.get(type).add(callback)
+  }
+  win.removeEventListener = (type, callback) => {
+    listeners.get(type)?.delete(callback)
+  }
+  const events = {
+    dispatch: (type) => {
+      for (const callback of [...(listeners.get(type) ?? [])]) callback({ type })
+    },
+  }
+  if (storage !== undefined) win.localStorage = storage
+
+  return { win, doc, counters, MainElement, timers: timerApi, idle: idleApi, events }
 }
 
 function makeMeasure(env, { text = MEASURE_TEXT, style = '', parentStyle = '', computed = {}, parentComputed = {} } = {}) {
@@ -504,4 +605,245 @@ test('终端字宽代理_配置关闭不安装', () => {
   const { element } = makeMeasure(env)
   assert.equal(element.offsetWidth, 5032)
   assert.equal(env.counters.createdIframes, 0)
+})
+
+// Given 宽度已经实测并写入 localStorage, When 新页面安装后读取同样样式与文本, Then 直接命中且不创建 iframe
+test('终端字宽代理_宽度持久化写入节流且跨刷新命中', () => {
+  const plugin = loadPlugin()
+  const storage = createMemoryStorage()
+  const style = { 'font-family': 'monospace', 'font-size': '10px' }
+  const firstEnv = createFakeEnv({ storage })
+  const installed = install(plugin, firstEnv)
+  const first = makeMeasure(firstEnv, { text: '甲'.repeat(32), parentComputed: { ...style } })
+  assert.equal(first.element.offsetWidth, 160)
+  first.element.textContent = '乙'.repeat(32)
+  assert.equal(first.element.offsetWidth, 160)
+  assert.equal(firstEnv.counters.frameReads.length, 2)
+  assert.equal(storage.calls.setItem, 0)
+  assert.equal(firstEnv.timers.pending(), 1)
+  firstEnv.timers.runAll()
+  assert.equal(storage.calls.setItem, 1)
+  assert.equal(storage.values.size, 1)
+  const stored = storage.values.get(STORAGE_KEY)
+  assert.equal(typeof stored, 'string')
+  assert.equal(stored.includes('甲'), false)
+  installed.dispose()
+
+  const secondEnv = createFakeEnv({ storage })
+  install(plugin, secondEnv)
+  const cachedFirst = makeMeasure(secondEnv, { text: '甲'.repeat(32), parentComputed: { ...style } })
+  assert.equal(cachedFirst.element.offsetWidth, 160)
+  const cachedSecond = makeMeasure(secondEnv, { text: '乙'.repeat(32), parentComputed: { ...style } })
+  assert.equal(cachedSecond.element.offsetWidth, 160)
+  assert.ok(Object.getOwnPropertyDescriptor(cachedFirst.element, 'textContent') !== undefined)
+  assert.ok(Object.getOwnPropertyDescriptor(cachedSecond.element, 'textContent') !== undefined)
+  assert.equal(secondEnv.counters.createdIframes, 0)
+  assert.equal(secondEnv.counters.frameReads.length, 0)
+  assert.equal(secondEnv.counters.mainReads.length, 0)
+  const fresh = makeMeasure(secondEnv, { text: '丙'.repeat(32), parentComputed: { ...style } })
+  assert.equal(fresh.element.offsetWidth, 160)
+  assert.equal(secondEnv.counters.createdIframes, 1)
+  assert.equal(secondEnv.counters.frameReads.length, 1)
+})
+
+// Given 持久化里只有旧样式与旧 DPR 的宽度, When 字体大小或 DPR 或文本变化, Then 不误用旧值并重新测量
+test('终端字宽代理_持久化按样式DPR与文本分桶', () => {
+  const plugin = loadPlugin()
+  const storage = createMemoryStorage()
+  const style = { 'font-family': 'monospace', 'font-size': '10px' }
+  const seedEnv = createFakeEnv({ storage })
+  seedEnv.win.devicePixelRatio = 1
+  const seedInstalled = install(plugin, seedEnv)
+  const seed = makeMeasure(seedEnv, { text: '甲'.repeat(32), parentComputed: { ...style } })
+  assert.equal(seed.element.offsetWidth, 160)
+  seedEnv.timers.runAll()
+  seedInstalled.dispose()
+
+  const fontSizeEnv = createFakeEnv({ storage })
+  fontSizeEnv.win.devicePixelRatio = 1
+  install(plugin, fontSizeEnv)
+  const fontSize = makeMeasure(fontSizeEnv, {
+    text: '甲'.repeat(32),
+    parentComputed: { 'font-family': 'monospace', 'font-size': '12px' },
+  })
+  assert.equal(fontSize.element.offsetWidth, 192)
+  assert.equal(fontSizeEnv.counters.createdIframes, 1)
+  assert.equal(fontSizeEnv.counters.frameReads.length, 1)
+
+  const dprEnv = createFakeEnv({ storage })
+  dprEnv.win.devicePixelRatio = 2
+  install(plugin, dprEnv)
+  const dpr = makeMeasure(dprEnv, { text: '甲'.repeat(32), parentComputed: { ...style } })
+  assert.equal(dpr.element.offsetWidth, 160)
+  assert.equal(dprEnv.counters.createdIframes, 1)
+  assert.equal(dprEnv.counters.frameReads.length, 1)
+
+  const textEnv = createFakeEnv({ storage })
+  textEnv.win.devicePixelRatio = 1
+  install(plugin, textEnv)
+  const differentText = makeMeasure(textEnv, { text: '丁'.repeat(32), parentComputed: { ...style } })
+  assert.equal(differentText.element.offsetWidth, 160)
+  assert.equal(textEnv.counters.createdIframes, 1)
+  assert.equal(textEnv.counters.frameReads.length, 1)
+})
+
+// Given 存储内容损坏、写入抛错或访问 localStorage 抛错, When 读取宽度, Then 仍按镜像测宽且不阻断页面
+test('终端字宽代理_损坏存储与写入异常安全降级', () => {
+  const plugin = loadPlugin()
+  const style = { 'font-family': 'monospace', 'font-size': '10px' }
+  const broken = createMemoryStorage()
+  broken.values.set(STORAGE_KEY, '{broken')
+  const brokenEnv = createFakeEnv({ storage: broken })
+  install(plugin, brokenEnv)
+  const brokenMeasure = makeMeasure(brokenEnv, { text: '甲'.repeat(32), parentComputed: { ...style } })
+  assert.equal(brokenMeasure.element.offsetWidth, 160)
+  assert.equal(broken.calls.setItem, 0)
+  brokenEnv.timers.runAll()
+  assert.equal(broken.calls.setItem, 1)
+  assert.doesNotThrow(() => JSON.parse(broken.values.get(STORAGE_KEY)))
+
+  const failing = createMemoryStorage()
+  failing.throwOnWrite = true
+  const failingEnv = createFakeEnv({ storage: failing })
+  install(plugin, failingEnv)
+  const failingMeasure = makeMeasure(failingEnv, { text: '甲'.repeat(32), parentComputed: { ...style } })
+  assert.equal(failingMeasure.element.offsetWidth, 160)
+  failingEnv.timers.runAll()
+  assert.equal(failing.calls.setItem, 1)
+  failingMeasure.element.textContent = '丙'.repeat(32)
+  assert.equal(failingMeasure.element.offsetWidth, 160)
+  assert.equal(failingEnv.counters.frameReads.length, 2)
+
+  const blockedEnv = createFakeEnv()
+  Object.defineProperty(blockedEnv.win, 'localStorage', {
+    configurable: true,
+    get() {
+      throw new Error('storage blocked')
+    },
+  })
+  install(plugin, blockedEnv)
+  const blockedMeasure = makeMeasure(blockedEnv, { text: '甲'.repeat(32), parentComputed: { ...style } })
+  assert.equal(blockedMeasure.element.offsetWidth, 160)
+  blockedEnv.timers.runAll()
+  assert.equal(blockedEnv.counters.frameReads.length, 1)
+
+  const invalidStorage = createMemoryStorage()
+  const seedEnv = createFakeEnv({ storage: invalidStorage })
+  const seedInstalled = install(plugin, seedEnv)
+  const seedMeasure = makeMeasure(seedEnv, { text: '丁'.repeat(32), parentComputed: { ...style } })
+  assert.equal(seedMeasure.element.offsetWidth, 160)
+  seedEnv.timers.runAll()
+  seedInstalled.dispose()
+  const seeded = JSON.parse(invalidStorage.values.get(STORAGE_KEY))
+  const styleSignature = Object.keys(seeded.styles)[0]
+  const hash = Object.keys(seeded.styles[styleSignature])[0]
+  for (const invalidWidth of [160.5, 2 ** 31]) {
+    const corrupted = JSON.parse(invalidStorage.values.get(STORAGE_KEY))
+    corrupted.styles[styleSignature][hash] = invalidWidth
+    invalidStorage.values.set(STORAGE_KEY, JSON.stringify(corrupted))
+    const invalidEnv = createFakeEnv({ storage: invalidStorage })
+    const invalidInstalled = install(plugin, invalidEnv)
+    const invalidMeasure = makeMeasure(invalidEnv, { text: '丁'.repeat(32), parentComputed: { ...style } })
+    assert.equal(invalidMeasure.element.offsetWidth, 160)
+    assert.equal(invalidEnv.counters.frameReads.length, 1)
+    invalidEnv.timers.runAll()
+    const rewritten = JSON.parse(invalidStorage.values.get(STORAGE_KEY))
+    assert.equal(rewritten.styles[styleSignature][hash], 160)
+    invalidInstalled.dispose()
+  }
+})
+
+// Given 首个终端已产生一次成功测宽, When 页面空闲, Then 预热常见字符且不改主文档, 刷新后可直接命中
+test('终端字宽代理_首次空闲预热常见字符并跨刷新复用', () => {
+  const plugin = loadPlugin()
+  const storage = createMemoryStorage()
+  const style = { 'font-family': 'monospace', 'font-size': '10px' }
+  const env = createFakeEnv({ storage })
+  const installed = install(plugin, env)
+  const source = makeMeasure(env, { text: '中'.repeat(32), parentComputed: { ...style } })
+  assert.equal(source.element.offsetWidth, 160)
+  assert.ok(env.idle.pending() > 0)
+
+  // 首次空闲找不到测量样式时, 后续成功测宽仍应重新调度预热
+  const querySelectorAll = env.doc.querySelectorAll
+  env.doc.querySelectorAll = () => []
+  env.idle.runAll()
+  env.doc.querySelectorAll = querySelectorAll
+  assert.equal(env.idle.pending(), 0)
+  const retrigger = makeMeasure(env, { text: 'A'.repeat(32), parentComputed: { ...style } })
+  assert.equal(retrigger.element.offsetWidth, 160)
+  assert.ok(env.idle.pending() > 0)
+
+  const mainWritesBefore = env.counters.mainTextWrites.length
+  env.idle.runAll()
+  assert.equal(env.idle.pending(), 0)
+  assert.equal(env.counters.mainTextWrites.length, mainWritesBefore)
+  assert.ok(env.counters.frameReads.length > 1)
+
+  const framesAfterPrewarm = env.counters.frameReads.length
+  const warmed = makeMeasure(env, { text: 'A'.repeat(32), parentComputed: { ...style } })
+  assert.equal(warmed.element.offsetWidth, 160)
+  assert.equal(env.counters.frameReads.length, framesAfterPrewarm)
+  const lateText = '➿'.repeat(32)
+  const late = makeMeasure(env, { text: lateText, parentComputed: { ...style } })
+  assert.equal(late.element.offsetWidth, 160)
+  assert.equal(env.counters.frameReads.length, framesAfterPrewarm)
+  const coldText = '汉'.repeat(32)
+  const cold = makeMeasure(env, { text: coldText, parentComputed: { ...style } })
+  assert.equal(cold.element.offsetWidth, 160)
+  assert.equal(env.counters.frameReads.length, framesAfterPrewarm + 1)
+  env.timers.runAll()
+  installed.dispose()
+
+  const reloadEnv = createFakeEnv({ storage })
+  install(plugin, reloadEnv)
+  const hit = makeMeasure(reloadEnv, { text: 'A'.repeat(32), parentComputed: { ...style } })
+  assert.equal(hit.element.offsetWidth, 160)
+  assert.equal(reloadEnv.counters.createdIframes, 0)
+  assert.equal(reloadEnv.counters.frameReads.length, 0)
+  const reloadedLate = makeMeasure(reloadEnv, { text: lateText, parentComputed: { ...style } })
+  assert.equal(reloadedLate.element.offsetWidth, 160)
+  assert.equal(reloadEnv.counters.createdIframes, 0)
+  assert.equal(reloadEnv.counters.frameReads.length, 0)
+  const reloadedCold = makeMeasure(reloadEnv, { text: coldText, parentComputed: { ...style } })
+  assert.equal(reloadedCold.element.offsetWidth, 160)
+  assert.equal(reloadEnv.counters.createdIframes, 0)
+  assert.equal(reloadEnv.counters.frameReads.length, 0)
+  reloadEnv.idle.runAll()
+  assert.equal(reloadEnv.counters.frameReads.length, 0)
+})
+
+// Given 预热已排队但尚未执行, When 卸载, Then 取消预热并同步落盘一次, 不再读取镜像
+test('终端字宽代理_卸载取消未执行的预热并同步落盘', () => {
+  const plugin = loadPlugin()
+  const storage = createMemoryStorage()
+  const style = { 'font-family': 'monospace', 'font-size': '10px' }
+  const env = createFakeEnv({ storage })
+  const installed = install(plugin, env)
+  const source = makeMeasure(env, { text: '甲'.repeat(32), parentComputed: { ...style } })
+  assert.equal(source.element.offsetWidth, 160)
+  assert.ok(env.idle.pending() > 0)
+  assert.ok(env.timers.pending() > 0)
+  installed.dispose()
+  assert.equal(env.idle.pending(), 0)
+  assert.equal(env.timers.pending(), 0)
+  assert.equal(storage.calls.setItem, 1)
+  assert.equal(env.counters.frameReads.length, 1)
+})
+
+// Given 测量后防抖写入尚未到期, When 页面 pagehide, Then 立即同步落盘且不重复写入
+test('终端字宽代理_pagehide立即落盘', () => {
+  const plugin = loadPlugin()
+  const storage = createMemoryStorage()
+  const style = { 'font-family': 'monospace', 'font-size': '10px' }
+  const env = createFakeEnv({ storage })
+  const installed = install(plugin, env)
+  const source = makeMeasure(env, { text: '甲'.repeat(32), parentComputed: { ...style } })
+  assert.equal(source.element.offsetWidth, 160)
+  assert.equal(storage.calls.setItem, 0)
+  env.events.dispatch('pagehide')
+  assert.equal(storage.calls.setItem, 1)
+  assert.equal(env.timers.pending(), 0)
+  installed.dispose()
+  assert.equal(storage.calls.setItem, 1)
 })

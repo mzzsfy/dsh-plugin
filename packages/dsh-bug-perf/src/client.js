@@ -652,6 +652,26 @@ window.__ModuleLoader__.load({
       ['max-width', 'none'],
     ])
     const FONT_LOADING_EVENTS = Object.freeze(['loading', 'loadingdone', 'loadingerror'])
+    const TERMINAL_WIDTH_STORAGE_KEY = 'dsh-bug-perf.terminal-width-measure'
+    const TERMINAL_WIDTH_STORAGE_VERSION = 1
+    const TERMINAL_WIDTH_PERSIST_DELAY_MS = 1000
+    const TERMINAL_WIDTH_MEASURE_REPEAT = 32
+    const TERMINAL_WIDTH_PREWARM_SLICE = 128
+    const TERMINAL_WIDTH_MAX_OFFSET_WIDTH = 2 ** 31 - 1
+    const TERMINAL_WIDTH_HASH_PRIMARY_SEED = 0x811c9dc5
+    const TERMINAL_WIDTH_HASH_SECONDARY_SEED = 0xc2b2ae35
+    const TERMINAL_WIDTH_HASH_PRIMARY_PRIME = 0x01000193
+    const TERMINAL_WIDTH_HASH_SECONDARY_PRIME = 0x85ebca6b
+    // 首次轻载只预热常见终端字符; 终端实际出现的新字符仍按需测宽并持久化
+    const TERMINAL_WIDTH_PREWARM_RANGES = Object.freeze([
+      [0x20, 0x7e],
+      [0xa0, 0xff],
+      [0x2000, 0x206f],
+      [0x2190, 0x21ff],
+      [0x2500, 0x257f],
+      [0x2580, 0x25ff],
+      [0x2600, 0x27bf],
+    ])
     const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
     // xterm WidthCache 对每个新字符/样式设置测量文本并读测量元素 offsetWidth,
@@ -710,6 +730,146 @@ window.__ModuleLoader__.load({
           widthCache.delete(widthCache.keys().next().value)
         }
       }
+      // 跨刷新持久化只保存样式签名/DPR 与文本哈希对应的宽度,存储不可用时退回本页内存缓存。
+      let stopPrewarm = () => { }
+      let pageHideBound = false
+      const textHash = (text) => {
+        let first = TERMINAL_WIDTH_HASH_PRIMARY_SEED
+        let second = TERMINAL_WIDTH_HASH_SECONDARY_SEED
+        for (let index = 0; index < text.length; index += 1) {
+          const code = text.charCodeAt(index)
+          first = Math.imul(first ^ code, TERMINAL_WIDTH_HASH_PRIMARY_PRIME)
+          second = Math.imul(second ^ code, TERMINAL_WIDTH_HASH_SECONDARY_PRIME)
+        }
+        return `${(first >>> 0).toString(36)}:${(second >>> 0).toString(36)}:${text.length.toString(36)}`
+      }
+      const persisted = {
+        loaded: false,
+        storageResolved: false,
+        storage: undefined,
+        styles: new Map(),
+        entries: 0,
+        dirty: false,
+        timer: undefined,
+      }
+      const resolveStorage = () => {
+        if (persisted.storageResolved) return persisted.storage
+        persisted.storageResolved = true
+        try {
+          const storage = win.localStorage
+          if (storage !== null && storage !== undefined
+            && typeof storage.getItem === 'function' && typeof storage.setItem === 'function') {
+            persisted.storage = storage
+          }
+        } catch { }
+        return persisted.storage
+      }
+      // offsetWidth 为 32 位有符号整型; 拒绝非整数/越界值, 避免损坏条目长期遮蔽重测。
+      const isValidPersistedWidth = (width) => Number.isSafeInteger(width) && width >= 0 && width <= TERMINAL_WIDTH_MAX_OFFSET_WIDTH
+      const persistedStyleEntries = (styleSignature) => {
+        let entries = persisted.styles.get(styleSignature)
+        if (entries === undefined) {
+          entries = new Map()
+          persisted.styles.set(styleSignature, entries)
+        }
+        return entries
+      }
+      const trimPersisted = () => {
+        while (persisted.entries > TERMINAL_WIDTH_CACHE_LIMIT) {
+          const styleSignature = persisted.styles.keys().next().value
+          const entries = persisted.styles.get(styleSignature)
+          entries.delete(entries.keys().next().value)
+          persisted.entries -= 1
+          if (entries.size === 0) persisted.styles.delete(styleSignature)
+        }
+      }
+      const loadPersisted = () => {
+        if (persisted.loaded) return
+        persisted.loaded = true
+        const storage = resolveStorage()
+        if (storage === undefined) return
+        let raw
+        try {
+          raw = storage.getItem(TERMINAL_WIDTH_STORAGE_KEY)
+        } catch {
+          persisted.storage = undefined
+          return
+        }
+        if (typeof raw !== 'string' || raw === '') return
+        let parsed
+        try {
+          parsed = JSON.parse(raw)
+        } catch {
+          return
+        }
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return
+        if (parsed.version !== TERMINAL_WIDTH_STORAGE_VERSION) return
+        const styles = parsed.styles
+        if (styles === null || typeof styles !== 'object' || Array.isArray(styles)) return
+        for (const [styleSignature, entries] of Object.entries(styles)) {
+          if (persisted.entries >= TERMINAL_WIDTH_CACHE_LIMIT) return
+          if (typeof styleSignature !== 'string' || styleSignature === ''
+            || entries === null || typeof entries !== 'object' || Array.isArray(entries)) continue
+          for (const [hash, width] of Object.entries(entries)) {
+            if (persisted.entries >= TERMINAL_WIDTH_CACHE_LIMIT) return
+            if (typeof hash !== 'string' || hash === '' || !isValidPersistedWidth(width)) continue
+            const styleEntries = persistedStyleEntries(styleSignature)
+            if (styleEntries.has(hash)) continue
+            styleEntries.set(hash, width)
+            persisted.entries += 1
+          }
+        }
+      }
+      const flushPersisted = () => {
+        if (persisted.timer !== undefined) {
+          try { win.clearTimeout?.(persisted.timer) } catch { }
+          persisted.timer = undefined
+        }
+        if (!persisted.dirty || persisted.storage === undefined) return
+        const styles = {}
+        for (const [styleSignature, entries] of persisted.styles) {
+          if (entries.size > 0) styles[styleSignature] = Object.fromEntries(entries)
+        }
+        try {
+          persisted.storage.setItem(TERMINAL_WIDTH_STORAGE_KEY, JSON.stringify({
+            version: TERMINAL_WIDTH_STORAGE_VERSION,
+            styles,
+          }))
+          persisted.dirty = false
+        } catch {
+          persisted.storage = undefined
+          persisted.dirty = false
+        }
+      }
+      const schedulePersistedFlush = () => {
+        if (persisted.timer !== undefined || persisted.storage === undefined) return
+        if (typeof win.setTimeout !== 'function') {
+          flushPersisted()
+          return
+        }
+        persisted.timer = win.setTimeout(() => {
+          persisted.timer = undefined
+          flushPersisted()
+        }, TERMINAL_WIDTH_PERSIST_DELAY_MS)
+      }
+      const readPersistedWidth = (meta, text) => {
+        loadPersisted()
+        const entries = persisted.styles.get(meta.styleSignature)
+        return entries === undefined ? undefined : entries.get(textHash(text))
+      }
+      const rememberPersistedWidth = (meta, text, width) => {
+        loadPersisted()
+        if (persisted.storage === undefined) return
+        const entries = persistedStyleEntries(meta.styleSignature)
+        const hash = textHash(text)
+        if (entries.has(hash)) return
+        entries.set(hash, width)
+        persisted.entries += 1
+        trimPersisted()
+        persisted.dirty = true
+        schedulePersistedFlush()
+      }
+      const handlePageHide = () => { flushPersisted() }
 
       // 只拦截测量元素自身的 textContent: xterm 写入的临时测量文本留在虚拟状态,
       // 不再触碰主文档节点, 否则随后读取 iframe 仍会连带刷新主文档布局。
@@ -747,6 +907,7 @@ window.__ModuleLoader__.load({
       const fail = (error) => {
         if (failed) return
         failed = true
+        stopPrewarm()
         currentMeta = undefined
         widthCache.clear()
         releaseAllVirtualTexts()
@@ -799,8 +960,19 @@ window.__ModuleLoader__.load({
         const fontFamily = computed.getPropertyValue('font-family')
         if (usesDocumentFontFace(fontFamily)) return { key, unsupported: 'document-font' }
         const properties = WIDTH_STYLE_PROPERTIES.map((name) => [name, computed.getPropertyValue(name)])
-        const styleKey = `${properties.map(([name, value]) => `${name}:${value}`).join('\u001f')}\u001e${styleVersion}\u001e${win.devicePixelRatio ?? ''}`
-        return { key, properties, styleKey }
+        const styleSignature = `${properties.map(([name, value]) => `${name}:${value}`).join('\u001f')}\u001e${win.devicePixelRatio ?? ''}`
+        const styleKey = `${styleSignature}\u001e${styleVersion}`
+        return { key, properties, styleKey, styleSignature }
+      }
+      const metaKeyOf = (element) => `${styleVersion}\u0000${win.devicePixelRatio ?? ''}\u0000${element.getAttribute?.('style') ?? ''}\u0000${element.parentElement?.getAttribute?.('style') ?? ''}`
+      const resolveMeta = (element) => {
+        const key = metaKeyOf(element)
+        let meta = metas.get(element)
+        if (meta === undefined || meta.key !== key) {
+          meta = readMeta(element, key)
+          metas.set(element, meta)
+        }
+        return meta
       }
       const createBridge = () => {
         if (bridge !== undefined) {
@@ -836,6 +1008,129 @@ window.__ModuleLoader__.load({
           throw error
         }
       }
+      const measureWithMirror = (meta, text) => {
+        const currentBridge = createBridge()
+        if (currentMeta !== meta) {
+          for (const [name, value] of meta.properties) currentBridge.mirror.style.setProperty(name, value)
+          currentMeta = meta
+        }
+        currentBridge.mirror.textContent = text
+        return currentBridge.mirror.offsetWidth
+      }
+      // 首次成功测宽后在空闲回调中分片预热常见字符;预热不写终端测量元素,也不默认覆盖全量 CJK。
+      let prewarmHandle
+      let prewarmFinished = false
+      let prewarmRun
+      let prewarmCharacters
+      const idleRequest = typeof win.requestIdleCallback === 'function'
+        ? {
+          request: (callback) => win.requestIdleCallback(callback),
+          cancel: (id) => { try { win.cancelIdleCallback?.(id) } catch { } },
+        }
+        : typeof win.setTimeout === 'function'
+          ? {
+            request: (callback) => win.setTimeout(() => callback({ timeRemaining: () => Number.POSITIVE_INFINITY }), 0),
+            cancel: (id) => { try { win.clearTimeout?.(id) } catch { } },
+          }
+          : undefined
+      const buildPrewarmCharacters = () => {
+        if (prewarmCharacters !== undefined) return prewarmCharacters
+        prewarmCharacters = []
+        for (const [start, end] of TERMINAL_WIDTH_PREWARM_RANGES) {
+          for (let codePoint = start; codePoint <= end; codePoint += 1) {
+            prewarmCharacters.push(String.fromCodePoint(codePoint))
+          }
+        }
+        return prewarmCharacters
+      }
+      const collectPrewarmStyles = () => {
+        if (typeof doc.querySelectorAll !== 'function') return []
+        let elements
+        try {
+          elements = [...doc.querySelectorAll(`.${TERMINAL_WIDTH_CLASS}`)]
+        } catch {
+          return []
+        }
+        const styles = []
+        const seen = new Set()
+        for (const element of elements) {
+          if (element?.isConnected === false) continue
+          const meta = resolveMeta(element)
+          if (meta.unsupported !== undefined || seen.has(meta.styleKey)) continue
+          seen.add(meta.styleKey)
+          styles.push(meta)
+        }
+        return styles
+      }
+      const cancelPrewarm = () => {
+        if (prewarmHandle !== undefined) {
+          idleRequest?.cancel(prewarmHandle)
+          prewarmHandle = undefined
+        }
+        prewarmRun = undefined
+      }
+      const schedulePrewarm = () => {
+        if (!active || failed || prewarmFinished || prewarmHandle !== undefined || idleRequest === undefined) return
+        try {
+          prewarmHandle = idleRequest.request((deadline) => {
+            prewarmHandle = undefined
+            runPrewarm(deadline)
+          })
+        } catch {
+          prewarmHandle = undefined
+        }
+      }
+      const runPrewarm = (deadline) => {
+        if (!active || failed) return
+        try {
+          if (prewarmRun === undefined) {
+            prewarmRun = {
+              version: styleVersion,
+              styles: collectPrewarmStyles(),
+              styleIndex: 0,
+              charIndex: 0,
+              chars: buildPrewarmCharacters(),
+            }
+          }
+          const run = prewarmRun
+          if (run.version !== styleVersion) {
+            prewarmRun = undefined
+            schedulePrewarm()
+            return
+          }
+          if (run.styles.length === 0) {
+            // 此时可能只是测量元素暂未挂载, 保留后续成功测宽后的重试机会。
+            prewarmRun = undefined
+            return
+          }
+          let measured = 0
+          while (run.styleIndex < run.styles.length) {
+            const meta = run.styles[run.styleIndex]
+            while (run.charIndex < run.chars.length) {
+              const timeRemaining = typeof deadline?.timeRemaining === 'function' ? deadline.timeRemaining() : Number.POSITIVE_INFINITY
+              if (measured >= TERMINAL_WIDTH_PREWARM_SLICE || timeRemaining <= 0) {
+                schedulePrewarm()
+                return
+              }
+              const text = run.chars[run.charIndex].repeat(TERMINAL_WIDTH_MEASURE_REPEAT)
+              run.charIndex += 1
+              if (widthCache.has(widthCacheKey(meta, text))) continue
+              if (readPersistedWidth(meta, text) !== undefined) continue
+              const width = measureWithMirror(meta, text)
+              writeCachedWidth(meta, text, width)
+              rememberPersistedWidth(meta, text, width)
+              measured += 1
+            }
+            run.styleIndex += 1
+            run.charIndex = 0
+          }
+          prewarmRun = undefined
+          prewarmFinished = true
+        } catch (error) {
+          fail(error)
+        }
+      }
+      stopPrewarm = cancelPrewarm
       const wrapped = function terminalWidthMeasureOffsetWidth() {
         if (!active) return nativeGet.call(this)
         const element = this
@@ -844,12 +1139,7 @@ window.__ModuleLoader__.load({
         }
         if (failed) return nativeGet.call(this)
         try {
-          const key = `${styleVersion}\u0000${win.devicePixelRatio ?? ''}\u0000${element.getAttribute?.('style') ?? ''}\u0000${element.parentElement?.getAttribute?.('style') ?? ''}`
-          let meta = metas.get(element)
-          if (meta === undefined || meta.key !== key) {
-            meta = readMeta(element, key)
-            metas.set(element, meta)
-          }
+          const meta = resolveMeta(element)
           if (meta.unsupported !== undefined) {
             releaseVirtualText(element)
             return nativeGet.call(this)
@@ -858,17 +1148,21 @@ window.__ModuleLoader__.load({
           const cached = readCachedWidth(meta, text)
           if (cached !== undefined) {
             installVirtualText(element)
+            schedulePrewarm()
             return cached
           }
-          const currentBridge = createBridge()
-          if (currentMeta !== meta) {
-            for (const [name, value] of meta.properties) currentBridge.mirror.style.setProperty(name, value)
-            currentMeta = meta
+          const persistedWidth = readPersistedWidth(meta, text)
+          if (persistedWidth !== undefined) {
+            writeCachedWidth(meta, text, persistedWidth)
+            installVirtualText(element)
+            schedulePrewarm()
+            return persistedWidth
           }
-          currentBridge.mirror.textContent = text
-          const width = currentBridge.mirror.offsetWidth
+          const width = measureWithMirror(meta, text)
           writeCachedWidth(meta, text, width)
+          rememberPersistedWidth(meta, text, width)
           installVirtualText(element)
+          schedulePrewarm()
           return width
         } catch (error) {
           fail(error)
@@ -881,9 +1175,21 @@ window.__ModuleLoader__.load({
         return { installed: false, reason: `define failed: ${error instanceof Error ? error.message : String(error)}` }
       }
       proto[TERMINAL_WIDTH_MARKER] = token
+      if (typeof win.addEventListener === 'function') {
+        try {
+          win.addEventListener('pagehide', handlePageHide)
+          pageHideBound = true
+        } catch { }
+      }
       const dispose = () => {
         if (!active) return
         active = false
+        stopPrewarm()
+        if (pageHideBound) {
+          try { win.removeEventListener?.('pagehide', handlePageHide) } catch { }
+          pageHideBound = false
+        }
+        flushPersisted()
         currentMeta = undefined
         widthCache.clear()
         releaseAllVirtualTexts()
