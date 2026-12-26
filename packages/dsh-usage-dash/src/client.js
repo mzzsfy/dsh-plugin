@@ -287,8 +287,8 @@ const WHATIF_MESSAGES_ZH = {
   'whatif.title': '省钱沙盘',
   'whatif.description': '假设换个模型、提高缓存命中、把用量挪到低价时段,按当前定价重新算一遍要花多少钱。只算不改配置',
   'whatif.suggestionCount': '{n} 条建议',
-  'whatif.noPricing': '先配置定价规则',
-  'whatif.noPricingHint': '先在上方「模型定价」添加模型价格，再查看估算费用。',
+  'whatif.noPricing': '定价不可用',
+  'whatif.noPricingHint': '暂时无法估算费用，请在上方「定价规则」检查价表。',
   'whatif.days': '统计范围',
   'whatif.days.30': '30 天',
   'whatif.days.90': '90 天',
@@ -321,8 +321,8 @@ const GUARD_MESSAGES_ZH = {
   guardEnableDesc: '超限时按档位动作处理,拦截发生在请求发出之前',
   guardDailyLimitHint: '每天最多允许花多少钱;0 表示这一档不限制',
   guardMonthlyLimitHint: '每个计费周期最多允许花多少钱;0 表示这一档不限制',
-  guardActionHint: '用超之后怎么办:提示只发通知;降级改用降级目标模型;拦截直接拒绝请求',
-  guardWarnRatioHint: '花到额度的这个百分比时先提醒一次;填 1-99 的数值',
+  guardActionHint: '超限后，提示仅标记状态；降级尝试切换后续模型；拦截拒绝请求。页内提醒由下方开关控制。',
+  guardWarnRatioHint: '达到此比例时只显示预警状态，不弹出提醒。请输入大于 0、小于 100 的百分比。',
   guardDailyLimit: '日限额',
   guardMonthlyLimit: '周期限额',
   guardDailyAction: '每日超限动作',
@@ -333,8 +333,10 @@ const GUARD_MESSAGES_ZH = {
   guardDegradeModel: '降级目标模型',
   guardDegradeModelHint: '两段式 服务商/模型,留空则降级退化为提示',
   guardWarnRatio: '预警阈值',
-  guardNotify: '超限通知',
-  guardNotifyDesc: '触发限额时提醒一次',
+  guardNotify: '超限时在页内提醒',
+  guardNotifyDesc: '每次打开页面，在页面可见且护栏开启时，首次读到超限提醒一次。回落后再次超限会再提醒。',
+  guardNotifyUnavailable: '当前页面不支持超限提醒，仍可查看预算状态。',
+  guardOverLimit: '已达到预算限额，请在使用统计的成本护栏中查看。',
   guardSave: '保存',
   guardSaving: '保存中…',
   guardSaved: '已保存',
@@ -346,6 +348,8 @@ const GUARD_MESSAGES_ZH = {
   guardStateOk: '正常',
   guardStateWarn: '预警',
   guardStateDanger: '已熔断',
+  guardStateExceeded: '已超限',
+  guardNoInterceptor: '拦截服务不可用，无法拦截请求或切换模型。',
   guardStateOff: '已关闭',
   guardSpentDaily: '今日 {spent} / {limit}',
   guardSpentMonthly: '本周期 {spent} / {limit}',
@@ -379,7 +383,7 @@ const SENTINEL_MESSAGES_ZH = {
   sentinelRefresh: '刷新',
   sentinelAck: '忽略',
   sentinelBaselineInsufficient: '基线数据不足:目前 {days} 天,至少需要 7 天。哨兵暂不产出事件。',
-  sentinelNoPricing: '尚未配置定价规则,无法计算费用基线,哨兵暂不产出事件。',
+  sentinelNoPricing: '定价规则不可用，无法计算费用基线，哨兵暂不产出事件。',
   sentinelDisabled: '异常哨兵已关闭。',
   sentinelUnavailable: '用量存储尚未就绪,哨兵暂不产出事件。',
   sentinelError: '哨兵状态读取失败,请稍后重试。',
@@ -411,7 +415,7 @@ const HUD_MESSAGES_ZH = {
   hudCacheHit: '缓存命中率',
   hudTokens: '{n} tokens',
   hudRequests: '{n} 次请求',
-  hudNoPricing: '未配置定价规则,费用不可用',
+  hudNoPricing: '暂未取得可用的定价或币种，无法显示金额。',
   hudLoading: '正在读取用量摘要',
   hudError: '摘要读取失败,下个刷新周期重试',
   hudBudgetTitle: '预算',
@@ -424,9 +428,7 @@ const HUD_MESSAGES_ZH = {
   hudEtaNone: '暂不可估',
   hudSparkTitle: '近 24 小时费用',
   hudSparkEmpty: '近 24 小时暂无费用数据',
-  hudActionWarn: '接近限额',
-  hudActionDegrade: '已降级',
-  hudActionBlock: '已拦截',
+  hudBudgetWarn: '接近限额',
   hudTipTodayDesc: '今天 0 点到现在的花费,按定价规则估算',
   hudTipMonthDesc: '当前计费周期起点到现在的累计花费',
   hudTipRateDesc: '最近一个完整 10 分钟桶的花费折算成每小时的速度,用来预估额度什么时候用完',
@@ -457,15 +459,15 @@ const HUD_MESSAGES_ZH = {
   hudTipRemaining: '剩余可用',
   hudTipEta: '按当前速率可再用',
   hudTipExplain: '费用只计已定价用量，token 计全部。近期速率取最近一个完整的 10 分钟时段。',
-  hudTipNoPricing: '在「使用统计 → 定价规则」添加模型价格即可估算费用。',
+  hudTipNoPricing: '请在「使用统计 → 定价规则」检查价格和币种。',
   hudTipRequests: '并发为在途请求数，RPM 为最近 60 秒发起的请求数，含所有工作区和子代理。',
 }
 const WHATIF_MESSAGES_EN = {
   'whatif.title': 'Savings sandbox',
   'whatif.description': 'Assume a different model, a higher cache-hit rate, or shifting usage to cheaper hours, then re-price it with your current rules. Calculation only, nothing is changed',
   'whatif.suggestionCount': '{n} suggestions',
-  'whatif.noPricing': 'Configure pricing first',
-  'whatif.noPricingHint': 'The savings sandbox needs pricing rules to estimate costs. Configure model prices in the pricing section above first.',
+  'whatif.noPricing': 'Pricing unavailable',
+  'whatif.noPricingHint': 'Cost estimates are unavailable. Check the pricing rules above.',
   'whatif.days': 'Range',
   'whatif.days.30': '30 days',
   'whatif.days.90': '90 days',
@@ -498,20 +500,22 @@ const GUARD_MESSAGES_EN = {
   guardEnableDesc: 'Over-limit actions apply per scope; blocking happens before the request leaves',
   guardDailyLimitHint: 'Most you allow per day; 0 means no limit for this scope',
   guardMonthlyLimitHint: 'Most you allow per billing cycle; 0 means no limit for this scope',
-  guardActionHint: 'What happens past the limit: warn only notifies; degrade switches to the target model; block rejects the request',
-  guardWarnRatioHint: 'Send one reminder at this share of the limit; enter a value between 1 and 99',
+  guardActionHint: 'Warn only marks the status. Degrade tries to switch subsequent requests to the target model. Block rejects requests. In-page alerts are controlled below.',
+  guardWarnRatioHint: 'Show a warning status only, without a popup. Enter a percentage greater than 0 and less than 100.',
   guardDailyLimit: 'Daily limit',
   guardMonthlyLimit: 'Cycle limit',
   guardDailyAction: 'Daily over-limit action',
   guardMonthlyAction: 'Cycle over-limit action',
-  guardActionWarn: 'Notify',
+  guardActionWarn: 'Warn',
   guardActionDegrade: 'Degrade',
   guardActionBlock: 'Block',
   guardDegradeModel: 'Degrade target model',
   guardDegradeModelHint: 'Two-segment provider/model; leave empty to keep degrade as a notice',
   guardWarnRatio: 'Warn threshold',
-  guardNotify: 'Over-limit notice',
-  guardNotifyDesc: 'Send one notice when a limit is hit',
+  guardNotify: 'Show in-page budget alerts',
+  guardNotifyDesc: 'Each time you open the page, alert once when a limit is first observed while the page is visible and the guard is on. Alert again if usage falls below the limit and reaches it again.',
+  guardNotifyUnavailable: 'In-page alerts are unavailable. You can still check budget status here.',
+  guardOverLimit: 'Budget limit reached. Check the cost guard in Usage statistics.',
   guardSave: 'Save',
   guardSaving: 'Saving…',
   guardSaved: 'Saved',
@@ -523,6 +527,8 @@ const GUARD_MESSAGES_EN = {
   guardStateOk: 'OK',
   guardStateWarn: 'Warning',
   guardStateDanger: 'Tripped',
+  guardStateExceeded: 'Limit reached',
+  guardNoInterceptor: 'The guard service is unavailable. Requests cannot be blocked or switched to another model.',
   guardStateOff: 'Off',
   guardSpentDaily: 'Today {spent} / {limit}',
   guardSpentMonthly: 'This cycle {spent} / {limit}',
@@ -556,7 +562,7 @@ const SENTINEL_MESSAGES_EN = {
   sentinelRefresh: 'Refresh',
   sentinelAck: 'Ignore',
   sentinelBaselineInsufficient: 'Baseline is insufficient: {days} days collected, at least 7 required. No events are emitted.',
-  sentinelNoPricing: 'No pricing rules configured; cost baseline is unavailable and no events are emitted.',
+  sentinelNoPricing: 'Pricing unavailable; the sentinel cannot compute the cost baseline or emit events.',
   sentinelDisabled: 'Anomaly sentinel is disabled.',
   sentinelUnavailable: 'Usage storage is not ready; no events are emitted.',
   sentinelError: 'Failed to read sentinel status, retry later.',
@@ -588,7 +594,7 @@ const HUD_MESSAGES_EN = {
   hudCacheHit: 'Cache-hit rate',
   hudTokens: '{n} tokens',
   hudRequests: '{n} requests',
-  hudNoPricing: 'No pricing rules configured; costs unavailable',
+  hudNoPricing: 'Amounts are unavailable without valid prices and a currency.',
   hudLoading: 'Loading usage summary',
   hudError: 'Failed to load the summary; retrying next refresh',
   hudBudgetTitle: 'Budget',
@@ -601,9 +607,7 @@ const HUD_MESSAGES_EN = {
   hudEtaNone: 'not yet',
   hudSparkTitle: 'Spend, last 24 hours',
   hudSparkEmpty: 'No estimated spend to chart in the last 24 hours',
-  hudActionWarn: 'Near limit',
-  hudActionDegrade: 'Degraded',
-  hudActionBlock: 'Blocked',
+  hudBudgetWarn: 'Near limit',
   hudTipTodayDesc: 'Spend since 00:00 today, estimated from your pricing rules',
   hudTipMonthDesc: 'Accumulated spend since the current billing cycle started',
   hudTipRateDesc: 'The last complete 10-minute bucket projected to an hourly rate; used to estimate when the budget runs out',
@@ -634,7 +638,7 @@ const HUD_MESSAGES_EN = {
   hudTipRemaining: 'Remaining',
   hudTipEta: 'Lasts about',
   hudTipExplain: 'Spend counts priced usage only. Tokens include all models. Hourly rates use the last complete 10-minute interval.',
-  hudTipNoPricing: 'Add prices under Settings → Usage → Pricing rules to estimate spend.',
+  hudTipNoPricing: 'Check prices and currency under Settings → Usage → Pricing rules.',
   hudTipRequests: 'In-flight requests and requests started in the last 60 seconds (RPM) include all workspaces and subagents.',
 }
 const WHATIF_CSS = `
@@ -935,6 +939,7 @@ const MESSAGES_ZH = {
   settingsOnCount: '已开启 {n} 项',
   pricingRuleCount: '{n} 条规则',
   pricingNotConfigured: '未配置',
+  pricingFallbackOnly: '未单独定价的模型按全局默认价计费。可在规则视图修改默认价。',
   replaceSpeed: '替换默认速度',
   replaceSpeedDesc: '开启后用最近输出速度替换官方用时胶囊上的平均输出速度,关闭则保留官方读数。',
   replaceSpeedReading: '最近{speed}',
@@ -1018,8 +1023,8 @@ const MESSAGES_ZH = {
   'pricing.addBase': '添加默认价',
   pricingUnavailable: '定价规则不可用',
   'pricing.retry': '重新加载定价',
-  'pricing.reset': '清空定价',
-  'pricing.confirmReset': '确认永久清空定价',
+  'pricing.reset': '重置为零价',
+  'pricing.confirmReset': '确认丢弃原价表并重置为零价',
   'pricing.views': '定价视图',
   'pricing.models': '模型',
   'pricing.rules': '规则',
@@ -1088,9 +1093,6 @@ const MESSAGES_ZH = {
   'pricing.fixStoredRule': '请先检查 {model} 的价格或时段。',
   'pricing.reservedFallback': '*/* 是全局兜底表达式，不能新建或改名成它；请输入其他模型键。',
   'pricing.fallbackModelLocked': '全局兜底表达式固定，不可修改。',
-  'pricing.setInitialFallback': '设置全局默认价',
-  'pricing.initialFallbackHint': '先保存普通模型时，*/* 的四项单价会设为 0。',
-  'pricing.confirmInitialFallback': '点「完成」保存 */*。保存后模型键只读，价格仍可编辑。',
   'pricing.invalidResponse': '定价服务返回了无效响应。',
   'pricing.validationSummary': '请检查标出的定价字段。',
   'pricing.providerPattern': '平台模式',
@@ -1340,6 +1342,7 @@ const MESSAGES_EN = {
   settingsOnCount: '{n} enabled',
   pricingRuleCount: '{n} rules',
   pricingNotConfigured: 'Not configured',
+  pricingFallbackOnly: 'Models without a specific price use the global default. Edit the default in the rules view.',
   replaceSpeed: 'Replace default speed',
   replaceSpeedDesc: 'Replace the average output speed on the official time pill with the recent output speed; off keeps the official reading.',
   replaceSpeedReading: 'Recent {speed}',
@@ -1423,8 +1426,8 @@ const MESSAGES_EN = {
   'pricing.addBase': 'Add default price',
   pricingUnavailable: 'Pricing rules unavailable',
   'pricing.retry': 'Reload pricing',
-  'pricing.reset': 'Clear pricing',
-  'pricing.confirmReset': 'Confirm permanent clearing',
+  'pricing.reset': 'Reset to zero pricing',
+  'pricing.confirmReset': 'Discard the current rules and reset to zero pricing',
   'pricing.views': 'Pricing views',
   'pricing.models': 'Models',
   'pricing.rules': 'Rules',
@@ -1493,9 +1496,6 @@ const MESSAGES_EN = {
   'pricing.fixStoredRule': 'Check the prices or time conditions for {model} first.',
   'pricing.reservedFallback': 'The */* expression belongs to the global fallback: it cannot be created or renamed into. Enter a different model key.',
   'pricing.fallbackModelLocked': 'The global fallback expression is fixed.',
-  'pricing.setInitialFallback': 'Set global default price',
-  'pricing.initialFallbackHint': 'Saving a model first sets all four */* prices to 0.',
-  'pricing.confirmInitialFallback': 'Select Done to save */*. Its model key stays read-only; prices remain editable.',
   'pricing.invalidResponse': 'The pricing service returned an invalid response.',
   'pricing.validationSummary': 'Review the highlighted pricing fields.',
   'pricing.providerPattern': 'Provider pattern',
@@ -3460,24 +3460,53 @@ function subagentDescendantIds(byId, rootId) {
   return found.sort()
 }
 
-// 子代理小时桶:合并所有后代子代理的投影(展开时向宿主拉取),无小时数据的子代理单独计数。
-// 不再逐子代理拆行 —— 子代理档只按模型聚合一次
+// 保留来源会话，今日小计也须先切出当日用量再按会话定价。
 function subagentHoursOf(byId, rootId, projectionsBySession) {
   const hours = []
   let missing = 0
   for (const id of subagentDescendantIds(byId, rootId)) {
     const values = { ...(byId[id]?.projectionValues ?? {}), ...(projectionsBySession?.[id]?.values ?? {}) }
     const list = values[MODEL_USAGE_PROJECTION]?.[MODEL_USAGE_HOURS]
-    if (Array.isArray(list) && list.length > 0) hours.push(...list)
-    else missing += 1
+    if (Array.isArray(list) && list.length > 0) {
+      for (const entry of list) hours.push({ ...entry, sessionId: id })
+    } else missing += 1
   }
   return { hours, missing }
 }
 
-// 子代理费用:所有子代理小时桶合并后按模型聚合,每模型一次;取不到小时数据的只计数
+// 会话内同模型按最新用量时刻估价；会话间只合并命中同一规则的公式，不重新定价。
+function subagentEstimateOf(hours, rules) {
+  const bySession = new Map()
+  for (const entry of hours) {
+    const id = entry?.sessionId
+    if (!bySession.has(id)) bySession.set(id, [])
+    bySession.get(id).push(entry)
+  }
+  const grouped = new Map()
+  const unpriced = new Set()
+  let total = 0
+  for (const list of bySession.values()) {
+    const estimate = modelCostBreakdownOf(list, rules)
+    total += estimate.total
+    for (const model of estimate.unpricedModels) unpriced.add(model)
+    for (const row of estimate.rows) {
+      const key = JSON.stringify([row.model, rules.indexOf(row.rule)])
+      const previous = grouped.get(key)
+      if (!previous) grouped.set(key, { ...row, key })
+      else {
+        previous.time = Math.max(previous.time, row.time)
+        previous.cost += row.cost
+        for (const name of TOKEN_BUCKET_KEYS) previous.buckets[name] += row.buckets[name]
+      }
+    }
+  }
+  const rows = [...grouped.values()].sort((a, b) => a.model.localeCompare(b.model))
+  return { rows, total, unpricedModels: [...unpriced].sort() }
+}
+
 function subagentCostBreakdownOf(byId, rootId, projectionsBySession, rules) {
   const { hours, missing } = subagentHoursOf(byId, rootId, projectionsBySession)
-  return { ...modelCostBreakdownOf(hours, rules), missing }
+  return { ...subagentEstimateOf(hours, rules), missing }
 }
 
 // 子代理明细(二级页):每个子代理一行,模型与费用来自小时投影;只有 tokenUsage 摘要时
@@ -3515,7 +3544,7 @@ function subagentDetailOf(byId, rootId, projectionsBySession, rules) {
       model: hasHours ? models.map((model) => model.model).join(' + ') : null,
       buckets,
       tokens,
-      cost: priced === null ? null : priced.total,
+      cost: priced?.rows.length ? priced.total : null,
       unpricedModels: priced === null ? 0 : priced.unpricedModels.length,
       summaryOnly: !hasHours,
       missing: false,
@@ -3540,7 +3569,8 @@ function subagentUsageViewOf(detail, t, currency) {
       : cacheRateText(row.buckets.cacheReadTokens, row.buckets.inputTokens + row.buckets.cacheWriteTokens),
     total: row.tokens === null ? COST_PLACEHOLDER : formatBucket(row.tokens),
     amount: row.cost === null ? COST_PLACEHOLDER : formatPanelCost(row.cost, currency),
-    note: row.missing ? t('subagentMissingRow') : row.summaryOnly ? t('subagentSummaryOnly') : null,
+    note: row.missing ? t('subagentMissingRow') : row.summaryOnly ? t('subagentSummaryOnly')
+      : row.unpricedModels ? t('subagentUnpriced', { n: row.unpricedModels }) : null,
   }))
   const footnotes = []
   if (detail.missing > 0) footnotes.push(t('subagentMissing', { n: detail.missing }))
@@ -3552,7 +3582,7 @@ function subagentUsageViewOf(detail, t, currency) {
     empty: detail.rows.length === 0 ? t('subagentUsageEmpty') : null,
     totals: {
       tokens: formatTokens(detail.totalTokens),
-      amount: detail.total > 0 ? `${COST_APPROX} ${formatPanelCost(detail.total, currency)}` : COST_PLACEHOLDER,
+      amount: detail.rows.some(row => row.cost !== null) ? `${COST_APPROX} ${formatPanelCost(detail.total, currency)}` : COST_PLACEHOLDER,
     },
     footnotes,
   }
@@ -3705,7 +3735,7 @@ function singleRouteCostBreakdownOf(usage, rules, now) {
 function costPanelModelOf({ usage, modelUsage, rules, subagentHours = [], subagentMissing = 0, now, timeZone }) {
   const at = now instanceof Date ? now : new Date(now ?? Date.now())
   const self = selfCostBreakdownOf(usage, modelUsage, rules, at)
-  const subs = { ...modelCostBreakdownOf(subagentHours, rules), missing: subagentMissing }
+  const subs = { ...subagentEstimateOf(subagentHours, rules), missing: subagentMissing }
   // 今日小计只能从小时桶切出;单路由兜底没有时间维度,不伪造
   const selfHours = Array.isArray(modelUsage?.hours) ? modelUsage.hours : []
   const today = self.fallback ? null : todayPanelOf({ selfHours, subagentHours, rules, now: at, timeZone })
@@ -3728,7 +3758,7 @@ function todayHoursOf(hours, now, timeZone) {
 // 今日小计模型:与当期同构,只换数据源为今日桶
 function todayPanelOf({ selfHours, subagentHours, rules, now, timeZone }) {
   const self = modelCostBreakdownOf(todayHoursOf(selfHours, now, timeZone), rules)
-  const subs = modelCostBreakdownOf(todayHoursOf(subagentHours, now, timeZone), rules)
+  const subs = subagentEstimateOf(todayHoursOf(subagentHours, now, timeZone), rules)
   return {
     self: { rows: self.rows, total: self.total, unpricedModels: self.unpricedModels },
     subs: { rows: subs.rows, total: subs.total, unpricedModels: subs.unpricedModels },
@@ -4016,6 +4046,7 @@ function validatePricingRules(rules) {
 function coercePricingRules(rules) {
   return rules.map((rule) => ({
     ...rule,
+    currency: rule.currency ?? null,
     price: PRICE_KEYS.reduce((price, key) => ({ ...price, [key]: Number(rule.price[key]) }), {}),
     conditions: coerceConditions(rule.conditions ?? []),
   }))
@@ -4036,6 +4067,16 @@ const normalizePricingRules = (rules) => {
     seen.add(model)
     return true
   })
+}
+
+// 与宿主 completePricingRules 对拍：只在有效价表缺少无条件兜底时补齐。
+const completePricingRules = (input) => {
+  const rules = normalizePricingRules(input)
+  if (!rules.some(rule => rule.model === MODEL_UNROUTED && !rule.conditions?.length)) {
+    const currency = rules.length ? rules.find(rule => rule.currency)?.currency ?? null : CURRENCIES[0]
+    rules.push(defaultPricingRule(currency, MODEL_UNROUTED))
+  }
+  return rules
 }
 
 // 货币为编辑器级全局设置:整表统一,规则内 currency 由切换值派生(wire 形态不变)
@@ -4134,10 +4175,11 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     // 容器引用留作服务晚注册时的回填入口
     let clientCtx = null
 
-    // 价格规则内存缓存单例:TTL 内直读,失败回退旧值待下次重试;禁 localStorage 持久化价格
+    // 仅传输失败可暂用旧价。确认坏表后，之前的读请求与编辑回调都不能复活旧表。
     const PRICING_CACHE_TTL_MS = 5 * 60 * 1000
     let cached = null
     let pricingFlight = null
+    let pricingGeneration = 0
     // 最近一次取价失败原因:transport(请求失败或存储降级 503)与 invalid(回包结构非法)后果不同,
     // 只有后者才值得提供清空自救,前者重载即可,不能让瞬时失败诱导删表
     let pricingFailure = null
@@ -4150,7 +4192,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       if (condition.kind === 'monthDays') return Number.isInteger(condition.from) && Number.isInteger(condition.to)
       return typeof condition.from === 'string' && typeof condition.to === 'string'
     }
-    const validPricing = (value) => value && Number.isFinite(value.revision) && Array.isArray(value.rules)
+    const validPricing = (value) => value && value.invalid !== true && Number.isFinite(value.revision) && Array.isArray(value.rules)
       && value.rules.every((rule) => isRuleShaped(rule)
         && (rule.currency == null || CURRENCIES.includes(rule.currency))
         && PRICE_KEYS.every((key) => Number.isFinite(rule.price[key]) && rule.price[key] >= 0)
@@ -4159,9 +4201,11 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       if (!validPricing(value) || (cached && value.revision < cached.revision)) return cached
       // 成功写入即恢复健康,后续不可用态不会误沿用旧的失败原因
       pricingFailure = null
-      const refresh = mutation || (cached !== null && value.revision !== cached.revision)
-      cached = { revision: value.revision, rules: value.rules, fetchedAt: Date.now() }
-      for (const listener of pricingListeners) listener(cached, refresh)
+      const recovered = cached === null && pricingGeneration > 0
+      const refresh = mutation || recovered || (cached !== null && value.revision !== cached.revision)
+      if (recovered) pricingWriteUncertain = false
+      cached = { revision: value.revision, rules: completePricingRules(value.rules), fetchedAt: Date.now() }
+      for (const listener of pricingListeners) listener(cached, refresh, recovered)
       return cached
     }
 
@@ -4181,38 +4225,35 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       return parseEnvelope(json)
     }
 
-    // value 缺形状按失败处理:回退旧值,无旧值为 null(费用显示占位);失败原因留给编辑器区分处理
+    const readPricing = async (requireFresh = false) => {
+      const previous = cached
+      const generation = pricingGeneration
+      const result = await requestGet(ENDPOINTS.pricing)
+      if (generation !== pricingGeneration) return cached
+      if (!result.ok) {
+        pricingFailure = 'transport'
+        return requireFresh ? null : cached
+      }
+      if (!validPricing(result.value)) {
+        if (cached !== previous && !(result.value?.revision > cached.revision)) return cached
+        pricingFailure = 'invalid'
+        pricingGeneration += 1
+        cached = null
+        for (const listener of pricingListeners) listener(null, previous !== null)
+        return null
+      }
+      if (requireFresh) pricingWriteUncertain = false
+      return applyPricingValue(result.value)
+    }
+
     const fetchPricing = async (force = false) => {
       if (!force && cached && Date.now() - cached.fetchedAt < PRICING_CACHE_TTL_MS) return cached
-      if (!pricingFlight) {
-        pricingFlight = (async () => {
-          const result = await requestGet(ENDPOINTS.pricing)
-          if (!result.ok) {
-            pricingFailure = 'transport'
-            return cached
-          }
-          if (!validPricing(result.value)) {
-            pricingFailure = 'invalid'
-            return cached
-          }
-          pricingFailure = null
-          return applyPricingValue(result.value)
-        })().finally(() => { pricingFlight = null })
-      }
+      pricingFlight ??= readPricing().finally(() => { pricingFlight = null })
       return pricingFlight
     }
 
     // 写入结果未知时，编辑器须以重新读到的规则恢复，旧缓存仅供展示。
-    const fetchEditorPricing = async (force) => {
-      if (!pricingWriteUncertain) return fetchPricing(force)
-      const result = await requestGet(ENDPOINTS.pricing)
-      if (!result.ok || !validPricing(result.value)) {
-        pricingFailure = result.ok ? 'invalid' : 'transport'
-        return null
-      }
-      pricingWriteUncertain = false
-      return applyPricingValue(result.value)
-    }
+    const fetchEditorPricing = force => pricingWriteUncertain ? readPricing(true) : fetchPricing(force)
 
     function usePricing() {
       const [value, setValue] = useState(cached)
@@ -4223,7 +4264,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           if (refresh) setTick(previous => previous + 1)
         }
         pricingListeners.add(listener)
-        if (cached) listener(cached, false)
+        listener(cached, false)
         void fetchPricing()
         return () => pricingListeners.delete(listener)
       }, [])
@@ -6851,7 +6892,7 @@ ${HUD_CSS}
       return h('div', { className: 'ud-pricing-layer' },
         multiple || !base ? h('div', { className: 'ud-pricing-layer-head' },
           h('h5', null, t(base ? 'pricing.layerDefault' : 'pricing.layerTimed')),
-          multiple ? h('button', {
+          multiple && !isPricingFallback(rule) ? h('button', {
             type: 'button', className: 'ud-btn ud-btn--text ud-pricing-icon',
             'aria-label': t('pricing.removeLayer'), title: t('pricing.removeLayer'),
             onClick: () => actions.removeLayer(slot),
@@ -6891,7 +6932,12 @@ ${HUD_CSS}
         }
         rows.set(usage.model, row)
         if (row.winner) ruleStats.get(row.winner).billing.push(row)
-        for (const rule of row.candidates) if (row.winner && rule !== row.winner) ruleStats.get(rule).taken.push(row)
+        const taken = new Set()
+        for (const rule of row.candidates) {
+          if (!row.winner || rule.model === row.winner.model || taken.has(rule.model)) continue
+          taken.add(rule.model)
+          ruleStats.get(rule).taken.push(row)
+        }
         for (const rule of row.conflictRules) ruleStats.get(rule).conflict = true
       }
       return { rows, ruleStats }
@@ -7000,8 +7046,8 @@ ${HUD_CSS}
           h('div', { className: 'ud-card-label' }, t('pricing.probe')),
           modelToggle(probe, probe.model, `${listId}-probe`), modelDetails(probe, `${listId}-probe`)) : null,
         rows.length > priced.length ? h('p', { className: 'ud-pricing-warn' }, t('pricing.unpricedCount', { n: rows.length - priced.length })) : null,
-        !rules.length ? h('div', { className: 'ud-pricing-empty' },
-          h('p', { className: 'ud-pricing-empty-text' }, t('pricingNotConfigured')),
+        rules.every(isPricingFallback) ? h('div', { className: 'ud-pricing-empty' },
+          h('p', { className: 'ud-pricing-empty-text' }, t('pricingFallbackOnly')),
           h('button', { className: 'ud-btn ud-btn--primary', type: 'button', disabled: !onEdit, onClick: onEdit }, t('pricing.configure'))) : null,
         groups.length === 0 ? h('div', { className: 'ud-pricing-empty' },
           h('p', { className: 'ud-pricing-empty-text' }, t(rows.length ? 'pricing.noSearchResults' : 'pricing.noObserved'))) : null,
@@ -7160,7 +7206,7 @@ ${HUD_CSS}
             const layer = activeRule ?? defaultLayer
             const priceOf = (rule, key) => {
               const value = rule?.price?.[key] ?? ''
-              return value === '' ? '—' : `${rule.currency}${value}`
+              return value === '' ? '—' : `${rule.currency ?? ''}${value}`
             }
             const summary = [
               layer ? `${priceOf(layer, 'input')} / ${priceOf(layer, 'output')}` : t('pricing.missingBase'),
@@ -7202,10 +7248,9 @@ ${HUD_CSS}
     }
 
     const DRAFT_SLOT = Symbol('pricing draft slot')
-    const AUTO_FALLBACK = Symbol('pricing fallback added on save')
 
     function pricingDraftOf(rules, allocateSlot) {
-      return normalizePricingRules(copyRules(rules)).map((rule) => ({ ...rule, [DRAFT_SLOT]: allocateSlot() }))
+      return copyRules(rules).map((rule) => ({ ...rule, [DRAFT_SLOT]: allocateSlot() }))
     }
 
     // wire 上省略的默认单位、对象属性顺序不构成一次价格变更。
@@ -7215,7 +7260,7 @@ ${HUD_CSS}
     // 旧表的兜底可能夹在中间；仅位置不同不构成一次保存。
     const publishedPricingKey = rows => pricingContentKey([...rows].sort(fallbackLast))
 
-    function preparePricingChange(draft, editor, configured, canSetInitialFallback, editingFallback) {
+    function preparePricingChange(draft, editor, configured) {
       const errors = new Map()
       const activeSlots = new Set(editor?.slots)
       const configuredModels = configured instanceof Set ? configured : new Set()
@@ -7269,22 +7314,12 @@ ${HUD_CSS}
         const modelPath = `${active[0][DRAFT_SLOT]}.model`
         if (active.filter(isDefaultLayer).length > 1) errors.set(modelPath, 'pricing.duplicateDefault')
         if (!isExactPricingModel(model) && !model.includes(MODEL_WILDCARD)) errors.set(modelPath, 'pricing.enterModel')
-        if (model === MODEL_UNROUTED && !canSetInitialFallback && !editingFallback) errors.set(modelPath, 'pricing.reservedFallback')
+        if (model === MODEL_UNROUTED && !editsFallback(editor)) errors.set(modelPath, 'pricing.reservedFallback')
         else if (draft.some(rule => !activeSlots.has(rule[DRAFT_SLOT]) && rule.model === model)) errors.set(modelPath, 'pricing.modelExists')
       }
       if (errors.size) return { errors, issue: invalidStoredModel ? 'pricing.fixStoredRule' : null, model: invalidStoredModel }
       const rules = coercePricingRules(expanded).sort(fallbackLast)
       const key = pricingContentKey(rules)
-      const pendingFallback = rules.find(rule => rule[AUTO_FALLBACK])
-      if (pendingFallback) return { errors, entry: { rules, key, draft,
-        beforeFallbackKey: pricingContentKey(rules.filter(rule => rule !== pendingFallback)) } }
-      // 只随模型表单的实际写入补齐；删模型或只换币种均不产生默认价。
-      if (active.length && !rules.some(rule => rule.model === MODEL_UNROUTED)) {
-        const fallback = { model: MODEL_UNROUTED, currency: aggregateCurrencyOf(rules) || rules[0].currency,
-          conditions: [], price: Object.fromEntries(PRICE_KEYS.map(bucket => [bucket, 0])) }
-        rules.push(fallback)
-        return { errors, entry: { rules, key: pricingContentKey(rules), beforeFallbackKey: key, draft } }
-      }
       return { errors, entry: { rules, key, draft } }
     }
 
@@ -7302,14 +7337,14 @@ ${HUD_CSS}
     const editsFallback = (editor) => Boolean(editor) && !editor.creating
       && editor.before.some(rule => editor.slots.includes(rule[DRAFT_SLOT]) && rule.model === MODEL_UNROUTED)
 
-    function PricingModelForm({ layers, suggestions, configuredModels, creating, canSetInitialFallback, fallbackLocked, canAddLayer, currencyPicker, saving, errors, validationMessage, saveFeedback, actions, t, canDone, onCancel, onDone, onRemove }) {
+    function PricingModelForm({ layers, suggestions, configuredModels, creating, fallbackLocked, canAddLayer, currencyPicker, saving, errors, validationMessage, saveFeedback, actions, t, canDone, onCancel, onDone, onRemove }) {
       const anchor = layers[0]
       const slot = anchor[DRAFT_SLOT]
       const modelError = errors.get(`${slot}.model`)
       const base = layers.find(isDefaultLayer)
       const ordered = base ? [base, ...layers.filter(rule => rule !== base)] : layers
       const hasTimedPrices = layers.some(rule => !isDefaultLayer(rule))
-      return h('fieldset', { className: 'ud-card ud-pricing-fields ud-model-form', disabled: canSetInitialFallback && anchor.model === MODEL_UNROUTED && saving, 'aria-label': t(creating ? 'pricing.addExact' : 'pricing.editExact') },
+      return h('fieldset', { className: 'ud-card ud-pricing-fields ud-model-form', 'aria-label': t(creating ? 'pricing.addExact' : 'pricing.editExact') },
         h('h3', null, t(creating ? 'pricing.addExact' : 'pricing.editExact')),
         fallbackLocked
           ? h('div', { className: 'ud-pricing-fixed-model' },
@@ -7320,10 +7355,6 @@ ${HUD_CSS}
             placeholder: t('pricing.pickModel'), describedBy: modelError ? `${slot}-name-error` : undefined,
             onChange: (model) => actions.rename(model.trim()) }),
         !fallbackLocked && modelError ? h('span', { id: `${slot}-name-error`, className: 'ud-field-error' }, t(modelError)) : null,
-        canSetInitialFallback ? h('div', { className: 'ud-pricing-line' },
-          anchor.model !== MODEL_UNROUTED && h('button', { type: 'button', className: 'ud-btn ud-btn--text',
-            onClick: () => actions.rename(MODEL_UNROUTED) }, t('pricing.setInitialFallback')),
-          h('span', { className: 'ud-pricing-note' }, t(anchor.model === MODEL_UNROUTED ? 'pricing.confirmInitialFallback' : 'pricing.initialFallbackHint'))) : null,
         h('div', { className: 'ud-pricing-line' }, h('h4', null, t('pricingUnit')), currencyPicker),
         ordered.map(rule => h(PricingLayerBlock, { key: rule[DRAFT_SLOT], rule, base: rule === base, multiple: layers.length > 1, errors, t, actions })),
         canAddLayer ? h('div', { className: 'ud-pricing-layer-add' },
@@ -7427,45 +7458,40 @@ ${HUD_CSS}
             : rule))
         },
         patch: (id, patch) => editRules((previous) => previous.map((rule) => rule[DRAFT_SLOT] === id ? { ...rule, ...patch } : rule)),
-        removeLayer: (id) => editRules((previous) => previous.filter((rule) => rule[DRAFT_SLOT] !== id)),
+        removeLayer: (id) => editRules((previous) => previous.filter((rule) => rule[DRAFT_SLOT] !== id || isPricingFallback(rule))),
         addLayer: () => addLayer(pricingLayerRule(currency, activeLayers.find(isDefaultLayer))),
         addDefault: () => addLayer(defaultPricingRule(currency)),
       }
       const aliveRef = useRef(false)
+      const draftGeneration = pricingGeneration
       // 写入是有意动作:只在点「保存」或「完成」时发整表,输入过程中绝不落盘
       const writeOnce = async (entry) => {
-        if (!aliveRef.current) return null
+        if (!aliveRef.current || !cached || draftGeneration !== pricingGeneration) return null
         setSaving(true)
         try {
           // 上次写入结果未知且用户已撤回原价:先读回确认到底落没落盘,再决定要不要补偿
-          if (pricingWriteUncertain && entry.beforeFallbackKey === publishedPricingKey(committed.current)) {
+          if (entry.key === publishedPricingKey(committed.current)) {
+            if (!pricingWriteUncertain) return entry.key
             const value = await fetchEditorPricing(true)
+            if (draftGeneration !== pricingGeneration) return null
             if (!value) throw new Error(t('pricingUnavailable'))
             committed.current = value.rules
             const actualKey = publishedPricingKey(value.rules)
-            if (actualKey === entry.beforeFallbackKey) {
-              if (aliveRef.current) {
-                setLoadedRules(value.rules)
-                setRules(previous => previous.filter(rule => !rule[AUTO_FALLBACK]))
-              }
+            if (actualKey === entry.key) {
+              if (aliveRef.current) setLoadedRules(value.rules)
               return actualKey
             }
-          }
-          // 草稿可能刚经过权威读回；只在实际发出整表时同步该次提交的兜底槽位。
-          if (entry.beforeFallbackKey != null) {
-            const fallback = { ...entry.rules.find(rule => rule.model === MODEL_UNROUTED),
-              [DRAFT_SLOT]: allocateSlot(), [AUTO_FALLBACK]: true }
-            setRules(previous => previous.some(rule => rule.model === MODEL_UNROUTED) || !previous.length
-              ? previous : [...previous, fallback])
           }
           let result
           try {
             result = await requestPost(ENDPOINTS.pricing, { rules: entry.rules })
           } catch (error) {
+            if (draftGeneration !== pricingGeneration) return null
             // 请求没拿到回包:写入结果未知,下次提交前必须先读回核对
             pricingWriteUncertain = true
             throw error
           }
+          if (draftGeneration !== pricingGeneration) return null
           pricingWriteUncertain = !result.ok || !validPricing(result.value)
           if (pricingWriteUncertain) throw new Error(result.message || t('pricing.invalidResponse'))
           committed.current = result.value.rules
@@ -7502,6 +7528,20 @@ ${HUD_CSS}
         setRules(pricingDraftOf(rows, allocateSlot))
       }
 
+      // 正常发布不抢其他编辑器的草稿；只有坏表及其恢复需要同步切换整个编辑器。
+      useEffect(() => {
+        const onPricing = (value, refresh, recovered) => {
+          if (value && !recovered) return
+          setRuleEditor(null)
+          setSaveError('')
+          restorePublished(value?.rules ?? [])
+          setFailure(value ? null : 'invalid')
+          setPhase(value ? PRICING_STATE_READY : PRICING_STATE_UNAVAILABLE)
+        }
+        pricingListeners.add(onPricing)
+        return () => pricingListeners.delete(onPricing)
+      }, [])
+
       useEffect(() => {
         let alive = true
         const load = async () => {
@@ -7522,18 +7562,12 @@ ${HUD_CSS}
         return () => { alive = false }
       }, [loadAttempt])
 
-      // 普通模型的首笔请求发出时，草稿已包含独立的兜底槽，即使回包未到也结束首次设置。
-      const canSetInitialFallback = ruleEditor?.creating && ruleEditor.before.length === 0 && loadedRules?.length === 0
-        && !publishedRules?.length && rules.every(rule => ruleEditor.slots.includes(rule[DRAFT_SLOT]))
-      const confirmInitialFallback = canSetInitialFallback && activeModel === MODEL_UNROUTED
-      const change = useMemo(() => (dirty || checking) && rules ? preparePricingChange(rules, ruleEditor, configuredBeforeEdit, canSetInitialFallback, editsFallback(ruleEditor)) : null,
-        [dirty, checking, rules, ruleEditor, configuredBeforeEdit, canSetInitialFallback])
+      const change = useMemo(() => (dirty || checking) && rules ? preparePricingChange(rules, ruleEditor, configuredBeforeEdit) : null,
+        [dirty, checking, rules, ruleEditor, configuredBeforeEdit])
       const errors = checking && change ? change.errors : new Map()
       const validationMessage = checking && change?.issue ? t(change.issue, { model: change.model }) : ''
       // 点保存/完成时才算一次「检查」:此前既不报错也不写
-      const pendingChange = dirty && rules
-        ? preparePricingChange(rules, ruleEditor, configuredBeforeEdit, canSetInitialFallback, editsFallback(ruleEditor))
-        : null
+      const pendingChange = dirty ? change : null
       // checking 只表示「已点过保存/完成、结果显示中」,不是忙碌态:校验失败后用户仍可改可再点
       const busyList = !ruleEditor && saving
 
@@ -7577,7 +7611,7 @@ ${HUD_CSS}
       const commit = async (entry, done) => {
         const startedAt = editedAtRef.current
         try {
-          await writeOnce(entry)
+          if (await writeOnce(entry) === null) return
         } catch (error) {
           if (aliveRef.current) setSaveError(error?.message ?? String(error))
           return
@@ -7677,14 +7711,14 @@ ${HUD_CSS}
         },
       })
       const editorProps = ruleEditor && {
-        creating: ruleEditor.creating, canSetInitialFallback, fallbackLocked: editsFallback(ruleEditor),
+        creating: ruleEditor.creating, fallbackLocked: editsFallback(ruleEditor),
         currency, errors, t, saving, validationMessage, saveFeedback, actions,
         canDone: !saving,
         onCancel: closeRuleEditor, onDone: finishEditor, onRemove: removeActive,
       }
       const editorPanel = !status && ruleEditor && activeLayers.length ? h(PricingModelForm, {
         ...editorProps, layers: activeLayers, suggestions, configuredModels: configuredBeforeEdit,
-        currencyPicker: ruleEditor.before.length ? null : currencyPicker,
+        currencyPicker: ruleEditor.before.every(isPricingFallback) ? currencyPicker : null,
         canAddLayer: !ruleEditor.creating || activeLayers.length > 1 || Boolean(change?.entry),
       }) : null
       const views = {
@@ -7695,24 +7729,23 @@ ${HUD_CSS}
         }) : null,
         rules: analysis ? (editorPanel ?? listPanel) : null,
       }
-      // 存量规则无法渲染时,重试只会重复失败:另给清空出口,走空表(等价未配置)自救。
+      // 存量规则无法渲染时才允许重置为默认价表。
       // 请求失败态不给该出口——那时原表可能完好,误清即不可恢复
       const resetPricing = async () => {
+        if (cached || failure !== 'invalid' || draftGeneration !== pricingGeneration) return
         setPhase(null)
         setSaveError('')
         const result = await requestPost(ENDPOINTS.pricing, { rules: [] })
-        if (!aliveRef.current) return
+        if (!aliveRef.current || draftGeneration !== pricingGeneration) return
         if (!result.ok || !validPricing(result.value)) {
           setSaveError(result.message || t('pricing.invalidResponse'))
           setFailure('transport')
           setPhase(PRICING_STATE_UNAVAILABLE)
           return
         }
-        // 直接用写回的空表进入可用态,不再二次取价
-        restorePublished(result.value.rules)
+        restorePublished(applyPricingValue(result.value, true).rules)
         setFailure(null)
         setPhase(PRICING_STATE_READY)
-        applyPricingValue(result.value, true)
         hudRefresh({ force: true }).catch(() => {})
       }
       const statusPanel = status ? h('div', { className: 'ud-empty' },
@@ -8673,11 +8706,12 @@ ${HUD_CSS}
     // 成本护栏设置卡:预算配置读写 /budget,状态行读同端点的 status(宿主 budget 读数)
     function GuardSection({ t = defaultT }) {
       const { rules: pricingRules } = usePricing()
-      const currency = aggregateCurrencyOf(pricingRules) || CURRENCIES[0]
+      const currency = aggregateCurrencyOf(pricingRules)
       const [toggleFailure, toggle] = useFeatureToggle(t)
       const [open, setOpen] = useState(false)
       const [loaded, setLoaded] = useState(false)
-      const [status, setStatus] = useState(null)
+      const [reading, setReading] = useState(null)
+      const status = reading?.status
       // 草稿与已落盘配置分开:未点保存的编辑只改草稿,任何时刻都不写宿主
       const [draft, setDraft] = useState(null)
       const [persisted, setPersisted] = useState(null)
@@ -8750,7 +8784,7 @@ ${HUD_CSS}
       const applyPayload = (value, retainDraft = false) => {
         if (!value || typeof value !== 'object') return false
         const next = normalizeConfig(value.config)
-        setStatus(value.status ?? null)
+        setReading(value)
         setPersisted({ config: next, text: draftOf(next) })
         if (!retainDraft) {
           setDraft(draftOf(next))
@@ -8761,7 +8795,7 @@ ${HUD_CSS}
       }
 
       const load = async () => {
-        const result = await requestGet(COST_ENDPOINTS.budget)
+        const result = await readBudget()
         if (!aliveRef.current) return
         if (!applyPayload(result.ok ? result.value : null)) {
           setFailure(result.message || t('guardUnavailable'))
@@ -8785,8 +8819,7 @@ ${HUD_CSS}
 
       // 周期或额度变化后快照会重算:这里跟着更新状态行,不用重进设置页
       useEffect(() => {
-        const live = snapshot?.budget?.status
-        if (live) setStatus(live)
+        if (snapshot) setReading(snapshot.budget ?? null)
       }, [snapshot])
 
       const save = async () => {
@@ -8823,7 +8856,7 @@ ${HUD_CSS}
         if (savedTimerRef.current) clearTimeout(savedTimerRef.current)
         savedTimerRef.current = setTimeout(() => setSaved(false), GUARD_SAVED_NOTICE_MS)
         // POST 只回配置,状态读数要再取一次才能就地刷新;摘要条按新限额决定显示与否
-        const refreshed = await requestGet(COST_ENDPOINTS.budget)
+        const refreshed = await readBudget()
         if (aliveRef.current && refreshed.ok) applyPayload(refreshed.value, true)
         hudRefresh({ force: true }).catch(() => {})
       }
@@ -8846,11 +8879,10 @@ ${HUD_CSS}
         ? `${approx ? COST_APPROX : ''}${formatCost(value, currency)}`
         : COST_PLACEHOLDER)
       const hoursText = (hours) => (Number.isFinite(hours) ? hours.toFixed(1) : COST_PLACEHOLDER)
-      const badge = !features.guard
-        ? 'off'
-        : status?.action === 'block'
-          ? 'danger'
-          : status?.action === 'warn' || status?.action === 'degrade' ? 'warn' : 'ok'
+      const tripped = reading?.guard?.action === 'block'
+      const exceeded = status?.budgets?.some(item => item.state === 'exceeded')
+      const badge = !features.guard ? 'off' : tripped || exceeded ? 'danger' : status?.action === 'warn' ? 'warn' : 'ok'
+      const badgeKey = badge === 'danger' && !tripped ? 'guardStateExceeded' : GUARD_STATE_LABELS[badge]
 
       const statusRow = () => {
         // 折叠头已经写了「已关闭」,这里不再挂同样的徽标;额度数字照常给,
@@ -8880,7 +8912,7 @@ ${HUD_CSS}
             h('span', { className: 'ud-guard-status-item' }, t('guardNoStatus')))
         }
         return h('div', { className: 'ud-guard-status' },
-          h('span', { className: cx('ud-guard-badge', `ud-guard-badge--${badge}`) }, t(GUARD_STATE_LABELS[badge])),
+          h('span', { className: cx('ud-guard-badge', `ud-guard-badge--${badge}`) }, t(badgeKey)),
           limitItems ?? h('span', { className: 'ud-guard-status-item' }, t('guardNoLimit')))
       }
 
@@ -8939,7 +8971,7 @@ ${HUD_CSS}
       return h(SectionFold, {
         title: t('guard'),
         description: t('guardSectionDesc'),
-        summary: loaded && status ? t(GUARD_STATE_LABELS[badge]) : undefined,
+        summary: loaded ? t(features.guard && !status ? 'guardNoStatus' : badgeKey) : undefined,
         open,
         onToggle: () => setOpen((value) => !value),
       }, h(React.Fragment, null,
@@ -8947,6 +8979,7 @@ ${HUD_CSS}
         loaded && draft
           ? h('div', { className: 'ud-guard-block' },
               statusRow(),
+              features.guard && reading?.guard?.installed === false ? h('p', { className: 'ud-guard-hint' }, t('guardNoInterceptor')) : null,
               h(StatsLineOptionRow, {
                 labelKey: 'guardEnable', descKey: 'guardEnableDesc',
                 checked: features.guard,
@@ -8960,10 +8993,10 @@ ${HUD_CSS}
                 actionField('monthly'),
                 ratioField(),
                 modelField()),
-              h(StatsLineOptionRow, {
+              guardNoticeAvailable ? h(StatsLineOptionRow, {
                 labelKey: 'guardNotify', descKey: 'guardNotifyDesc',
                 checked: draft.notify, onToggle: (value) => patchDraft({ notify: value }), t,
-              }),
+              }) : h('p', { className: 'ud-guard-hint' }, t('guardNotifyUnavailable')),
               h('div', { className: 'ud-guard-actions' },
                 h('button', {
                   type: 'button', className: 'ud-btn ud-btn--text', disabled: saving || !dirty,
@@ -9231,21 +9264,44 @@ ${HUD_CSS}
     const HUD_MINUTES_PER_HOUR = 60
     const HUD_HOURS_INT_THRESHOLD = 10
     const HUD_HOURS_SCALE = 10
-    const HUD_ACTION_LABELS = {
-      warn: 'hudActionWarn',
-      degrade: 'hudActionDegrade',
-      block: 'hudActionBlock',
+    // action 是请求前的建议，不是某次请求的执行回执。
+    function hudBudgetTone(status) {
+      const budgets = status?.budgets
+      if (!Array.isArray(budgets) || !budgets.length) return 'muted'
+      if (budgets.some(item => item.state === 'exceeded')) return 'danger'
+      if (budgets.some(item => item.state === 'warn')) return 'warn'
+      return budgets.every(item => item.state === 'ok') ? 'ok' : 'muted'
     }
-    const HUD_ACTION_CLASSES = {
-      warn: 'ud-hud-badge ud-hud-badge--warn',
-      degrade: 'ud-hud-badge ud-hud-badge--warn',
-      block: 'ud-hud-badge ud-hud-badge--danger',
-    }
+
     const HUD_SCOPE_LABELS = { daily: 'hudDailyLimit', monthly: 'hudMonthlyLimit' }
     const HUD_STATE_CLASSES = {
       ok: '',
       warn: ' ud-hud-budget-fill--warn',
       exceeded: ' ud-hud-budget-fill--danger',
+    }
+
+    // 护栏卡和摘要共用页面范围的超限沿。未知快照不能证明已回落。
+    const guardNoticeAvailable = typeof tools.toast?.show === 'function'
+    let guardNotified = false
+    let budgetReadSeq = 0
+    const readBudget = async () => {
+      const seq = ++budgetReadSeq
+      const result = await requestGet(COST_ENDPOINTS.budget)
+      if (!result.ok || seq !== budgetReadSeq || !guardNoticeAvailable || !hudListeners.size) return result
+      const { active, config, status } = result.value ?? {}
+      if (!Array.isArray(status?.budgets) || !status.budgets.length) return result
+      if (status.budgets.every(item => item?.state === 'ok' || item?.state === 'warn')) guardNotified = false
+      if (!guardNotified && active && config?.enabled && config.notify && status.enabled && featuresValue?.guard !== false
+        && document.visibilityState === 'visible' && status.budgets.some(item => item?.state === 'exceeded')) {
+        try {
+          const t = clientCtx?.locale?.bind?.(LOCALE_NS) ?? defaultT
+          tools.toast.show(t('guardOverLimit'), { kind: 'warn' })
+          guardNotified = true
+        } catch (error) {
+          console.warn('[usage-dash] 页内超限提醒不可用', error)
+        }
+      }
+      return result
     }
 
     let hudSnapshot = null
@@ -9284,7 +9340,7 @@ ${HUD_CSS}
         const startedAt = Date.now()
         const [summary, budget] = await Promise.all([
           requestGet(COST_ENDPOINTS.summary),
-          requestGet(COST_ENDPOINTS.budget),
+          readBudget(),
         ])
         // 预算端点随 Guard 门控注册,不可用时按未配置处理,不拖垮费用读数
         if (budget.ok) hudBudgetAt = Date.now()
@@ -9774,9 +9830,10 @@ ${HUD_CSS}
         return h('p', { className: snapshot?.error ? 'ud-hud-error' : 'ud-hud-empty' },
           snapshot?.error ? t('hudError') : t('hudLoading'))
       }
-      const status = snapshot?.budget?.status ?? null
-      const evaluation = status
+      const evaluation = snapshot?.budget?.status
       const budgets = Array.isArray(evaluation?.budgets) ? evaluation.budgets : []
+      const tone = hudBudgetTone(evaluation)
+      const noInterceptor = snapshot?.budget?.guard?.installed === false
       const currency = hudCurrencyOf(summary)
       const rateText = currency === null || !Number.isFinite(summary.ratePerHour) ? COST_PLACEHOLDER : `${formatCostCompact(summary.ratePerHour, currency)}/h`
       const rateExact = rateText === COST_PLACEHOLDER ? null : `${formatCost(summary.ratePerHour, currency)}/h`
@@ -9803,10 +9860,12 @@ ${HUD_CSS}
           card('cache', t('hudCacheHit'), cacheText, null, null, t('hudTipCacheDesc'))),
         h(WorkspaceUsagePanel, { key: 'workspace-usage', t, embedded: true }),
         currency === null ? h('p', { className: 'ud-hud-note', key: 'noPricing' }, t('hudNoPricing')) : null,
-        budgets.length === 0 || features.guard !== true ? null : h('section', { className: 'ud-hud-section', key: 'budget' },
+        features.guard !== true || (!budgets.length && !noInterceptor) ? null : h('section', { className: 'ud-hud-section', key: 'budget' },
           h('div', { className: 'ud-hud-section-head' },
             h('span', null, t('hudBudgetTitle')),
-            evaluation.action === 'none' ? null : h('span', { className: HUD_ACTION_CLASSES[evaluation.action] }, t(HUD_ACTION_LABELS[evaluation.action]))),
+            tone === 'danger' || tone === 'warn' ? h('span', { className: `ud-hud-badge ud-hud-badge--${tone}` },
+              t(tone === 'danger' ? 'guardStateExceeded' : 'hudBudgetWarn')) : null),
+          noInterceptor ? h('p', { className: 'ud-hud-note' }, t('guardNoInterceptor')) : null,
           budgets.map((item) => hudBudgetRow(item, evaluation, currency, t))),
         h('section', { className: 'ud-hud-section', key: 'spark' },
           h('div', { className: 'ud-hud-section-head' }, h('span', null, t('hudSparkTitle'))),
@@ -9873,12 +9932,7 @@ ${HUD_CSS}
       if (text === null) return null
       const tooltip = hudDockTooltipOf(summary, status, t, features.guard, live)
       if (tooltip === null) return null
-      const tone = status?.action === 'block'
-        ? 'danger'
-        : status?.action === 'warn' || status?.action === 'degrade'
-          ? 'warn'
-          : status?.enabled === true ? 'ok' : 'muted'
-      // 圆点表示成本状态:熔断红、预警黄、正常绿;护栏关闭又没有预警时没有状态可表示,不画
+      const tone = features.guard && status?.enabled ? hudBudgetTone(status) : 'muted'
       return h('span', { onMouseEnter: live.enter, onMouseLeave: live.stop, onFocus: live.enter, onBlur: live.stop },
         h(HintText, { ...tooltip, className: 'ud-hud-dock', tipClassName: 'ud-hud-tip', tag: 'span' },
           h('span', { className: 'ud-hud-dock-button' },

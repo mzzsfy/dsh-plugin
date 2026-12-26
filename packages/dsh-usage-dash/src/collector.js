@@ -288,6 +288,31 @@ export class UsageFold {
     return `${data.turn}:${data.step}`
   }
 
+  // 尝试值在旧模型、时段或工作区入账时，不能只把差额记在完成位置。
+  foldForStore(event, modelOf, workspaceOf) {
+    const key = this.keyOf(event)
+    const prior = event.type === 'assistant/message' && this.seenSources.get(key) === 'assistant/attempt'
+      ? this.seen.get(key) : null
+    const sample = this.fold(event)
+    if (!sample) return []
+    const workspaceId = workspaceOf()
+    if (!sample.turn) sample.model = modelOf()
+    const current = this.seen.get(key)
+    if (current && event.type === 'assistant/attempt' && !Object.hasOwn(current, 'workspaceId')) {
+      current.model = sample.model
+      current.workspaceId = workspaceId
+    }
+    if (!prior || prior === current || (prior.time === sample.time && prior.model === sample.model && prior.workspaceId === workspaceId)) {
+      return [{ sample, workspaceId }]
+    }
+    const reversal = { time: prior.time, model: prior.model }
+    for (const field of ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens']) {
+      reversal[field] = -prior[field]
+      sample[field] = current[field]
+    }
+    return [{ sample: reversal, workspaceId: prior.workspaceId }, { sample, workspaceId }]
+  }
+
   fold(event) {
     if (event.type === 'turn/end') {
       // 一个 turn 恰好结束一次,失败轮也发,无需去重键
@@ -566,14 +591,14 @@ export class UsageCollector {
         fromSource = refOf(event.data?.message?.source)
         if (fromSource !== undefined) this.routes.set(sid, fromSource)
       }
-      const sample = this.foldFor(sid).fold(event)
-      if (!sample) return
-      // turn 标记落合成行不归因;其余样本先取本调用 source,再取会话路由
-      if (!sample.turn) sample.model = fromSource ?? this.routeFor(sid)
-      const workspaceId = this.workspaceOf(sid, session?.header)
-      void this.store.record(sample, { live: true, workspaceId }).catch((error) => {
-        this.pushLog('record', error?.message ?? String(error))
-      })
+      const entries = this.foldFor(sid).foldForStore(event, () => fromSource ?? this.routeFor(sid), () => this.workspaceOf(sid, session?.header))
+      if (!entries.length) return
+      for (const entry of entries) {
+        void this.store.record(entry.sample, { live: true, workspaceId: entry.workspaceId }).catch((error) => {
+          this.pushLog('record', error?.message ?? String(error))
+        })
+      }
+      const { sample, workspaceId } = entries.at(-1)
       // 会话索引主/子分列:派生会话的回合/请求/token 照常统计,索引进子代理列。
       // 不分类会让子会话混进主计数(口径缺陷),丢弃则子代理数永远缺失
       if (sid !== UNKNOWN_SESSION_ID) {
@@ -799,11 +824,10 @@ export class UsageCollector {
                 const ref = refOf(event.data?.message?.source)
                 if (ref !== undefined) route = ref
               }
-              const sample = fold.fold(event)
-              if (sample) {
-                if (!sample.turn) sample.model = route || undefined
-                await this.store.record(sample, { workspaceId })
-                await this.store.recordSession(header.id, sample.time, { workspaceId, subagent: derived })
+              const entries = fold.foldForStore(event, () => route || undefined, () => workspaceId)
+              if (entries.length) {
+                for (const entry of entries) await this.store.record(entry.sample, { workspaceId: entry.workspaceId })
+                await this.store.recordSession(header.id, event.time, { workspaceId, subagent: derived })
                 sawSample = true
               }
             }

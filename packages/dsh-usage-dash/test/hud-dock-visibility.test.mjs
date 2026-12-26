@@ -22,10 +22,12 @@ function hudFixture(snapshot, features) {
     useEffect() {}, useMemo: fn => fn(), useCallback: fn => fn(), useId: () => 'tip',
   }
   const window = { __ModuleLoader__: { load: entry => { factory = entry.factory } } }
-  const source = CLIENT_SOURCE.replace(INJECT_HOOK, `      __test: { HudDockLine, applyFeatures, statsLineState, hudSparkGeometry, hudDockTooltipOf },
+  const source = CLIENT_SOURCE.replace(INJECT_HOOK, `      __test: { HudDockLine, applyFeatures, statsLineState, hudSparkGeometry, hudDockTooltipOf, setSnapshot: next => { hudSnapshot = next } },
 ${INJECT_HOOK}`)
   new Function('window', 'localStorage', 'document', 'fetch', source)(window, { getItem: () => null, setItem() {} }, {}, () => Promise.reject())
-  return factory(name => (name === 'react' ? React : {})).__test
+  const api = factory(name => (name === 'react' ? React : {})).__test
+  api.setSnapshot(snapshot ?? null)
+  return api
 }
 
 function renderDock(snapshot, features = { dock: true, guard: true }, live = null) {
@@ -53,6 +55,25 @@ const budgetWith = (limit, enabled = true, spent = 0) => ({
     budgets: limit > 0 ? [{ scope: 'daily', limit, spent, remaining: Math.max(0, limit - spent), ratio: spent / limit, state: 'ok', action: 'none' }] : [],
     eta: null,
   },
+})
+
+test('COST-12b 输入区状态点按实际读数区分超限和预警，关闭或无读数不冒充正常', () => {
+  const { HudDockLine, applyFeatures, setSnapshot } = hudFixture()
+  const toneOf = (state, guard = true) => {
+    const budget = budgetWith(state ? 50 : 0)
+    if (state) budget.status.budgets[0].state = state
+    budget.status.action = state === 'exceeded' || state === 'warn' ? 'warn' : 'none'
+    setSnapshot({ summary: summaryWith('¥'), budget })
+    applyFeatures({ guard })
+    const tree = HudDockLine({ t })
+    assert.match(textOf(tree), /今日/)
+    return JSON.stringify(tree).match(/ud-hud-dock-dot--(\w+)/)?.[1]
+  }
+  assert.equal(toneOf('exceeded'), 'danger')
+  assert.equal(toneOf('warn'), 'warn')
+  assert.equal(toneOf('ok'), 'ok')
+  assert.equal(toneOf(null), undefined)
+  assert.equal(toneOf('exceeded', false), undefined)
 })
 
 test('既无定价也无预算时乘积为 null,整行不渲染', () => {

@@ -13,7 +13,7 @@ import { MAX_SLOTS, SYNTHETIC_WORKSPACE_MIN_SESSIONS, aggregateRange, attachCost
 import { CYCLE_DEFAULT, cycleWindowOf } from './cycle.js'
 import { buildBudgetStatus, buildSummary } from './summary.js'
 import { simulateWhatIf } from './whatif.js'
-import { CURRENCIES, CONDITION_KINDS, UNIT_PER_MILLION, isTwoSegmentModel } from './pricing.js'
+import { pricingRulesSchema } from './pricing-store.js'
 import { FEATURE_KEYS, normalizeFeatures } from './features.js'
 import {
   GRANULARITY_DAILY,
@@ -81,42 +81,6 @@ const METHOD_GET = 'GET'
 const METHOD_POST = 'POST'
 const QUERY_SEPARATOR = /[?#]/
 const EMPTY_BUCKET = ''
-
-// 定价规则 wire 契约:kind 判别取 pricing 模块常量,单一来源;未知键由 zod 剥离
-const WEEKDAY_MIN = 0
-const WEEKDAY_MAX = 6
-
-const CONDITION_FIELD_SCHEMAS = {
-  dailyWindow: { from: z.string(), to: z.string() },
-  weekdays: { days: z.array(z.number().int().min(WEEKDAY_MIN).max(WEEKDAY_MAX)) },
-  monthDays: { from: z.number().int(), to: z.number().int() },
-  dateRange: { from: z.string(), to: z.string() },
-}
-
-const conditionSchema = z.union(
-  CONDITION_KINDS.map((kind) => z.object({ kind: z.literal(kind), ...CONDITION_FIELD_SCHEMAS[kind] })),
-)
-
-const pricingRuleShape = z.object({
-  // 模型键强制两段式 vendor/model(段可通配),单段旧形态提交即拒
-  model: z.string().refine(isTwoSegmentModel),
-  unit: z.literal(UNIT_PER_MILLION).optional(),
-  currency: z.enum(CURRENCIES).nullable(),
-  price: z.object({
-    input: z.number().min(0),
-    output: z.number().min(0),
-    cacheRead: z.number().min(0),
-    cacheWrite: z.number().min(0),
-  }),
-  conditions: z.array(conditionSchema),
-})
-
-const pricingRulesSchema = z.array(pricingRuleShape).refine(
-  // 表级单币约束(F15):定价聚合按数值直接相加,混币相加无意义;
-  // 非空币种全表必须同一种(null 视为未指定,不参与币种一致对账)
-  (rules) => new Set(rules.map((rule) => rule.currency).filter((c) => c !== null)).size <= 1,
-  { message: '定价表必须单币种:非空 currency 全表一致' },
-)
 
 // 开关全量提交:缺键即视为非法,避免半套开关被当成"其余关闭"静默落盘
 const featuresSchema = z.object(
@@ -302,7 +266,8 @@ const pricingHandler = (deps) => async (req, res) => {
   const pricing = deps.pricing
   if (!pricing?.active) throw usageError(HTTP_STATUS_UNAVAILABLE, MESSAGE_PRICING_UNAVAILABLE)
   if ((req.method ?? METHOD_GET) === METHOD_GET) {
-    writeJson(res, { ok: true, value: { revision: pricing.revision(), rules: pricing.rules() } })
+    const value = pricing.invalid ? { revision: pricing.revision(), invalid: true } : { revision: pricing.revision(), rules: pricing.rules() }
+    writeJson(res, { ok: true, value })
     return
   }
   const parsed = pricingRulesSchema.safeParse((await readJsonBody(req))?.rules)
@@ -435,8 +400,8 @@ const whatifHandler = (deps) => async (req, res) => {
     now: deps.now(),
     options: {
       targetModel: params.get('targetModel') ?? '',
-      targetHitRate: Number(params.get('targetHitRate')),
-      shiftRatio: Number(params.get('shiftRatio')),
+      targetHitRate: Number(params.get('targetHitRate')?.trim() || undefined),
+      shiftRatio: Number(params.get('shiftRatio')?.trim() || undefined),
     },
   })
   writeJson(res, { ok: true, value: { ...outcome, from, to } })

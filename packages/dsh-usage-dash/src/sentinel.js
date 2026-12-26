@@ -3,6 +3,7 @@
 // 可复核的证据数值,不做"可能/也许"式猜测。
 
 import { costOf, matchPrice } from './pricing.js'
+import { isDerivedSessionHeader } from './session-kind.js'
 import {
   DEFAULT_MINUTE_RETENTION_DAYS,
   GRANULARITY_DAILY,
@@ -421,13 +422,6 @@ async function readRecentContext(deps, rules, nowMs) {
   }
 }
 
-function isSubagentSession(session) {
-  const header = session?.header ?? session
-  if (!header || typeof header !== 'object') return false
-  if (header.origin === 'subagent') return true
-  return Boolean(header.parentSession) && (Number(header.delegationDepth) >= 1)
-}
-
 // 挂载点:持有事件表与基线缓存,向路由暴露 status/ack;定时器随 ctx.effect 释放
 export function installSentinel(ctx, deps = {}) {
   const state = {
@@ -603,8 +597,8 @@ export function installSentinel(ctx, deps = {}) {
   const onSessionEvent = (session, event) => {
     if (!event || typeof event !== 'object') return
     if (event.type !== 'user/message' && event.type !== 'turn/start') return
-    // 子 agent 的 turn/start 不是用户输入,不能刷新静默计时
-    if (event.type === 'turn/start' && isSubagentSession(session)) return
+    // 子代理的委派提示与回合开始都不是用户活动。
+    if (isDerivedSessionHeader(session?.header ?? session)) return
     const at = Number.isFinite(event.time) ? event.time : now()
     lastInputAt = lastInputAt === null ? at : Math.max(lastInputAt, at)
   }

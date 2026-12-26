@@ -18,7 +18,6 @@ import {
 } from './cycle.js'
 import { normalizeFeatures, featureOn } from './features.js'
 import { installGuard } from './guard.js'
-import { normalizePricingRules } from './pricing.js'
 import { sharedPricingStore } from './pricing-store.js'
 import { DEFAULT_SENTINEL_CONFIG, installSentinel, normalizeSentinelConfig } from './sentinel.js'
 import { modelUsageProjectionDefinition } from './session-models.js'
@@ -108,16 +107,20 @@ export const Config = SETTINGS_SCHEMA.volatile()
 // 先写域再删键:域写失败保留 profile 原文下次重试;删键失败时域已有记录,
 // 下轮跳过导入只重试删键,不会用旧配置覆盖用户后来在新编辑器里改的价格
 async function migrateProfilePricing({ ctx, editor, entry, pricingStore }) {
-  const rules = normalizePricingRules(entry?.options?.config?.pricing?.rules)
-  if (rules.length > 0) await pricingStore.importLegacy(rules)
+  const rules = entry.options.config.pricing?.rules
+  await pricingStore.importLegacy(rules)
+  if (pricingStore.invalid) return false
   if (!editor || typeof editor.edit !== 'function') {
     ctx.logger?.warn('usage-dash: configEditor 缺席,profile 旧定价节未清理')
     return false
   }
-  await editor.edit(entry, (current) => {
+  // 清理配置与价格就绪无关，不能让编辑器队列阻塞全部用量接口。
+  void Promise.resolve().then(() => editor.edit(entry, (current) => {
     const next = { ...current }
     delete next.pricing
     return next
+  })).catch((error) => {
+    ctx.logger?.warn(`usage-dash: profile 旧定价节未清理 ${error instanceof Error ? error.message : String(error)}`)
   })
   return true
 }
@@ -170,15 +173,23 @@ export function apply(ctx, config) {
   // 定价能力门面:规则表落 usage_pricing 域,读同步取域内快照,写串行自增
   // revision;域打开失败时定价读写均返回不可用
   const pricingStore = sharedPricingStore(ctx.storageDomain)
+  let importFailed = false
+  const pricingReady = Object.hasOwn(ctx.fiber?.entry?.options?.config ?? {}, 'pricing')
+    ? migrateProfilePricing({ ctx, editor: ctx.get('configEditor'), entry: ctx.fiber.entry, pricingStore }).catch((error) => {
+        importFailed = !pricingStore.hasRecord()
+        ctx.logger?.warn(`usage-dash: 定价规则迁移失败 ${error instanceof Error ? error.message : String(error)}`)
+      })
+    : pricingStore.readyPromise()
   const pricing = {
     // 派生自域状态:ready 之前与降级态均为 false,不依赖微任务注册顺序
     get active() {
-      return pricingStore.opened
+      return pricingStore.opened && !importFailed
     },
-    ready: () => pricingStore.readyPromise(),
-    rules: () => pricingStore.rules(),
+    get invalid() { return pricingStore.invalid },
+    ready: () => pricingReady,
+    rules: () => importFailed ? [] : pricingStore.rules(),
     revision: () => pricingStore.revision(),
-    replace: async (rules) => pricingStore.replace(normalizePricingRules(rules)),
+    replace: (rules) => pricingStore.replace(rules),
   }
   void pricingStore.readyPromise().then(() => {
     if (pricingStore.degradation === undefined) return
@@ -187,18 +198,6 @@ export function apply(ctx, config) {
       : String(pricingStore.degradation)
     ctx.logger?.warn(`usage-dash: 定价规则存储不可用 ${detail}`)
   })
-  // 存量 profile 配置节里的定价规则一次性迁移:只依赖条目原文与 profile 编辑能力,
-  // 与 settings 注入解耦(settings 缺席时价格不能凭空失效)
-  if (Object.hasOwn(ctx.fiber?.entry?.options?.config ?? {}, 'pricing')) {
-    void migrateProfilePricing({
-      ctx,
-      editor: ctx.get('configEditor'),
-      entry: ctx.fiber?.entry,
-      pricingStore,
-    }).catch((error) => {
-      ctx.logger?.warn(`usage-dash: 定价规则迁移失败 ${error instanceof Error ? error.message : String(error)}`)
-    })
-  }
   // 预算能力门面:与 pricing 同形态,settings 激活前 active=false(路由拒写、只读空值)
   const budget = {
     active: false,

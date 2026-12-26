@@ -102,6 +102,16 @@ export const normalizePricingRules = (rules) => {
   })
 }
 
+// 只对校验通过的价表补齐，不能把读取失败或坏表解释为新装。
+export const completePricingRules = (input) => {
+  const rules = normalizePricingRules(input)
+  if (!rules.some(rule => rule.model === GLOBAL_DEFAULT_MODEL && !rule.conditions?.length)) {
+    const currency = rules.length ? rules.find(rule => rule.currency)?.currency ?? null : CURRENCIES[0]
+    rules.push({ model: GLOBAL_DEFAULT_MODEL, currency, conditions: [], price: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } })
+  }
+  return rules
+}
+
 // 规则以首个斜杠分段,其后的斜杠属于型号。
 export const splitRuleSegments = (pattern) => {
   if (typeof pattern !== 'string') return null

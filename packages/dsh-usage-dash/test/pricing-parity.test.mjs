@@ -11,6 +11,7 @@ import {
   conditionMatches as hostConditionMatches,
   isTwoSegmentModel as hostIsTwoSegmentModel,
   normalizePricingRules as hostNormalizePricingRules,
+  completePricingRules,
   resolvePricingRule as hostResolvePricingRule,
   UNIT_PER_MILLION as hostUnitPerMillion,
   CURRENCIES as hostCurrencies,
@@ -88,6 +89,22 @@ const CONDITION_VECTORS = [
 
 const priceOf = (input) => ({ input, output: 0, cacheRead: 0, cacheWrite: 0 })
 const ruleOf = (model, input, conditions = []) => ({ model, currency: '¥', price: priceOf(input), conditions })
+
+test('COST-01 前后端完整价表同源：补无条件全局价，保持币种和已有规则顺序', () => {
+  const zero = ruleOf('*/*', 0)
+  const timed = { ...ruleOf('*/*', 7, [{ kind: 'weekdays', days: [0] }]), currency: '$' }
+  for (const [input, expected] of [
+    [[], [zero]],
+    [[timed], [timed, { ...zero, currency: '$' }]],
+    [[ruleOf('p/m', 1)], [ruleOf('p/m', 1), zero]],
+    [[ruleOf('*/*', 2), zero], [ruleOf('*/*', 2)]],
+    [[zero, ruleOf('*/*', 2)], [zero]],
+    [[{ ...zero, currency: null }], [{ ...zero, currency: null }]],
+  ]) {
+    assert.deepEqual(completePricingRules(input), expected)
+    assert.deepEqual(core.completePricingRules(input), expected)
+  }
+})
 
 const MATCH_SUNDAY_1000 = [2026, 2, 15, 10, 0]
 

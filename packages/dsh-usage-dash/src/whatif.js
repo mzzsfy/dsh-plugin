@@ -129,7 +129,7 @@ export function simulateWhatIf(input) {
   const options = normalizeOptions(input?.options)
   const now = input?.now
 
-  if (rules.length === 0 || models.length === 0) {
+  if (models.length === 0) {
     return { baseline: 0, currency, scenarios: WHATIF_SCENARIOS.map(emptyScenario) }
   }
 

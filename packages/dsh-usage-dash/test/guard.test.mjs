@@ -404,6 +404,93 @@ test('Given 配置变更 When 请求 Then 读数缓存作废并重新判定', as
   assert.equal(guard.status().action, 'none')
 })
 
+test('COST-02 价格不可用时无预算判定，不冒充正常', async () => {
+  const deps = makeDeps({ spent: null, rules: [] })
+  const harness = makeCtx()
+  const guard = installGuard(harness.ctx, deps)
+  await guard.refresh()
+  assert.equal(guard.status().evaluation, null)
+  assert.equal(callStream(harness.listeners).called, true)
+})
+
+for (const change of ['改价', '提额', '跨日']) {
+  test(`COST-03 已熔断后${change}，不能继续沿用旧窗口拦截`, async () => {
+    let revision = 1, now = Date.UTC(2026, 10, 15, 23, 59, 59), limit = 50, spent = 60
+    const deps = makeDeps({ config: () => configOf({ daily: { limit, action: 'block' } }), spent: () => spent, now: () => now })
+    deps.pricing.revision = () => revision
+    const harness = makeCtx()
+    const guard = installGuard(harness.ctx, deps)
+    await guard.refresh()
+    assert.throws(() => callStream(harness.listeners), { code: BUDGET_EXCEEDED_CODE })
+    if (change === '提额') limit = 100
+    else {
+      if (change === '跨日') now += 1000
+      else revision++
+      spent = 0
+    }
+    assert.equal(callStream(harness.listeners).called, true)
+    await guard.refresh()
+    assert.equal(guard.status().evaluation.budgets[0].spent, spent)
+    assert.equal(guard.status().blockedAt, null)
+  })
+}
+
+test('COST-03 改价时新读数不等旧查询，旧查询迟到不重新熔断', async () => {
+  const pending = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  let revision = 1
+  const deps = makeDeps({ config: configOf({ daily: { limit: 50, action: 'block' } }) })
+  deps.pricing.revision = () => revision
+  deps.spent = () => { started.resolve(); return revision === 1 ? pending.promise : spentOf(3) }
+  const guard = installGuard(makeCtx().ctx, deps)
+  const first = guard.refresh()
+  await started.promise
+  revision++
+  const second = guard.refresh()
+  pending.resolve(spentOf(60))
+  await Promise.all([first, second])
+  assert.equal(guard.status().evaluation.budgets[0].spent, 3)
+  assert.equal(guard.status().blockedAt, null)
+})
+
+for (const change of ['关闭', '卸载', '用户手动切换']) {
+  test(`COST-03 降级模型解析期间${change}，宿主模型选择不被覆盖`, async () => {
+    const pending = Promise.withResolvers()
+    let enabled = true, current = { provider: 'p', model: 'm' }
+    const selections = []
+    const model = { current: () => current, select: choice => selections.push(choice) }
+    const harness = makeCtx({ llm: { resolveCallConfig: () => pending.promise }, agents: { get: () => ({ model }) } })
+    const deps = makeDeps({ spent: 60, config: () => configOf({ enabled, daily: { limit: 50, action: 'degrade' }, degradeModel: 'p/cheap' }) })
+    const guard = installGuard(harness.ctx, deps)
+    await guard.refresh()
+    callStream(harness.listeners, { sessionId: SESSION_ID })
+    if (change === '关闭') enabled = false
+    else if (change === '卸载') guard.dispose()
+    else current = { provider: 'p', model: 'manual' }
+    pending.resolve({})
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(selections, [])
+  })
+}
+
+test('COST-03 不永久缓存失败的模型解析，修好宿主设置后可重新降级', async () => {
+  let ready = false
+  const selections = []
+  const model = { current: () => ({ provider: 'p', model: 'm' }), select: choice => selections.push(choice) }
+  const llm = { resolveCallConfig: async () => { if (!ready) throw new Error('unavailable') } }
+  const harness = makeCtx({ llm, agents: { get: () => ({ model }) } })
+  const deps = makeDeps({ spent: 60, config: configOf({ daily: { limit: 50, action: 'degrade' }, degradeModel: 'p/cheap' }) })
+  const guard = installGuard(harness.ctx, deps)
+  await guard.refresh()
+  callStream(harness.listeners, { sessionId: SESSION_ID })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(selections, [])
+  ready = true
+  callStream(harness.listeners, { sessionId: SESSION_ID })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(selections, [{ provider: 'p', model: 'cheap' }])
+})
+
 // —— 客户端护栏卡:整源求值后单独挂载 GuardSection,断言读写契约与就地校验 ——
 const clientCore = new Function(`${CLIENT_BODY}\nreturn { ${DECLARATION_NAMES.join(', ')} }`)()
 
@@ -430,7 +517,7 @@ const textOf = (node) => (typeof node === 'string'
   : Array.isArray(node) ? node.map(textOf).join('') : node?.children ? textOf(node.children) : '')
 
 // 迷你渲染器:状态槽 + 单次 effect + 手动重挂载,够验证券商卡片的读写与校验
-function mountGuard({ value, postResult = { ok: true, value: {} }, features = { whatif: false, guard: true, sentinel: false } }) {
+function mountGuard({ value, rules = RULES, postResult = { ok: true, value: {} }, features = { whatif: false, guard: true, sentinel: false } }) {
   const calls = { got: 0, posted: [] }
   const states = []
   const effects = new Map()
@@ -474,7 +561,7 @@ function mountGuard({ value, postResult = { ok: true, value: {} }, features = { 
   const component = new Function(
     ...DECLARATION_NAMES,
     'React', 'h', 'cx', 'useState', 'useEffect', 'useRef',
-    'requestGet', 'requestPost', 'usePricing', 'Switch', 'SectionFold', 'StatsLineOptionRow', 'defaultT', 'hudRefresh',
+    'readBudget', 'requestPost', 'usePricing', 'Switch', 'SectionFold', 'StatsLineOptionRow', 'defaultT', 'hudRefresh', 'guardNoticeAvailable',
     'useFeatures', 'toggleFeature', 'useFeatureToggle', 'useHudSnapshot',
     `return (${GUARD_SOURCE.trim()})`,
   )(
@@ -493,12 +580,13 @@ function mountGuard({ value, postResult = { ok: true, value: {} }, features = { 
       calls.posted.push({ endpoint, body })
       return postResult
     },
-    () => ({ rules: [] }),
+    () => ({ rules }),
     Switch,
     SectionFold,
     StatsLineOptionRow,
     clientCore.createTranslator(clientCore.MESSAGES_ZH),
     async () => {},
+    true,
     () => features,
     async () => true,
     // 与 client 内的 useFeatureToggle 同构:一次 useState + 包一层写失败提示
@@ -540,12 +628,32 @@ const saveButton = (tree) => {
   return button
 }
 
+test('COST-08 未指定币种的预算不强加人民币符号', async () => {
+  const harness = mountGuard({ rules: [{ ...RULES[0], currency: null }], value: { ok: true, value: {
+    active: true, config: configOf(), status: { enabled: true, action: 'none', budgets: [{ scope: 'daily', state: 'ok', spent: 4, limit: 10, remaining: 6 }] },
+  } } })
+  const tree = await harness.settle()
+  assert.doesNotMatch(textOf(tree), /¥|\$/)
+  assert.match(textOf(tree), /今日 ≈4\.00 \/ 10\.00/)
+})
+
+test('COST-02b 宿主拦截器未安装时不显示已熔断', async () => {
+  const harness = mountGuard({ value: { ok: true, value: {
+    active: true, config: configOf(), guard: { installed: false }, status: { enabled: true, action: 'block', budgets: [{ state: 'exceeded' }] },
+  } } })
+  const tree = await harness.settle()
+  assert.match(textOf(tree), /拦截服务不可用/)
+  assert.match(textOf(tree), /已超限/)
+  assert.doesNotMatch(textOf(tree), /已熔断/)
+})
+
 test('Given 预算端点返回配置 When 渲染护栏卡 Then 控件、状态行与三态徽标就位', async () => {
   const harness = mountGuard({
     value: {
       ok: true,
       value: {
         active: true,
+        guard: { installed: true, action: 'block' },
         config: {
           enabled: true,
           warnRatio: 0.8,

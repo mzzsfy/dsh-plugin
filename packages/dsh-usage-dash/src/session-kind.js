@@ -8,6 +8,7 @@ const DELEGATION_DEPTH_MIN = 1
 
 export function isDerivedSessionHeader(header) {
   if (header === undefined || header === null) return false
-  if (header.origin === ORIGIN_SUBAGENT) return true
-  return header.parentSession !== undefined && (header.delegationDepth ?? 0) >= DELEGATION_DEPTH_MIN
+  if (header.origin !== undefined) return header.origin === ORIGIN_SUBAGENT
+  return typeof header.parentSession === 'string' && header.parentSession.trim() !== ''
+    && Number.isInteger(header.delegationDepth) && header.delegationDepth >= DELEGATION_DEPTH_MIN
 }

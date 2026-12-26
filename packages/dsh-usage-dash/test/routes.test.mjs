@@ -8,6 +8,7 @@ import { Readable } from 'node:stream'
 import { MAX_HOUR_SLOTS, MAX_HOUR_SPAN_DAYS, MAX_MINUTE_SPAN_DAYS, MAX_RANGE_SPAN_DAYS, registerUsageRoutes } from '../src/routes.js'
 import { DEFAULT_MINUTE_RETENTION_DAYS, HOUR_RETENTION_DAYS, SUBAGENT_INDEX_VERSION, hourKey, minuteKey } from '../src/store.js'
 import { syntheticWorkspaceId } from '../src/workspace-id.js'
+import { PricingStore } from '../src/pricing-store.js'
 import { CLIENT_BODY } from './client-eval.mjs'
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -141,22 +142,18 @@ function makeCollector({ stateOverrides = {}, rebuilding = false } = {}) {
 }
 
 function makePricing({ active = true, rules = [] } = {}) {
-  const state = { rules: [...rules], revision: 0 }
+  const table = { get: () => ({ rules, revision: 0 }), put: async () => {} }
+  const store = new PricingStore({ open: async () => ({ table: () => table }) })
   const calls = { replace: 0 }
   return {
     active,
     calls,
-    rules() {
-      return state.rules
-    },
-    revision() {
-      return state.revision
-    },
+    ready: () => store.readyPromise(),
+    rules: () => store.rules(),
+    revision: () => store.revision(),
     async replace(next) {
       calls.replace += 1
-      state.rules = next
-      state.revision += 1
-      return next
+      return store.replace(next)
     },
   }
 }
@@ -702,14 +699,30 @@ const ruleWithInputPrice = (input) => ({
   conditions: [],
 })
 const FALLBACK_RULE = { ...ruleWithInputPrice(5), model: '*/*' }
+const ZERO_FALLBACK = { ...ruleWithInputPrice(0), model: '*/*' }
 
-test('pricing GET 区分不可用与未配置，不要求 content-type', async () => {
+test('COST-06 沙盘省略比例采用默认值，明确零比例原样计算', async () => {
+  const store = makeStore({ rows: [makeRow({ inputTokens: 1_000_000 })] })
+  const now = () => new Date(2026, 1, 10, 12).getTime()
+  const pricing = makePricing({ rules: [{ ...PRICING_RULE, model: '*/*' }, FALLBACK_RULE] })
+  const { routes } = mount({ store, pricing, now })
+  const path = `${ROUTE_PREFIX}/whatif`
+  const get = async query => {
+    const res = await invoke(routes, path, { method: 'GET', url: path + query })
+    const [, cache, shift] = JSON.parse(res.body).value.scenarios
+    return [cache.detail.targetHitRate, shift.detail.shiftRatio]
+  }
+  assert.deepEqual(await get(''), [0.8, 0.3])
+  assert.deepEqual(await get('?targetHitRate=0&shiftRatio=0'), [0, 0])
+})
+
+test('pricing GET 区分不可用与零价默认层，不要求 content-type', async () => {
   const unavailable = await invoke(mount().routes, PATH_PRICING, { method: 'GET' })
   assert.equal(unavailable.statusCode, 503)
   assert.match(JSON.parse(unavailable.body).error.message, /pricing unavailable/)
   const empty = await invoke(mount({ pricing: makePricing() }).routes, PATH_PRICING, { method: 'GET' })
   assert.equal(empty.statusCode, 200)
-  assert.deepEqual(JSON.parse(empty.body), { ok: true, value: { revision: 0, rules: [] } })
+  assert.deepEqual(JSON.parse(empty.body), { ok: true, value: { revision: 0, rules: [ZERO_FALLBACK] } })
 })
 
 test('pricing GET 回读能力当前规则', async () => {
@@ -718,7 +731,7 @@ test('pricing GET 回读能力当前规则', async () => {
   const res = await invoke(routes, PATH_PRICING, { method: 'GET' })
   const parsed = JSON.parse(res.body)
   assert.equal(res.statusCode, 200)
-  assert.deepEqual(parsed, { ok: true, value: { revision: 0, rules: [PRICING_RULE] } })
+  assert.deepEqual(parsed, { ok: true, value: { revision: 0, rules: [PRICING_RULE, ZERO_FALLBACK] } })
 })
 
 test('pricing POST 合法规则写入并回读自增 revision', async () => {
@@ -739,12 +752,13 @@ for (const [label, rules] of [
   ['只有条件价的全局通配', [{ ...PRICING_RULE, model: '*/*' }]],
   ['清空规则', []],
 ]) {
-  test(`pricing POST ${label}可单独保存，GET 原样回读`, async () => {
+  test(`COST-01 pricing POST ${label}自动补零价默认层，GET 与写入一致`, async () => {
     const { routes } = mount({ pricing: makePricing({ rules: [FALLBACK_RULE] }) })
     const saved = await invokeJson(routes, PATH_PRICING, { payload: { rules } })
     assert.equal(saved.statusCode, 200)
     const read = await invoke(routes, PATH_PRICING, { method: 'GET' })
-    assert.deepEqual(JSON.parse(read.body).value, { revision: 1, rules })
+    assert.deepEqual(JSON.parse(saved.body).value, { revision: 1, rules: [...rules, ZERO_FALLBACK] })
+    assert.deepEqual(JSON.parse(read.body).value, JSON.parse(saved.body).value)
   })
 }
 
@@ -771,6 +785,9 @@ test('pricing POST 非法规则拒绝 400 且不写入', async () => {
     { rules: [{ ...PRICING_RULE, price: { input: -1, output: 0, cacheRead: 0, cacheWrite: 0 } }] },
     { rules: [{ ...PRICING_RULE, conditions: [{ kind: 'unknown' }] }] },
     { rules: [{ ...PRICING_RULE, conditions: [{ kind: 'weekdays', days: [7] }] }] },
+    { rules: [{ ...PRICING_RULE, conditions: [{ kind: 'dailyWindow', from: '25:00', to: '03:00' }] }] },
+    { rules: [{ ...PRICING_RULE, conditions: [{ kind: 'monthDays', from: 0, to: 3 }] }] },
+    { rules: [{ ...PRICING_RULE, conditions: [{ kind: 'dateRange', from: '2026-02-30', to: '2026-03-01' }] }] },
     // conditions 缺失或 null 即拒:编辑器恒提交数组,写入空值会让匹配器语义不确定
     { rules: [{ model: 'openai/default', currency: '¥', price: PRICING_RULE.price }] },
     { rules: [{ ...PRICING_RULE, conditions: null }] },
@@ -842,12 +859,12 @@ test('写入规则后 range 响应携带 cost 与 unpriced', async () => {
   const parsed = JSON.parse(res.body)
   assert.equal(res.statusCode, 200)
   assert.equal(parsed.value.cost, 2)
-  assert.equal(parsed.value.unpriced, 1)
+  assert.equal(parsed.value.unpriced, 0)
   assert.equal(parsed.value.daily[0].cost, 2)
   const priced = parsed.value.models.find((entry) => entry.model === 'deepseek-chat')
-  const unpriced = parsed.value.models.find((entry) => entry.model === 'other-model')
+  const fallback = parsed.value.models.find((entry) => entry.model === 'other-model')
   assert.equal(priced.cost, 2)
-  assert.equal('cost' in unpriced, false, '未命中规则的模型不得回 cost:0(客户端会显示 ≈ ¥0.00)')
+  assert.equal(fallback.cost, 0, '未单独定价的型号按零价默认层估算')
 })
 
 test('改规则重查 range cost 随之变化', async () => {
@@ -858,7 +875,7 @@ test('改规则重查 range cost 随之变化', async () => {
     const res = await invokeJson(routes, PATH_RANGE, { payload: { from: '2026-02-01', to: '2026-02-01' } })
     return JSON.parse(res.body).value.cost
   }
-  assert.equal(await rangeCost(), undefined)
+  assert.equal(await rangeCost(), 0)
   await invokeJson(routes, PATH_PRICING, { payload: { rules: [ruleWithInputPrice(1), FALLBACK_RULE] } })
   assert.equal(await rangeCost(), 1)
   await invokeJson(routes, PATH_PRICING, { payload: { rules: [ruleWithInputPrice(3), FALLBACK_RULE] } })

@@ -12,6 +12,12 @@ test('Given origin=subagent When 判定 Then 属派生会话', () => {
   assert.equal(isDerivedSessionHeader({ id: 's1', origin: 'subagent', delegationDepth: 1 }), true)
 })
 
+test('COST-04 显式非子代理来源优先于旧字段，旧字段须有实际父会话和深度', () => {
+  assert.equal(isDerivedSessionHeader({ origin: 'user', parentSession: 's0', delegationDepth: 2 }), false)
+  assert.equal(isDerivedSessionHeader({ parentSession: null, delegationDepth: 2 }), false)
+  assert.equal(isDerivedSessionHeader({ parentSession: '', delegationDepth: 2 }), false)
+})
+
 test('Given 旧格式 parentSession+delegationDepth>0 When 判定 Then 属派生会话', () => {
   assert.equal(isDerivedSessionHeader({ id: 's1', parentSession: 's0', delegationDepth: 2 }), true)
 })

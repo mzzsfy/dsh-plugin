@@ -12,6 +12,7 @@ const RULE = {
   price: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
   conditions: [],
 }
+const ZERO = { model: '*/*', currency: '¥', price: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, conditions: [] }
 
 const tableHandle = (rows) => ({
   get: (key) => rows.get(key),
@@ -49,6 +50,49 @@ function makeFacility({ failOpen = false } = {}) {
 test('域声明:usage_pricing 单表 rules', () => {
   assert.equal(pricingDomain.name, 'usage_pricing')
   assert.deepEqual(Object.keys(pricingDomain.tables), ['rules'])
+})
+
+test('COST-01a 首次打开已有零价但没有落盘，不占用导入资格；显式清表后重开仍有兜底', async () => {
+  const facility = makeFacility()
+  const store = new PricingStore(facility)
+  await store.readyPromise()
+  assert.deepEqual(store.rules(), [ZERO])
+  assert.equal(store.hasRecord(), false)
+  assert.equal(facility.rows('usage_pricing.rules').size, 0)
+  await store.replace([])
+  const reopened = new PricingStore(facility)
+  await reopened.readyPromise()
+  assert.deepEqual(reopened.rules(), [ZERO])
+  assert.equal(reopened.revision(), 1)
+  assert.equal(await reopened.importLegacy([RULE]), false)
+})
+
+test('COST-01a 手改删去默认层但保留全局时段与美元，读取只补缺项，保存才写盘', async () => {
+  const facility = makeFacility()
+  const timed = { ...RULE, currency: '$', model: '*/*', conditions: [{ kind: 'weekdays', days: [1] }] }
+  const table = facility.rows('usage_pricing.rules')
+  table.set('current', { revision: 7, rules: [timed] })
+  const store = new PricingStore(facility)
+  await store.readyPromise()
+  assert.deepEqual(store.rules(), [timed, { ...ZERO, currency: '$' }])
+  assert.deepEqual(table.get('current'), { revision: 7, rules: [timed] })
+  await store.replace(store.rules())
+  assert.deepEqual(table.get('current').rules, [timed, { ...ZERO, currency: '$' }])
+  assert.equal(store.revision(), 8)
+})
+
+test('COST-01b 旧价显式无币种、无条件或全局非零，重开不改变既有配置', async () => {
+  for (const price of [ZERO.price, RULE.price]) {
+    const facility = makeFacility()
+    const legacy = { model: '*/*', currency: null, price }
+    const table = facility.rows('usage_pricing.rules')
+    table.set('current', { revision: 6, rules: [legacy] })
+    const store = new PricingStore(facility)
+    await store.readyPromise()
+    assert.deepEqual(store.rules(), [legacy])
+    assert.equal(await store.importLegacy([RULE]), false)
+    assert.deepEqual(table.get('current'), { revision: 6, rules: [legacy] })
+  }
 })
 
 test('打开即读:存量行进内存快照,读入按归一顺序整理', async () => {
@@ -104,7 +148,7 @@ test('importLegacy:空域导入一次,已有记录不覆盖', async () => {
   assert.ok(importedRevision > 0)
   const newer = { ...RULE, price: { ...RULE.price, input: 9 } }
   assert.equal(await store.importLegacy([newer]), false)
-  assert.deepEqual(store.rules(), [RULE])
+  assert.deepEqual(store.rules(), [RULE, ZERO])
   assert.equal(store.revision(), importedRevision)
 })
 
