@@ -525,9 +525,9 @@ test('入队后 agent 被释放:不再追加恢复请求', async () => {
 
 // Given 目标为 active+disarmed,插件重启后 journal 里存着 disposed 边界的待补恢复(尚未入队),
 // When 已有一个空闲的新 agent 在跑,
-// Then active 目标零写入,异常边界照常补普通恢复文案。
-test('journal 恢复 disposed 尾巴:active 异常边界零目标写入', async () => {
-  let resumed = 0
+// Then 成功提交后重新启用目标，不再补发。
+test('journal 接回上个进程的 disposed 回合，恢复消息和自动推进各一次', async () => {
+  const resumed = []
   const goal = { id: 'g1', revision: 3, phase: 'active', activation: 'disarmed', objective: '继续' }
   const history = [
     turnStart(0, TURN),
@@ -538,7 +538,7 @@ test('journal 恢复 disposed 尾巴:active 异常边界零目标写入', async 
   const h = createHarness({
     observe: () => ({ header: {}, events: [...history], [Symbol.dispose]() {} }),
     sessionSeq: 4,
-    goals: { get: () => ({ ...goal }), resume: () => { resumed += 1 } },
+    goals: { get: () => ({ ...goal }), resume: (agent, ref) => resumed.push([agent.id, ref, h.sent.length]) },
     journal: {
       list: () => [{ id: 's1', seq: 2, turn: TURN, dueAt: START_TIME }],
       put() {},
@@ -546,7 +546,7 @@ test('journal 恢复 disposed 尾巴:active 异常边界零目标写入', async 
     },
   })
   await drainRecovery(h)
-  assert.equal(resumed, 0, 'active 目标不得重新武装')
+  assert.deepEqual(resumed, [['s1', { id: 'g1', revision: 3 }, 1]])
   assert.equal(h.sent.length, 1, 'active 异常边界照常补普通文案')
   assert.equal(h.sent[0].source.kind, 'keep-working:resume')
   assert.equal(h.steered.length, 0)

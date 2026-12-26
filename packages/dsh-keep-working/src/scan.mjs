@@ -8,7 +8,7 @@
 import { closureVerdict, handledAtStop, matchMarker, tailAssistantText, turnSnapshot } from './closure.mjs'
 import { blocksRecovery, isHostCancel } from './cancel.mjs'
 import { fillTemplate } from './config.mjs'
-import { goalOwnsRecovery, isRecoveryBoundary } from './goal.mjs'
+import { goalOwnsRecovery, isRecoveryBoundary, isRestartRecovery, resumeGoalAfterRecovery } from './goal.mjs'
 import { bootBacklog, hasPendingInput, hasUnadmittedInput, RESUME_SOURCE, submitRecovery, wakeBacklog } from './inbox.mjs'
 import { listFreshSessions, listFreshByDirectory } from './discovery.mjs'
 import { isDerivedSessionHeader } from './session-kind.mjs'
@@ -285,6 +285,7 @@ export async function scanStoredSessions({
   signal = undefined,
   isActive = undefined,
   isRealtimeRecovering = () => false,
+  wakeGoalPermission,
   recoverFromScan,
   scanProgress: progress = {},
   /** 指定候选会话:不按修改时间筛,用于测试与按会话定位的重判。 */
@@ -361,7 +362,7 @@ export async function scanStoredSessions({
         throw new Error('提交前会话切面已变化或仍在执行')
       }
       if (!active()) return false
-      return submitRecovery(ctx, agent, message, config, canResume) === 'submitted'
+      return submitRecovery(ctx, agent, message, config, { canResume, restart: isRestartRecovery(events) }) === 'submitted'
     }
     // 只有 submitted 才算已投递；pending 归引擎管理，false 表示放弃本轮。
     if (recoverFromScan !== undefined) return recoverFromScan(sessionId, events, message.id, submit)
@@ -705,9 +706,12 @@ export async function scanStoredSessions({
         const current = () => active() && !isSessionArchived(ctx, sessionId) &&
           ctx.agents.get(sessionId) === agent && !isDerivedSessionHeader(agent.session?.header) &&
           Number.isSafeInteger(observedCursor) && agent.session?.seq - 1 === observedCursor
+        const restart = isRestartRecovery(recoverableEvents)
+        const permitted = wakeGoalPermission?.(sessionId) ?? (() => !isSessionArchived(ctx, sessionId))
         if ((recoverableEvents === events || bootBacklog(recoverableEvents, backlogSince)) &&
             await wakeBacklog(agent, backlog, createUserMessage, current)) {
           result.resumed += 1
+          if (restart) resumeGoalAfterRecovery(ctx, agent, config, { restart, sent: false, canResume: () => active() && permitted() })
           trace(`已唤醒重启前排队输入 ${sessionId}`)
         }
         adjudicated = true

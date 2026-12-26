@@ -269,6 +269,7 @@ export async function apply(ctx, config) {
           signal: state.abort.signal,
           isActive,
           isRealtimeRecovering: (id, events) => scanEngine.ownsRecovery(id, events),
+          wakeGoalPermission: scanEngine.wakeGoalPermission,
           recoverFromScan: (id, events, messageId, submit) => isActive()
             ? scanEngine.recoverFromScan(id, events, messageId, submit)
             : 'pending',

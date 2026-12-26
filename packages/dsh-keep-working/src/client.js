@@ -273,7 +273,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'kw-card' },
           h('div', { className: 'kw-card__title' }, '常用开关'),
           switchRow('paused', '启用自动继续', '手动停止或取消原因不明时不自动继续。关闭会撤销待补发任务，不改动宿主原有队列。', !config.paused),
-          switchRow('resumePausedGoals', '发送后恢复暂停目标', '仅在补发成功且未收到停止时尝试恢复目标。关闭不影响补发。'),
+          switchRow('resumePausedGoals', '发送后恢复暂停目标', '补发成功后尝试恢复暂停目标。重启后接回中断的会话时，也会尝试恢复目标的自动推进。关闭不影响会话恢复。'),
           switchRow('resumeSilentTurns', '恢复空回合', '模型没有可见回复时，优先在本回合继续。'),
           switchRow('enforceClosure', '强制结案标记', '末行缺少 TASK_DONE 或 TASK_BLOCKED: 原因 时，优先在本回合提醒一次。', config.enforceClosure !== false),
           switchRow('closureReminder', '运行中注入提示词', '强制结案时，将提醒并入长回合的当前步骤，不另开回合。'),

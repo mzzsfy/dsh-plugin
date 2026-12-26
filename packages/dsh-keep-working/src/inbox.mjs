@@ -1,5 +1,6 @@
 import { REMINDER_SOURCE } from './closure.mjs'
 import { blocksRecovery } from './cancel.mjs'
+import { resumeGoalAfterRecovery } from './goal.mjs'
 import { isDerivedSessionHeader } from './session-kind.mjs'
 
 /** 恢复请求的生产者，不冒充真人输入。 */
@@ -200,23 +201,9 @@ export async function wakeBacklog(agent, backlog, createUserMessage, current, ki
 }
 
 /** 在同步投递点重新检查宿主，观察不到完整队列时也不发送。 */
-export function submitRecovery(ctx, agent, message, config, canResume = () => true) {
+export function submitRecovery(ctx, agent, message, config, { canResume, restart } = {}) {
   if (isDerivedSessionHeader(agent.session?.header) || agent.status !== 'idle' || !inboxEmpty(agent)) return 'skipped'
   agent.followup(message)
-  try {
-    if (!config.resumeGoals || !config.resumePausedGoals || !canResume()) return 'submitted'
-    const goals = ctx.get('goals')
-    if (typeof goals?.get !== 'function') return 'submitted'
-    const view = goals.get(agent)
-    if (view?.phase !== 'paused' || typeof view.id !== 'string' || view.id === '' ||
-        !Number.isSafeInteger(view.revision) || view.revision <= 0 || !canResume() ||
-        isDerivedSessionHeader(agent.session?.header) ||
-        (ctx.agents && ctx.agents.get(agent.id) !== agent)) return 'submitted'
-    goals.resume(agent, { id: view.id, revision: view.revision })
-  } catch (error) {
-    try {
-      ctx.logger?.warn?.(`[keep-working] 发送后复核或恢复目标失败 ${agent?.id}: ${String(error)}`)
-    } catch {}
-  }
+  resumeGoalAfterRecovery(ctx, agent, config, { canResume, restart, sent: true })
   return 'submitted'
 }

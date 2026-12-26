@@ -1039,6 +1039,69 @@ for (const [label, tail] of [['已结案', closedTail], ['有回答', openTail],
   })
 }
 
+for (const [label, tail, phase, expected] of [
+  ['中断', danglingTail, 'active', 1],
+  ['正常收尾', closedTail, 'active', 0],
+  ['已暂停', danglingTail, 'paused', 0],
+  ['已阻塞', danglingTail, 'blocked', 0],
+]) {
+  test(`重启积压：${label}，仅随被打断的原任务恢复自动推进`, async () => {
+    const input = queuedMessage('A')
+    const resumed = []
+    const h = backlogHarness([...tail, inboxSpliced(5, 'next-turn', [input])], [input], [], { goals: {
+      get: () => ({ id: 'g1', revision: 3, phase, activation: 'disarmed' }),
+      resume: (_, ref) => resumed.push([ref, h.batches.length]),
+    } })
+    await h.scan()
+    assert.deepEqual(h.batches, [[input]])
+    assert.deepEqual(h.sent, [])
+    assert.deepEqual(resumed, expected ? [[{ id: 'g1', revision: 3 }, 1]] : [])
+  })
+}
+
+for (const [label, reason] of [
+  ['仍在运行', undefined],
+  ['被用户停止', { kind: 'aborted', reason: { kind: 'user' } }],
+  ['开步前报错', { kind: 'error', error: { code: 'UNKNOWN', message: 'no provider/model' } }],
+]) {
+  test(`重启积压：唤醒后新轮${label}，只在未结束时恢复目标`, async () => {
+    const input = queuedMessage('A')
+    const resumed = []
+    const events = [...danglingTail, inboxSpliced(4, 'next-turn', [input])]
+    const h = backlogHarness(events, [input], [], {
+      goals: {
+        get: () => ({ id: 'g1', revision: 3, phase: 'active', activation: 'disarmed' }),
+        resume: (_, ref) => resumed.push(ref),
+      },
+      onMaterialize(agent) {
+        const run = agent.runMaintenance
+        agent.runMaintenance = async task => {
+          const result = await run(task)
+          const emit = event => {
+            events.push(event)
+            agent.session.seq = event.seq + 1
+            engine.onSessionEvent(agent.session, event)
+          }
+          emit(turnStart(5, TURN + 1))
+          emit(inboxSpliced(6, 'next-turn', [], 0, 1))
+          if (reason) {
+            agent.inbox.nextTurn.push(input)
+            emit(inboxSpliced(7, 'next-turn', [input]))
+            emit(turnEnd(8, TURN + 1, reason))
+          }
+          return result
+        }
+      },
+    })
+    const engine = createEngine({ ctx: h.ctx, config: resolveConfig() })
+    await h.scan({ wakeGoalPermission: engine.wakeGoalPermission })
+    engine.dispose()
+    assert.deepEqual(h.batches, [[input]])
+    assert.deepEqual(h.agentsById.get('s1').inbox.nextTurn, reason ? [input] : [])
+    assert.deepEqual(resumed, reason ? [] : [{ id: 'g1', revision: 3 }])
+  })
+}
+
 test('重启积压：上次已领取但未开步，宿主物化后退回原 ID，旧补发回执不挡领取', async () => {
   const a = queuedMessage('A')
   const b = queuedMessage('B')
@@ -1625,7 +1688,7 @@ test('物化前 active 使带标记的失败回合进入恢复,物化后 paused 
   assert.deepEqual(resumedGoals, [])
 })
 
-test('物化前 paused、物化后 active 的未闭合回合照常补消息,不写目标', async () => {
+test('重启前未闭合，物化后按最新 active + disarmed 引用恢复目标', async () => {
   const resumedGoals = []
   const goals = {
     get: (agent) => ({ id: 'g1', revision: 4, phase: 'active', activation: 'disarmed', agent: agent.id }),
@@ -1641,9 +1704,47 @@ test('物化前 paused、物化后 active 的未闭合回合照常补消息,不�
     scanDirectory: () => undefined,
   })
   assert.deepEqual(h.resumed, ['s1'])
-  assert.deepEqual(resumedGoals, [])
+  assert.deepEqual(resumedGoals, [{ agent: 's1', ref: { id: 'g1', revision: 4 } }])
   assert.deepEqual(h.sent.map((item) => item.via), ['followup'])
 })
+
+for (const [label, options, expected] of [
+  ['重启后补记中断', {}, 1],
+  ['仅热重载', { currentProcess: true }, 0],
+  ['目标恢复关闭', { config: { resumeGoals: false } }, 0],
+  ['暂停目标恢复关闭', { config: { resumePausedGoals: false } }, 0],
+  ['轮次用尽', { view: { roundsStarted: 9 } }, 0],
+  ['补发时已重新启用', { onSend: { activation: 'armed' } }, 0],
+  ['用户停止', { stopped: true }, 0],
+]) {
+  test(`重启目标：${label}`, async () => {
+    const start = { ...turnStart(1, TURN), time: options.currentProcess ? Date.now() : NOW }
+    const reason = options.stopped ? { kind: 'aborted', reason: { kind: 'user' } } : { kind: 'interrupted' }
+    const events = [start, { ...turnEnd(2, TURN, reason), time: Date.now() }]
+    const goal = { id: 'g1', revision: 2, phase: 'active', activation: 'disarmed', roundsStarted: 1, maxGoalRounds: 9, ...options.view }
+    const writes = []
+    const h = backlogHarness(events, [], [], {
+      goals: {
+        get: () => ({ ...goal }),
+        resume(agent, ref) {
+          writes.push([agent.id, ref, h.sent.length])
+          goal.activation = 'armed'
+        },
+      },
+      onMaterialize(agent) {
+        const send = agent.followup
+        agent.followup = message => {
+          send(message)
+          Object.assign(goal, { revision: 3 }, options.onSend)
+        }
+      },
+    })
+    await h.scan({ config: resolveConfig(options.config) })
+    assert.equal(h.sent.length, options.stopped ? 0 : 1)
+    assert.deepEqual(writes, expected ? [['s1', { id: 'g1', revision: 3 }, 1]] : [])
+    assert.equal(goal.activation, expected || options.onSend ? 'armed' : 'disarmed')
+  })
+}
 
 test('scanOnBoot 关闭时不扫描', async () => {
   const h = createHarness({ records: [record('s1', openTail)] })

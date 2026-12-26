@@ -9,7 +9,7 @@ import { handledAtStop, matchMarker, turnSnapshot } from './closure.mjs'
 import { blocksRecovery, isHostCancel } from './cancel.mjs'
 import { cooldownFor, fillTemplate } from './config.mjs'
 import { parseFailureFacts } from './failure.mjs'
-import { goalOwnsRecovery, isRecoveryBoundary } from './goal.mjs'
+import { goalOwnsRecovery, isRecoveryBoundary, isRestartRecovery } from './goal.mjs'
 import {
   attemptsIn,
   createGoalGate,
@@ -327,11 +327,17 @@ export function createEngine({
     return events.findLast((event) => event.type === 'turn/start' || event.type === 'turn/end')
   }
 
-  // followup 可同步开轮，不能用 version 拦截正常开轮；只撤销已停止的投递授权。
-  function goalPermission(state, id) {
-    const before = state.stoppedSeq
+  // 开轮不撤销授权；异步唤醒返回前新轮可能已经失败，不能再用旧边界启用目标。
+  function goalPermission(id) {
+    const before = states.get(id)?.stoppedSeq
     return () => !disposed && !config.paused && config.resumeGoals && config.resumePausedGoals &&
-      !isSessionArchived(id) && state.stoppedSeq === before
+      !isSessionArchived(id) && states.get(id)?.stoppedSeq === before
+  }
+
+  function wakeGoalPermission(id) {
+    const permitted = goalPermission(id)
+    const before = states.get(id)?.lastEndSeq
+    return () => permitted() && states.get(id)?.lastEndSeq === before
   }
 
   /** 仅在宿主仍持有当前回合时续一步，不在串行钩子里等待独立恢复的宽限或退避。 */
@@ -542,7 +548,8 @@ export function createEngine({
       // 投递可同步触发新回合，先登记消息来源。
       rememberSent(state, message.id)
       // 提交错误向上传播,由 fire 的 failed 重试接住;目标恢复由入口在投递成功后处理
-      if (submitRecovery(ctx, agent, message, config, goalPermission(state, session.id)) !== 'submitted') {
+      const options = { canResume: goalPermission(session.id), restart: decision.restart }
+      if (submitRecovery(ctx, agent, message, config, options) !== 'submitted') {
         finish()
         return
       }
@@ -733,6 +740,7 @@ export function createEngine({
         finishRecovery(state)
         return
       case 'turn/end': {
+        state.lastEndSeq = event.seq
         state.version += 1
         cancelPending(state, '回合结束')
         finishRecovery(state)
@@ -830,6 +838,7 @@ export function createEngine({
       // 目标恢复由投递入口在成功后处理,判定本身不再有目标交接分支
       handleTurnEnd(session, state, boundary, events,
         event === undefined ? recovery?.dueAt : undefined)
+      if (event === undefined && state.pending) state.pending.restart = isRestartRecovery(events)
       if (view.prepared && state.pending) state.pending.prepared = true
     } catch (error) {
       if (!current()) return
@@ -969,7 +978,7 @@ export function createEngine({
       saveRecovery(state)
       if (disposed || config.paused || state.version !== version) return 'pending'
       if (messageId !== undefined) rememberSent(state, messageId)
-      if (submit(goalPermission(state, id)) === false) {
+      if (submit(goalPermission(id)) === false) {
         if (!disposed && state.version === version) finishRecovery(state)
         return false
       }
@@ -1084,5 +1093,5 @@ export function createEngine({
     restoreRecoveries()
   }
 
-  return { attach, dispose, updateConfig, onSessionEvent, ownsRecovery, recoverFromScan, stateCount: () => states.size }
+  return { attach, dispose, updateConfig, onSessionEvent, ownsRecovery, recoverFromScan, wakeGoalPermission, stateCount: () => states.size }
 }
