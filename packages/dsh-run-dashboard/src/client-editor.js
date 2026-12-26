@@ -174,7 +174,16 @@ const CSS = `
 .rd-editor__row .rd-editor__row-label { height: 100%; }
 .rd-editor__row--hidden .rd-editor__row-label { color: var(--rd-text-2); font-style: italic; }
 .rd-editor__hidden { display: flex; color: var(--rd-text-2); }
-.rd-editor__drag-handle { color: var(--rd-text-3); width: 12px; flex: 0 0 12px; height: 16px; cursor: grab; opacity: .55; background: radial-gradient(circle, currentColor 1px, transparent 1.5px) 0 0 / 6px 6px; }
+.rd-editor__drag-handle { display: grid; align-items: center; flex: 0 0 12px; height: 16px; color: var(--rd-text-3); cursor: grab; }
+.rd-editor__drag-handle::before {
+  content: '';
+  height: 2px;
+  border-radius: 999px;
+  background: currentColor;
+  box-shadow: 0 -4px currentColor, 0 4px currentColor;
+}
+.rd-editor__row:hover .rd-editor__drag-handle { color: var(--rd-text-2); }
+.rd-editor__drag-handle:active { cursor: grabbing; }
 .rd-editor__row-label { border: 0; background: none; padding: 0; font: inherit; color: inherit; text-align: left; min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .rd-editor__detail-head { display: flex; align-items: center; gap: 4px; padding: 0 16px 0 20px; height: 52px; position: sticky; top: 0; z-index: 2; background: var(--rd-bg-panel); border-bottom: 1px solid var(--rd-line); }
 .rd-editor__detail-title { font-weight: 600; font-size: 16px; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
