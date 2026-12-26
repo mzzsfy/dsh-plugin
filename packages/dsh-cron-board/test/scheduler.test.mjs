@@ -85,6 +85,84 @@ test('scheduler:到期触发产生 cron RunRecord 且 nextRunAt 先推进', asyn
   assert.equal(finished.status, 'success')
 })
 
+test('D07: A 派发挂起时 B 改期,本轮不派发 B 也不覆盖新触发点', async (t) => {
+  const { store, scheduler, executor, advance, now } = await makeScheduler(t)
+  const dueAt = Date.parse('2030-01-01T08:00:00Z')
+  advance(dueAt - now())
+  const due = { enabled: true, schedule: '* * * * *', nextRunAt: dueAt }
+  await store.jobs.create({ ...due, id: 'A' })
+  const b = await store.jobs.create({ ...due, id: 'B' })
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const dispatched = []
+  executor.dispatch = async ({ id }) => {
+    dispatched.push(id)
+    if (id === 'A') {
+      entered.resolve()
+      await release.promise
+    }
+  }
+  const tick = scheduler.tick()
+  await entered.promise
+  const changed = await store.jobs.updateIf(b.id, b.updatedAt, {
+    schedule: '0 9 * * *T+0', nextRunAt: Date.parse('2030-01-01T09:00:00Z'),
+  })
+  release.resolve()
+  await tick
+  assert.equal(changed.ok, true)
+  assert.deepEqual({ dispatched, b: store.jobs.get(b.id) }, { dispatched: ['A'], b: changed.row })
+  assert.deepEqual(store.runs.list(b.id), [])
+})
+
+test('D07: 停用已排在调度写入之前,写链复核后不消耗触发点', async (t) => {
+  const { store, scheduler, now } = await makeScheduler(t)
+  const job = await store.jobs.create({ enabled: true, schedule: '* * * * *', nextRunAt: now() })
+  const disabled = store.jobs.update(job.id, { enabled: false })
+  const [saved] = await Promise.all([disabled, scheduler.tick()])
+  assert.deepEqual(store.jobs.get(job.id), saved)
+  assert.deepEqual(store.runs.list(job.id), [])
+})
+
+test('D07: 同一计划的触发点已被推进,旧 tick 不补记 skipped 也不重复落盘', async (t) => {
+  const { store, scheduler, now } = await makeScheduler(t)
+  const job = await store.jobs.create({ enabled: true, schedule: '* * * * *', nextRunAt: now() - 2 * TICK_MS })
+  const before = store.persistStats['jobs.json']
+  const moved = store.jobs.updateRuntime(job.id, { nextRunAt: now() + TICK_MS })
+  const [saved] = await Promise.all([moved, scheduler.tick()])
+  assert.deepEqual(store.runs.list(job.id), [])
+  assert.deepEqual(store.jobs.get(job.id), saved)
+  assert.equal(store.persistStats['jobs.json'] - before, 1)
+})
+
+test('D07: 只改名不撤销到期资格,按新名称派发且不再推进配置版本', async (t) => {
+  const { store, scheduler, executor, now } = await makeScheduler(t)
+  const job = await store.jobs.create({ name: 'old', enabled: true, schedule: '* * * * *', nextRunAt: now() })
+  const dispatched = []
+  executor.dispatch = async (current) => { dispatched.push(current.name) }
+  const renamed = store.jobs.updateIf(job.id, job.updatedAt, { name: 'new' })
+  const [result] = await Promise.all([renamed, scheduler.tick()])
+  assert.deepEqual(dispatched, ['new'])
+  const current = store.jobs.get(job.id)
+  assert.equal(current.updatedAt, result.row.updatedAt)
+  assert.equal(current.lastRunAt, now())
+  assert.ok(current.nextRunAt > now())
+})
+
+test('D07: 推进后、派发前计划已改,即使新旧下次触发点相同也不派发旧计划', async (t) => {
+  const { store, scheduler, executor, now } = await makeScheduler(t)
+  const job = await store.jobs.create({ enabled: true, schedule: '* * * * *', nextRunAt: now() })
+  const dispatched = []
+  executor.dispatch = async (current) => { dispatched.push(current.id) }
+  const update = store.jobs.updateRuntime
+  store.jobs.updateRuntime = async (id, patch) => {
+    const advanced = await update(id, patch)
+    await store.jobs.update(id, { schedule: '*/5 * * * *', nextRunAt: advanced.nextRunAt })
+    return advanced
+  }
+  await scheduler.tick()
+  assert.deepEqual(dispatched, [])
+})
+
 test('scheduler:推进 nextRunAt 后任务已被删除,不再 dispatch 已删任务', async (t) => {
   // Given 到期任务;模拟删除发生在 tick 的 await updateRuntime 之后、dispatch 之前
   const { store, runner, scheduler, executor, advance, now, logsDir } = await makeScheduler(t)
@@ -254,16 +332,17 @@ test('scheduler:recover 自愈幂等——修复后的数据再次恢复不再�
 
 test('scheduler:并发闸门——maxConcurrent=1 时第二个单元排队,首个完成后推进', async (t) => {
   // Given 两个任务同时到期,全局并发 1
-  const { store, runner, scheduler, advance } = await makeScheduler(t, { maxConcurrent: 1 })
+  const { store, runner, scheduler, advance, now } = await makeScheduler(t, { maxConcurrent: 1 })
+  const dueAt = now() + 100
   const j1 = await store.jobs.create({
     name: 'j1', kind: 'shell', command: 'x', schedule: '* * * * *',
-    enabled: true, timeoutMs: 1000, nextRunAt: Date.now() + 100,
+    enabled: true, timeoutMs: 1000, nextRunAt: dueAt,
   })
   const j2 = await store.jobs.create({
     name: 'j2', kind: 'shell', command: 'x', schedule: '* * * * *',
-    enabled: true, timeoutMs: 1000, nextRunAt: Date.now() + 100,
+    enabled: true, timeoutMs: 1000, nextRunAt: dueAt,
   })
-  await advance(200)
+  advance(200)
   await scheduler.tick()
   // 等第一组真正开始(链上写排空后才调 runner.run)
   await waitFor(() => (runner.pending.length > 0 ? true : null))
@@ -287,12 +366,12 @@ test('scheduler:并发闸门——maxConcurrent=1 时第二个单元排队,首�
 
 test('scheduler:任务级 concurrency 收紧全局上限', async (t) => {
   // Given 单任务同名多值两组展开,全局并发 2,任务级 concurrency=1
-  const { store, runner, scheduler, advance } = await makeScheduler(t, { maxConcurrent: 2 })
+  const { store, runner, scheduler, advance, now } = await makeScheduler(t, { maxConcurrent: 2 })
   await store.envs.create({ name: 'A', value: '1', enabled: true })
   await store.envs.create({ name: 'A', value: '2', enabled: true })
   const job = await store.jobs.create({
     name: 'j', kind: 'shell', command: 'x', schedule: '* * * * *',
-    enabled: true, timeoutMs: 1000, concurrency: 1, nextRunAt: Date.now() + 100,
+    enabled: true, timeoutMs: 1000, concurrency: 1, nextRunAt: now() + 100,
   })
   advance(200)
   await scheduler.tick()
@@ -359,23 +438,18 @@ function waitFor(pick, timeoutMs = 10 * 1000) {
   })
 }
 
-// 挂起 tick 内第一次推进 nextRunAt 的 update:把 dispose 精确投放在 tick 进行中
+// 挂起 tick 的首次运行态写入,在进入写链前触发 dispose
 function suspendNextRunUpdate(store) {
   const original = store.jobs.updateRuntime.bind(store.jobs)
-  let release
-  let reached = false
-  const gate = new Promise((resolve) => { release = resolve })
+  const reached = Promise.withResolvers()
+  const gate = Promise.withResolvers()
   store.jobs.updateRuntime = async (jobId, patch) => {
-    if (!reached && patch && Object.prototype.hasOwnProperty.call(patch, 'nextRunAt')) {
-      reached = true
-      await gate
-    }
+    store.jobs.updateRuntime = original
+    reached.resolve()
+    await gate.promise
     return original(jobId, patch)
   }
-  return {
-    release,
-    async whenReached() { await waitFor(() => (reached ? true : null)) },
-  }
+  return { release: gate.resolve, whenReached: reached.promise }
 }
 
 test('scheduler:多表达式计划同刻合并为一次运行,推进取合并后的最早触发', async (t) => {
@@ -485,11 +559,12 @@ test('S4: dispose 等待在飞 tick 收尾,停止后不写调度失败记录', a
     name: 'b', kind: 'shell', command: 'echo b', schedule: '0 9 * * *',
     enabled: true, timeoutMs: 60 * 1000, nextRunAt: Date.now() - 1000,
   })
+  const dueA = store.jobs.get(jobA.id).nextRunAt
   const dueB = store.jobs.get(jobB.id).nextRunAt
   // Given tick 正挂在推进 A 的 nextRunAt 上
   const gate = suspendNextRunUpdate(store)
   const tickPromise = scheduler.tick()
-  await gate.whenReached()
+  await gate.whenReached
   // When 插件停止
   const disposePromise = scheduler.dispose()
   // Then dispose 必须等 tick 收尾(旧实现立即返回,tick 随后 dispatch 失败并写 fail 记录)
@@ -501,9 +576,9 @@ test('S4: dispose 等待在飞 tick 收尾,停止后不写调度失败记录', a
   gate.release()
   await disposePromise
   await tickPromise
-  // And 停止后没有新运行记录,后续任务的 nextRunAt 也未被消耗
+  // And 停止前尚未进入写链的触发点都不消耗,也不产生新运行记录
   assert.equal(store.runs.list().length, 0)
+  assert.equal(store.jobs.get(jobA.id).nextRunAt, dueA)
   assert.equal(store.jobs.get(jobB.id).nextRunAt, dueB)
   assert.deepEqual(scheduler.status(), { active: 0, queued: 0 })
-  assert.ok(store.jobs.get(jobA.id))
 })

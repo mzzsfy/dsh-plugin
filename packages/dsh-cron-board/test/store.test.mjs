@@ -3,7 +3,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, rmdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -14,6 +14,58 @@ async function makeStore(t) {
   t.after(() => rm(dir, { recursive: true, force: true }))
   return { dir, store: await createStore({ dir }) }
 }
+
+for (const key of ['jobs', 'envs']) {
+  test(`D08: ${key} 创建写盘失败不污染缓存、后续写入或重开结果`, async (t) => {
+    const { dir, store } = await makeStore(t)
+    const tmp = join(dir, `${key}.json.tmp`)
+    // 用同名目录阻止写临时文件,不依赖权限或操作系统锁行为
+    await mkdir(tmp)
+    await assert.rejects(store[key].create({ id: 'failed', name: 'failed' }), { path: tmp })
+    const ids = (source) => source[key].list().map((row) => row.id)
+    const failed = ids(store)
+    await rmdir(tmp)
+    await store[key].create({ id: 'saved', name: 'saved' })
+    assert.deepEqual({ failed, saved: ids(store), reopened: ids(await createStore({ dir })) }, {
+      failed: [], saved: ['saved'], reopened: ['saved'],
+    })
+  })
+}
+
+test('D08: 配置更新和删除写盘失败后保留原行与配置版本', async (t) => {
+  const { dir, store } = await makeStore(t)
+  const { id, updatedAt } = await store.jobs.create({ name: 'original' })
+  const tmp = join(dir, 'jobs.json.tmp')
+  await mkdir(tmp)
+  await assert.rejects(store.jobs.updateIf(id, updatedAt, { name: 'failed' }), { path: tmp })
+  const afterUpdate = store.jobs.get(id)
+  await assert.rejects(store.jobs.remove(id), { path: tmp })
+  const afterRemove = store.jobs.get(id)
+  await rmdir(tmp)
+  await store.jobs.create({ name: 'other' })
+  for (const row of [afterUpdate, afterRemove, (await createStore({ dir })).jobs.get(id)]) {
+    assert.equal(row.name, 'original')
+    assert.equal(row.updatedAt, updatedAt)
+  }
+})
+
+test('D08: 未提交的嵌套修改对并发读取不可见,放弃写入后仍保留原值', async (t) => {
+  const { store } = await makeStore(t)
+  const { id } = await store.jobs.create({ session: { pinnedSessionId: 'original' } })
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const pending = store.jobs.mutate(async ([row]) => {
+    row.session.pinnedSessionId = 'draft'
+    entered.resolve()
+    await release.promise
+    return false
+  })
+  await entered.promise
+  const during = store.jobs.get(id).session.pinnedSessionId
+  release.resolve()
+  await pending
+  assert.deepEqual([during, store.jobs.get(id).session.pinnedSessionId], ['original', 'original'])
+})
 
 test('store:环境变量增改删持久化,新实例重开同目录数据仍在', async (t) => {
   // Given 空数据目录

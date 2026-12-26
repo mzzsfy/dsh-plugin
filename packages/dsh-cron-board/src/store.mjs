@@ -71,12 +71,13 @@ function createCollection({ file, link, idKey }) {
     if (broken) throw new Error('数据文件已损坏已备份,已暂停写入以防数据丢失: ' + file)
   }
 
-  async function persistLocked() {
+  async function persistLocked(draft) {
     await mkdir(dirname(file), { recursive: true })
     const tmp = file + TMP_SUFFIX
-    const text = JSON.stringify(rows)
+    const text = JSON.stringify(draft)
     await writeFile(tmp, text, 'utf8')
     await renameWithRetry(tmp, file)
+    rows = draft
     const name = basename(file)
     link.persistCounts[name] = (link.persistCounts[name] ?? 0) + 1
     link.persistBytes[name] = (link.persistBytes[name] ?? 0) + Buffer.byteLength(text, 'utf8')
@@ -111,7 +112,7 @@ function createCollection({ file, link, idKey }) {
     },
     list(filter) {
       const source = filter ? rows.filter(filter) : rows
-      // 对外浅拷贝:防调用方原地修改污染内存态(mutate 以 Object.assign 原地生效)
+      // 对外浅拷贝,避免调用方改写缓存行的顶层字段
       return source.map((row) => ({ ...row }))
     },
     get(id) {
@@ -122,8 +123,10 @@ function createCollection({ file, link, idKey }) {
     mutate(fn) {
       assertUsable()
       const result = link.chain.then(async () => {
-        const outcome = await fn(rows)
-        if (outcome !== false) await persistLocked()
+        // 从前一次提交生成独立草稿,嵌套字段的修改也只在替换文件成功后可见
+        const draft = structuredClone(rows)
+        const outcome = await fn(draft)
+        if (outcome !== false) await persistLocked(draft)
         return outcome
       })
       link.chain = result.catch(() => {})
@@ -155,13 +158,15 @@ function createCollection({ file, link, idKey }) {
       return updated
     },
     // 运行时回填:不推进配置版本(updatedAt),只记 runtimeUpdatedAt。
-    // patch 可以是函数:读改写发生在同一临界区内,避免「先读后写」把并发改动的字段覆盖回旧值
+    // 函数补丁在写链内读取最新行;返回 false 放弃本次写入,不更新运行时版本
     async updateRuntime(id, patch) {
       let updated
       await this.mutate((list) => {
         const row = list.find((item) => item[idKey] === id)
         if (row === undefined) return false
-        applyPatch(row, typeof patch === 'function' ? patch(row) ?? {} : patch)
+        const changes = typeof patch === 'function' ? patch(row) ?? {} : patch
+        if (changes === false) return false
+        applyPatch(row, changes)
         row.runtimeUpdatedAt = Date.now()
         updated = { ...row }
       })
@@ -408,4 +413,3 @@ export async function createStore({ dir }) {
     },
   }
 }
-

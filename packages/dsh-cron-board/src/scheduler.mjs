@@ -7,6 +7,11 @@ import { nextRunAtOfSchedules, triggeredSchedules } from './cron.mjs'
 const SKIPPED_MISFIRE_MESSAGE = '停机期间错过'
 const INTERRUPTED_MESSAGE = 'dsh 重启中断'
 
+// 改名等配置写不撤销触发资格,只比对启用态、计划与触发点
+function matchesTrigger(current, expected) {
+  return current?.enabled && current.schedule === expected.schedule && current.nextRunAt === expected.nextRunAt
+}
+
 export function createScheduler({ store, executor, readTickMs, onChange, logSystem, now = () => Date.now() }) {
   // 重入闸门:上一 tick 未完成(store 写链排队/慢盘)时跳过本轮,防同一触发点双触发;
   // inFlight 供 dispose 等待:tick 是异步链,不等它收尾,dispose 返回后仍会推进 nextRunAt/写记录
@@ -69,8 +74,6 @@ export function createScheduler({ store, executor, readTickMs, onChange, logSyst
           if (!job.enabled) continue
           if (typeof job.nextRunAt !== 'number' || Number.isNaN(job.nextRunAt)) continue
           if (job.nextRunAt > nowMs) continue
-          dueCount++
-          // misfire 判定须在推进前读取到期值(update 会原地改写任务对象)
           const dueAt = job.nextRunAt
           const misfired = nowMs - dueAt > graceMs
           // 归因在推进前算:命中该触发点的表达式行(同刻可多条),随运行记录落库
@@ -78,13 +81,17 @@ export function createScheduler({ store, executor, readTickMs, onChange, logSyst
           // 先推进再执行:执行慢或并发堵不引发重复触发;
           // 多条表达式取各自下一次触发中的最早值,同刻多条表达式合并为一次运行
           const nextAt = nextRunAtOfSchedules(job.schedule, new Date(nowMs))
-          await store.jobs.updateRuntime(job.id, { nextRunAt: nextAt, lastRunAt: nowMs })
-          // 停止流程落在推进的 await 之间:不再派发,本触发点归入重启后的 misfire 语义
+          // 扫描只提供候选,在写链内复核,避免旧 tick 覆盖刚保存的新计划
+          const advanced = await store.jobs.updateRuntime(job.id, (current) => {
+            if (disposed || !matchesTrigger(current, job)) return false
+            return { nextRunAt: nextAt, lastRunAt: nowMs }
+          })
+          if (!advanced) continue
+          dueCount++
           if (disposed) break
-          // 推进期间任务可能被删除(或停用):快照 job 已失效,不能再 dispatch,
-          // 否则会为一个不可见任务创建记录与日志目录
+          // 推进后若已删除、停用或再次改期,不能把旧触发派给新计划
           const fresh = store.jobs.get(job.id)
-          if (!fresh || !fresh.enabled) continue
+          if (!matchesTrigger(fresh, advanced)) continue
           if (misfired) {
             await store.runs.create({ jobId: job.id, trigger: 'cron', status: 'skipped', message: SKIPPED_MISFIRE_MESSAGE, schedules })
             continue
@@ -96,7 +103,7 @@ export function createScheduler({ store, executor, readTickMs, onChange, logSyst
             await reportDispatchFailure(fresh, error, schedules)
           }
         }
-        // 有到期任务即有状态变更(nextRunAt 推进 / skipped 记录 / 运行入队),发布总线
+        // 仅实际推进过触发点才通知刷新
         if (dueCount > 0 && onChange) onChange()
       } finally {
         ticking = false
