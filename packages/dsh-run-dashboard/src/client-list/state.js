@@ -10,7 +10,7 @@ import { isConfirmedTerminal } from '../lib/state.mjs'
 
 export function createListState() {
   return {
-    // 「显示全部隐藏配置」:只管当前工作区,刷新后关闭
+    // 「显示全部隐藏配置」:只管当前已加载工作区,切到另一工作区时关闭
     showHidden: false,
     // 其他工作区的「显示已停止」,按工作区路径各自独立
     showStopped: new Map(),

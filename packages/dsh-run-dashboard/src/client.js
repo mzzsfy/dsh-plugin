@@ -3952,7 +3952,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         pageSession.endShown = new Set()
         pageSession.endExpanded = false
       }, [])
-      const refreshHint = hostSwitchNotice({ state, hostWorkspace: pageSession.hostWorkspace }) !== null || pageSession.hostWorkspace?.staleRefresh === true
+      const hostSwitched = hostSwitchNotice({ state, hostWorkspace: pageSession.hostWorkspace }) !== null
+      const refreshHint = hostSwitched || pageSession.hostWorkspace?.staleRefresh === true
       const collapsedOf = (unit) => {
         const workspace = unit.meta?.workspace ?? null
         if (workspace !== null && workspace !== state.loaded?.path) {
@@ -5084,10 +5085,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const extra = rows.runs.map(run => pageSession.displayRows?.get(run.runId))
         .filter(config => config && !rows.configs.some(c => c.configId === config.configId))
       const displayConfigs = rows.configs.concat(extra)
+      if (hostSwitched && pageSession.list.showHidden === true) {
+        pageSession.list = { ...pageSession.list, showHidden: false }
+      }
       const listSearchWorkspace = state.loaded === null ? null : `${state.loaded.id ?? ''}\n${state.loaded.path ?? ''}`
       if (pageSession.listSearchWorkspace !== listSearchWorkspace) {
         pageSession.listSearchWorkspace = listSearchWorkspace
         pageSession.listQuery = ''
+        if (pageSession.list.showHidden === true) pageSession.list = { ...pageSession.list, showHidden: false }
       }
       const listQuery = typeof pageSession.listQuery === 'string' ? pageSession.listQuery : ''
       const setListQuery = (value) => {
@@ -5799,7 +5804,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       // 零配置空态标题不显示
       const emptyState = displayConfigs.length === 0 && state.loaded !== null && anomaly !== ANOMALY.CONFIG_CORRUPTED
       const { newConfig: newBlocked, editConfig: editBlocked } = grayReasonsOf({ anomaly })
-      const showHiddenToggle = state.loaded !== null && displayConfigs.length > 0 && state.storeCorrupted === false
+      const showHiddenToggle = hostSwitched === false && state.loaded !== null && displayConfigs.length > 0 && state.storeCorrupted === false
       const listSearchEmpty = showListSearch && listSearch.active && searchMatchCount === 0
       const listSearchBar = showListSearch
         ? h('div', { className: 'rd-list-search', 'data-role': 'list-search', role: 'search' }, [

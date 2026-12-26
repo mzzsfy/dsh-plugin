@@ -7876,7 +7876,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   // src/client-list/state.js
   function createListState() {
     return {
-      // 「显示全部隐藏配置」:只管当前工作区,刷新后关闭
+      // 「显示全部隐藏配置」:只管当前已加载工作区,切到另一工作区时关闭
       showHidden: false,
       // 其他工作区的「显示已停止」,按工作区路径各自独立
       showStopped: /* @__PURE__ */ new Map(),
@@ -13227,7 +13227,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           pageSession.endShown = /* @__PURE__ */ new Set();
           pageSession.endExpanded = false;
         }, []);
-        const refreshHint = hostSwitchNotice({ state, hostWorkspace: pageSession.hostWorkspace }) !== null || pageSession.hostWorkspace?.staleRefresh === true;
+        const hostSwitched = hostSwitchNotice({ state, hostWorkspace: pageSession.hostWorkspace }) !== null;
+        const refreshHint = hostSwitched || pageSession.hostWorkspace?.staleRefresh === true;
         const collapsedOf = (unit) => {
           const workspace = unit.meta?.workspace ?? null;
           if (workspace !== null && workspace !== state.loaded?.path) {
@@ -14311,11 +14312,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const rows = loadedRows(state);
         const extra = rows.runs.map((run) => pageSession.displayRows?.get(run.runId)).filter((config) => config && !rows.configs.some((c) => c.configId === config.configId));
         const displayConfigs = rows.configs.concat(extra);
+        if (hostSwitched && pageSession.list.showHidden === true) {
+          pageSession.list = { ...pageSession.list, showHidden: false };
+        }
         const listSearchWorkspace = state.loaded === null ? null : `${state.loaded.id ?? ""}
 ${state.loaded.path ?? ""}`;
         if (pageSession.listSearchWorkspace !== listSearchWorkspace) {
           pageSession.listSearchWorkspace = listSearchWorkspace;
           pageSession.listQuery = "";
+          if (pageSession.list.showHidden === true) pageSession.list = { ...pageSession.list, showHidden: false };
         }
         const listQuery = typeof pageSession.listQuery === "string" ? pageSession.listQuery : "";
         const setListQuery = (value) => {
@@ -14964,7 +14969,7 @@ ${state.loaded.path ?? ""}`;
         const storeCorrupted = state.storeCorrupted === true;
         const emptyState = displayConfigs.length === 0 && state.loaded !== null && anomaly !== ANOMALY.CONFIG_CORRUPTED;
         const { newConfig: newBlocked, editConfig: editBlocked } = grayReasonsOf({ anomaly });
-        const showHiddenToggle = state.loaded !== null && displayConfigs.length > 0 && state.storeCorrupted === false;
+        const showHiddenToggle = hostSwitched === false && state.loaded !== null && displayConfigs.length > 0 && state.storeCorrupted === false;
         const listSearchEmpty = showListSearch && listSearch.active && searchMatchCount === 0;
         const listSearchBar = showListSearch ? h("div", { className: "rd-list-search", "data-role": "list-search", role: "search" }, [
           h("div", { key: "row", className: "rd-list-search__row" }, [

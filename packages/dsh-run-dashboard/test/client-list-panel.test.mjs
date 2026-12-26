@@ -103,6 +103,44 @@ test('列表区:隐藏配置的已确认终态记录只有开关打开才出现,
   assert.equal(plugin.document.querySelector('[data-role="show-hidden"]').checked, false)
 })
 
+test('列表区:隐藏配置开关只对当前宿主工作区显示,重载到另一工作区后关闭', async (t) => {
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A),
+    workspaces: workspacesState(WS_A, WS_B),
+    routes: ({ path, headers }) => {
+      if (path === '/scan') {
+        const other = headers['x-dsh-workspace-id'] === WS_B.workspaceId
+        return scanOf(other ? '/work/b' : '/work/a', other
+          ? [config('b-hidden', 1000, { hidden: true }), config('b-visible', 2000)]
+          : [config('a-hidden', 1000, { hidden: true }), config('a-visible', 2000)], [], [])
+      }
+      if (path === '/runs') return { ok: true, runs: [] }
+      return { ok: true }
+    },
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  const toggle = () => plugin.document.querySelector('.rd-more [data-role="show-hidden"]')
+  await plugin.click(plugin.document.querySelector('.rd-more summary'))
+  assert.doesNotMatch(textOf(plugin.document), /a-hidden/, '默认不显示隐藏配置')
+  await plugin.click(toggle())
+  assert.match(textOf(plugin.document), /a-hidden/, '当前工作区打开后可显示隐藏配置')
+
+  await plugin.setSessions(sessionsState(SESSION_B))
+  assert.match(textOf(plugin.document), /工作区 A/, '面板仍停在旧工作区')
+  assert.equal(toggle(), null, '宿主切到其他工作区且面板未重载时,不显示隐藏配置开关')
+  assert.doesNotMatch(textOf(plugin.document), /a-hidden/, '宿主切到其他工作区后不再显示隐藏配置')
+
+  await plugin.click(buttonByText(plugin.document, '重新加载工作区'))
+  assert.match(textOf(plugin.document), /b-visible/, '重载到新工作区')
+  assert.doesNotMatch(textOf(plugin.document), /b-hidden/, '不把隐藏配置的显示状态带到另一工作区')
+  assert.equal(toggle()?.checked, false, '重载到另一工作区后开关恢复关闭')
+  await plugin.click(plugin.document.querySelector('.rd-more summary'))
+  await plugin.click(toggle())
+  assert.match(textOf(plugin.document), /b-hidden/, '在新工作区可重新打开隐藏配置')
+})
+
 test('列表区:点击一行就选中并打开日志;再点当前行不重读日志', async (t) => {
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
