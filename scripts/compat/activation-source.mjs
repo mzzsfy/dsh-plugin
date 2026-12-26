@@ -27,8 +27,8 @@ const sourceAttempt = (source, ok, detail) => ({ source, ok, ...detail })
 
 // dshmarket 路由:/dsh-market/installed 给出 activation 与 diagnostics。
 // pollMs/maxAttempts 用于让"路由缺席"在有限轮内判定不可用,而不是按稳态轮询耗尽
-async function readDshMarket({ base, token, cookie, bundleNames, workDir, poll }) {
-  const seen = await probeActivation({ base, token, cookie, bundleNames, workDir, ...poll })
+async function readDshMarket({ base, token, cookie, bundleNames, workDir, poll, timeoutMs }) {
+  const seen = await probeActivation({ base, token, cookie, bundleNames, workDir, timeoutMs, ...poll })
   return {
     // 路由缺席(404)与"路由在但没给出证据"都是不可用,降级到下一个源
     hit: seen.status === 200 && Array.isArray(seen.apiShape) && seen.apiShape.includes('activation'),
@@ -58,10 +58,11 @@ async function callInventoryRpc({ base, cookie, timeoutMs }) {
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
     })
-    const text = await res.text()
+    // 拒绝状态已确定，错误页断流也不能变成可重试的网络失败。
+    const text = res.status === 200 ? await res.text() : await res.text().catch(() => '')
     return { status: res.status, text }
   } catch (error) {
-    return { status: 0, text: '', error: String(error) }
+    return { status: 0, text: '', error: error.cause?.code ?? error.name }
   }
 }
 
@@ -80,8 +81,11 @@ function parseInventory(text) {
 // dshmarket;按文件面判 live 会把"环境拒绝装载"错记成"插件未 live"。失败原因归 boot.log。
 
 async function readPluginInventory({ base, cookie, bundleNames, timeoutMs }) {
-  const res = await callInventoryRpc({ base, cookie, timeoutMs })
-  const entries = parseInventory(res.text)
+  // 只读清单仅在未取得 HTTP 响应时重试一次，业务失败与明确的 HTTP 错误不重试。
+  let res = await callInventoryRpc({ base, cookie, timeoutMs })
+  if (res.status === 0) res = await callInventoryRpc({ base, cookie, timeoutMs })
+  if (res.error) return { hit: false, result: { status: 0, error: res.error } }
+  const entries = res.status === 200 ? parseInventory(res.text) : null
   if (entries === null) return { hit: false, result: { status: res.status, bodySample: res.text.slice(0, BODY_SAMPLE_CHARS) } }
 
   // 同一条目子路径(如 @mzzsfy/dsh-shell-select/web)同样证明该包在跑
@@ -153,7 +157,8 @@ export async function readActivation({
       continue
     }
     if (outcome.hit !== true) {
-      attempts.push(sourceAttempt(source, false, { reason: 'no-evidence', status: outcome.result?.status ?? 0, bodySample: outcome.result?.bodySample ?? '' }))
+      const { status = 0, bodySample = '', error } = outcome.result ?? {}
+      attempts.push(sourceAttempt(source, false, { reason: 'no-evidence', status, bodySample, ...(error && { error }) }))
       continue
     }
     attempts.push(sourceAttempt(source, true, { status: outcome.result.status ?? 0 }))
