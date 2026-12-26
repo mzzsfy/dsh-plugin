@@ -121,14 +121,14 @@ dsh plugin --profile web remove @mzzsfy/dsh-settings-nav-icons   # 卸载
 ## 测试
 
 ```sh
-pnpm --dir packages/dsh-settings-nav-icons test
-# 或
-node --test packages/dsh-settings-nav-icons/test/*.test.mjs
+cd packages/dsh-settings-nav-icons
+npm test           # 顶层单元与契约测试,不启动浏览器
+npm run test:e2e   # Playwright 无头浏览器夹具,不启动宿主
 ```
 
 覆盖:上表全部行为场景(齿轮强补 / 非齿轮不动 / svg 记账幂等与 label 重写 / trim 与空 label / 无 svg 降级 / 内容改写与不建节点 / 裁决入口无条件清 0.1.x 残留(外部供给格与让位格同样清、官方首节点豁免、图标内嵌套 svg 保留)/ 外部供给格回退路径(`data-navic-orig` 优先、`data-icon` 重建兜底、两条线索皆无则零动作、回退后只留 yield)/ 声明安全门四重白名单矩阵:标签矩阵 + 属性矩阵 + 颜色值门(含 camelCase/大写 id 的 `url(#id)` 本地引用)+ 文法矩阵与合法边界(本地 `url(#id)` 渐变、`currentColor`)/ 撤销回退取图链 / 关键词边界 / 头像槽 img+div / 导航滚动样式注入与卸载 / 官方 sprite 重建的 `data-icon` 形态门)、映射表契约、双实现全量同源 parity(标签/属性白名单表逐表 deepEqual + 安全门文法常量与六条文法正则(四条颜色 + id/sprite 名)逐项对表,并含"只改 client 侧 SVG_MAX_DEPTH/正则必须变红"的突变负向验证)、README 契约(逐字解析 README 的 glyph 清单、规则组数与内置映射表并与实现逐项对表)、client.js 注册 id 守卫、编排层契约(注册校验 / 属性级载荷经真实注册入口拒收 / 就地重写 / 队列三态 / 生命周期 / 异常隔离 / 持久层恢复)、别名等价查询(lookupWithAlias / aliasKeysOf)、原型链键不取继承成员(内置映射 label 与 glyph 查表均只认自有键,含 Object.prototype 全键与原型字符串用例)、生产者样板契约(monorepo 布局下自动发现全部含声明样板的包,逐包校验入口探测/数组态入队/队列初始化三样板)。
 
-构建哈希回归与桌面端形态单独成组:源码门禁止 `VOzbGW` 及任何 `*_navCell/navLabel/navList/navIcon` 字面量;真实 Chromium(playwright)以桌面版实测前缀 `AnXs9G_*` 构造夹具加载 client 全文,断言齿轮格全部改写、滚动补偿计算样式(`overflow-y:auto` + `flex-grow:1` + `flex-basis:0` + `scrollbar-width:thin`)、16 格长列表 `scrollHeight > clientHeight` 且可滚到底、非导航 button(含齿轮 svg 与不含齿轮各一)与导航格内官方非齿轮图标零动作、图标 `<title>` 文本不污染分区名、窄屏(<768px)门控不启用、卸载后样式与 `data-navic-list` 标记清除。
+构建哈希回归留在 `npm test`:源码门禁止 `VOzbGW` 及任何 `*_navCell/navLabel/navList/navIcon` 字面量。`npm run test:e2e` 默认使用系统 Chrome,设置 `PLAYWRIGHT_BROWSER_CHANNEL=chromium` 可使用已安装的 Playwright Chromium。浏览器以桌面版实测前缀 `AnXs9G_*` 构造夹具加载 client 全文,断言齿轮格全部改写、滚动补偿计算样式(`overflow-y:auto` + `flex-grow:1` + `flex-basis:0` + `scrollbar-width:thin`)、16 格长列表 `scrollHeight > clientHeight` 且可滚到底、非导航 button(含齿轮 svg 与不含齿轮各一)与导航格内官方非齿轮图标零动作、图标 `<title>` 文本不污染分区名、窄屏(<768px)门控不启用、卸载后样式与 `data-navic-list` 标记清除。
 
 ## License
 

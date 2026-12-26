@@ -1060,7 +1060,7 @@ test('选择器与构建哈希无关:源码无哈希字面量,slot 锚点驱动�
 })
 
 // 逆向保护:导航格内官方非齿轮图标不接管,齿轮判据不因锚点变稳而放宽。
-// 非导航 button(含齿轮 svg)的真实 DOM 逆向覆盖见 scroll-style.test.mjs。
+// 非导航 button(含齿轮 svg)的真实 DOM 逆向覆盖见 e2e/scroll-style.e2e.test.mjs。
 test('逆向保护:导航格内官方非齿轮图标不误改写', () => {
   const navNonGear = makeCell('模型', { gear: 'none' })
   const { win, doc, raf } = loadClient()
@@ -1079,7 +1079,7 @@ test('逆向保护:导航格内官方非齿轮图标不误改写', () => {
 
 // 长列表滚动补偿契约:CSS 选择器只能来自插件自有标记(含宽屏门控,窄屏交还宿主的
 // 横向导航),标记只落一次且覆盖整张列表;真实浏览器里的计算样式断言见
-// scroll-style.test.mjs。
+// e2e/scroll-style.e2e.test.mjs。
 test('滚动补偿:样式只匹配插件自有标记,宽屏门控与标记覆盖契约', () => {
   const match = /^@media \(min-width:768px\)\{(\[[^\]]+\])\{([^}]*)\}\}$/.exec(NAVLIST_SCROLL_CSS)
   assert.ok(match !== null, '样式常量形如 @media 宽屏门控 + 单条标记规则')

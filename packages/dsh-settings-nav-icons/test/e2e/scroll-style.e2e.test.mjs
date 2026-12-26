@@ -18,7 +18,7 @@ if (!process.env.PLAYWRIGHT_BROWSERS_PATH && process.env.DSH_REAL_HOME) {
 }
 const { chromium } = await import('playwright')
 
-const PKG_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
+const PKG_ROOT = join(dirname(fileURLToPath(import.meta.url)), '../..')
 const CLIENT_SOURCE = readFileSync(join(PKG_ROOT, 'src', 'client.js'), 'utf8')
 const GEAR_SPRITE = '<svg data-icon="dsw-icon-settings-outline-medium" width="16" height="16"><use href="#dsw-icon-settings-outline-medium"></use></svg>'
 const NATIVE_ICON = '<svg data-icon="dsw-icon-data-outline-medium" width="16" height="16"><use href="#dsw-icon-data-outline-medium"></use></svg>'

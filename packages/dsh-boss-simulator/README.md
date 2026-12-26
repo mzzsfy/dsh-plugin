@@ -62,14 +62,17 @@ bundle patch(`cordis.patch.yml`)两条 insert:控制行 `boss-simulator-control`
 node scripts/dev-link.mjs dsh-boss-simulator   # 仓库根执行:归一依赖行 + 挂 junction
 cd packages/dsh-boss-simulator
 npm test                                        # node --test "test/*.test.mjs"
+npm run test:e2e                                # 现行面板的本地 Chromium 夹具
 ```
 
 上述开发与测试命令只在源码仓库 checkout 内执行;npm 发布包不包含 `test/`(含浏览器夹具),安装副本没有测试套件。安装副本上的 `npm test` 不会运行任何用例,不能作为测试通过依据。
 
-测试覆盖:核心编排/查询/设置/任务状态机、board 路由、人类操作入口(`task`/`workspaces` 的创建/授权/派发/同源/体积/幂等)、管理员会话生命周期、工具行与隔离、报表事件归并、跟随恢复、用量台账、client 行为与结构守卫;浏览器端到端经 `test/browser/run.mjs` 单独驱动,不在默认 `npm test` 内(live-workbench 用例另需独立宿主 :9382),该夹具仅在源码仓库可用。
+`npm test` 覆盖核心编排/查询/设置/任务状态机、board 路由、人类操作入口(`task`/`workspaces` 的创建/授权/派发/同源/体积/幂等)、管理员会话生命周期、工具行与隔离、报表事件归并、跟随恢复、用量台账、client 行为与结构守卫。
+
+`npm run test:e2e` 使用真实 React 面板、看板查询和内存数据,由 Playwright 在页面内拦截请求,不连接宿主或 LLM。默认使用系统 Chrome,设置 `PLAYWRIGHT_BROWSER_CHANNEL=chromium` 可使用已安装的 Playwright Chromium。`test/browser/` 保留旧宿主验收断言,不是当前测试入口;依赖与覆盖边界见 [兼容性测试](兼容性测试.md#测试分层与执行流程)。
 
 ## dsh 版本兼容
 
 按仓库动态窗口验证(scripts/compat/window.mjs),不预置任何固定版本槽:主测 = 渠道 dist-tag 最新 rc,完全适配口径;基线 = npm latest,不崩溃底线口径;主测与基线同版时收敛单槽。本包声明 `dsh.hostMin = "0.2.0-rc.1"`(2026-12-26 旧宿主兼容代码裁剪后保留旧路径,下限不变):低于该代际的宿主 API 面未验证,compat 装载层自动排除。2026-12-26 实算窗口为主测 0.3.0-rc.5(full PASS;当轮登记,12-26 result 当前缺失待补证)/基线 0.3.0-rc.4(crash-only PASS);另 `DSH_COMPAT_VERSIONS=0.4.0-alpha.1` 实测 full PASS,manifest 已登记 `dsh.compatibility.dshReleases["0.4.0-alpha.1"]="compatible"`。逐轮实测结论见 `docs/兼容性测试/逐包测试进度.md`(本地维护,不入库)。
 
-本包兼容性断言、D01-D15 维度适用表与判据见 `兼容性测试.md`(2026-11-07 建立):L1 由源码仓库内 `test/` 全量用例承载(发布 tarball 不含 test/;核心编排/查询/设置/任务状态机、board 路由、管理员会话生命周期、工具行与隔离、报表事件归并、跟随恢复、用量台账、client 行为与结构守卫);L2 由 `scripts/compat/run.mjs --only dsh-boss-simulator` 承载;L3 按该文件断言表人工执行;L4 为全家桶 `ci.mjs`。逐格证据登记在本包 `兼容性测试.md`,轮次汇总登记于逐包测试进度,二者不重复记账。
+本包兼容性断言、D01-D15 维度适用表与判据见 `兼容性测试.md`(2026-11-07 建立):L1 由源码仓库内 `test/` 顶层用例承载(发布 tarball 不含 test/);L2 由 `scripts/compat/run.mjs --only dsh-boss-simulator` 承载;L3 按该文件断言表人工执行;L4 为全家桶 `ci.mjs`。逐格证据登记在本包 `兼容性测试.md`,轮次汇总登记于逐包测试进度,二者不重复记账。
