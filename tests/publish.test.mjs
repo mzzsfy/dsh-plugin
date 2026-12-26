@@ -12,8 +12,8 @@ import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 const [cmd, ...args] = process.argv.slice(2)
 const state = JSON.parse(readFileSync(process.env.REGISTRY_FILE, 'utf8'))
-const manifest = cmd === 'view' ? null : JSON.parse(readFileSync('package.json', 'utf8'))
-const name = cmd === 'view' ? args[0] : manifest.name
+const manifest = ['view', 'whoami'].includes(cmd) ? null : JSON.parse(readFileSync('package.json', 'utf8'))
+const name = cmd === 'view' ? args[0] : cmd === 'whoami' ? 'whoami' : manifest.name
 const gitOutput = args => execFileSync('git', args, { encoding: 'utf8' }).trim()
 const commit = cmd === 'pack' ? gitOutput(['rev-parse', 'HEAD']) : undefined
 const tags = cmd === 'publish' ? gitOutput(['tag', '--list']).split('\n').filter(Boolean) : undefined
@@ -27,6 +27,9 @@ switch (cmd) {
   case 'view':
     if (!state[name]) { console.error('E404'); process.exit(1) }
     console.log(state[name]); break
+  case 'whoami':
+    if (process.env.LOGIN_FAIL === '1') { console.error('npm ERR! code ENEEDAUTH'); process.exit(1) }
+    console.log('fixture-user'); break
   case 'test': execFileSync(process.execPath, ['test.mjs'], { stdio: 'inherit', env: { ...process.env, FIXTURE_PKG_NAME: name } }); break
   case 'version': {
     const [major, minor, patch] = manifest.version.split('.').map(Number)
@@ -134,6 +137,8 @@ for (const all of [true, false]) {
     const r = f.run(all ? ['all'] : ['app', 'lib', 'app'])
     assert.equal(r.status, 0, r.stdout + r.stderr)
     const events = f.events()
+    assert.equal(events[0].cmd, 'whoami', '登录态预检必须早于所有版本查询与准备动作')
+    assert.match(r.stdout, /npm 登录身份: fixture-user/)
     const firstPublish = events.findIndex(e => e.cmd === 'publish')
     const lastPublish = events.findLastIndex(e => e.cmd === 'publish')
     assert.deepEqual(names(events, 'publish'), expectedOrder)
@@ -155,7 +160,7 @@ for (const stream of ['stdout', 'stderr']) {
     assert.equal(r.status, 1)
     assert.match(r[stream], /fixture-failure-detail/)
     assert.match(r.stderr, /聚合测试未通过/)
-    assert.deepEqual(f.events().map(e => e.cmd), ['common'])
+    assert.deepEqual(f.events().map(e => e.cmd), ['whoami', 'common'])
   })
 }
 
@@ -165,7 +170,7 @@ test('单包测试失败透传明细且不调用全仓门', t => {
   assert.equal(r.status, 1)
   assert.match(r.stdout + r.stderr, /fixture-failure-detail test @example\/probe/)
   assert.match(r.stderr, /测试未通过/)
-  assert.deepEqual(f.events().map(e => e.cmd), ['common', 'view', 'test'])
+  assert.deepEqual(f.events().map(e => e.cmd), ['whoami', 'common', 'view', 'test'])
 })
 
 test('多包独立测试真实并发重叠，不再串行等待', t => {
@@ -256,7 +261,7 @@ for (const testScript of [undefined, '', '   ']) {
     const r = f.run(['probe'])
     assert.equal(r.status, 1)
     assert.match(r.stderr, /未定义有效 test script.*拒绝无目标测试发版/)
-    assert.deepEqual(f.events().map(e => e.cmd), ['common', 'view'])
+    assert.deepEqual(f.events().map(e => e.cmd), ['whoami', 'common', 'view'])
   })
 }
 
@@ -265,7 +270,7 @@ test('all 在聚合门之后只测试有脚本的包，仍发布无脚本包', t
   const r = f.run(['all'])
   assert.equal(r.status, 0, r.stdout + r.stderr)
   const events = f.events()
-  assert.deepEqual(events.slice(0, 2).map(e => e.cmd), ['common', 'aggregate'])
+  assert.deepEqual(events.slice(0, 3).map(e => e.cmd), ['whoami', 'common', 'aggregate'])
   assert.deepEqual(names(events, 'test'), ['@example/probe'])
   assert.deepEqual(names(events, 'publish').sort(), ['@example/data', '@example/probe'])
 })
@@ -440,7 +445,31 @@ test('--bump 版本提交限定包目录，保留预暂存无关改动', t => {
   ])
   assert.match(f.git('status', '--porcelain'), /^A  unrelated\.txt$/m)
   assert.equal(JSON.parse(f.git('show', 'HEAD:packages/probe/package.json')).version, '1.0.1')
-  assert.deepEqual(f.events().map(e => e.cmd), ['common', 'view', 'version', 'pack'])
+  assert.deepEqual(f.events().map(e => e.cmd), ['whoami', 'common', 'view', 'version', 'pack'])
+})
+
+test('未登录或凭据失效时登录预检中止,不进入任何准备动作', t => {
+  const f = fixture(t)
+  const head = f.git('rev-parse', 'HEAD')
+  const r = f.run(['probe'], '', { LOGIN_FAIL: '1' })
+  assert.equal(r.status, 1)
+  assert.match(r.stderr, /npm 登录态检查失败/)
+  assert.deepEqual(f.events().map(e => e.cmd), ['whoami'])
+  assert.equal(f.git('rev-parse', 'HEAD'), head)
+  assert.equal(f.git('status', '--porcelain'), '')
+  assert.equal(f.git('tag', '--list'), '')
+})
+
+test('dry-run 同样先执行登录预检', t => {
+  const f = fixture(t)
+  const failed = f.run(['probe', '--dry-run'], '', { LOGIN_FAIL: '1' })
+  assert.equal(failed.status, 1)
+  assert.match(failed.stderr, /npm 登录态检查失败/)
+  assert.deepEqual(f.events().map(e => e.cmd), ['whoami'])
+  const f2 = fixture(t)
+  const ok = f2.run(['probe', '--dry-run'])
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr)
+  assert.deepEqual(f2.events().map(e => e.cmd), ['whoami', 'view'])
 })
 
 for (const { title, args, packages, planned, report, absent } of [
@@ -461,7 +490,7 @@ for (const { title, args, packages, planned, report, absent } of [
     assert.equal(r.status, 0, r.stdout + r.stderr)
     assert.match(r.stdout, report)
     if (absent) assert.doesNotMatch(r.stdout, absent)
-    assert.deepEqual(f.events().map(e => [e.cmd, e.name]), planned.map(name => ['view', name]))
+    assert.deepEqual(f.events().map(e => [e.cmd, e.name]), [['whoami', 'whoami'], ...planned.map(name => ['view', name])])
     assert.equal(f.git('rev-parse', 'HEAD'), head)
     assert.equal(f.git('status', '--porcelain'), '')
     assert.equal(f.git('tag', '--list'), '')

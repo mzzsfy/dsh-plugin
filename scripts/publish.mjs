@@ -230,6 +230,16 @@ function onlineVersion(name) {
   fail(`查询 ${name} 线上版本失败(非 E404,可能是网络问题),中止以避免误判:\n${r.stderr}`)
 }
 
+/** 发布前查询 npm 登录身份;未登录、凭据失效或查询失败都中止,避免准备完成后才发现无法上传 */
+function checkLogin() {
+  const r = runNpm(['whoami', '--registry', REGISTRY], undefined, { timeoutMs: 60 * 1000 })
+  const user = (r.stdout || '').trim()
+  if (r.status !== 0 || !user) {
+    fail(`npm 登录态检查失败,中止发布(请先在交互终端执行 npm login --registry ${REGISTRY}):\n${(r.stderr || '').trim()}`)
+  }
+  console.log(`OK    npm 登录身份: ${user}(registry ${REGISTRY})`)
+}
+
 /** 版本 tag 名;npm 包名中的 scope 斜杠替换为连字符 */
 function tagFor(pkgName, version) {
   return `${pkgName.replace('/', '-')}-v${version}`
@@ -581,6 +591,7 @@ async function runAllPackageTests(plans) {
 
 const publishOrder = topoSortPackages(opts.targets)
 console.log(`准备顺序(依赖优先): ${publishOrder.join(', ')}`)
+checkLogin()
 aggregateGate()
 const plans = publishOrder.map(dir => preflightOne(dir, opts)).filter(Boolean)
 if (opts.dryRun) {

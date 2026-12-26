@@ -90,6 +90,8 @@ dsh-usage-panel 的无 IO 纯逻辑层(`src/parsers.mjs`)由其 npm test 覆盖�
 
 唯一入口是 `node scripts/publish.mjs <包名...|all> [--bump patch|minor|major]`。用空格分隔一个或多个 `packages/` 下的目录名，重复名称只处理一次。脚本仅在选中范围内按依赖优先排序。要选全仓，单独传 `all`。
 
+脚本在准备前先通过 `npm whoami` 查询 npm 登录身份，未登录、凭据失效或查询失败时直接中止。
+
 ```sh
 node scripts/publish.mjs dsh-usage-panel  # 单包
 node scripts/publish.mjs all              # 全仓
