@@ -5,6 +5,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { appendPoint, GRANULARITY_MS } from '../src/history.mjs'
 
 const source = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8')
 
@@ -525,6 +526,75 @@ test('额度预测:计数单位按 limit 换算利用率', () => {
   assert.ok(Math.abs(forecast.hoursToFull - 4) < 1e-9)
 })
 
+const forecastCny = (points, remaining = 48) => logic.forecastNotes({
+  last: { ok: true, reading: { kind: 'balance', entries: [{ currency: 'CNY', remaining }] } },
+}, { 'balance:CNY': { points } }, 10 * DAY)
+
+function crossBucket(balance, latest = balance) {
+  const store = {}, key = 'test:balance:CNY', now = 10 * DAY
+  const step = GRANULARITY_MS['10m']
+  for (let t = now - DAY - 2 * HOUR; t <= now - DAY - HOUR; t += step) appendPoint(store, key, t, balance, t)
+  appendPoint(store, key, now, latest, now)
+  const { points } = store[key]
+  assert.equal(points[0].n, HOUR / step, '跨过原始采样窗口后首桶已实际聚合')
+  return points
+}
+
+for (const balance of [1.10, 0.10]) {
+  test(`BAL-02 恒值 ${balance} 跨小时聚合桶不报余额变化`, () => {
+    const points = crossBucket(balance)
+    assert.match(forecastCny(points, balance).text, /余额无变化/)
+    const { spent, recharged, net } = logic.forecastBalance(points, { now: 10 * DAY, available: balance })
+    assert.deepEqual([spent, recharged, net], [0, 0, 0])
+  })
+}
+
+test('BAL-02 跨桶可分辨微量增减不被显示精度或固定容差吞掉', () => {
+  const now = 10 * DAY
+  const raw = [{ t: now - HOUR, v: 1 }, { t: now, v: 1 + Number.EPSILON }]
+  assert.match(forecastCny(raw).text, /余额净增加/, '未经聚合的真实增量不作均值误差处理')
+  for (const balance of [1.10, 1e-12]) {
+    const tiny = balance * 1e-12
+    const up = forecastCny(crossBucket(balance, balance + tiny), balance + tiny)
+    const down = forecastCny(crossBucket(balance, balance - tiny), balance - tiny)
+    assert.match(up.text, /余额净增加/)
+    assert.match(down.text, /余额变化较小/)
+    assert.doesNotMatch(up.text + down.text, /余额无变化|日均消耗/)
+  }
+})
+
+test('BAL-01 短样本按有效首尾点跨度折算，剔除未来、过窗与无效值', () => {
+  const now = 10 * DAY
+  const note = forecastCny([
+    { t: now - HOUR, v: 48 }, { t: now - 8 * DAY, v: 100 }, { t: now + HOUR, v: 1 },
+    { t: now, v: null }, { t: now - 2 * HOUR, v: '49' },
+  ])
+  assert.match(note.text, /观测 1 小时.*累计下降.*估算.*日均消耗 ¥24\.00.*约可用 2 天/)
+  assert.doesNotMatch(note.text, /7 天/)
+  assert.equal(forecastCny([{ t: now - HOUR + MINUTE, v: 49 }, { t: now, v: 48 }]), null)
+})
+
+test('BAL-01 仅充值、持平和微量下降不混为无变化', () => {
+  const now = 10 * DAY
+  const from = v => forecastCny([{ t: now - DAY, v }, { t: now, v: 48 }]).text
+  assert.match(from(40), /观测 1 天.*余额净增加 ¥8\.00/)
+  assert.doesNotMatch(from(40), /无变化|日均|可用/)
+  assert.match(from(48), /观测 1 天.*余额无变化/)
+  assert.doesNotMatch(from(48.001), /无变化|日均|可用/)
+})
+
+test('BAL-01 充值超过消耗时仍按累计下降估算，分别显示各币种真实跨度', () => {
+  const now = 10 * DAY
+  const note = logic.forecastNotes({ last: { ok: true, reading: {
+    kind: 'balance', entries: [{ currency: 'CNY', remaining: 27 }, { currency: 'USD', remaining: 5 }],
+  } } }, {
+    'balance:CNY': { points: [{ t: now - 2 * HOUR, v: 20 }, { t: now - HOUR, v: 17 }, { t: now, v: 27 }] },
+    'balance:USD': { points: [{ t: now - 7 * DAY + 10 * MINUTE, v: 5 }, { t: now, v: 5 }] },
+  }, now)
+  assert.match(note.items[0].text, /观测 2 小时.*余额净增加 ¥7\.00.*日均消耗 ¥36\.00.*约可用 18 小时/)
+  assert.match(note.items[1].text, /观测 6 天 23 小时 50 分钟.*余额无变化/)
+})
+
 test('余额预测:负向差额累加为消耗,充值不稀释日均', () => {
   const now = 10 * DAY
   const points = [
@@ -637,8 +707,8 @@ test('预测提示:额度预警与余额消耗生成面向用户的文案', () =
   }, now)
   assert.equal(unknownNote.kind, 'info')
   // 可用金额缺失时只报日均消耗,不再输出自相矛盾的"剩余余额未知"
-  assert.equal(unknownNote.text, 'CNY 近 7 天日均 -¥0.71')
-  assert.doesNotMatch(unknownNote.text, /未知/)
+  assert.match(unknownNote.text, /CNY 观测 7 天.*日均消耗 ¥0\.71/)
+  assert.doesNotMatch(unknownNote.text, /未知|可用|耗尽/)
 
   const emptyBalanceAccount = {
     name: 'D',

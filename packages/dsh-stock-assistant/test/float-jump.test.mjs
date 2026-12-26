@@ -29,6 +29,17 @@ const ramp = ({ seed = 1, before = 150, ticks = 18, pct = 0.05, vol = 0.001 }) =
   return { prices: [...calm, ...tail], start: before }
 }
 
+test('STOCK-04 一分钟的瞬时动量按自然分钟计算，未越线的慢速变化不开段', () => {
+  const minute = 60 * 1000
+  const detector = createJumpDetector()
+  const scale = JUMP_DEFAULTS.floorScale
+  const feed = (index, multiples) => detector.feed({ at: index * minute, price: 10 * Math.exp(scale * multiples) })
+  feed(0, 0); feed(1, 0.1); feed(2, 0.2)
+  assert.equal(feed(3, 0.5), null, '瞬时动量只有常态的三成')
+  const verdict = feed(4, 2.5)
+  assert.ok(Math.abs(verdict.instant - 2) < 1e-9, '瞬时动量是常态的两倍')
+})
+
 test('平稳噪声不叫人: 六个随机种子、三种波动率都是零次', () => {
   for (const vol of [0.0005, 0.0008, 0.001]) {
     let fired = 0

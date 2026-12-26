@@ -33,6 +33,57 @@ test('C04 相同来源的旧交易时间不覆盖新价', async () => {
   assert.equal(c.entries()[security.id].quote.last, '10.00')
   c.dispose()
 })
+
+function futureCollector(t, acceptUnknownDelay = true) {
+  const config = control(), start = Date.parse('2026-11-09T02:00:00Z')
+  config.routes[0].acceptUnknownDelay = acceptUnknownDelay
+  let now = start, item
+  const ticks = []
+  const collector = createCollector({
+    getControl: () => config, router: createRouter(() => config), registry: { get: () => ({ descriptor: { maxQuoteBatch: 20 } }) },
+    now: () => now, calendarState: () => ({ state: 'trading' }), ticks: { push: (...args) => ticks.push(args), clear() { ticks.length = 0 } },
+    executor: { run: async () => ({ items: [item] }) },
+  })
+  t.after(() => collector.dispose())
+  return {
+    ticks, read: () => collector.entries()[security.id].quote,
+    advance: ms => { now += ms },
+    async send(last, offset, delayKind = 'unknown') {
+      item = { securityId: security.id, providerInstanceId: 'a', timestampKind: 'trade', quoteAt: new Date(now + offset).toISOString(), last, receivedAt: now, delayKind, delaySeconds: 0 }
+      return (await collector.refresh())[security.id].quote
+    },
+  }
+}
+
+test('STOCK-07 未来价不阻断同源新价，可信时间仍按成交先后防倒序', async t => {
+  const c = futureCollector(t)
+  await c.send('10.00', 60 * 60 * 1000)
+  c.advance(20 * 1000)
+  const fresh = await c.send('12.00', 0)
+  assert.equal(fresh.last, '12.00')
+  assert.equal(fresh.delayKind, 'realtime')
+  c.advance(20 * 1000)
+  assert.equal((await c.send('11.00', -30 * 1000)).last, '12.00')
+  assert.equal(c.ticks.length, 1)
+})
+
+for (const kind of ['unknown', 'realtime']) {
+  test(`STOCK-07 ${kind} 来源快一毫秒也不记实时，时钟推进不能使其转正`, async t => {
+    const c = futureCollector(t)
+    const bad = await c.send('10.00', 1, kind)
+    assert.deepEqual([bad.quoteAt, bad.delayKind, bad.delaySeconds], [null, 'unknown', null])
+    c.advance(1000)
+    assert.equal(c.read().quoteAt, null)
+    assert.equal(c.ticks.length, 0)
+  })
+}
+
+test('STOCK-07 禁止未知延迟的路由不得接受自称实时的未来报价', async t => {
+  const c = futureCollector(t, false)
+  await assert.rejects(() => c.send('10.00', 1000, 'realtime'), { code: 'BAD_PAYLOAD' })
+  assert.equal(c.read(), null)
+})
+
 test('C01/C02/C03 相同批次复用且同价手动刷新仍返回新获取时间', async () => {
   let resolve, calls = 0, now = 100, changed = 0
   const config = control(), router = createRouter(() => config)

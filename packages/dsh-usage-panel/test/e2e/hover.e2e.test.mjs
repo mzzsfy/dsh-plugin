@@ -219,6 +219,21 @@ test('余额多币种各自成图,标题按币种固定顺序', async () => {
   assert.deepEqual(pageErrors, [])
 })
 
+test('BAL-01 余额估算依据在窄卡片内可见，不撑破预测行', async () => {
+  const card = page.locator('.up-card:has(.up-trend)').first()
+  const line = card.locator('.up-forecast')
+  await resetHover()
+  await line.evaluate(node => { node.style.width = '200px' })
+  try {
+    const notes = await line.locator('.up-forecast__item').allTextContents()
+    assert.match(notes[0], /CNY 观测 .*按累计下降估算.*日均消耗 ¥3\.60/)
+    assert.match(notes[1], /USD 观测 .*余额无变化/)
+    assert.equal(await line.evaluate(node => node.scrollWidth <= node.clientWidth), true)
+  } finally {
+    await line.evaluate(node => { node.style.width = '' })
+  }
+})
+
 async function assertBridge(index, expectedBelow) {
   const cards = page.locator('.up-card:has(.up-trend)')
   const card = cards.nth(index)

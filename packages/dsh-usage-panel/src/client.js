@@ -840,13 +840,19 @@ window.__ModuleLoader__.load({
       return trendNumber(entry.total)
     }
 
-    // 余额近 7 天日均消耗。相邻点的负向差额累加为消耗,正向跳变视为充值/退款不计入,
-    // 避免一笔充值把日均稀释成接近零
+    // 仅聚合均值包含累加与除法的舍入误差；原始采样之间不设置金额门槛。
+    const meanError = point => point.n > 1 ? Math.abs(point.v) * Number.EPSILON * point.n : 0
+    function balanceDelta(first, last) {
+      const delta = trendNumber(last.v) - trendNumber(first.v)
+      return Math.abs(delta) <= meanError(first) + meanError(last) ? 0 : delta
+    }
+
+    // 按首尾有效点的跨度折算，余额回升不抵扣相邻点的累计下降。
     function forecastBalance(points, options) {
       const settings = options || {}
       const now = Number(settings.now)
       if (!Number.isFinite(now)) return null
-      const cutoff = now - 7 * DAY_MS
+      const cutoff = now - WINDOW_DURATION_MS['7d']
       const windowPoints = (Array.isArray(points) ? points : [])
         .filter((point) => point && Number.isFinite(point.t) && point.t >= cutoff && point.t <= now)
         .filter((point) => trendNumber(point.v) !== null)
@@ -854,31 +860,38 @@ window.__ModuleLoader__.load({
       if (windowPoints.length < 2) return null
       const first = windowPoints[0]
       const last = windowPoints[windowPoints.length - 1]
-      const days = (last.t - first.t) / DAY_MS
-      if (!(days * 24 >= FORECAST_MIN_OBSERVATION_HOURS)) return null
+      const observedMs = last.t - first.t
+      if (observedMs < FORECAST_MIN_OBSERVATION_HOURS * HOUR_MS) return null
       let spent = 0
       let recharged = 0
       for (let index = 1; index < windowPoints.length; index += 1) {
-        const delta = trendNumber(windowPoints[index].v) - trendNumber(windowPoints[index - 1].v)
+        const delta = balanceDelta(windowPoints[index - 1], windowPoints[index])
         if (delta < 0) spent -= delta
         else recharged += delta
       }
-      const perDay = -spent / days
+      const observation = { observedMs, spent, recharged, net: balanceDelta(first, last) }
+      const perDay = -spent / (observedMs / DAY_MS)
       if (Math.abs(perDay) < BALANCE_FLAT_PER_DAY) {
-        return { kind: 'flat', perDay: 0, daysLeft: null, spent, recharged }
+        return { ...observation, kind: 'flat', perDay: 0, daysLeft: null }
       }
       const available = trendNumber(settings.available)
       return {
+        ...observation,
         kind: 'burn',
         perDay,
         daysLeft: available === null ? null : Math.max(0, available / -perDay),
-        spent,
-        recharged,
       }
     }
 
-    // 卡片预测提示:额度只报"重置前触顶"风险,余额报近 7 天日均消耗
-    // 卡片预测提示:额度只报"重置前触顶"风险,余额报近 7 天日均消耗。
+    // 观测跨度按采样档位展示，不把接近整天的序列四舍五入成完整窗口。
+    function observationSpan(ms) {
+      return [
+        [Math.floor(ms / DAY_MS), '天'],
+        [Math.floor(ms % DAY_MS / HOUR_MS), '小时'],
+        [Math.floor(ms % HOUR_MS / MINUTE_MS), '分钟'],
+      ].filter(([n]) => n > 0).map(([n, unit]) => n + ' ' + unit).join(' ')
+    }
+
     // 返回 { kind, text, items }:items 供多窗口分行展示,text 为合并后的单行文案
     function forecastNotes(account, sequences, now) {
       const last = account && account.last
@@ -940,18 +953,21 @@ window.__ModuleLoader__.load({
           const forecast = forecastBalance(sequence.points, { available, now })
           if (forecast === null) continue
           const symbol = currencySymbolOf(currency)
-          let text
+          let text = '观测 ' + observationSpan(forecast.observedMs)
+          if (forecast.net > 0) {
+            const amount = forecast.net.toFixed(2)
+            text += '，余额净增加' + (amount === '0.00' ? '' : ' ' + symbol + amount)
+          }
           if (forecast.kind === 'burn') {
-            text = '近 7 天日均 -' + symbol + Math.abs(forecast.perDay).toFixed(2)
+            text += '，按累计下降估算，日均消耗 ' + symbol + Math.abs(forecast.perDay).toFixed(2)
             // 可用金额缺失时不估算天数,只报日均消耗
             if (forecast.daysLeft !== null && forecast.daysLeft !== undefined) {
               text += forecast.daysLeft === 0
-                ? ',余额已耗尽'
-                : ',余额约可用 ' + formatDuration(forecast.daysLeft * DAY_MS)
+                ? '，余额已耗尽'
+                : '，余额约可用 ' + formatDuration(forecast.daysLeft * DAY_MS)
             }
-          } else {
-            // 无负向差额时余额回升只可能来自充值/退款,不构成消耗结论
-            text = '近 7 天余额无变化'
+          } else if (forecast.net <= 0) {
+            text += forecast.spent === 0 ? '，余额无变化' : '，余额变化较小，暂不估算'
           }
           items.push({ label: currency, warn: false, text })
         }
@@ -1269,7 +1285,7 @@ const CSS = [
   '.up-row__reset { color:var(--up-text-dim); font-size:11px; line-height:16px; white-space:nowrap; text-align:left; }',
   '.up-forecast { display:flex; flex-wrap:wrap; gap:4px 16px; color:var(--up-text-sub); font-size:12px; line-height:18px;',
   '  padding-left:var(--up-label-w); }',
-  '.up-forecast__item { white-space:nowrap; }',
+  '.up-forecast__item { min-width:0; overflow-wrap:anywhere; }',
   '.up-forecast__item-label { color:var(--up-text-dim); }',
   '.up-forecast__item--warn { color:var(--up-warn); }',
   '.up-forecast__item--warn .up-forecast__item-label { color:var(--up-warn); }',

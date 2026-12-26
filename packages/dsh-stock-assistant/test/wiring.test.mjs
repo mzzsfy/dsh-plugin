@@ -164,17 +164,17 @@ test('标记价提醒必须经通知插件桥接, 铃铛是唯一开关', () => 
   must(/deliverMarkAlert\(\{ alert: markAlertText\(/, '触发点必须走统一分发')
   must(/const verdict = markAlertOf\(\{ mark, price, prev: prev\.side, lastFiredAt: prev\.at, now \}\)/, '穿越判定只有一处实现')
   must(/ssb-float-bell/, '开关是悬浮窗底部的铃铛')
-  must(/price = finiteOr\(quoteOf\(id\)\?\.last\)/, '停牌没有 last 时不能 Number(null) 成 0')
+  must(/price = finiteOr\(entry\.quote\.last\)/, '停牌没有 last 时不能 Number(null) 成 0')
   mustNot(/readPref\(FLOAT_KEY[^)]*\)\.open \? '关闭悬浮盯盘'/, '悬浮盯盘不再藏在更多菜单里')
 })
 
-test('异动判定器按控制记录里的灵敏度建, 换档即重建', () => {
+test('异动判定器按控制记录里的灵敏度建, 换档更新已有判定器', () => {
   // 灵敏度存在控制记录里(跨设备同步), 判定器必须读到它; 只在建判定器时传一次,
   // 就会让用户改完档位后仍按旧门槛判, 直到窗口重开
   must(/const jumpLevel = normalizeSensitivity\(state\.data\?\.control\?\.preferences\?\.jumpSensitivity/, '灵敏度必须从控制记录读')
   must(/createJumpDetector\(\{ \.\.\.sensitivityConfig\(jumpLevel\)/, '建判定器时必须带上这档的门槛')
   must(/\}, \[items, floatRefresh, jumpLevel\]\)/, '换档后采样回调要跟着换代')
-  must(/React\.useEffect\(\(\) => \{ if \(!jumpWanted\.current\) \{ jumpDetectors\.current\.clear\(\); jumpFeeds\.current\.clear\(\) \} \}, \[jumpLevel\]\)/, '换档必须在空档期清空旧判定器')
+  must(/for \(const detector of jumpDetectors\.current\.values\(\)\) detector\.setSensitivity\(jumpLevel\)\s+\}, \[jumpLevel\]\)/, '换档必须让所有已有判定器应用新档')
   must(/jumpSensitivity: value/, '设置页必须写这个字段')
   mustNot(/jumpSensitivity[^\n]*localStorage/, '灵敏度不进浏览器本地偏好')
 })
@@ -268,7 +268,7 @@ test('悬浮球: 点击展开, 拖动只挪位置', () => {
   must(/update\(\{ ball: \{ x: next\.x \+ next\.width \/ 2, y: next\.y \}, ballAnchor: null \}\)/, '拖球写球心并清锚点')
   must(/x: ballPlaced\.x, y: ballPlaced\.y, ball: null, ballAnchor: null/, '展开落在球现在的位置')
   // 球面只留最新价: 名称/涨跌/陈旧只进读屏文案与悬停卡片, 并给陈旧与失败留可见圆点
-  must(/const signal = error \? ' ssb-float-ball-error' : stale \? ' ssb-float-ball-stale' : ''/, '陈旧与失败标记只取一个')
+  must(/const signal = error \? ' ssb-float-ball-error' : stale \|\| unknown \? ' ssb-float-ball-stale' : ''/, '陈旧、未知与失败标记只取一个')
   must(/\.ssb-float-ball-stale::before \{ background:var\(--ssb-warn\); \}/, '陈旧用告警色圆点')
   // 涨跌色: 球的基础规则只有一个类名, 写在 .ssb-up 之后会把方向色压掉, 球就永远是一色
   must(/\.ssb-float-ball:not\(\.ssb-up\):not\(\.ssb-down\) \{ color:var\(--ssb-text\); \}/, '正文色只给没有涨跌的球')

@@ -746,6 +746,47 @@ test('悬浮图 3 秒档继续消费报价，首分钟内不重拉分时', async
   }
 })
 
+test('STOCK-01 仅来源时刻更正，原价达标仍经通知桥提醒一次', async () => {
+  const tab = await context.newPage()
+  const path = '**/api/stock-assistant/'
+  const start = Date.parse('2026-11-25T01:53:05Z')
+  const id = 'XSHG:equity:600519'
+  const item = { id, exchange: 'XSHG', code: '600519', officialName: '茅台', priceScale: 2, timezone: 'Asia/Shanghai', marks: [{ id: 'sell', kind: 'target', price: 10 }] }
+  const snapshot = { serverEpoch: 'fixture-alert', snapshotSeq: 1, routingRevision: 1, quotes: {}, control: { revision: 1, watchlist: { order: [id], items: { [id]: item } }, preferences: { refreshSeconds: 15, floatRefreshSeconds: 3 }, routes: [], providers: [] } }
+  let quoteAt = new Date(start - 10 * 60 * 1000).toISOString()
+  try {
+    await tab.clock.install({ time: start - 1000 })
+    await tab.clock.pauseAt(start)
+    await tab.route(`${path}snapshot`, handler => handler.fulfill({ json: { ok: true, data: snapshot } }))
+    await tab.route(`${path}refresh`, handler => {
+      const quote = { securityId: id, routingRevision: 1, quoteAt, timestampKind: 'trade', receivedAt: start, sessionState: 'trading', last: '10.30', previousClose: '10.00' }
+      return handler.fulfill({ json: { ok: true, data: { ...snapshot, quotes: { [id]: { health: 'ok', quote } } } } })
+    })
+    await tab.addInitScript(sid => {
+      localStorage.setItem('ssb-floating', JSON.stringify({ open: true, ids: [sid], mode: 'list', live: true }))
+      localStorage.setItem('ssb-float-alert', JSON.stringify({ on: true }))
+      window.alertKeys = []
+      window.__dshNotify = { version: 1, notify: ({ key }) => { window.alertKeys.push(key); return { delivered: ['toast'] } } }
+    }, id)
+    await tab.goto(page.url())
+    await tab.clock.runFor(2000)
+    await tab.locator('.ssb-float-stamp').filter({ hasText: '09:43:05' }).waitFor({ timeout: 5000 })
+    assert.deepEqual(await tab.evaluate(() => window.alertKeys), [])
+    quoteAt = new Date(start).toISOString()
+    const response = tab.waitForResponse(`${path}refresh`, { timeout: 5000 })
+    await tab.clock.runFor(3 * 1000)
+    await response
+    await tab.locator('.ssb-float-stamp').filter({ hasText: '09:53:05' }).waitFor({ timeout: 5000 })
+    await tab.waitForFunction(() => window.alertKeys.length > 0, null, { timeout: 5000 })
+    assert.deepEqual(await tab.evaluate(() => window.alertKeys), [`stock:${id}|sell`])
+  } finally {
+    await tab.clock.setSystemTime(new Date()).catch(() => {})
+    await tab.clock.resume().catch(() => {})
+    await tab.evaluate(() => { localStorage.removeItem('ssb-floating'); localStorage.removeItem('ssb-float-alert') }).catch(() => {})
+    await tab.close()
+  }
+})
+
 test('暂停采集后悬浮盯盘停拍, 恢复后继续', async () => {
   const tab = await context.newPage()
   const path = '**/api/stock-assistant/'
@@ -813,7 +854,8 @@ test('缩成悬浮球只显示最新价, 点球展开, 拖球不展开', async (
     await tab.route(`${path}snapshot`, handler => handler.fulfill({ json: { ok: true, data: snapshot } }))
     await tab.route(`${path}refresh`, async handler => {
       refreshes.push(Date.now())
-      const at = Date.now()
+      // 先前场景在共享浏览器上下文安装了虚拟时钟；用同一时钟构造实时价，否则未来价警示点会改变球宽。
+      const at = await tab.evaluate(() => Date.now())
       const quote = { securityId: id, routingRevision: 1, quoteAt: new Date(at).toISOString(), timestampKind: 'trade', receivedAt: at, sessionState: 'trading', last: '10.30', previousClose: '10.00', changePct: 3, open: '10.10', high: '10.40', low: '10.05' }
       return handler.fulfill({ json: { ok: true, data: { ...snapshot, quotes: { [id]: { health: 'ok', quote } } } } })
     })
@@ -878,6 +920,7 @@ test('缩成悬浮球只显示最新价, 点球展开, 拖球不展开', async (
     const seen = refreshes.length
     await tab.waitForTimeout(4 * 1000)
     assert.ok(refreshes.length > seen, '球态继续按悬浮档位取价')
+    assert.doesNotMatch(await ball().getAttribute('aria-label'), /时刻未知|数据已过时/, '刚取回的同钟报价不应出现警示点')
     // 拖球只是挪位置, 不该弹回完整窗; 拖过之后就不再贴边
     await tab.mouse.move(rightBox.x + rightBox.width / 2, rightBox.y + rightBox.height / 2)
     await tab.mouse.down()

@@ -7,6 +7,7 @@ import { createRouter } from '../src/provider-router.mjs'
 const ids = ['600519', '600521', '600522'].map(code => makeSecurity('XSHG', code, code))
 const [a, b, c] = ids.map(s => s.id)
 const START = Date.parse('2026-11-25T01:53:00Z')
+const CLOSE = Date.parse('2026-11-25T07:00:00Z')
 
 function setup(t, maxQuoteBatch = 20, { realPhase = false } = {}) {
   let now = START
@@ -98,12 +99,13 @@ test('QA04 收盘后自动保留收盘报价，重新开市立即重新拉取', 
     return (await result)[a].quote.sessionState
   }
   assert.equal(await run(), 'trading')
-  setNow(1000); setPhase('closed', { lastCloseDate: '2026-11-25' }); setQuoteAt(Date.parse('2026-11-25T07:00:00Z'))
+  setNow(CLOSE - START + 1000); setPhase('closed', { lastCloseDate: '2026-11-25' }); setQuoteAt(CLOSE)
   assert.equal(await run(), 'closed')
-  setNow(65 * 1000)
+  assert.equal(collector.entries()[a].quote.quoteAt, new Date(CLOSE).toISOString())
+  setNow(CLOSE - START + 65 * 1000)
   assert.equal(await run(), 'closed')
   assert.equal(calls.length, 2)
-  setPhase('trading')
+  setNow(24 * 60 * 60 * 1000); setQuoteAt(null); setPhase('trading')
   assert.equal(await run(), 'trading')
   assert.equal(calls.length, 3)
 })
@@ -188,8 +190,9 @@ test('QA14 盘前复用上一收盘日, 收盘后不沿用上一交易日', asyn
     await turn(); finish(calls)
     return (await result)[a].quote
   }
+  setNow(CLOSE - START)
   setPhase('closed', { lastCloseDate: '2026-11-25' })
-  setQuoteAt(Date.parse('2026-11-25T07:00:00Z'))
+  setQuoteAt(CLOSE)
   assert.equal((await run()).sessionState, 'closed')
   // 次日 08:00 盘前, 最近收盘日仍是 11-25: 复用不重复回源
   setNow(22 * 60 * 60 * 1000 + 7 * 60 * 1000)
@@ -198,8 +201,10 @@ test('QA14 盘前复用上一收盘日, 收盘后不沿用上一交易日', asyn
   assert.equal(calls.length, 1, '盘前沿用上一收盘价')
   // 次日 15:30 收盘后, 最近收盘日已变成 11-26: 昨天的收盘价必须回源
   setNow(29 * 60 * 60 * 1000 + 37 * 60 * 1000)
+  setQuoteAt(CLOSE + 24 * 60 * 60 * 1000)
   setPhase('closed', { lastCloseDate: '2026-11-26' })
   assert.equal((await run()).sessionState, 'closed')
+  assert.equal(collector.entries()[a].quote.quoteAt, '2026-11-26T07:00:00.000Z')
   assert.equal(calls.length, 2, '跨过完整交易日后重新取数')
 })
 

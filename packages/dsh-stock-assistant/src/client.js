@@ -131,12 +131,19 @@ window.__ModuleLoader__.load({
         bursts.push(value)
         if (bursts.length > config.volumeTicks * 2) bursts.shift()
       }
-      let samples = [], bursts = [], segment = null, firedAt = -Infinity
-      const reset = () => { samples = []; bursts = []; segment = null; firedAt = -Infinity }
+      let samples = [], bursts = [], segment = null, firedAt = -Infinity, cooldownUntil = -Infinity
+      const clearSamples = () => { samples = []; bursts = []; segment = null }
       return {
         get segment() { return { ...segment } },
         get firedAt() { return firedAt },
-        reset,
+        reset() { clearSamples(); firedAt = cooldownUntil = -Infinity },
+        // 换档从新样本起算，不回放旧段，也不缩短已经开始的冷却。
+        setSensitivity(level) {
+          const next = sensitivityConfig(level)
+          if (next.trigger === config.trigger) return
+          Object.assign(config, next)
+          clearSamples()
+        },
         // 返回 fire 表示这次异动确认成立, 调用方负责去重与展示; 其余返回值只供测试观察
         feed({ at, price, volume }) {
           const previous = samples.at(-1)
@@ -155,7 +162,7 @@ window.__ModuleLoader__.load({
             return null
           }
           const ratio = Math.log(price / previous.price)
-          const minutes = stepMinutes(at, previous.at, spacing) / 60_000
+          const minutes = stepMinutes(at, previous.at, spacing)
           const control = samples.slice(-config.scaleTicks).map(sample => Math.abs(sample.ratio))
           // 累计成交量取相邻两拍之差才是"这一拍成交了多少"; 相减为负说明跨了交易日或来源重置, 这一拍作废
           const burst = lot === null || previous.volume === null ? null : lot - previous.volume
@@ -195,10 +202,11 @@ window.__ModuleLoader__.load({
           const volumeOk = volumeRatio === null || volumeRatio >= config.volumeRatio
           const qualified = instant > config.momentum && travel > config.trigger && velocity > config.velocity && volumeOk
           segment.confirmFrom = qualified ? segment.confirmFrom ?? at : null
-          const settled = segment.confirmFrom != null && at - segment.confirmFrom >= config.holdTime && at - firedAt >= config.cooldown
+          const settled = segment.confirmFrom != null && at - segment.confirmFrom >= config.holdTime && at >= cooldownUntil
           const verdict = { dir, growth, fire: false, instant, velocity, volumeRatio }
           if (!settled) return verdict
           firedAt = at
+          cooldownUntil = at + config.cooldown
           // 叫完这段就作废: 同一波行情的后续拍不该再叫人, 冷却期也从下一次异动重新算
           const event = { dir: segment.dir, growth, fromPrice: segment.fromPrice, toPrice: segment.peakPrice, fromAt: segment.fromAt, toAt: at }
           segment = null
@@ -282,17 +290,23 @@ window.__ModuleLoader__.load({
     }
     // 激活键可能已失效(标签被解散或改名): 回退首个 tab, 而不是渲染空白列表
     const resolveTab = (tabs, key) => tabs.find(tab => tab.key === key) || tabs[0]
-    // 来源偶发给 null 字段: LWC 只跳过 undefined, null 会按 0 参与价格轴范围把整图压扁;
-    // 而非有限的 OHLC 又不能留成 NaN —— 它会顺着均线的滑动窗口把后面所有指标值一起毒掉。
-    // 所以四个价格有任一缺失就丢掉整根, 其余字段(avg/amount 等)原样带过去: 分时均价线靠 avg
-    // 两份报价里取较新的一份: 自己拉的和面板的都可能旧, 平局取前者
-    const pickNewest = (mine, theirs) => {
-      if (!mine) return theirs
-      if (!theirs) return mine
-      return (Number(mine.receivedAt) || 0) >= (Number(theirs.receivedAt) || 0) ? mine : theirs
+    // 刷新失败仍保留上次价格，按最近一次尝试选择整条记录，不能把旧价和成功状态拼起来。
+    const attemptAt = entry => entry.lastAttemptAt ?? entry.quote?.receivedAt ?? 0
+    function latestQuoteEntry(own, panel, id) {
+      const local = own?.quotes?.[id], shared = panel?.quotes?.[id]
+      if (!local) return shared
+      if (!shared) return local
+      const delta = attemptAt(local) - attemptAt(shared)
+      if (delta) return delta > 0 ? local : shared
+      const sequence = own.snapshotSeq - panel.snapshotSeq
+      if (sequence) return sequence > 0 ? local : shared
+      return shared.health !== 'ok' ? shared : local
     }
     // 分时蜡烛的时间是 HH:MM 标签, 日期解析器认不出来
     const CLOCK = /^\d{1,2}:\d{2}(:\d{2})?$/
+    // 来源偶发给 null 字段: LWC 只跳过 undefined, null 会按 0 参与价格轴范围把整图压扁;
+    // 而非有限的 OHLC 又不能留成 NaN —— 它会顺着均线的滑动窗口把后面所有指标值一起毒掉。
+    // 所以四个价格有任一缺失就丢掉整根, 其余字段(avg/amount 等)原样带过去: 分时均价线靠 avg
     function sanitizeCandles(list) {
       return (list || []).flatMap(candle => {
         const prices = { open: finiteOr(candle.open), high: finiteOr(candle.high), low: finiteOr(candle.low), close: finiteOr(candle.close) }
@@ -1484,12 +1498,16 @@ window.__ModuleLoader__.load({
     }
     // 悬浮窗的展示时刻与陈旧判定必须同源: 展示取自成一体的分时却用报价的接收时间判黄,
     // 会出现"图是新的、卡却标黄"的假告警, 几次之后用户就不再信这个颜色
-    function floatFreshness({ mode, quoteTimes, liveQuoteTimes, trendAt, quiet, now, refreshSeconds }) {
-      const stale = stamp => stamp != null && !quiet && now - stamp > staleAfter(refreshSeconds)
-      if (mode === 'kline' && trendAt != null) return { stamp: trendAt, stale: stale(trendAt) }
-      const stamp = quoteTimes.length ? Math.min(...quoteTimes) : null
-      // 列表里收市/午休的报价本来就不动, 不参与判黄; 全休市时无活口, 只给时刻
-      return { stamp, stale: liveQuoteTimes.length ? stale(Math.min(...liveQuoteTimes)) : false }
+    function floatFreshness({ mode, quoteTimes, liveQuoteTimes, trendAt, hasTrend = trendAt != null, quiet, now, refreshSeconds }) {
+      const chart = mode === 'kline' && hasTrend
+      const times = chart ? [trendAt] : quoteTimes
+      const known = times.filter(at => at != null && at <= now)
+      const active = chart ? (quiet ? [] : times) : liveQuoteTimes
+      return {
+        stamp: known.length ? Math.min(...known) : null,
+        unknown: known.length !== times.length,
+        stale: active.some(at => at != null && now - at > staleAfter(refreshSeconds)),
+      }
     }
     // 展示用时刻: 当天只给时分秒, 跨天补日期——常驻窗挂过夜后, 只看得见时刻会读成今天的收盘。
     // now 只供测试钉住"今天", 生产按真实时钟
@@ -1504,8 +1522,15 @@ window.__ModuleLoader__.load({
     }
     // 多久没更新算可疑: 三倍刷新间隔, 下限两分钟; 低于它只是正常的轮询抖动
     const staleAfter = refreshSeconds => Math.max(2 * 60 * 1000, 3 * (Number(refreshSeconds) || 15) * 1000)
-    // 价格时刻: 有成交时间就用成交时间(用户问的是"这个价是几点的"), 来源没给才退回取数时刻
-    const priceTimeOf = quote => timestampOf(quote?.quoteAt) ?? timestampOf(quote?.receivedAt)
+    // 抓取成功不代表有新行情。两类提醒在写入穿越状态或异动样本前都只认来源时间。
+    function liveAlertQuote(entry, now, refreshSeconds) {
+      const quote = entry?.quote
+      if (entry?.health !== 'ok' || !quote || quote.delayKind === 'delayed' || quote.delayKind === 'closed') return false
+      if (QUIET_STATES.has(quote.sessionState) || quote.sessionState === 'preopen') return false
+      const at = priceTimeOf(quote)
+      return at != null && at <= now && now - at <= staleAfter(refreshSeconds)
+    }
+    const priceTimeOf = quote => timestampOf(quote?.quoteAt)
     // 分时悬停: 按水平比例取最近一根, 越界夹到两端
     const sparkIndexAt = (ratio, count) => {
       if (!count) return -1
@@ -3052,21 +3077,28 @@ window.__ModuleLoader__.load({
           const data = runtime.getSnapshot().data
           return !controller.signal.aborted && data?.serverEpoch === epoch && data?.routingRevision === revision
         }
+        const accept = data => {
+          if (!current() || data?.serverEpoch !== epoch || data.routingRevision !== revision || !data.quotes) return false
+          setFetched({ epoch, revision, snapshotSeq: data.snapshotSeq, quotes: data.quotes })
+          return true
+        }
         const pull = async () => {
           if (document.visibilityState !== 'visible' || pending || Date.now() < backoff.current.until) return
           pending = true
           try {
             const data = await runtime.api('/refresh', 'POST', { automatic: true, expectedRoutingRevision: revision, securities }, controller.signal)
-            if (current() && data.serverEpoch === epoch && data.routingRevision === revision) {
+            if (accept(data)) {
               const errors = securities.map(({ id }) => data.quotes?.[id]?.lastError).filter(Boolean)
               for (const error of errors) hold(error.retryAfterMs)
-              setFetched({ epoch, revision, quotes: data.quotes })
               setError(errors.find(error => error.message)?.message || '')
-              // 异动判定只认"这一次取回来的报价": 与面板合并出的现值无关, 退避期间重复的同一笔也不会重复喂
-              if (onSample) onSample(data.quotes)
+              if (onSample) onSample(data, securities, runtime.getSnapshot().data)
             }
           } catch (error) {
-            if (current() && !error.cancelled) { hold(error.retryAfterMs); setError(error.message || '行情不可用') }
+            if (current() && !error.cancelled) {
+              if (error.snapshot) accept(error.snapshot)
+              hold(error.retryAfterMs)
+              setError(error.message || '行情不可用')
+            }
           } finally { pending = false }
         }
         pull()
@@ -3492,12 +3524,12 @@ window.__ModuleLoader__.load({
     }
     // 悬浮球: 缩小后只报当前标的的现价与涨跌幅, 点一下回到完整悬浮窗。
     // 名称、涨跌与更新状态不进球面, 只进读屏文案与悬浮提示, 球面不写第二行字
-    function FloatBall({ current, last, pct = null, stale = false, error = '' }) {
+    function FloatBall({ current, last, pct = null, stale = false, unknown = false, error = '' }) {
       const price = Number.isFinite(last) ? priceTextOf(last, current?.priceScale) : '—'
       const level = current ? `${current.alias || current.officialName} ${current.code} ${price}${pct == null ? '' : ` ${signed(pct.toFixed(2))}%`}` : '未选择标的'
-      const state = error ? `，更新失败：${error}` : stale ? '，数据已过时' : ''
+      const state = error ? `，更新失败：${error}` : stale ? '，数据已过时' : unknown ? '，价格时刻未知' : ''
       // 停在旧价上必须留可见信号: 球面不写字, 陈旧与失败各用一个告警色圆点
-      const signal = error ? ' ssb-float-ball-error' : stale ? ' ssb-float-ball-stale' : ''
+      const signal = error ? ' ssb-float-ball-error' : stale || unknown ? ' ssb-float-ball-stale' : ''
       return h('button', { type: 'button', className: `ssb-float-ball${toneClass(pct)}${signal}`, 'aria-label': `悬浮盯盘已缩小：${level}${state}，点击展开` },
         // 现价留正文色, 涨跌幅单独一颗同色浅底的小胶囊: 一行两段读数各有各的容器, 不再是两串数字并排
         h('span', { className: 'ssb-float-ball-quote' },
@@ -3508,7 +3540,7 @@ window.__ModuleLoader__.load({
     // 拖动结束浏览器仍会派发 click, 所以用位移标记区分, 否则拖完球会立刻弹回完整窗。
     // 悬停卡片挂在指针移动上: 缩小后鼠标正停在球上, pointerenter 会让卡片立刻弹出来,
     // 只有真的动过光标才算悬停。球上没有名字, 卡片顶上补名称、现价与涨跌幅
-    function FloatMini({ elementRef, drag, greenUp = '', alerting = false, style, current, last, pct, stale, error, tip = null, tipLines = [], onTip, onLeave, onExpand }) {
+    function FloatMini({ elementRef, drag, greenUp = '', alerting = false, style, current, last, pct, stale, unknown, error, tip = null, tipLines = [], onTip, onLeave, onExpand }) {
       const enter = event => {
         if (tip || drag.dragging?.()) return
         const rect = event.currentTarget.getBoundingClientRect()
@@ -3525,7 +3557,7 @@ window.__ModuleLoader__.load({
         onClick: () => { if (!drag.movedRef.current) onExpand() },
       },
         React.createElement('style', { 'data-plugin': '@mzzsfy/dsh-stock-assistant', dangerouslySetInnerHTML: { __html: CSS } }),
-        h(FloatBall, { current, last, pct, stale, error }),
+        h(FloatBall, { current, last, pct, stale, unknown, error }),
         tip && (name || tipLines.length) ? h(tools.Tooltip, { anchor: tip },
           h('div', { className: `ssb-row-tip${greenUp}` },
             name ? h('div', { className: 'ssb-row-tip-head' }, name, current ? h(React.Fragment, null, ' ', h('span', { className: 'ssb-row-tip-code' }, current.code)) : null) : null,
@@ -3600,9 +3632,12 @@ window.__ModuleLoader__.load({
         // 标记价常驻一行: 图里画得出的是范围内的横线, 范围外的用这行交代, 不必悬停才知道
         (current.marks || []).length ? h('div', { className: 'ssb-float-marks' }, ...(current.marks || []).map(mark => h('span', { key: mark.id, className: mark.kind === 'cost' ? 'ssb-legend-cost' : 'ssb-legend-target' }, `${mark.kind === 'cost' ? '成本' : '卖价'} ${priceTextOf(mark.price, current.priceScale)}`))) : null)
     }
-    function FloatFoot({ mode, securityId, picked, current, stamp, stale, alertOn, jumpOn, error, liveOn, paused, refresh, onBell, onJump, onLive, onDetail, onStep }) {
-      const stampTitle = stamp == null ? '尚未取到行情' : `${stale ? '行情未更新，' : ''}最近价时刻 ${timeText(stamp)}`
-      const stampLabel = stamp == null ? `${picked.length} 只，尚未取到行情` : `${picked.length} 只，最近价时刻 ${timeText(stamp)}${stale ? '，数据已过时' : ''}`
+    function FloatFoot({ mode, securityId, picked, current, stamp, stale, unknown, alertOn, jumpOn, error, liveOn, paused, refresh, onBell, onJump, onLive, onDetail, onStep }) {
+      const stampName = mode === 'list' && picked.length > 1 ? '最早已知价格时刻' : '价格时刻'
+      const stampTitle = stamp == null ? (unknown ? '价格时刻未知' : '尚未取到行情')
+        : `${stampName} ${timeText(stamp)}${unknown ? '，部分价格时刻未知' : ''}${stale ? '，数据已过时' : ''}`
+      const stampLabel = `${picked.length} 只，${stampTitle}`
+      const stampText = stamp == null ? (unknown ? ' · 时刻未知' : '') : ` · ${clockText(stamp)}${unknown ? ' · 部分未知' : ''}`
       const refreshLabel = !picked.length ? '还没有勾选观测目标' : error ? `更新失败：${error}，点击重试` : paused ? '面板已暂停采集，浮窗同步停拍；在面板「更多」里恢复' : liveOn ? `行情每 ${refresh} 秒自动刷新，点击暂停` : '自动刷新已暂停，点击恢复'
       // 翻页只在图形模式、且确实有多只可翻时出现: 序号是「第几只」, 箭头就贴着序号
       const steppable = mode === 'kline' && picked.length > 1 && !!securityId
@@ -3612,7 +3647,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'ssb-float-nav' },
           steppable ? nav(-1, '上一只') : null,
           h('span', { className: `ssb-float-stamp${stale ? ' ssb-float-stamp-stale' : ''}`, title: stampTitle, 'aria-label': stampLabel },
-            `${mode === 'kline' && securityId ? `${picked.indexOf(securityId) + 1}/${picked.length}` : `${picked.length} 只`}${stamp == null ? '' : ` · ${clockText(stamp)}`}`),
+            `${mode === 'kline' && securityId ? `${picked.indexOf(securityId) + 1}/${picked.length}` : `${picked.length} 只`}${stampText}`),
           steppable ? nav(1, '下一只') : null),
         h('button', { type: 'button', className: `ssb-float-icon ssb-float-bell${alertOn ? ' on' : ''}`, 'aria-label': alertOn ? '关闭标记价提醒' : '开启标记价提醒', 'aria-pressed': alertOn, title: alertOn ? '标记价提醒已开启：现价穿越成本或卖价时通知' : '标记价提醒已关闭', onClick: onBell }, bellIcon(alertOn)),
         h('button', { type: 'button', className: `ssb-float-icon ssb-float-jump${jumpOn ? ' on' : ''}`, 'aria-label': jumpOn ? '关闭暴涨暴跌通知' : '开启暴涨暴跌通知', 'aria-pressed': jumpOn, title: jumpOn ? '暴涨暴跌通知已开启：短时间内的急速涨跌会提醒' : '暴涨暴跌通知已关闭', onClick: onJump }, jumpIcon(jumpOn)),
@@ -3660,13 +3695,8 @@ window.__ModuleLoader__.load({
       // 整体 scale 会把可用区域一起缩掉
       const floatFont = floatFontOf(state.data?.control?.preferences?.floatFontScale)
       // 本地报价只在产生它的宿主和路由代际内参与择优。
-      const ownQuotes = fetched && fetched.epoch === epoch && fetched.revision === revision ? fetched.quotes : null
-      const entryOf = id => {
-        const panel = state.data?.quotes?.[id], own = ownQuotes?.[id]
-        if (!panel) return own
-        if (!own) return panel
-        return pickNewest(own.quote, panel.quote) === own.quote ? own : panel
-      }
+      const own = fetched && fetched.epoch === epoch && fetched.revision === revision ? fetched : null
+      const entryOf = id => latestQuoteEntry(own, state.data, id)
       const quoteOf = id => entryOf(id)?.quote
       const allQuiet = picked.every(id => QUIET_STATES.has(quoteOf(id)?.sessionState))
       // 暴涨暴跌通知: 判定器按标的各存一份, 只喂"这一次取回来的成交价", 采样时刻用刚收到报价的那一刻
@@ -3678,20 +3708,22 @@ window.__ModuleLoader__.load({
       // 每只标的上一拍喂进去的报价指纹: 缓存命中时整份快照与上一拍逐字段相同, 重复喂会撑大变率甚至刷出假异动
       const jumpFeeds = React.useRef(new Map())
       const jumpWanted = React.useRef(false)
-      const jumpSample = React.useCallback((quotes) => {
-        if (!jumpWanted.current || !quotes) return
+      const jumpSample = React.useCallback((data, securities, panel) => {
+        if (!jumpWanted.current) return
         const now = Date.now(), hub = typeof window === 'undefined' ? null : window.__dshNotify
-        for (const id of Object.keys(quotes)) {
-          // 报价格子与面板同源: 这里拿到的是带 health 的条目, 价在它的 quote 里
-          const quote = quotes[id]?.quote, target = items[id]
+        // 响应包含全部自选；只采样这拍勾选的证券，迟到的响应也不能绕过较新的失败记录。
+        for (const { id } of securities) {
+          const entry = data.quotes[id], target = items[id]
+          if (!target || !liveAlertQuote(entry, now, floatRefresh) || latestQuoteEntry(data, panel, id) !== entry) continue
+          const quote = entry.quote
           // 停牌、竞价撮合与收盘后的价格不是这一拍走出来的, 收市时更不该把整段缺口当成一次异动
-          if (!target || QUIET_STATES.has(quote?.sessionState) || quote?.sessionState === 'auction') continue
+          if (quote.sessionState === 'auction') continue
           const price = finiteOr(quote?.last)
           if (!Number.isFinite(price) || !(price > 0)) continue
           // 累计成交量是当日总量, 判定器内部对相邻两拍做差; 来源不给量时传 undefined, 只按价格判
           const volume = finiteOr(quote?.volume)
           // 同一份报价不重复喂: 指纹包含价格与来源时刻, 缓存命中返回的旧快照会被这一行挡掉
-          const fingerprint = `${price}|${quote?.quoteAt ?? ''}|${quote?.receivedAt ?? ''}|${quote?.volume ?? ''}`
+          const fingerprint = `${price}|${quote.quoteAt}|${quote.volume ?? ''}`
           if (jumpFeeds.current.get(id) === fingerprint) continue
           jumpFeeds.current.set(id, fingerprint)
           let detector = jumpDetectors.current.get(id)
@@ -3708,8 +3740,9 @@ window.__ModuleLoader__.load({
           })
         }
       }, [items, floatRefresh, jumpLevel])
-      // 换档只在新一轮采样里生效: 采样进行中清空映射会让同一拍既喂新表又喂旧表
-      React.useEffect(() => { if (!jumpWanted.current) { jumpDetectors.current.clear(); jumpFeeds.current.clear() } }, [jumpLevel])
+      React.useEffect(() => {
+        for (const detector of jumpDetectors.current.values()) detector.setSensitivity(jumpLevel)
+      }, [jumpLevel])
       // 判定器只在该跟着刷新的时候吃数据: 关掉开关、收起窗口或暂停行情时一拍都不喂
       jumpWanted.current = jumpOn && open && floating.live !== false && !!picked.length
       useFloatingPolling({ runtime, open, picked, items, live: floating.live, paused: state.paused, floatSeconds: floatRefresh, allQuiet, epoch, revision, retryTick, setFetched, setError: setQuoteError, onSample: jumpSample })
@@ -3734,9 +3767,9 @@ window.__ModuleLoader__.load({
       const alertStates = React.useRef({})
       const alertOn = alert.on === true
       const alertWatch = picked.map(id => {
-        const quote = quoteOf(id)
+        const entry = entryOf(id), quote = entry?.quote
         const marks = (items[id]?.marks || []).map(mark => `${mark.id}:${mark.kind}:${mark.price}`).join(',')
-        return `${id}|${quote?.last ?? ''}|${quote?.receivedAt ?? ''}|${marks}`
+        return [id, entry?.health, quote?.last, quote?.quoteAt, quote?.delayKind, quote?.sessionState, marks].join('|')
       }).join(';')
       const flashAlert = () => {
         setAlerting(true)
@@ -3750,7 +3783,9 @@ window.__ModuleLoader__.load({
         const now = Date.now()
         for (const id of picked) {
           // 停牌或无成交时 last 是 null: 不能 Number(null) 成 0, 否则会报"现价 0.00 跌破成本"并吞掉真实提醒
-          const target = items[id], price = finiteOr(quoteOf(id)?.last)
+          const entry = entryOf(id)
+          if (!liveAlertQuote(entry, now, floatRefresh)) continue
+          const target = items[id], price = finiteOr(entry.quote.last)
           if (!Number.isFinite(price) || !(target?.marks || []).length) continue
           for (const mark of target.marks) {
             // 键带插件前缀: 桥接那边的去重表是共享的, 不能让别家同形键把提醒吞掉
@@ -3762,7 +3797,7 @@ window.__ModuleLoader__.load({
             deliverMarkAlert({ alert: markAlertText({ name: target.alias || target.officialName, price, mark, scale: target.priceScale }), key, hub, blink: startAlertBlink, flash: flashAlert, notify: sendBrowserNotification })
           }
         }
-      }, [alertWatch, alertOn, open, floating.live])
+      }, [alertWatch, alertOn, open, floating.live, floatRefresh])
       // 关掉开关就清空判定器: 再打开时从当下的行情重新积累常态, 不拿关掉期间的缺口当异动
       React.useEffect(() => { if (!jumpOn) { jumpDetectors.current.clear(); jumpFeeds.current.clear() } }, [jumpOn])
       // 卸载时清掉本组件的定时器与标题闪烁, 不能把降级提示留在宿主标题上
@@ -3809,11 +3844,15 @@ window.__ModuleLoader__.load({
       const error = trendData?.error || quoteError
       // 卡片上的更新时间: 停在旧价上而不显示时刻, 是"看着像实时"的唯一来源。
       // 列表取全部勾选里最旧的一份——有一只停更就有一只价格不能信; 图形模式认图上最后一根的时间
-      const stampIds = mode === 'kline' && securityId ? [securityId] : picked
-      const quoteTimes = stampIds.map(id => priceTimeOf(quoteOf(id))).filter(at => at != null)
-      const liveQuoteTimes = picked.filter(id => !QUIET_STATES.has(quoteOf(id)?.sessionState)).map(id => timestampOf(quoteOf(id)?.receivedAt)).filter(at => at != null)
-      const trendAt = mode === 'kline' ? (timestampOf(candles?.at(-1)?.at) ?? timestampOf(trendData?.fetchedAt)) : null
-      const { stamp, stale } = floatFreshness({ mode, quoteTimes, liveQuoteTimes, trendAt, quiet: QUIET_STATES.has(quoteOf(securityId)?.sessionState), now: Date.now(), refreshSeconds: floatRefresh })
+      const stampIds = (collapsed || mode === 'kline') && securityId ? [securityId] : picked
+      const quotes = stampIds.map(quoteOf)
+      const lastBar = collapsed ? null : candles?.at(-1)
+      const { stamp, stale, unknown } = floatFreshness({
+        mode, quoteTimes: quotes.some(Boolean) ? quotes.map(priceTimeOf) : [],
+        liveQuoteTimes: quotes.filter(quote => !QUIET_STATES.has(quote?.sessionState)).map(priceTimeOf),
+        hasTrend: lastBar?.close != null, trendAt: timestampOf(lastBar?.at),
+        quiet: QUIET_STATES.has(quoteOf(securityId)?.sessionState), now: Date.now(), refreshSeconds: floatRefresh,
+      })
       // 图形模式的读数: 分时有数据就用图上最后一根, 没有就退回报价行的现价与昨收——
       // 上游断开时不该连价格都显示破折号, 那也是"体验太差"的一部分
       const readout = floatReadout({ candles, trendData, quote: quoteOf(securityId) })
@@ -3842,7 +3881,7 @@ window.__ModuleLoader__.load({
       const tipPct = tipQuote?.last == null || tipQuote?.previousClose == null ? finiteOr(tipQuote?.changePct) : ratioPctOf(tipQuote.last, tipQuote.previousClose)
       // 缩小形态: 只留当前标的的现价与涨跌幅; 展开回到球现在的位置, 而不是缩小前的旧坐标。
       // 悬停卡片与列表行同源, 缩小后仍能读到今高/今低/昨收与成本盈亏
-      if (collapsed) return h(FloatMini, { elementRef: floatRef, drag, greenUp, alerting, style: { ...ballStyle, '--ssb-float-fs': String(floatFont) }, current, last: ballLast, pct: ballPct, stale, error,
+      if (collapsed) return h(FloatMini, { elementRef: floatRef, drag, greenUp, alerting, style: { ...ballStyle, '--ssb-float-fs': String(floatFont) }, current, last: ballLast, pct: ballPct, stale, unknown, error,
         tip: ballTip, tipLines: securityId ? quoteTipLines({ quote: ballQuote, marks: items[securityId]?.marks, scale: items[securityId]?.priceScale, rolling: !!state.data?.markets?.[items[securityId]?.exchange]?.continuous }) : [],
         onTip: setBallTip, onLeave: () => setBallTip(null),
         onExpand: () => { setBallTip(null); update(ballPlaced ? { collapsed: false, x: ballPlaced.x, y: ballPlaced.y, ball: null, ballAnchor: null } : { collapsed: false }) } })
@@ -3856,7 +3895,7 @@ window.__ModuleLoader__.load({
             ? h(FloatList, { picked, items, securityId, entryOf, onPick: id => update({ securityId: id }), onOpen: id => update({ mode: 'kline', securityId: id }), onTip: showRowTip, onLeave: () => setRowTip(null), onScroll: () => setRowTip(null) })
             : !current ? h('p', { className: 'ssb-muted' }, '未选择标的') : h(FloatChart, { securityId, current, candles, preClose: base, error, last, pct, offline: trendData?.offline }),
         h(FloatFoot, {
-          mode, securityId, picked, current, stamp, stale, alertOn, jumpOn, error, liveOn: floating.live !== false, paused: state.paused, refresh: floatRefresh,
+          mode, securityId, picked, current, stamp, stale, unknown, alertOn, jumpOn, error, liveOn: floating.live !== false, paused: state.paused, refresh: floatRefresh,
           onBell: () => { const next = !alertOn; alertStates.current = {}; setAlert({ on: next }); if (next) requestAlertPermission() },
           onJump: () => { const next = !jumpOn; jumpDetectors.current.clear(); jumpFeeds.current.clear(); setJump({ on: next }); if (next) requestAlertPermission() },
           onLive: () => {
