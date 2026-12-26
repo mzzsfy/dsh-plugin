@@ -78,6 +78,7 @@ export function resolveDataDir(env = process.env) {
 export function createRuntimeCache(build) {
   let promise = null
   return {
+    current: () => promise,
     get() {
       if (promise !== null) return promise
       promise = (async () => build())().catch((error) => {
@@ -116,11 +117,8 @@ export function apply(ctx, config) {
     if (ctx.logger && ctx.logger.warn) ctx.logger.warn('[cron-board] ' + SESSION_UNAVAILABLE_REASON)
   }
   // 装配惰性单例:首个请求 / timer 激活触发初始化,各组件只建一次
-  // 生命周期解绑引用:惰性装配完成前给安全空实现,装配后指向真实 scheduler
-  const schedulerRef = { current: { dispose() {} } }
   // 卸载闸门:装配是异步的,卸载可能落在装配中间;此时必须回收刚建好的执行链,不留无主 tick
   let disposed = false
-  let runtimeRef = null
   const buildRuntime = async () => {
     // 卸载后不应再有新的装配启动:否则会建出无人持有的 tick 与写链
     if (disposed) throw new Error('cron-board 已卸载,放弃本次装配')
@@ -128,14 +126,14 @@ export function apply(ctx, config) {
     const logger = createLogger({ rootDir: join(dataDir, 'logs') })
     const sessionDriver = createSessionDriver({
       getSessionController,
+      getLlm: () => ctx.get('llm'),
+      reportSessionMissing,
       // 分组解析为可选增强:registry 缺失(旧宿主)时 driver 干净降级为 cwd-only
       getWorkspaceRegistry: () => ctx.get('workspaceRegistry'),
-      // 执行预设目录为可选增强:服务缺失时任务不带 preset,由宿主解析默认
-      getAgentPresets: () => ctx.get('agentPresets'),
-      // 会话注册表与持久层查询同样使用点实时解析:服务晚到/重载后即恢复,
-      // 不在装配期一次性捕获(否则 pinned 判定与忙判定永久降级到捕获时的形态)
+      // 会话注册表与持久层查询按使用点解析，服务晚到或重载后可恢复。
       getAgents: () => ctx.get('agents'),
       getSessionQuery: () => ctx.get('sessionQuery'),
+      getSessionPersistence: () => ctx.get('sessionPersistence'),
       logSystem: (line) => (ctx.logger && ctx.logger.warn ? ctx.logger.warn(line) : undefined),
     })
     const executor = createExecutor({
@@ -156,11 +154,11 @@ export function apply(ctx, config) {
       logSystem: (line) => (ctx.logger && ctx.logger.warn ? ctx.logger.warn(line) : undefined),
     })
     try {
-      schedulerRef.current = scheduler
       // 卸载闸门:装配等待期间插件可能已卸载,此时已建的 tick 与执行链必须就地回收,
       // 否则卸载后仍有无人持有的定时器继续调度。回收统一交给装配失败的 catch
       if (disposed) throw new Error('cron-board 已卸载,放弃本次装配')
       await scheduler.recover()
+      if (disposed) throw new Error('cron-board 已卸载,放弃本次装配')
       const api = createApi({
         store,
         logger,
@@ -177,22 +175,19 @@ export function apply(ctx, config) {
         updateUiSettings,
         getAgentPresets: () => ctx.get('agentPresets'),
         getSessionController,
+        getLlm: () => ctx.get('llm'),
+        getDefaultModel: () => ctx.get('agentDefaultModel')?.currentSelection?.(),
         logSystem: (line) => (ctx.logger && ctx.logger.warn ? ctx.logger.warn(line) : undefined),
         notifyChange,
       })
       return { api, scheduler, store, executor, logger }
     } catch (error) {
-      // 半失败装配:解绑引用并回收已建执行链,重试不累积未收尾实例
-      schedulerRef.current = { dispose() {} }
       await scheduler.dispose().catch(() => {})
+      await store.close()
       throw error
     }
   }
-  const runtimeCache = createRuntimeCache(async () => {
-    const runtime = await buildRuntime()
-    runtimeRef = runtime
-    return runtime
-  })
+  const runtimeCache = createRuntimeCache(buildRuntime)
   const getRuntime = () => runtimeCache.get()
 
   const periodic = { running: false, reason: null }
@@ -399,14 +394,15 @@ export function apply(ctx, config) {
     }
   })
 
-  // defer 挂起定时器随插件生命周期回收,不遗留生命周期外触发
-  // 生命周期钩子:scheduler dispose 停 tick 并收敛执行链(清队/杀在途/等归零);
-  // 收尾再排空写链,避免卸载瞬间仍在飞的持久化写入落到新建实例上
-  ctx.effect(() => () => {
+  // 等待已开始的装配，不为卸载新建实例。执行链有界收尾后封存写链。
+  ctx.effect(() => async () => {
     disposed = true
-    // scheduler.dispose 是异步的:必须等它把队列与在途运行的终态写排进写链,
-    // 再排空写链,否则旧实例可能在卸载返回后继续落盘,覆盖新实例的 recover 结果
-    return Promise.resolve(schedulerRef.current.dispose?.())
-      .then(() => runtimeRef?.store?.flush?.())
+    const runtime = await runtimeCache.current()?.catch(() => undefined)
+    if (!runtime) return
+    try {
+      await runtime.scheduler.dispose()
+    } finally {
+      await runtime.store.close()
+    }
   }, 'cron-board scheduler lifecycle')
 }

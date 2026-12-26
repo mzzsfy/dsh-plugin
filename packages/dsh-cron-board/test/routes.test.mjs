@@ -21,7 +21,7 @@ async function makeApi(t, { executorOptions, prepare, ...overrides } = {}) {
   const dataDir = join(dir, 'data')
   if (prepare) await prepare(dataDir)
   const store = await createStore({ dir: dataDir })
-  // 清理前等写链排空:终态只保证内存可见,收尾写(任务卡回填、日志裁剪)提交晚于 flush,
+  // 清理前等写链排空:收尾写(任务卡回填、日志裁剪)可能提交晚于 flush,
   // rmdir 与其赛跑会 ENOTEMPTY;retries 吸收(镜像 executor/scheduler 测试同款参数)
   t.after(async () => {
     await store.flush()
@@ -29,11 +29,11 @@ async function makeApi(t, { executorOptions, prepare, ...overrides } = {}) {
   })
   const logger = createLogger({ rootDir: join(dir, 'logs') })
   const executor = createExecutor({ store, logger, readMaxConcurrent: () => 2, ...executorOptions })
-  // 会话服务默认给镜像宿主的最小方法面(create/prompt/modelCatalog),需要缺失态时逐用例覆盖
+  // 会话服务默认给镜像宿主的最小方法面,需要缺失态时逐用例覆盖
   const sessionController = {
     create: async () => ({ sessionId: 's-api' }),
     prompt: async () => ({ accepted: true }),
-    modelCatalog: async () => ({ groups: [], failures: [] }),
+    resolveAgent: async () => ({ error: new Error('not found') }),
   }
   const api = createApi({ store, logger, executor, getAgentPresets: () => null, getSessionController: () => sessionController, ...overrides })
   return { store, api, logger }
@@ -685,7 +685,7 @@ test('jobs 路由:会话任务 model 字段归一与校验(跟随默认=缺省)'
   // Then trim 后落库,形态合法
   assert.equal(created.status, 200)
   assert.deepEqual(created.payload.session.model, { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' })
-  // When model 空对象 = 未指定(跟随宿主默认,字段删除)
+  // When model 空对象 = 未指定(跟随会话,字段删除)
   const empty = await call(api, 'POST', '/api/cron-board/jobs', {
     name: 'm2', kind: 'session', prompt: 'x', schedule: '* * * * *', enabled: true,
     session: { mode: 'fresh', model: { provider: '  ', model: '' } },
@@ -715,6 +715,21 @@ test('jobs 路由:会话任务 model 字段归一与校验(跟随默认=缺省)'
   })
   assert.equal(badEffort.status, 400)
   assert.match(badEffort.payload.error, /模型指定不合法/)
+})
+
+test('JOB-06: 清空模型的 PATCH 与运行期自愈并发,写链复核后保留新绑定', async t => {
+  const { store, api } = await makeApi(t)
+  const job = await store.jobs.create({ name: '首跑', kind: 'session', schedule: '* * * * *', prompt: '通知',
+    session: { mode: 'pinned', pinnedSessionId: '', model: { provider: 'p', model: 'm' } } })
+  const update = store.jobs.updateIf
+  store.jobs.updateIf = async (...args) => {
+    await store.jobs.updateRuntime(job.id, { session: { ...job.session, pinnedSessionId: 'new' } })
+    return update(...args)
+  }
+  const result = await call(api, 'PATCH', '/api/cron-board/jobs/' + job.id, { updatedAt: job.updatedAt, session: { model: {} } })
+  assert.equal(result.status, 200)
+  assert.equal(result.payload.session.pinnedSessionId, 'new')
+  assert.equal(store.jobs.get(job.id).session.model, undefined)
 })
 
 test('agent-presets 路由:目录来自宿主服务,缺失降级空目录', async (t) => {
@@ -759,20 +774,21 @@ test('agent-presets 路由:目录来自宿主服务,缺失降级空目录', asyn
 })
 
 test('model-catalog 路由:宿主目录归一,缺失与异常降级空目录', async (t) => {
-  // Given 宿主 sessionController.modelCatalog 返回官方形态
-  const catalog = {
-    default: { provider: 'deepseek-account', model: 'deepseek-chat' },
-    routableProviders: ['deepseek-account', 'custom'],
-    groups: [
-      { id: 'deepseek-account', name: 'DeepSeek', models: [
-        { id: 'deepseek-chat', name: 'DeepSeek Chat' },
-        { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner', reasoning: { efforts: [{ id: 'high', name: '高' }], defaultEffort: 'high' } },
-      ] },
-      { id: 'custom', name: 'Custom', models: [] },
-    ],
-    failures: [{ id: 'broken', name: 'Broken', message: '凭据未配置' }],
+  // Given 宿主 llm 模型列表不含推理强度,只有单模型能力查询才提供
+  const llm = {
+    listProviders: () => [{ id: 'deepseek-account', name: 'DeepSeek' }, { id: 'custom', name: 'Custom' }, { id: 'broken', name: 'Broken' }],
+    async listModels(provider) {
+      if (provider === 'broken') throw new Error('凭据未配置')
+      return provider === 'custom' ? [] : [
+        { provider, id: 'deepseek-chat', name: 'DeepSeek Chat' },
+        { provider, id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+      ]
+    },
+    async resolveModelInfo(provider, id) {
+      return { provider, id, reasoning: id === 'deepseek-reasoner' ? { efforts: [{ id: 'high', name: '高' }], defaultEffort: 'high' } : undefined }
+    },
   }
-  const { api } = await makeApi(t, { getSessionController: () => ({ modelCatalog: async () => catalog }) })
+  const { api } = await makeApi(t, { getLlm: () => llm, getDefaultModel: () => ({ provider: 'deepseek-account', model: 'deepseek-chat' }) })
   // When 拉取
   const res = await call(api, 'GET', '/api/cron-board/model-catalog')
   // Then 只保留有模型的组,模型带 efforts,default 透传,failures 原样
@@ -794,7 +810,7 @@ test('model-catalog 路由:宿主目录归一,缺失与异常降级空目录', a
   assert.equal(empty.status, 200)
   assert.deepEqual(empty.payload, { default: null, items: [], failures: [] })
   // When 服务异常
-  const throwing = await makeApi(t, { getSessionController: () => ({ modelCatalog: async () => { throw new Error('boom') } }) })
+  const throwing = await makeApi(t, { getLlm: () => ({ ...llm, listProviders() { throw new Error('boom') } }) })
   const failed = await call(throwing.api, 'GET', '/api/cron-board/model-catalog')
   assert.equal(failed.status, 200)
   assert.deepEqual(failed.payload, { default: null, items: [], failures: [] })

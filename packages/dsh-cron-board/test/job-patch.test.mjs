@@ -1,5 +1,5 @@
 // 任务表单提交差异集行为锁定:编辑只提交 dirty 字段 + updatedAt 基线(服务端乐观锁),
-// 并发上限空串提交 null(服务端删键),会话子对象仅在变化时整体提交且 modelKey 还原为对象。
+// 并发上限空串提交 null(服务端删键),会话只提交有变化的子字段且 modelKey 还原为对象。
 // 全量重提旧快照会把他处变更(自动禁用/开关/会话绑定)静默回滚,是本文件守护的缺陷面。
 
 import test from 'node:test'
@@ -72,7 +72,7 @@ test('job-patch:并发上限清空提交 null(服务端删键),保留值提交�
   assert.deepEqual(edit({ concurrency: '5' }), { concurrency: 5, updatedAt: BASELINE.updatedAt })
 })
 
-test('job-patch:会话子字段变化才整体提交,MODELKEY 还原为模型对象', () => {
+test('JOB-06: 只提交变化的会话子字段,MODELKEY 还原为模型对象或显式清空', () => {
   const baseline = {
     ...BASELINE,
     kind: 'session',
@@ -83,12 +83,13 @@ test('job-patch:会话子字段变化才整体提交,MODELKEY 还原为模型对
     ...baseline,
     session: { ...baseline.session, modelKey: 'p' + '\u001f' + 'm' + '\u001f' + 'high' },
   })
-  // Then 会话子对象整体提交且 modelKey 已还原,state 内 modelKey 不被提交
+  // Then 不携带可能已被运行期自愈的旧绑定
   assert.deepEqual(payload.session, {
-    mode: 'pinned', pinnedSessionId: 's-1', agentPreset: 'coder',
     model: { provider: 'p', model: 'm', reasoningEffort: 'high' },
   })
   assert.equal('modelKey' in payload.session, false)
+  const clear = helpers.jobUpdatePayload(baseline, { ...baseline, session: { ...baseline.session, modelKey: '' } })
+  assert.deepEqual(JSON.parse(JSON.stringify(clear)).session, { model: {} })
   // When 子字段全未变
   // Then 不提交 session(避免无谓覆盖)
   assert.equal('session' in helpers.jobUpdatePayload(baseline, { ...baseline }), false)

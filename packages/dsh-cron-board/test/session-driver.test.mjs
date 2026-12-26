@@ -1,5 +1,5 @@
 // session-driver 测试:HostApiDriver 会话编排语义(设计 §4.3、§7 BDD 会话组)。
-// 桩替 sessionController/agents/sessionQuery/workspaceRegistry,验证 fresh/pinned/忙跳过/未绑定与丢失自愈/投递即终态/分组挂载。
+// 桩替 sessionController/agents/sessionQuery/workspaceRegistry,验证会话准入、绑定、投递与分组挂载。
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -24,7 +24,7 @@ function makeStubs({ autoIdle = true, persisted = [], catalog, agentLookupError 
       if (request === undefined || request === null) throw new TypeError("Cannot read properties of undefined (reading 'workspaceId')")
       const sessionId = 'sess-' + (++nextId)
       const cwd = request.cwd
-      sessions.set(sessionId, { id: sessionId, cwd, status: 'running' })
+      sessions.set(sessionId, { id: sessionId, cwd, status: 'idle' })
       created.push({ sessionId, cwd })
       createRequests.push(request)
       return { sessionId }
@@ -38,25 +38,35 @@ function makeStubs({ autoIdle = true, persisted = [], catalog, agentLookupError 
           const entry = sessions.get(args.sessionId)
           if (entry) entry.status = 'idle'
         })
-      }
+      } else if (sessions.has(args.sessionId)) sessions.get(args.sessionId).status = 'running'
       return { accepted: true }
     },
-    ...(catalog
-      ? {
-          async modelCatalog() {
-            return catalog
-          },
-          // 镜像宿主 SessionController.selectModel 契约:自行 resume 会话并返回归一化选择
-          async selectModel(request) {
-            resolveAgentIds.push(request.sessionId)
-            if (agentLookupError) throw agentLookupError
-            if (!sessions.has(request.sessionId)) sessions.set(request.sessionId, { id: request.sessionId, status: 'idle' })
-            const { sessionId, ...selection } = request
-            selections.push({ agent: sessions.get(sessionId), selection })
-            return { selected: selection }
-          },
-        }
-      : {}),
+    async resolveAgent(id) {
+      resolveAgentIds.push(id)
+      if (agentLookupError) return { error: agentLookupError }
+      const agent = sessions.get(id) ?? { id, status: 'idle' }
+      agent.inbox ??= { nextTurn: [], nextStep: [] }
+      agent.model ??= {
+        current: () => agent.selection,
+        select(selection) { agent.selection = selection; selections.push({ agent, selection }) },
+      }
+      return { agent }
+    },
+    async selectModel() { throw new Error('不得写全局默认模型') },
+  }
+  const llm = catalog && {
+    async isModelInCatalog(provider, model) {
+      const failure = catalog.failures.find(item => item.id === provider)
+      if (failure) throw new Error(failure.message)
+      return catalog.groups.some(g => g.id === provider && g.models.some(m => m.id === model))
+    },
+    async resolveCallConfig(selection) {
+      const meta = catalog.groups.find(g => g.id === selection.provider).models.find(m => m.id === selection.model)
+      if (selection.reasoningEffort && !meta.reasoning?.efforts.some(e => e.id === selection.reasoningEffort)) {
+        throw new Error('不支持推理强度 ' + selection.reasoningEffort)
+      }
+      return selection
+    },
   }
   const agents = {
     get: (id) => sessions.get(id),
@@ -72,7 +82,7 @@ function makeStubs({ autoIdle = true, persisted = [], catalog, agentLookupError 
       ]
     },
   }
-  return { sessions, created, createRequests, prompts, selections, resolveAgentIds, sessionController, agents, sessionQuery }
+  return { sessions, created, createRequests, prompts, selections, resolveAgentIds, sessionController, agents, sessionQuery, llm }
 }
 
 // workspaceRegistry 桩:resolveByPath 按规范化 path 命中,createCanonical 建新组
@@ -96,6 +106,7 @@ function makeRegistry({ paths = {}, archived = [] } = {}) {
 function makeDriver(stubs, extra = {}) {
   return createSessionDriver({
     getSessionController: () => stubs.sessionController,
+    getLlm: () => stubs.llm,
     getWorkspaceRegistry: stubs.getWorkspaceRegistry,
     getAgents: () => stubs.agents,
     getSessionQuery: () => stubs.sessionQuery,
@@ -109,21 +120,23 @@ const AUTO = { ...PINNED_S1, session: { ...PINNED_S1.session, autoUnarchive: tru
 const PINNED_GONE = { ...BASE_JOB, session: { mode: 'pinned', pinnedSessionId: 'gone' } }
 
 for (const bound of [false, true]) {
-  test(`C${bound ? 2 : 1} Given two drivers share admission, When pinned runs overlap, Then only one creates or prompts (bound=${bound})`, async () => {
+  test(`JOB-01B: 并发准入串行交接,不同运行各投递一次 (bound=${bound})`, async () => {
     const stubs = makeStubs({ autoIdle: false, persisted: ['s-1'] })
     const entered = Promise.withResolvers(), release = Promise.withResolvers()
     const prompt = stubs.sessionController.prompt
     stubs.sessionController.prompt = async (...args) => { entered.resolve(); await release.promise; return prompt(...args) }
     const a = makeDriver(stubs), b = makeDriver(stubs)
     const job = bound ? PINNED_S1 : { ...BASE_JOB, session: { mode: 'pinned', pinnedSessionId: '' } }
-    const first = a.run({ job, env: {} })
+    let binding = job.session.pinnedSessionId
+    const first = a.run({ job, env: {}, updateBinding: id => { binding = id } })
     await entered.promise
-    const second = b.run({ job: bound ? { ...job, id: 'other-job' } : { ...job }, env: {} })
+    const second = b.run({ job: bound ? { ...job, id: 'other-job' } : { ...job }, env: {}, readBinding: () => binding })
     release.resolve()
     const results = await Promise.all([first, second])
-    assert.deepEqual(results.map((result) => result.status), ['success', 'skipped'])
+    assert.deepEqual(results.map((result) => result.status), ['success', 'success'])
     assert.equal(stubs.created.length, bound ? 0 : 1)
-    assert.equal(stubs.prompts.length, 1)
+    assert.deepEqual(stubs.prompts.map(p => p.sessionId), [binding, binding])
+    assert.notEqual(stubs.prompts[0].requestId, stubs.prompts[1].requestId)
   })
 }
 
@@ -158,13 +171,18 @@ test('session-driver:宿主无控制器时记 fail 并上报缺失告警', async
   assert.deepEqual(reported, [1])
 })
 
-test('C6 Given host hands each read a distinct service proxy, When two instances overlap, Then admission still excludes', async () => {
+test('JOB-01B: 控制器代理不同仍按目标串行,前项拒绝不阻塞后项', async () => {
   // 宿主 ctx.get 每次返回新的 traceable 代理:闸门若按控制器对象身份做键,
   // 两个插件实例会各持一键、互斥失效(热重载实例共享也依赖同一口径)
   const stubs = makeStubs({ autoIdle: false, persisted: ['s-1'] })
   const entered = Promise.withResolvers(), release = Promise.withResolvers()
   const prompt = stubs.sessionController.prompt
-  stubs.sessionController.prompt = async (...args) => { entered.resolve(); await release.promise; return prompt(...args) }
+  const calls = []
+  stubs.sessionController.prompt = async (...args) => {
+    calls.push(args[0].content[0].text)
+    if (calls.length === 1) { entered.resolve(); await release.promise; return { accepted: false } }
+    return prompt(...args)
+  }
   const makeProxyDriver = () => createSessionDriver({
     getSessionController: () => ({ ...stubs.sessionController }),
     getWorkspaceRegistry: stubs.getWorkspaceRegistry,
@@ -174,10 +192,13 @@ test('C6 Given host hands each read a distinct service proxy, When two instances
   const a = makeProxyDriver(), b = makeProxyDriver()
   const first = a.run({ job: PINNED_S1, env: {} })
   await entered.promise
-  const second = b.run({ job: { ...PINNED_S1, id: 'other-job' }, env: {} })
+  const second = b.run({ job: { ...PINNED_S1, id: 'other-job', prompt: '另一任务' }, env: {} })
+  await new Promise(setImmediate)
+  assert.equal(calls.length, 1)
   release.resolve()
   const results = await Promise.all([first, second])
-  assert.deepEqual(results.map((result) => result.status), ['success', 'skipped'])
+  assert.deepEqual(results.map((result) => result.status), ['fail', 'success'])
+  assert.equal(calls.length, 2)
   assert.equal(stubs.prompts.length, 1)
 })
 
@@ -232,16 +253,15 @@ test('session-driver:pinned 冷会话仅持久层可见时复用不重建', asyn
   assert.equal(stubs.created.length, 0)
 })
 
-test('session-driver:pinned 忙时跳过,不投递', async () => {
-  const stubs = makeStubs()
+test('JOB-01A: pinned 忙时仍向原会话入队,不等模型', async () => {
+  const stubs = makeStubs({ autoIdle: false })
   stubs.sessions.set('s-1', { id: 's-1', status: 'running' })
   const driver = makeDriver(stubs)
   // When pinned 会话正在运行
   const outcome = await driver.run({ job: PINNED_S1, env: {} })
-  // Then skipped(上一轮仍在进行)且未新建未投递
-  assert.equal(outcome.status, 'skipped')
-  assert.equal(outcome.message, '上一轮仍在进行')
-  assert.equal(stubs.prompts.length, 0)
+  assert.equal(outcome.status, 'success')
+  assert.equal(stubs.sessions.get('s-1').status, 'running')
+  assert.deepEqual(stubs.prompts.map(p => [p.sessionId, p.mode]), [['s-1', 'queue']])
   assert.equal(stubs.created.length, 0)
 })
 
@@ -257,40 +277,93 @@ test('session-driver:pinned 会话丢失自愈:新建并回写', async () => {
   assert.equal(stubs.created.length, 1)
 })
 
-test('P2-17: agents/sessionQuery 均缺失时 pinned 判定不抛错(按丢失自愈)', async () => {
-  // Given 旧宿主/挂载时序下会话注册表与持久层查询都不在场
-  const stubs = makeStubs()
-  const driver = createSessionDriver({ getSessionController: () => stubs.sessionController })
-  // When pinned 任务触发
-  const outcome = await driver.run({ job: PINNED_GONE, env: {} })
-  // Then 不抛 TypeError,走「原会话丢失已重建」路径而非每次记 fail
-  assert.equal(outcome.status, 'success')
-  assert.equal(outcome.pinnedNewId, outcome.sessionId)
-  assert.ok(String(outcome.message).includes('原会话丢失已重建'))
-  assert.equal(stubs.created.length, 1)
+test('JOB-07: 无法判断是否存在时不重建、不绑定、不投递', async () => {
+  for (const query of [undefined, {}, { async listSessions() { throw new Error('冷库不可用') } }, { async listSessions() { return null } }]) {
+    const stubs = makeStubs(), bindings = []
+    const driver = makeDriver(stubs, { getSessionQuery: () => query, getAgents: () => ({}) })
+    const outcome = await driver.run({ job: PINNED_S1, env: {}, updateBinding: id => bindings.push(id) })
+    assert.equal(outcome.status, 'fail')
+    assert.match(outcome.message, /无法核实/)
+    assert.equal(outcome.sessionId, 's-1')
+    assert.deepEqual([stubs.created, stubs.prompts, bindings], [[], [], []])
+  }
 })
 
-test('P2-17: agents 缺 get 方法时同样降级为查不到', async () => {
+test('JOB-07: 无查询服务时只接受能核实身份的在线主会话', async () => {
   const stubs = makeStubs()
-  const driver = createSessionDriver({
-    getSessionController: () => stubs.sessionController,
-    getAgents: () => ({}),
-    getSessionQuery: () => ({}),
+  const driver = makeDriver(stubs, { getSessionQuery: () => undefined })
+  const agent = { id: 's-1', status: 'running' }
+  stubs.sessions.set(agent.id, agent)
+  assert.equal((await driver.run({ job: PINNED_S1, env: {} })).status, 'fail')
+  agent.session = { header: { id: 's-1', origin: 'root' } }
+  assert.equal((await driver.run({ job: PINNED_S1, env: {} })).status, 'success')
+  assert.deepEqual(stubs.prompts.map(p => [p.mode, p.sessionId]), [['queue', 's-1']])
+  assert.deepEqual(stubs.created, [])
+})
+
+for (const situation of ['回收后残留', '待首次写入', '读取失败', '标识不符', '创建身份不同', '快照不完整']) {
+  test(`JOB-08: 在线固定会话${situation}时按公开持久层快照核实`, async () => {
+    const stubs = makeStubs({ persisted: ['s-1'] }), bindings = []
+    const header = { id: 's-1', createdAt: 1, origin: 'root' }
+    stubs.sessions.set(header.id, { id: header.id, status: 'idle', session: { header } })
+    const driver = makeDriver(stubs, { getSessionPersistence: () => ({ async stat(id) {
+      assert.equal(id, header.id)
+      if (situation === '回收后残留') return undefined
+      if (situation === '读取失败') throw new Error('持久层未就绪')
+      if (situation === '标识不符') return { header: { ...header, id: 's-2' } }
+      if (situation === '创建身份不同') return { header: { ...header, createdAt: 2 } }
+      if (situation === '快照不完整') return {}
+      return { header, revision: 'pending' }
+    } }) })
+    const result = await driver.run({ job: PINNED_S1, env: {}, updateBinding: id => bindings.push(id) })
+    const deleted = situation === '回收后残留'
+    const rejected = !deleted && situation !== '待首次写入'
+    assert.equal(result.status, rejected ? 'fail' : 'success')
+    assert.deepEqual(stubs.prompts.map(p => p.sessionId), rejected ? [] : [deleted ? 'sess-1' : 's-1'])
+    assert.deepEqual(bindings, deleted ? ['sess-1'] : [])
+    assert.equal(stubs.created.length, deleted ? 1 : 0)
   })
-  // When 服务在但方法面缺失(代际差异)
-  const outcome = await driver.run({ job: PINNED_GONE, env: {} })
-  // Then 判定为会话丢失并重建,不抛错
-  assert.equal(outcome.status, 'success')
-  assert.equal(stubs.created.length, 1)
+}
+
+test('JOB-07: 宿主归档状态读取抛错或恢复后不可复核,不假定成功也不改绑', async () => {
+  for (const interrupted of [true, false]) {
+    const stubs = makeStubs({ persisted: ['s-1'] })
+    const registry = { get archivedSessionIds() {
+      if (interrupted) throw new Error('registry not ready')
+      return this.resumed ? undefined : ['s-1']
+    }, async unarchiveSession() { this.resumed = true } }
+    const driver = makeDriver(stubs, { getWorkspaceRegistry: () => registry })
+    const outcome = await driver.run({ job: AUTO, env: {} })
+    assert.equal(outcome.status, 'fail')
+    assert.match(outcome.message, /无法核实/)
+    assert.deepEqual([stubs.created, stubs.prompts], [[], []])
+  }
 })
 
-test('session-driver:投递被拒绝记 fail', async () => {
-  const stubs = makeStubs()
-  stubs.sessionController.prompt = async () => ({ accepted: false })
-  const driver = makeDriver(stubs)
-  const outcome = await driver.run({ job: BASE_JOB, env: {} })
-  assert.equal(outcome.status, 'fail')
-  assert.ok(outcome.message)
+test('JOB-01C: 拒收或回执不确定时不报成功、不绑定、不重发', async () => {
+  for (const result of [{ accepted: false }, undefined, { accepted: 'true' }, new Error('超时')]) {
+    const stubs = makeStubs()
+    let attempts = 0, binding
+    stubs.sessionController.prompt = async () => { attempts++; if (result instanceof Error) throw result; return result }
+    const outcome = await makeDriver(stubs).run({ job: PINNED_GONE, env: {}, updateBinding: id => { binding = id } })
+    assert.equal(outcome.status, 'fail')
+    assert.equal(outcome.sessionId, 'sess-1')
+    assert.match(outcome.message, result?.accepted === false ? /拒绝/ : /未确认/)
+    assert.equal(binding, undefined)
+    assert.equal(attempts, 1)
+  }
+})
+
+test('JOB-01D: 宿主接收后绑定失败不翻案,告警并保留目标', async () => {
+  const stubs = makeStubs(), logs = []
+  const outcome = await makeDriver(stubs, { logSystem: line => logs.push(line) }).run({
+    job: PINNED_GONE, env: {}, updateBinding: async () => { throw new Error('只读') },
+  })
+  assert.equal(outcome.status, 'success')
+  assert.equal(outcome.sessionId, 'sess-1')
+  assert.match(outcome.message, /绑定.*失败/)
+  assert.match(logs.join(), /只读/)
+  assert.equal(stubs.prompts.length, 1)
 })
 
 test('session-driver:发起成功即写 RunRecord.sessionId', async () => {
@@ -422,6 +495,19 @@ test('session-driver:pinned 复用已有会话不触发 create(preset 不改写)
   assert.equal(stubs.prompts[0].sessionId, 's-1')
 })
 
+test('JOB-09: 等待工作区查询时停止，不再创建工作区或会话', async () => {
+  const stubs = makeStubs()
+  let cancelled = false, created = 0
+  stubs.getWorkspaceRegistry = () => ({
+    async resolveByPath() { cancelled = true },
+    async createCanonical() { created++; return { id: 'unwanted' } },
+  })
+  const outcome = await makeDriver(stubs).run({ job: { ...BASE_JOB, workdir: tmpdir() }, env: {}, isCancelled: () => cancelled })
+  assert.equal(outcome.status, 'cancelled')
+  assert.equal(created, 0)
+  assert.deepEqual(stubs.created, [])
+})
+
 test('session-driver:workdir 未命中分组时建组再挂载', async (t) => {
   // createCanonical 前有 realpath 校验,须用真实存在的目录
   const dir = await mkdtemp(join(tmpdir(), 'cron-board-ws-'))
@@ -489,6 +575,86 @@ test('session-driver:pinned 指定模型复用会话不新建', async () => {
   assert.equal(outcome.model, 'p1/m2')
 })
 
+for (const busy of ['running', 'nextTurn', 'nextStep']) {
+  test(`JOB-05: ${busy} 时不同选择拒绝且保留当前模型,同一选择正常入队`, async () => {
+    const stubs = makeStubs({ catalog: MODEL_CATALOG })
+    const selected = { provider: 'p1', model: 'm1', reasoningEffort: 'high' }
+    const inbox = { nextTurn: [], nextStep: [] }
+    if (busy !== 'running') inbox[busy].push({ id: 'pending' })
+    stubs.sessions.set('s-1', { id: 's-1', status: busy === 'running' ? 'running' : 'idle', inbox, selection: selected })
+    const driver = makeDriver(stubs)
+    const run = model => driver.run({ job: { ...PINNED_S1, session: { ...PINNED_S1.session, model } }, env: {} })
+    const conflict = await run({ provider: 'p1', model: 'm2' })
+    assert.equal(conflict.status, 'fail')
+    assert.match(conflict.message, /模型冲突.*跟随会话/)
+    assert.equal(stubs.prompts.length, 0)
+    assert.equal((await run({ ...selected })).status, 'success')
+    assert.deepEqual(stubs.prompts.map(p => [p.sessionId, p.mode]), [['s-1', 'queue']])
+    assert.deepEqual(stubs.selections, [])
+  })
+}
+
+test('JOB-09: 等待其他任务释放目标时改绑，不再向旧目标投递', async () => {
+  const stubs = makeStubs({ persisted: ['s-1', 's-2'] })
+  const release = Promise.withResolvers(), entered = Promise.withResolvers(), queued = Promise.withResolvers()
+  const prompt = stubs.sessionController.prompt
+  stubs.sessionController.prompt = async (...args) => { entered.resolve(); await release.promise; return prompt(...args) }
+  const driver = makeDriver(stubs)
+  const first = driver.run({ job: PINNED_S1, env: {} })
+  await entered.promise
+  let target = 's-1'
+  const second = driver.run({ job: { ...PINNED_S1, id: 'second' }, env: {}, readBinding: () => { queued.resolve(); return target } })
+  await queued.promise
+  target = 's-2'
+  release.resolve()
+  assert.equal((await first).status, 'success')
+  assert.equal((await second).status, 'cancelled')
+  assert.deepEqual(stubs.prompts.map(item => item.sessionId), ['s-1'])
+})
+
+test('JOB-09: 读取会话期间停止，不再执行自动取消归档', async () => {
+  const stubs = makeStubs({ persisted: ['s-1'] })
+  const registry = makeRegistry({ archived: ['s-1'] })
+  registry.unarchiveSession = async () => { registry.archivedSessionIds = [] }
+  let stopped = false
+  stubs.sessionQuery.listSessions = async () => { stopped = true; return [{ header: { id: 's-1' } }] }
+  const result = await makeDriver(stubs, { getWorkspaceRegistry: () => registry }).run({ job: AUTO, env: {}, isCancelled: () => stopped })
+  assert.equal(result.status, 'cancelled')
+  assert.deepEqual(registry.archivedSessionIds, ['s-1'])
+  assert.deepEqual(stubs.prompts, [])
+})
+
+for (const stage of ['模型校验', '恢复代理']) {
+  test(`JOB-09: ${stage}期间归档，不再切模型或向归档目标投递`, async () => {
+    const stubs = makeStubs({ catalog: MODEL_CATALOG, persisted: ['s-1'] })
+    const registry = makeRegistry()
+    const archive = () => { registry.archivedSessionIds = ['s-1'] }
+    if (stage === '模型校验') stubs.llm.resolveCallConfig = async selection => { archive(); return selection }
+    else {
+      const resolve = stubs.sessionController.resolveAgent
+      stubs.sessionController.resolveAgent = async id => { archive(); return resolve(id) }
+    }
+    const job = { ...PINNED_S1, session: { ...PINNED_S1.session, model: { provider: 'p1', model: 'm1' } } }
+    const result = await makeDriver(stubs, { getWorkspaceRegistry: () => registry }).run({ job, env: {} })
+    assert.equal(result.status, 'fail')
+    assert.match(result.message, /归档/)
+    assert.deepEqual([stubs.created, stubs.selections, stubs.prompts], [[], [], []])
+  })
+}
+
+test('JOB-05: 模型校验期间会话转忙,不得在异步返回后切换', async () => {
+  const stubs = makeStubs({ catalog: MODEL_CATALOG })
+  const agent = { id: 's-1', status: 'idle', selection: { provider: 'p1', model: 'm2' } }
+  stubs.sessions.set(agent.id, agent)
+  stubs.llm.resolveCallConfig = async selection => { agent.status = 'running'; return selection }
+  const job = { ...PINNED_S1, session: { ...PINNED_S1.session, model: { provider: 'p1', model: 'm1' } } }
+  const outcome = await makeDriver(stubs).run({ job, env: {} })
+  assert.equal(outcome.status, 'fail')
+  assert.match(outcome.message, /模型冲突/)
+  assert.deepEqual(stubs.selections, [])
+  assert.equal(stubs.prompts.length, 0)
+})
+
 test('session-driver:未指定模型零额外动作(行为与既有版本一致)', async () => {
   const stubs = makeStubs({ catalog: MODEL_CATALOG })
   const driver = makeDriver(stubs)
@@ -545,7 +711,7 @@ test('session-driver:宿主无目录能力时指定模型即失败(干净禁用�
   const stubs = makeStubs()
   const driver = makeDriver(stubs)
   const job = { ...BASE_JOB, session: { mode: 'fresh', model: { provider: 'p1', model: 'm1' } } }
-  // When 控制器无 modelCatalog/agents 面(旧宿主)
+  // When 缺少 llm 目录服务
   const outcome = await driver.run({ job, env: {} })
   // Then fail 可读文案,不投递
   assert.equal(outcome.status, 'fail')
@@ -569,7 +735,12 @@ test('session-driver:指定模型时 agent 解析失败投递前 fail 不投递'
 
 test('session-driver:模型安装异常投递前 fail 带可读前缀', async () => {
   const stubs = makeStubs({ catalog: MODEL_CATALOG })
-  stubs.sessionController.selectModel = async () => { throw new Error('projection modelSelection is not registered') }
+  const resolve = stubs.sessionController.resolveAgent
+  stubs.sessionController.resolveAgent = async id => {
+    const result = await resolve(id)
+    result.agent.model.select = () => { throw new Error('projection modelSelection is not registered') }
+    return result
+  }
   const driver = makeDriver(stubs)
   const job = { ...BASE_JOB, session: { mode: 'fresh', model: { provider: 'p1', model: 'm1' } } }
   // When 宿主安装面抛错(modelSelection 投影未注册等)
@@ -608,6 +779,31 @@ test('session-driver:pinned 指向普通 fork(parentSession + depth 0)仍复用'
   assert.equal(outcome.status, 'success')
   assert.equal(outcome.sessionId, 'fork-1')
   assert.equal(stubs.created.length, 0)
+})
+
+test('JOB-04: 先核实身份再取消归档,不改动残留子会话或已删除标识', async () => {
+  for (const header of [undefined, { id: 's-1', origin: 'subagent' },
+    { id: 's-1', parentSession: 'missing', delegationDepth: 2 },
+    { id: 's-1', parentSession: 's-1', delegationDepth: 1 }]) {
+    const stubs = makeStubs(), changes = []
+    stubs.sessionQuery.listSessions = async () => header ? [{ header }] : []
+    const registry = { archivedSessionIds: ['s-1'], async unarchiveSession(id) { changes.push(id) } }
+    await makeDriver(stubs, { getWorkspaceRegistry: () => registry }).run({ job: AUTO, env: {} })
+    assert.deepEqual(changes, [])
+    assert.deepEqual(stubs.prompts.map(p => p.sessionId), ['sess-1'])
+  }
+})
+
+test('JOB-04: 显式普通会话身份优先于旧深度,查询期间新增归档仍按开关处理', async () => {
+  const stubs = makeStubs(), changes = []
+  const registry = { archivedSessionIds: [], async unarchiveSession(id) { changes.push(id); this.archivedSessionIds = [] } }
+  stubs.sessionQuery.listSessions = async () => {
+    registry.archivedSessionIds = ['s-1']
+    return [{ header: { id: 's-1', origin: 'user', parentSession: 'root', delegationDepth: 1 } }]
+  }
+  await makeDriver(stubs, { getWorkspaceRegistry: () => registry }).run({ job: AUTO, env: {} })
+  assert.deepEqual(changes, ['s-1'])
+  assert.deepEqual(stubs.prompts.map(p => p.sessionId), ['s-1'])
 })
 
 test('session-driver:自动取消归档开启时,已归档 pinned 会话原样继续投递', async () => {

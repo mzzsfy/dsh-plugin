@@ -397,7 +397,7 @@ const API_PREFIX = '/api/cron-board/'
 // 模型表单态 key 序列化(标记段供 test/model-key.test.mjs 提取执行):
 // 模型表单态 key 分隔符:单元分隔控制字符(转义书写),provider/model id 空间不含控制字符不会碰撞
 const MODEL_KEY_SEP = '\u001f'
-// 模型表单态 key:'provider<sep>model[<sep>effort]';'' = 跟随宿主默认;effort 段省略 = 跟随模型默认
+// 模型表单态 key:'provider<sep>model[<sep>effort]';'' = 跟随会话;effort 段省略 = 跟随模型默认
 function serializeModelKey(model) {
   if (!model || typeof model !== 'object' || !model.provider || !model.model) return ''
   return [model.provider, model.model, model.reasoningEffort || ''].join(MODEL_KEY_SEP)
@@ -439,9 +439,17 @@ function jobUpdatePayload(baseline, current) {
   }
   if (current.concurrency !== baseline.concurrency) payload.concurrency = jobConcurrencyValue(current.concurrency)
   if (current.kind === 'session') {
-    const sessionChanged = baseline.kind !== 'session'
-      || JOB_SESSION_FIELDS.some((field) => current.session[field] !== baseline.session[field])
-    if (sessionChanged) payload.session = jobSessionPayload(current.session)
+    if (baseline.kind !== 'session') payload.session = jobSessionPayload(current.session)
+    else {
+      const changed = {}
+      for (const field of JOB_SESSION_FIELDS) {
+        if (current.session[field] === baseline.session[field]) continue
+        // JSON 会丢弃 undefined，空对象才会在服务端清除已保存的选择。
+        if (field === 'modelKey') changed.model = parseModelKey(current.session.modelKey) ?? {}
+        else changed[field] = current.session[field]
+      }
+      if (Object.keys(changed).length) payload.session = changed
+    }
   }
   payload.updatedAt = baseline.updatedAt
   return payload
@@ -975,7 +983,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           agentPreset: job && job.session ? job.session.agentPreset : '',
           // 固定会话专用:投递前先取消目标会话的归档
           autoUnarchive: job && job.session ? job.session.autoUnarchive === true : false,
-          // 表单态为序列化 key(分隔符见 MODELKEY 段 / '' = 跟随宿主默认),提交时还原对象
+          // 表单态为序列化 key，提交时还原对象
           modelKey: serializeModelKey(job && job.session ? job.session.model : undefined),
         },
       })
@@ -992,11 +1000,13 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       const [modelCatalog, setModelCatalog] = useState({ default: null, items: [], failures: [] })
       const set = (patch) => setForm((prev) => ({ ...prev, ...patch }))
       const setSession = (patch) => setForm((prev) => ({ ...prev, session: { ...prev.session, ...patch } }))
-      // 模型选择派生态:modelKey 仍指向目录中存在的项才有效(目录刷新后残留项回退默认)
+      // 目录只是选择来源。暂时查不到的已保存模型和强度仍保留到用户主动更改。
       const modelSelected = parseModelKey(form.session.modelKey)
+      const routeKey = modelSelected ? serializeModelKey({ ...modelSelected, reasoningEffort: undefined }) : ''
       const selectedModelMeta = modelSelected
         ? (modelCatalog.items.find((group) => group.provider === modelSelected.provider) || { models: [] }).models.find((model) => model.id === modelSelected.model)
         : null
+      const efforts = selectedModelMeta?.efforts ?? []
       const replaceScheduleStates = (states) => {
         setScheduleStates(states)
         set({ schedule: deriveScheduleText(states) })
@@ -1044,7 +1054,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         request('GET', 'agent-presets').then((outcome) => {
           if (alive && outcome.ok && outcome.data && Array.isArray(outcome.data.items)) setPresetCatalog(outcome.data)
         })
-        // 模型目录同源拉取:失败或宿主不支持即空目录,仅「跟随宿主默认」可选
+        // 模型目录读取失败时仍可清空原选择
         request('GET', 'model-catalog').then((outcome) => {
           if (alive && outcome.ok && outcome.data && Array.isArray(outcome.data.items)) setModelCatalog(outcome.data)
         })
@@ -1186,35 +1196,37 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
                   presetCatalog.items.map((item) => h('option', { key: item.id, value: item.id }, item.label)))),
               h(Field, {
                 label: '模型',
-                hint: modelCatalog.failures.length > 0
-                  ? '部分 provider 目录加载失败:' + modelCatalog.failures.map((item) => item.name || item.id).join('、')
-                  : '仅作用于本任务的会话;跟随宿主默认时不改变任何全局设置',
+                hint: '指定模型会改变目标会话的后续选择，不改全局默认，也不绑定单条消息。会话忙或有待处理消息时，模型冲突将停止本次投递。'
+                  + (modelCatalog.failures.length ? ' 目录加载失败：' + modelCatalog.failures.map(item => item.name || item.id).join('、') : ''),
               },
                 h('select', {
                   className: 'cb-select',
-                  value: modelSelected ? serializeModelKey(modelSelected) : form.session.modelKey,
+                  value: routeKey,
                   onChange: (e) => setSession({ modelKey: e.target.value }),
                 },
-                  h('option', { value: '' }, '跟随宿主默认'),
+                  h('option', { value: '' }, '跟随会话（新建时使用宿主默认）'),
+                  modelSelected && !selectedModelMeta ? h('option', { value: routeKey }, modelSelected.provider + '/' + modelSelected.model + '（目录未列出）') : null,
                   modelCatalog.items.map((group) => h('optgroup', { key: group.provider, label: group.name },
                     group.models.map((model) => {
                       // 选项 value 统一经 serializeModelKey 产出:与解析侧同分隔符,防三侧漂移
-                      const value = serializeModelKey({ provider: group.provider, model: model.id, ...(model.efforts.length > 0 && model.defaultEffort ? { reasoningEffort: model.defaultEffort } : {}) })
+                      const value = serializeModelKey({ provider: group.provider, model: model.id })
                       return h('option', { key: value, value }, model.name)
                     }))))),
-              modelSelected && selectedModelMeta && selectedModelMeta.efforts.length > 0
-                ? h(Field, { label: '推理强度', hint: '仅作用于本任务;跟随模型默认时由模型解析' },
+              modelSelected && (efforts.length > 0 || modelSelected.reasoningEffort)
+                ? h(Field, { label: '推理强度', hint: '与模型一起应用于会话。留空时使用模型默认强度。' },
                     h('select', {
                       className: 'cb-select',
                       value: modelSelected.reasoningEffort || '',
                       onChange: (e) => setSession({ modelKey: serializeModelKey({ ...modelSelected, reasoningEffort: e.target.value }) }),
                     },
                       h('option', { value: '' }, '跟随模型默认'),
-                      selectedModelMeta.efforts.map((effort) => h('option', { key: effort.id, value: effort.id }, effort.name))))
+                      modelSelected.reasoningEffort && !efforts.some(e => e.id === modelSelected.reasoningEffort)
+                        ? h('option', { value: modelSelected.reasoningEffort }, modelSelected.reasoningEffort + '（目录未列出）') : null,
+                      efforts.map((effort) => h('option', { key: effort.id, value: effort.id }, effort.name))))
                 : null,
               h(Field, { label: '任务文本', hint: '投递给会话的任务内容,环境变量会折叠在文本前部' },
                 h('textarea', { value: form.prompt, onChange: (e) => set({ prompt: e.target.value }) }))),
-        h(Section, { title: '运行策略', desc: form.kind === 'session' ? '会话任务投递即完成,无超时与并发语义' : '策略只作用于本任务,不改动全局闸门' },
+        h(Section, { title: '运行策略', desc: form.kind === 'session' ? '会话忙时消息排队，宿主确认入队即完成，不等待模型执行。单次任务进入看板执行队列后即停用。' : '策略只作用于本任务,不改动全局闸门' },
           h('div', { className: 'cb-inline' },
             switchToggle({ checked: form.enabled, onChange: (e) => set({ enabled: e.target.checked }), label: '启用' }),
             switchToggle({ checked: form.runOnce, onChange: (e) => set({ runOnce: e.target.checked }), label: '单次运行' }),

@@ -122,6 +122,7 @@ function createCollection({ file, link, idKey }) {
     // 读改写经共享互斥链串行化;链上失败不传播到后续写,调用方 await 本次结果感知单次失败
     mutate(fn) {
       assertUsable()
+      if (link.closed) return Promise.reject(new Error('存储已关闭，拒绝旧实例写入'))
       const result = link.chain.then(async () => {
         // 从前一次提交生成独立草稿,嵌套字段的修改也只在替换文件成功后可见
         const draft = structuredClone(rows)
@@ -183,13 +184,14 @@ function createCollection({ file, link, idKey }) {
           outcome.reason = 'conflict'
           return false
         }
-        if (Object.keys(patch).length === 0) {
+        const changes = typeof patch === 'function' ? patch(row) : patch
+        if (Object.keys(changes).length === 0) {
           outcome.ok = true
           outcome.reason = null
           outcome.row = { ...row }
           return false
         }
-        applyPatch(row, patch)
+        applyPatch(row, changes)
         row.updatedAt = nextConfigVersion(row.updatedAt)
         outcome.ok = true
         outcome.reason = null
@@ -358,9 +360,10 @@ export async function createStore({ dir }) {
     },
     // 写链排空:等待已提交 mutate 全部结束(不报告写失败);卸载与测试清理前调用,缩小与删除的竞态面
     flush: () => link.chain.catch(() => {}),
-    // 兼容旧调用面:分片后端无数据库句柄,close 仅排空写链
+    // 先封存写入口再排空，超时的旧执行不能用旧缓存重写下一代的数据。
     async close() {
-      await link.chain.catch(() => {})
+      link.closed = true
+      await link.chain
     },
     // 导入/导出/校验:与分片目录等价的 JSON 数组文本(备份、外部脚本、迁移用)
     async importRunsJson(text, { replace = false } = {}) {

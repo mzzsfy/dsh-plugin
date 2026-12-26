@@ -114,6 +114,19 @@ test('S1: 宿主执行管线可写入和渲染停用的多计划会话任务', a
   assert.equal(store.jobs.get(created.id), undefined)
 })
 
+test('JOB-04: 写工具区分普通分叉、旧子会话和仍由父代理持有的调用', async t => {
+  const { byName, exec } = await makeTools(t)
+  const { header } = exec.agent.session
+  Object.assign(header, { parentSession: 'root', delegationDepth: 1 })
+  assert.ok((await createSession(byName, exec)).id)
+  delete header.origin
+  assert.equal((await createSession(byName, exec)).code, 'subagent_session')
+  delete header.parentSession
+  assert.ok((await createSession(byName, exec)).id)
+  exec.agent.options = { subagentDepth: 1 }
+  assert.equal((await createSession(byName, exec)).code, 'subagent_session')
+})
+
 test('tools:create 只创建 session,继承当前调用会话 cwd 与组合 preset 并记录来源,list 仍可读 shell fixture', async (t) => {
   const { byName, store, exec } = await makeTools(t)
   const created = await createSession(byName, exec, '巡检')

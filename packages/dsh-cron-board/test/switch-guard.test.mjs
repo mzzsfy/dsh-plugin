@@ -123,10 +123,10 @@ test('会话任务模型选择契约:目录拉取 + 两级选择 + 记录展示'
   assert.match(source, /'GET', 'model-catalog'/, '表单必须拉取模型目录')
   assert.match(source, /modelCatalog/, '表单必须持有模型目录状态')
   assert.match(source, /label: '模型'/, '会话区必须有模型选择字段')
-  assert.match(source, /跟随宿主默认/, '模型选择首选项必须是跟随宿主默认')
+  assert.match(source, /跟随会话（新建时使用宿主默认）/, '模型选择首选项必须跟随会话')
   assert.match(source, /跟随模型默认/, 'effort 首选项必须是跟随模型默认')
   assert.match(source, /reasoningEffort: e\.target\.value/, 'effort 选择必须回写表单')
-  // 提交链:modelKey 经 parseModelKey 还原对象,空串还原 undefined 即不携带字段
+  // 提交链:新建时缺省不携带字段，编辑时清空选择单独传空对象。
   assert.match(source, /model: parseModelKey\(session\.modelKey\)/, '提交必须经 key 还原模型对象')
   // 记录面:运行行展示 model 标签
   assert.match(source, /run\.model/, '运行记录行必须展示模型标签')

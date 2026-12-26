@@ -35,7 +35,7 @@ test('model-key:id 含历史分隔符 | 时不错位(阻断2回归)', () => {
   assert.deepEqual(parsed, { provider: 'a|b', model: 'm' })
 })
 
-test('model-key:残缺形态回退空串/undefined(跟随宿主默认)', () => {
+test('model-key:残缺形态回退空串/undefined(跟随会话)', () => {
   assert.equal(serializeModelKey(undefined), '')
   assert.equal(serializeModelKey({ provider: '', model: 'm' }), '')
   assert.equal(parseModelKey(''), undefined)
@@ -44,14 +44,10 @@ test('model-key:残缺形态回退空串/undefined(跟随宿主默认)', () => {
 })
 
 test('model-key:目录选项 value 经 serializeModelKey 构造可被 parse 还原(阻断2回归·第三侧)', () => {
-  // 镜像 JobForm 选项构造形态:provider+模型 id(+默认 effort),还原后与选择对象一致
-  const buildOptionValue = (group, model) => serializeModelKey({
-    provider: group.provider,
-    model: model.id,
-    ...(model.efforts.length > 0 && model.defaultEffort ? { reasoningEffort: model.defaultEffort } : {}),
-  })
+  // 路由选择不把默认强度固化为显式配置
+  const buildOptionValue = (group, model) => serializeModelKey({ provider: group.provider, model: model.id })
   const plain = buildOptionValue({ provider: 'deepseek' }, { id: 'chat', efforts: [] })
   assert.deepEqual(parseModelKey(plain), { provider: 'deepseek', model: 'chat' })
   const withDefault = buildOptionValue({ provider: 'deepseek' }, { id: 'reason', efforts: [{ id: 'high' }], defaultEffort: 'high' })
-  assert.deepEqual(parseModelKey(withDefault), { provider: 'deepseek', model: 'reason', reasoningEffort: 'high' })
+  assert.deepEqual(parseModelKey(withDefault), { provider: 'deepseek', model: 'reason' })
 })

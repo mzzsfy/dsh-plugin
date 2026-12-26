@@ -12,6 +12,7 @@ import { createStore } from '../src/store.mjs'
 import { createLogger } from '../src/logger.mjs'
 import { createExecutor } from '../src/executor.mjs'
 import { createScheduler } from '../src/scheduler.mjs'
+import { createSessionDriver } from '../src/session-driver.mjs'
 import { nextRunAtOf } from '../src/cron.mjs'
 
 const TICK_MS = 30 * 1000
@@ -57,6 +58,32 @@ async function makeScheduler(t, { maxConcurrent = 2, logSystem } = {}) {
     now: () => nowMs,
   }
 }
+
+test('JOB-01A: 单次计划命中忙会话,确认后完结,重复 tick 与重开不重投', async (t) => {
+  const { store, logsDir } = await makeScheduler(t)
+  const now = () => Date.parse('2030-01-01T08:00:00Z')
+  const job = await store.jobs.create({ kind: 'session', session: { mode: 'pinned', pinnedSessionId: 'busy' },
+    prompt: '通知', runOnce: true, enabled: true, schedule: '* * * * *', nextRunAt: now() })
+  const calls = []
+  const sessionRunner = createSessionDriver({
+    getSessionController: () => ({ async prompt(request) { calls.push(request); return { accepted: true } } }),
+    getAgents: () => ({ get: () => ({ status: 'running', session: { header: { id: 'busy' } } }) }),
+  })
+  for (const open of [async () => store, () => createStore({ dir: join(logsDir, '..') })]) {
+    const current = await open()
+    const executor = createExecutor({ store: current, logger: {}, sessionRunner })
+    const scheduler = createScheduler({ store: current, executor, now, readTickMs: () => TICK_MS })
+    await scheduler.recover()
+    await scheduler.tick()
+    await scheduler.tick()
+    await executor.settle()
+    assert.deepEqual(calls.map(p => [p.sessionId, p.mode]), [['busy', 'queue']])
+    assert.deepEqual(current.runs.list(job.id).map(r => [r.status, r.sessionId]), [['success', 'busy']])
+    assert.equal(current.jobs.get(job.id).enabled, false)
+    assert.deepEqual(executor.status(), { active: 0, queued: 0 })
+    await scheduler.dispose()
+  }
+})
 
 test('scheduler:到期触发产生 cron RunRecord 且 nextRunAt 先推进', async (t) => {
   // Given 启用任务 nextRunAt 刚过期(宽限内)

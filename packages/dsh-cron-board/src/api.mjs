@@ -286,7 +286,7 @@ function storageWarning(store) {
   }
 }
 
-export function createApi({ store, logger, executor, scheduler, periodic, reportSessionMissing, readSidebarTab, readShowAutomationTasks, readToolsAppend, readToolsOverlay, readToolStatus, readToolDiagnostics, updateUiSettings, getAgentPresets, getSessionController, logSystem, notifyChange }) {
+export function createApi({ store, logger, executor, scheduler, periodic, reportSessionMissing, readSidebarTab, readShowAutomationTasks, readToolsAppend, readToolsOverlay, readToolStatus, readToolDiagnostics, updateUiSettings, getAgentPresets, getSessionController, getLlm, getDefaultModel, logSystem, notifyChange }) {
   const uiPreferences = () => ({
     sidebarTab: readSidebarTab?.() === true,
     showAutomationTasks: readShowAutomationTasks?.() === true,
@@ -483,38 +483,28 @@ export function createApi({ store, logger, executor, scheduler, periodic, report
       },
     },
     {
-      // 模型目录:宿主 sessionController.modelCatalog 的看板归一面;
-      // 服务缺失或异常回空目录,前端仅「跟随宿主默认」可选(agent-presets 同构)
+      // 宿主 llm 公开目录与精确能力分开提供，单个服务商失败不遮挡其他目录。
       method: 'GET',
       segments: ['model-catalog'],
       handler: async ({ res }) => {
         const catalog = { default: null, items: [], failures: [] }
         try {
-          const controller = getSessionController ? getSessionController() : undefined
-          if (controller && typeof controller.modelCatalog === 'function') {
-            const raw = await controller.modelCatalog()
-            for (const group of Array.isArray(raw && raw.groups) ? raw.groups : []) {
-              const models = Array.isArray(group && group.models) ? group.models : []
-              if (group && typeof group.id === 'string' && group.id !== '' && models.length > 0) {
-                catalog.items.push({
-                  provider: group.id,
-                  name: typeof group.name === 'string' && group.name.trim() ? group.name.trim() : group.id,
-                  models: models
-                    .filter((model) => model && typeof model.id === 'string' && model.id !== '')
-                    .map((model) => ({
-                      id: model.id,
-                      name: typeof model.name === 'string' && model.name.trim() ? model.name.trim() : model.id,
-                      efforts: model.reasoning && Array.isArray(model.reasoning.efforts)
-                        ? model.reasoning.efforts.filter((effort) => effort && typeof effort.id === 'string' && effort.id !== '')
-                        : [],
-                      ...(model.reasoning && typeof model.reasoning.defaultEffort === 'string' ? { defaultEffort: model.reasoning.defaultEffort } : {}),
-                    })),
-                })
+          const llm = getLlm?.()
+          if (typeof getSessionController?.()?.resolveAgent === 'function' && typeof llm?.listProviders === 'function'
+            && typeof llm.listModels === 'function' && typeof llm.resolveModelInfo === 'function') {
+            for (const { id, name } of llm.listProviders()) {
+              try {
+                const models = []
+                for (const model of await llm.listModels(id)) {
+                  const { reasoning } = await llm.resolveModelInfo(id, model.id)
+                  models.push({ id: model.id, name: model.name, efforts: reasoning?.efforts ?? [], defaultEffort: reasoning?.defaultEffort })
+                }
+                if (models.length) catalog.items.push({ provider: id, name, models })
+              } catch (error) {
+                catalog.failures.push({ id, name, message: String(error?.message || error) })
               }
             }
-            const failures = Array.isArray(raw && raw.failures) ? raw.failures : []
-            catalog.failures = failures.filter((item) => item && typeof item.id === 'string' && item.id !== '')
-            const fallback = raw && raw.default
+            const fallback = getDefaultModel?.()
             if (fallback && typeof fallback.provider === 'string' && typeof fallback.model === 'string') {
               catalog.default = { provider: fallback.provider, model: fallback.model }
             }
@@ -585,7 +575,13 @@ export function createApi({ store, logger, executor, scheduler, periodic, report
         if (body.nextRunAt !== undefined) patch.nextRunAt = fields.nextRunAt
         else if (body.schedule !== undefined) patch.nextRunAt = nextRunAtOfSchedules(fields.schedule)
         // 乐观锁 CAS:比较与写入在 store 同一临界区,并发 PATCH 只有首个基线命中
-        const outcome = await store.jobs.updateIf(params.id, body.updatedAt, patch)
+        // 运行期自愈不推进配置版本，必须在 CAS 内合并本次未提交的最新绑定。
+        const outcome = await store.jobs.updateIf(params.id, body.updatedAt, (row) => {
+          if (patch.session && row.session && body.session?.pinnedSessionId === undefined) {
+            patch.session.pinnedSessionId = row.session.pinnedSessionId
+          }
+          return patch
+        })
         if (!outcome.ok) {
           if (outcome.reason === 'missing') throw new Error(MESSAGES.jobNotFound)
           throw businessError(409, MESSAGES.jobConflict)

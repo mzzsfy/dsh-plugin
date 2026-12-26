@@ -227,7 +227,7 @@ const JOBS = [
 ]
 
 // fetch 桩:记录写请求体;preview 按计划行返回逐条 items(与真实路由同构)
-function createHarness() {
+function createHarness({ jobs = JOBS, models = [] } = {}) {
   const calls = []
   const bus = { subscribe: (fn, options) => { const initial = options?.onReset ?? fn; queueMicrotask(() => initial()); return () => {} }, publish: () => {} }
   const tools = {
@@ -252,7 +252,8 @@ function createHarness() {
         items: lines.map((line, index) => ({ schedule: line, summary: '第' + (index + 1) + '条摘要', nextAt: [NOW + 3600 * 1000] })),
       })
     }
-    if (method === 'GET' && target === API + 'jobs') return respond({ items: JOBS })
+    if (method === 'GET' && target === API + 'jobs') return respond({ items: jobs })
+    if (method === 'GET' && target === API + 'model-catalog') return respond({ items: models, failures: [] })
     if (method === 'GET' && target === API + 'envs') return respond({ items: [] })
     if (method === 'GET' && target === API + 'status') return respond({ scheduler: { active: 0, queued: 0 }, serverTzOffset: 8, ui: { sidebarTab: false, showAutomationTasks: false } })
     return respond({})
@@ -338,6 +339,34 @@ async function openEditor(runtime, openButtonText) {
   const form = runtime.find((item) => item.type?.name === 'JobForm')
   assert.ok(form, '编辑器未打开')
   return form
+}
+
+for (const available of [true, false]) {
+  test(`JOB-06: 编辑存量非默认强度时保留选中模型,可改回跟随会话 (目录存在=${available})`, async () => {
+    const job = { ...JOBS[0], kind: 'session', prompt: '通知', session: { mode: 'pinned', pinnedSessionId: 's1',
+      model: { provider: 'p', model: 'm', reasoningEffort: 'high' } } }
+    const models = [{ provider: 'p', name: 'P', models: [{ id: 'm', name: 'Model', defaultEffort: 'low',
+      efforts: [{ id: 'high', name: '高' }, { id: 'low', name: '低' }] }] }]
+    const { runtime, calls } = createHarness({ jobs: [job], models: available ? models : [] })
+    createdRuntimes.push(runtime)
+    runtime.render()
+    await runtime.flush()
+    const form = await openEditor(runtime, '编辑')
+    const field = nodesOf(form.element).find(n => n.props.label === '模型')
+    const select = nodesOf(field).find(n => n.type === 'select')
+    const options = nodesOf(select).filter(n => n.type === 'option')
+    assert.notEqual(select.props.value, '')
+    const chosen = options.find(n => n.props.value === select.props.value)
+    assert.ok(chosen, '原选择必须能显示')
+    assert.match(textOf(chosen), available ? /Model/ : /p\/m/)
+    assert.match(textOf(options.find(n => n.props.value === '')), /跟随会话/)
+    select.props.onChange({ target: { value: '' } })
+    await runtime.flush()
+    findButton(runtime, '保存').props.onClick()
+    await runtime.flush()
+    assert.deepEqual(calls.find(c => c.method === 'PATCH').body, { updatedAt: NOW, session: { model: {} } })
+    runtime.unmount()
+  })
 }
 
 test('Given 存量多行计划 When 打开编辑器 Then 计划行逐条展开且贴出摘要', async () => {

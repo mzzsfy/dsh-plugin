@@ -1,13 +1,13 @@
 // 运行历史分片存储:每条 RunRecord 写入所在分片文件,不再全量重写整份历史(见 Issue #19)。
 // 布局:runs/<jobId>/shard-<6位序号>.json,每个分片是 RunRecord 数组(旧→新,按插入序)。
 // 冷热分层(参照 dsh-usage-dash 的日档/块档):
-//   - 热分片 = 该任务最后一个分片:新记录只往这里追加,该 run 的 running/终态更新只重写它;
-//   - 冷分片 = 序号更小的已满分片:只在保留上限裁剪时改写「最旧」那一个,其余只读;
+//   - 热分片 = 该任务最后一个分片:新记录只往这里追加;
+//   - 冷分片不再追加，仍可按运行标识更新、删除或按序裁剪;
 //   - 分片文件大小有上限(SHARD_MAX_BYTES):超限即封口,下一条开新分片;
 //   - 保留上限 RUNS_KEEP_PER_JOB:超限从最旧分片头裁记录,分片空了整文件删除。
 // 单次写入体积与「该分片内记录数」成正比,与历史总量无关;清理按任务目录整删。
 // 读:历史常驻内存(每任务 ≤ RUNS_KEEP_PER_JOB 条),list/get/rows 保持同步接口;
-// 写:经与 store 共享的写链串行,链内写完再回写受影响的那一个分片文件(tmp + 原子改名)。
+// 写:经与 store 共享的写链串行,受影响分片提交后才同步发布数组与定位索引。
 
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
@@ -71,7 +71,7 @@ export function createRunsStore({ dir, link }) {
 
   // 内存模型(与旧单文件后端同口径):
   //   rows:所有记录(跨任务,按任务创建顺序分组);jobShards: jobId -> { seq -> rows[] }
-  // 读同步直接查内存;写链内先改内存再落盘受影响分片。
+  // 读同步直接查内存,写链内只改受影响分片的草稿。
   const jobShards = new Map()
   const runToLocation = new Map()
   let loaded = false
@@ -82,6 +82,7 @@ export function createRunsStore({ dir, link }) {
   }
 
   function enqueue(fn) {
+    if (link.closed) return Promise.reject(new Error('存储已关闭，拒绝旧实例写入'))
     const result = link.chain.then(fn)
     link.chain = result.catch(() => {})
     return result
@@ -103,10 +104,8 @@ export function createRunsStore({ dir, link }) {
   }
 
   // 写一个分片:空分片删文件;非空写数组(整份,体积受 SHARD_MAX_BYTES 约束)
-  async function persistShard(jobId, seq) {
-    const rows = jobShards.get(jobId)?.get(seq)
+  async function persistShard(jobId, seq, rows) {
     if (!rows || rows.length === 0) {
-      jobShards.get(jobId)?.delete(seq)
       await rm(shardFile(jobId, seq), { force: true })
       return
     }
@@ -116,6 +115,47 @@ export function createRunsStore({ dir, link }) {
 
   function indexRow(jobId, seq, row) {
     runToLocation.set(row.runId, { jobId, seq })
+  }
+
+  function publish(jobId, changes) {
+    const shards = jobShards.get(jobId) ?? new Map()
+    for (const [seq, rows] of changes) {
+      for (const old of shards.get(seq) ?? []) runToLocation.delete(old.runId)
+      if (rows.length === 0) shards.delete(seq)
+      else {
+        shards.set(seq, rows)
+        for (const row of rows) indexRow(jobId, seq, row)
+      }
+    }
+    if (shards.size) jobShards.set(jobId, shards)
+    else jobShards.delete(jobId)
+  }
+
+  // 跨片追加先写热片，裁剪失败撤回已提交的片。撤回也失败时只发布仍留在盘上的变更。
+  async function commit(jobId, changes) {
+    const committed = new Map()
+    try {
+      for (const [seq, rows] of changes) {
+        await persistShard(jobId, seq, rows)
+        committed.set(seq, rows)
+      }
+    } catch (error) {
+      const failures = [error]
+      for (const seq of committed.keys()) {
+        try {
+          await persistShard(jobId, seq, jobShards.get(jobId)?.get(seq))
+          committed.delete(seq)
+        } catch (rollbackError) {
+          failures.push(rollbackError)
+        }
+      }
+      if (committed.size) {
+        publish(jobId, committed)
+        throw new AggregateError(failures, '历史分片部分提交且撤回失败: ' + error.message)
+      }
+      throw error
+    }
+    publish(jobId, changes)
   }
 
   // 加载:扫 runs/<jobId>/shard-*.json,按名字排序拼出顺序
@@ -223,35 +263,26 @@ export function createRunsStore({ dir, link }) {
           createdAt: data.createdAt ?? now,
           updatedAt: data.updatedAt ?? now,
         }
-        const shards = jobShards.get(jobId) ?? new Map()
-        jobShards.set(jobId, shards)
         let seq = hotSeqOf(jobId)
-        let rows = shards.get(seq)
+        let rows = jobShards.get(jobId)?.get(seq)
         if (rows !== undefined && Buffer.byteLength(JSON.stringify(rows), 'utf8') >= SHARD_MAX_BYTES) {
-          // 热分片封口:下一条开新分片,老分片转冷(此后只读,除非被裁剪)
+          // 热分片封口:下一条开新分片，老分片不再追加
           seq += 1
           rows = undefined
         }
-        if (rows === undefined) {
-          rows = []
-          shards.set(seq, rows)
-        }
-        rows.push(row)
-        indexRow(jobId, seq, row)
-        await persistShard(jobId, seq)
-        // 超限裁剪:从最旧分片头部删记录;空分片整文件删
-        let excess = totalOf(jobId) - RUNS_KEEP_PER_JOB
-        while (excess > 0) {
-          const oldest = shardList(jobId)[0]
-          if (!oldest || oldest.rows.length === 0) break
-          const cut = Math.min(excess, oldest.rows.length)
-          for (const stale of oldest.rows.slice(0, cut)) {
-            runToLocation.delete(stale.runId)
+        const changes = new Map([[seq, [...(rows ?? []), row]]])
+        // 同片增裁只提交最终数组,超限历史按分片序裁剪。
+        let excess = totalOf(jobId) + 1 - RUNS_KEEP_PER_JOB
+        if (excess > 0) {
+          for (const oldest of shardList(jobId)) {
+            const source = changes.get(oldest.seq) ?? oldest.rows
+            const cut = Math.min(excess, source.length)
+            changes.set(oldest.seq, source.slice(cut))
+            excess -= cut
+            if (excess === 0) break
           }
-          oldest.rows.splice(0, cut)
-          excess -= cut
-          await persistShard(jobId, oldest.seq)
         }
+        await commit(jobId, changes)
         return { ...row }
       })
     },
@@ -265,8 +296,7 @@ export function createRunsStore({ dir, link }) {
           else row[key] = value
         }
         row.updatedAt = Math.max(Date.now(), Number.isFinite(row.updatedAt) ? row.updatedAt + 1 : 0)
-        loc.rows[loc.index] = row
-        await persistShard(loc.jobId, loc.seq)
+        await commit(loc.jobId, new Map([[loc.seq, loc.rows.with(loc.index, row)]]))
         return { ...row }
       })
     },
@@ -274,18 +304,27 @@ export function createRunsStore({ dir, link }) {
       return enqueue(async () => {
         const loc = locate(runId)
         if (!loc) return false
-        loc.rows.splice(loc.index, 1)
-        runToLocation.delete(runId)
-        await persistShard(loc.jobId, loc.seq)
+        await commit(loc.jobId, new Map([[loc.seq, loc.rows.toSpliced(loc.index, 1)]]))
         return true
       })
     },
     // 删任务:整目录 rm(一次清理整个任务历史,不留零散分片)
     removeByJob(jobId) {
       return enqueue(async () => {
-        jobShards.delete(jobId)
-        for (const [runId, loc] of runToLocation) if (loc.jobId === jobId) runToLocation.delete(runId)
-        await rm(jobDir(jobId), { recursive: true, force: true })
+        const removed = new Map(shardList(jobId).map(({ seq }) => [seq, []]))
+        try {
+          await rm(jobDir(jobId), { recursive: true, force: true })
+        } catch (error) {
+          // 递归删除并非原子操作,出错时只撤下实际消失的片。
+          const names = new Set(await readdir(jobDir(jobId)).catch(readError => {
+            if (isMissing(readError)) return []
+            throw new AggregateError([error, readError], '历史目录清理失败且无法复核')
+          }))
+          for (const seq of removed.keys()) if (names.has(shardName(seq))) removed.delete(seq)
+          publish(jobId, removed)
+          throw error
+        }
+        publish(jobId, removed)
         bump()
       })
     },

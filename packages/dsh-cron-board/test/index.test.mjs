@@ -3,7 +3,7 @@
 import { test } from 'node:test'
 import { busStub, resetBusStub } from './_mocks.common-tools.mjs'
 import assert from 'node:assert/strict'
-import { EventEmitter } from 'node:events'
+import { Readable } from 'node:stream'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -23,6 +23,11 @@ test.after(async () => {
 const mod = await import('../src/index.js')
 const { apply, resolveDataDir, createRuntimeCache } = mod
 const { DEFAULT_MAX_CONCURRENT, DEFAULT_TICK_MS } = await import('../src/config.mjs')
+
+// 首个请求可能早于装配完成；模拟真实请求流的缓冲，不能按时钟猜测监听就绪。
+function requestBody(body) {
+  return Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))])
+}
 
 test('index:数据目录默认 ~/.dsh/cron-board,env 可覆盖', () => {
   assert.equal(resolveDataDir({}), join(homedir(), '.dsh', 'cron-board'))
@@ -266,14 +271,10 @@ test('index:sessionController 晚到挂载即恢复就绪,不永久误判(慢启
     const res = { status: null, payload: null }
     res.writeHead = (status) => { res.status = status }
     res.end = (text) => { res.payload = JSON.parse(text) }
-    const req = new EventEmitter()
+    const req = requestBody(body)
     req.method = method
     req.url = 'http://localhost' + path
     req.headers = body === undefined ? {} : { 'content-type': 'application/json' }
-    setTimeout(() => {
-      if (body !== undefined) req.emit('data', Buffer.from(JSON.stringify(body)))
-      req.emit('end')
-    }, 50)
     return handler(req, res).then(() => res)
   }
   // Then status 未就绪,脚本任务照常,会话任务 400
@@ -435,14 +436,10 @@ test('index:写路由成功受理即发布总线变更,失败不发布', async (
     const res = { status: null, payload: null }
     res.writeHead = (status) => { res.status = status }
     res.end = (text) => { res.payload = text === undefined ? null : JSON.parse(text) }
-    const req = new EventEmitter()
+    const req = requestBody(body)
     req.method = method
     req.url = 'http://localhost' + path
     req.headers = body === undefined ? undefined : { 'content-type': 'application/json' }
-    setTimeout(() => {
-      if (body !== undefined) req.emit('data', Buffer.from(JSON.stringify(body)))
-      req.emit('end')
-    }, 0)
     return handler(req, res).then(() => res)
   }
   // When GET(读)与非法 POST(失败)
@@ -473,15 +470,10 @@ test('index:tick 到期任务被调度执行(端到端装配)', async (t) => {
     const res = { status: null, payload: null }
     res.writeHead = (status) => { res.status = status }
     res.end = (text) => { res.payload = JSON.parse(text) }
-    const req = new EventEmitter()
+    const req = requestBody(body)
     req.method = 'POST'
     req.url = 'http://localhost' + path
     req.headers = { 'content-type': 'application/json' }
-    // 装配层初始化后才挂读体监听:桩事件须延后发射(真实 http 流自带缓冲,无此问题)
-    setTimeout(() => {
-      req.emit('data', Buffer.from(JSON.stringify(body)))
-      req.emit('end')
-    }, 80)
     return handler(req, res).then(() => res)
   }
   await post('/api/cron-board/jobs', {
@@ -615,15 +607,10 @@ async function callApi(routes, path, body) {
   const res = { status: null, payload: null }
   res.writeHead = (status) => { res.status = status }
   res.end = (text) => { res.payload = text ? JSON.parse(text) : null }
-  const req = new EventEmitter()
+  const req = requestBody(body)
   req.method = body === undefined ? 'GET' : 'POST'
   req.url = 'http://localhost' + path
   req.headers = { 'content-type': 'application/json' }
-  // 装配层初始化后才挂读体监听:桩事件须延后发射(与既有 post 桩同款)
-  setTimeout(() => {
-    if (body !== undefined) req.emit('data', Buffer.from(JSON.stringify(body)))
-    req.emit('end')
-  }, 80)
   await handler(req, res)
   return res
 }
@@ -741,8 +728,7 @@ test('0.1.7 形态:settings 注入回调不因 register 缺失抛错', () => {
   apply(ctx, config)
 })
 
-test('index:model-catalog 路由经装配链收到 sessionController(传递契约)', async (t) => {
-  // Given 装配桩:sessionController 带 modelCatalog 面(镜像 0.2.1-rc.2 形态);请求走惰性初始化,须隔离数据目录
+test('JOB-05: model-catalog 路由经装配链读取 llm 及宿主默认值', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'cron-board-idx-mc-'))
   t.after(async () => {
     process.env.DSH_CRON_BOARD_DATA_DIR = isolatedDataDir
@@ -756,18 +742,19 @@ test('index:model-catalog 路由经装配链收到 sessionController(传递契�
       signal.throwIfAborted()
       return { accepted: true }
     },
-    modelCatalog: async () => ({
-      default: { provider: 'p0', model: 'm0' },
-      routableProviders: ['p1'],
-      groups: [{ id: 'p1', name: 'P1', models: [{ id: 'm1', name: 'M1' }] }],
-      failures: [],
-    }),
+    resolveAgent: async () => ({ error: new Error('missing') }),
   }
   const ctx = {
     effect(fn) { fn() },
     inject() {},
     get(name) {
       if (name === 'sessionController') return sessionController
+      if (name === 'llm') return {
+        listProviders: () => [{ id: 'p1', name: 'P1' }],
+        listModels: async provider => [{ provider, id: 'm1', name: 'M1' }],
+        resolveModelInfo: async (provider, id) => ({ provider, id }),
+      }
+      if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'p0', model: 'm0' }) }
       return undefined
     },
     webServer: {
@@ -787,14 +774,9 @@ test('index:model-catalog 路由经装配链收到 sessionController(传递契�
     await handler({ method: 'GET', url: '/api/cron-board/model-catalog', headers: { host: 'localhost' } }, res)
     return res
   }
-  let res
-  for (let waited = 0; waited < 15 * 1000; waited += 250) {
-    res = await requestCatalog()
-    if (res.payload.items.length > 0) break
-    await new Promise((resolve) => setTimeout(resolve, 250))
-  }
-  // Then 目录经装配链透出(缺 getSessionController 传递时恒空目录直至超时)
+  const res = await requestCatalog()
   assert.equal(res.status, 200)
+  assert.deepEqual(res.payload.default, { provider: 'p0', model: 'm0' })
   assert.equal(res.payload.items.length, 1)
   assert.equal(res.payload.items[0].provider, 'p1')
 })
@@ -816,14 +798,10 @@ test('index:运行历史分片目录经装配链生成(写入 runs/<jobId>/shard
     const res = { status: null, payload: null }
     res.writeHead = (status) => { res.status = status }
     res.end = (text) => { res.payload = JSON.parse(text) }
-    const req = new EventEmitter()
+    const req = requestBody(body)
     req.method = 'POST'
     req.url = 'http://localhost' + path
     req.headers = { 'content-type': 'application/json' }
-    setTimeout(() => {
-      req.emit('data', Buffer.from(JSON.stringify(body)))
-      req.emit('end')
-    }, 80)
     return handler(req, res).then(() => res)
   }
   // When 创建任务并触发一次 tick 执行
