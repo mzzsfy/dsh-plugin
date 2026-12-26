@@ -674,9 +674,39 @@ window.__ModuleLoader__.load({
     ])
     const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
+    // 只接纳 xterm 的单字重复测量。两组字形可能使用不同的回退字体，必须分别校验。
+    const terminalWidthProbes = (text) => {
+      if (text.length !== TERMINAL_WIDTH_MEASURE_REPEAT || text !== text[0].repeat(TERMINAL_WIDTH_MEASURE_REPEAT)) return undefined
+      if (/[!-~]/.test(text[0])) return 'Wi0@'
+      if (/[\u4e00-\u9fa5]/.test(text[0])) return '一中漢'
+      return undefined
+    }
+    const createWidthCanvas = (win, meta) => {
+      if (typeof win.OffscreenCanvas !== 'function' || !Number.isFinite(meta.dpr) || meta.dpr <= 0) return null
+      const css = Object.fromEntries(meta.properties)
+      const size = Number.parseFloat(css['font-size'])
+      if (!(size > 0) || !css['font-size'].endsWith('px') || !/(?:^|,)\s*monospace$/i.test(css['font-family'])
+        || !['normal', 'italic'].includes(css['font-style']) || !['400', '700'].includes(css['font-weight'])
+        || css.display !== 'block' || css.direction !== 'ltr' || css['white-space'] !== 'pre'
+        || css['font-kerning'] !== 'none' || css['font-stretch'] !== '100%' || css['font-size-adjust'] !== 'none'
+        || css['font-optical-sizing'] !== 'auto' || css['text-transform'] !== 'none' || css['text-rendering'] !== 'auto'
+        || !['normal', '0px'].includes(css['letter-spacing']) || !['normal', '0px'].includes(css['word-spacing'])
+        || ['text-indent', 'padding-left', 'padding-right', 'border-left-width', 'border-right-width'].some(name => css[name] !== '0px')
+        || meta.properties.some(([name, value]) => /^font-(variant-|feature-|variation-)/.test(name) && value !== 'normal')) return null
+
+      const ctx = new win.OffscreenCanvas(1, 1).getContext('2d')
+      if (!ctx || !('fontKerning' in ctx) || (meta.lang && !('lang' in ctx))) return null
+      if (meta.lang) ctx.lang = meta.lang
+      ctx.direction = css.direction
+      ctx.fontKerning = css['font-kerning']
+      // 按设备像素设字号，最后再还原 CSS 像素。不同环境取整策略不同，仍须和镜像比对。
+      ctx.font = `${css['font-style']} ${css['font-weight']} ${size * meta.dpr}px ${css['font-family']}`
+      return { ctx, verified: new Map() }
+    }
+
     // xterm WidthCache 对每个新字符/样式设置测量文本并读测量元素 offsetWidth,
     // 在生产大会话页上每次都会强制主文档布局。这里拦截该测量元素:
-    // 虚拟化测量文本避免写主文档, 冷字符用同源隐藏 iframe 镜像计算, 并按样式/文本跨实例复用宽度。
+    // 虚拟化测量文本避免写主文档，冷字符由校验过的 Canvas 或同源镜像计算，按样式/文本跨实例复用。
     const installTerminalWidthMeasure = ({ win, options, doc: providedDoc }) => {
       if (options?.enabled === false) return { installed: false, reason: 'disabled' }
       const proto = win?.HTMLElement?.prototype
@@ -732,6 +762,7 @@ window.__ModuleLoader__.load({
       }
       // 跨刷新持久化只保存样式签名/DPR 与文本哈希对应的宽度,存储不可用时退回本页内存缓存。
       let stopPrewarm = () => { }
+      let prewarmFinished = false
       let pageHideBound = false
       const textHash = (text) => {
         let first = TERMINAL_WIDTH_HASH_PRIMARY_SEED
@@ -920,6 +951,14 @@ window.__ModuleLoader__.load({
         styleVersion += 1
         currentMeta = undefined
         widthCache.clear()
+        prewarmFinished = false
+        // 字体加载前后的计算样式可能完全相同，不能从持久层重新取回本页刚失效的宽度。
+        if (persisted.entries > 0) {
+          persisted.styles.clear()
+          persisted.entries = 0
+          persisted.dirty = true
+          schedulePersistedFlush()
+        }
       }
       const fonts = doc.fonts
       let fontsBound = false
@@ -960,11 +999,13 @@ window.__ModuleLoader__.load({
         const fontFamily = computed.getPropertyValue('font-family')
         if (usesDocumentFontFace(fontFamily)) return { key, unsupported: 'document-font' }
         const properties = WIDTH_STYLE_PROPERTIES.map((name) => [name, computed.getPropertyValue(name)])
-        const styleSignature = `${properties.map(([name, value]) => `${name}:${value}`).join('\u001f')}\u001e${win.devicePixelRatio ?? ''}`
+        const dpr = win.devicePixelRatio
+        const lang = doc.documentElement?.lang ?? ''
+        const styleSignature = `${properties.map(([name, value]) => `${name}:${value}`).join('\u001f')}\u001e${dpr ?? ''}\u001e${lang}`
         const styleKey = `${styleSignature}\u001e${styleVersion}`
-        return { key, properties, styleKey, styleSignature }
+        return { key, properties, styleKey, styleSignature, dpr, lang }
       }
-      const metaKeyOf = (element) => `${styleVersion}\u0000${win.devicePixelRatio ?? ''}\u0000${element.getAttribute?.('style') ?? ''}\u0000${element.parentElement?.getAttribute?.('style') ?? ''}`
+      const metaKeyOf = (element) => `${styleVersion}\u0000${win.devicePixelRatio ?? ''}\u0000${doc.documentElement?.lang ?? ''}\u0000${element.getAttribute?.('style') ?? ''}\u0000${element.parentElement?.getAttribute?.('style') ?? ''}`
       const resolveMeta = (element) => {
         const key = metaKeyOf(element)
         let meta = metas.get(element)
@@ -993,10 +1034,6 @@ window.__ModuleLoader__.load({
           if (frameDoc === undefined || frameDoc === null || frameDoc === doc || frameDoc.body === undefined || frameDoc.body === null) {
             throw new Error('iframe document unavailable')
           }
-          const lang = doc.documentElement?.getAttribute?.('lang')
-          if (typeof lang === 'string' && lang !== '' && frameDoc.documentElement !== undefined && frameDoc.documentElement !== null) {
-            frameDoc.documentElement.setAttribute?.('lang', lang)
-          }
           const mirror = frameDoc.createElement('span')
           mirror.setAttribute('aria-hidden', 'true')
           for (const [name, value] of TERMINAL_WIDTH_MIRROR_LAYOUT) mirror.style.setProperty(name, value)
@@ -1011,15 +1048,54 @@ window.__ModuleLoader__.load({
       const measureWithMirror = (meta, text) => {
         const currentBridge = createBridge()
         if (currentMeta !== meta) {
+          if (currentMeta?.lang !== meta.lang) currentBridge.frameDoc.documentElement.lang = meta.lang
           for (const [name, value] of meta.properties) currentBridge.mirror.style.setProperty(name, value)
           currentMeta = meta
         }
         currentBridge.mirror.textContent = text
         return currentBridge.mirror.offsetWidth
       }
+      const canvasWidth = (meta, text) => {
+        try {
+          if (meta.canvas === undefined) meta.canvas = createWidthCanvas(win, meta)
+          if (meta.canvas === null) return undefined
+          const width = Math.round(meta.canvas.ctx.measureText(text).width / meta.dpr)
+          if (width > 0 && isValidPersistedWidth(width)) return width
+        } catch { }
+        // 仅停用这一份样式的 Canvas，镜像自身的异常仍交原有熔断逻辑处理。
+        meta.canvas = null
+        return undefined
+      }
+      const measureColdWidth = (meta, text) => {
+        const probes = terminalWidthProbes(text)
+        if (probes === undefined || meta.canvas === null) return measureWithMirror(meta, text)
+        const expected = meta.canvas?.verified.get(probes)
+        if (expected === null) return measureWithMirror(meta, text)
+        const candidate = canvasWidth(meta, text)
+        if (candidate === undefined) return measureWithMirror(meta, text)
+        if (expected !== undefined) return candidate === expected ? candidate : measureWithMirror(meta, text)
+
+        // 首次总是返回真实宽度。代表字不等宽或任一项与镜像不符，本类不走快速路径。
+        const { verified } = meta.canvas
+        const width = measureWithMirror(meta, text)
+        verified.set(probes, null)
+        if (candidate !== width) return width
+        for (const char of probes) {
+          if (char === text[0]) continue
+          const sample = char.repeat(TERMINAL_WIDTH_MEASURE_REPEAT)
+          if (canvasWidth(meta, sample) !== width || measureWithMirror(meta, sample) !== width) return width
+        }
+        verified.set(probes, width)
+        return width
+      }
+      const measureAndCache = (meta, text) => {
+        const width = measureColdWidth(meta, text)
+        writeCachedWidth(meta, text, width)
+        rememberPersistedWidth(meta, text, width)
+        return width
+      }
       // 首次成功测宽后在空闲回调中分片预热常见字符;预热不写终端测量元素,也不默认覆盖全量 CJK。
       let prewarmHandle
-      let prewarmFinished = false
       let prewarmRun
       let prewarmCharacters
       const idleRequest = typeof win.requestIdleCallback === 'function'
@@ -1093,7 +1169,7 @@ window.__ModuleLoader__.load({
             }
           }
           const run = prewarmRun
-          if (run.version !== styleVersion) {
+          if (run.version !== styleVersion || run.styles.some(meta => meta.dpr !== win.devicePixelRatio || meta.lang !== (doc.documentElement?.lang ?? ''))) {
             prewarmRun = undefined
             schedulePrewarm()
             return
@@ -1116,9 +1192,7 @@ window.__ModuleLoader__.load({
               run.charIndex += 1
               if (widthCache.has(widthCacheKey(meta, text))) continue
               if (readPersistedWidth(meta, text) !== undefined) continue
-              const width = measureWithMirror(meta, text)
-              writeCachedWidth(meta, text, width)
-              rememberPersistedWidth(meta, text, width)
+              measureAndCache(meta, text)
               measured += 1
             }
             run.styleIndex += 1
@@ -1158,9 +1232,7 @@ window.__ModuleLoader__.load({
             schedulePrewarm()
             return persistedWidth
           }
-          const width = measureWithMirror(meta, text)
-          writeCachedWidth(meta, text, width)
-          rememberPersistedWidth(meta, text, width)
+          const width = measureAndCache(meta, text)
           installVirtualText(element)
           schedulePrewarm()
           return width
@@ -1643,7 +1715,7 @@ window.__ModuleLoader__.load({
       {
         key: 'terminalWidthMeasure',
         title: '终端字宽测量代理',
-        description: '切回终端时 xterm 逐字符读取测量元素宽度会强制主页面布局;改为虚拟化测量文本、在懒创建的同源隐藏 iframe 镜像中计算冷字符宽度,同一页面重建时复用宽度缓存;特殊样式或 font-face 回退原生。',
+        description: '切回终端时复用字宽缓存。未缓存的常用字符经校验后用 Canvas 测宽，其余由隐藏的 iframe 测量；特殊排版或自定义字体保留原生测量。',
         fields: [],
       },
       {

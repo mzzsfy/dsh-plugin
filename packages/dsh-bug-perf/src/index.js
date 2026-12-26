@@ -47,7 +47,7 @@ const SETTINGS_SCHEMA = z.object({
     budgetKiB: z.number().default(DEFAULT_CONFIG.terminalSnapshot.budgetKiB).description('完整快照预算(KiB);未超过预算时保持原样'),
   }).description('终端快照瘦身'),
   terminalWidthMeasure: z.object({
-    enabled: z.boolean().default(DEFAULT_CONFIG.terminalWidthMeasure.enabled).description('终端字宽测量代理:虚拟化 xterm 测量元素的测量文本,冷字符在同源隐藏 iframe 镜像中测宽并按样式/文本跨实例复用;自定义字体或特殊排版自动回退原生测量'),
+    enabled: z.boolean().default(DEFAULT_CONFIG.terminalWidthMeasure.enabled).description('终端字宽测量代理:跨实例复用字宽缓存，未缓存的常用字符经校验后用 Canvas 测宽，其余使用同源 iframe 镜像；自定义字体或特殊排版保留原生测量'),
   }).description('终端字宽测量代理'),
   socketKeepAlive: z.object({
     enabled: z.boolean().default(DEFAULT_CONFIG.socketKeepAlive.enabled).description('会话流保活:空闲时向会话流连接发送无害帧,避免宿主短心跳把公网连接误判为失联'),

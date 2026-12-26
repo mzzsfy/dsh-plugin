@@ -14,7 +14,18 @@ const BASE_COMPUTED = Object.freeze({
   'font-size': '10px',
   'font-weight': '400',
   'font-style': 'normal',
+  'font-stretch': '100%',
   'font-kerning': 'none',
+  'font-size-adjust': 'none',
+  'font-optical-sizing': 'auto',
+  'font-feature-settings': 'normal',
+  'font-variation-settings': 'normal',
+  'font-variant-caps': 'normal',
+  'font-variant-ligatures': 'normal',
+  'font-variant-numeric': 'normal',
+  'font-variant-east-asian': 'normal',
+  'font-variant-position': 'normal',
+  'font-variant-alternates': 'normal',
   'letter-spacing': 'normal',
   'word-spacing': 'normal',
   'text-transform': 'none',
@@ -23,11 +34,24 @@ const BASE_COMPUTED = Object.freeze({
   'white-space': 'pre',
   'writing-mode': 'horizontal-tb',
   zoom: '1',
-  display: 'inline',
+  display: 'block',
   direction: 'ltr',
   position: 'absolute',
   'min-width': '0px',
   'max-width': 'none',
+  'box-sizing': 'content-box',
+  'padding-top': '0px',
+  'padding-right': '0px',
+  'padding-bottom': '0px',
+  'padding-left': '0px',
+  'border-top-width': '0px',
+  'border-right-width': '0px',
+  'border-bottom-width': '0px',
+  'border-left-width': '0px',
+  'border-top-style': 'none',
+  'border-right-style': 'none',
+  'border-bottom-style': 'none',
+  'border-left-style': 'none',
 })
 
 function loadPlugin() {
@@ -111,6 +135,7 @@ function createFakeEnv({ fonts = createFontSet(), computedError, frameWidth, mai
   const counters = {
     mainReads: [],
     frameReads: [],
+    frameTexts: [],
     frameWidths: [],
     mainTextWrites: [],
     createdIframes: 0,
@@ -211,6 +236,7 @@ function createFakeEnv({ fonts = createFontSet(), computedError, frameWidth, mai
   class FrameElement extends MainElement {
     get offsetWidth() {
       counters.frameReads.push(this)
+      counters.frameTexts.push(this.textContent)
       const width = counters.frameWidth(this)
       counters.frameWidths.push(width)
       return width
@@ -259,6 +285,8 @@ function createFakeEnv({ fonts = createFontSet(), computedError, frameWidth, mai
     },
   }
   const root = new MainElement('html', doc)
+  root.lang = 'zh-CN'
+  root.setAttribute('lang', root.lang)
   const body = new MainElement('body', doc)
   root.appendChild(body)
   doc.documentElement = root
@@ -267,6 +295,7 @@ function createFakeEnv({ fonts = createFontSet(), computedError, frameWidth, mai
 
   const win = {
     document: doc,
+    devicePixelRatio: 1.25,
     Node: FakeNode,
     HTMLElement: MainElement,
     getComputedStyle(element) {
@@ -342,6 +371,31 @@ function createFakeEnv({ fonts = createFontSet(), computedError, frameWidth, mai
   return { win, doc, counters, MainElement, timers: timerApi, idle: idleApi, events }
 }
 
+function createCanvasEnv({ canvasWidth, ...options } = {}) {
+  const env = createFakeEnv(options)
+  const { win, counters } = env
+  counters.canvasReads = []
+  counters.canvasWidth = canvasWidth ?? (({ text, font }) => text.length * Number.parseFloat(font.match(/[\d.]+px/)?.[0]) / 2)
+  win.OffscreenCanvas = class {
+    context = {
+      font: '10px sans-serif',
+      lang: 'inherit',
+      direction: 'inherit',
+      fontKerning: 'auto',
+      textRendering: 'auto',
+      measureText(text) {
+        const { font, lang, direction, fontKerning, textRendering } = this
+        const read = { text, font, lang, direction, fontKerning, textRendering }
+        counters.canvasReads.push(read)
+        return { width: counters.canvasWidth(read) }
+      },
+    }
+
+    getContext(type) { return type === '2d' ? this.context : null }
+  }
+  return env
+}
+
 function makeMeasure(env, { text = MEASURE_TEXT, style = '', parentStyle = '', computed = {}, parentComputed = {} } = {}) {
   const parent = new env.MainElement('div', env.doc)
   parent.setAttribute('style', parentStyle)
@@ -358,6 +412,288 @@ function makeMeasure(env, { text = MEASURE_TEXT, style = '', parentStyle = '', c
 
 const install = (plugin, env, options = { enabled: true }) =>
   plugin.__test.installTerminalWidthMeasure({ win: env.win, options })
+
+// Given 非整数 DPR, When 分别测量 ASCII 和汉字, Then 各自校验后同类冷字不再触发布局
+test('终端字宽代理_Canvas按字符类别校验并还原CSS像素后取整', () => {
+  const env = createCanvasEnv({ frameWidth: () => 163, canvasWidth: () => 203.25 })
+  const { counters } = env
+  install(loadPlugin(), env)
+  const { element } = makeMeasure(env)
+  for (const [seed, cold] of [['中', '邃'], ['A', 'q']]) {
+    const before = counters.frameReads.length
+    element.textContent = seed.repeat(32)
+    assert.equal(element.offsetWidth, 163)
+    const calibrated = counters.frameReads.length
+    assert.ok(calibrated > before, `${seed} 所属类别须独立实测校验`)
+    element.textContent = cold.repeat(32)
+    assert.equal(element.offsetWidth, 163)
+    assert.equal(counters.frameReads.length, calibrated, `${cold} 不应再读镜像`)
+    const read = counters.canvasReads.find(({ text }) => text === element.textContent)
+    assert.ok(read)
+    assert.match(read.font, /\b12\.5px\s+monospace\b/)
+    assert.equal(read.lang, 'zh-CN')
+    assert.equal(read.direction, 'ltr')
+    assert.equal(read.fontKerning, 'none')
+    const reads = counters.canvasReads.length
+    assert.equal(element.offsetWidth, 163)
+    assert.equal(counters.canvasReads.length, reads)
+    assert.equal(counters.frameReads.length, calibrated)
+  }
+  assert.equal(counters.mainReads.length, 0)
+})
+
+// Given 同类冷字由 Canvas 测得, When 重建元素或刷新页面, Then 缓存先于 Canvas 和镜像命中
+test('终端字宽代理_Canvas结果跨元素和跨刷新复用', () => {
+  const plugin = loadPlugin()
+  const storage = createMemoryStorage()
+  const env = createCanvasEnv({ storage })
+  const installed = install(plugin, env)
+  const { element } = makeMeasure(env)
+  assert.equal(element.offsetWidth, 160)
+  const frames = env.counters.frameReads.length
+  const text = '鹭'.repeat(32)
+  element.textContent = text
+  assert.equal(element.offsetWidth, 160)
+  assert.equal(env.counters.frameReads.length, frames)
+  const reads = env.counters.canvasReads.length
+  assert.equal(makeMeasure(env, { text }).element.offsetWidth, 160)
+  assert.equal(env.counters.canvasReads.length, reads)
+  assert.equal(env.counters.frameReads.length, frames)
+  installed.dispose()
+
+  const reload = createCanvasEnv({ storage })
+  install(plugin, reload)
+  assert.equal(makeMeasure(reload, { text }).element.offsetWidth, 160)
+  assert.equal(reload.counters.createdIframes, 0)
+  assert.equal(reload.counters.canvasReads.length, 0)
+})
+
+// Given 代表字校验不一致, When 继续读取同类冷字并刷新, Then 只复用镜像实测值
+test('终端字宽代理_Canvas校验失败不污染持久化', () => {
+  const plugin = loadPlugin()
+  const storage = createMemoryStorage()
+  const env = createCanvasEnv({ storage, frameWidth: () => 173 })
+  const installed = install(plugin, env)
+  const { element } = makeMeasure(env)
+  assert.equal(element.offsetWidth, 173)
+  assert.ok(env.counters.canvasReads.length > 0)
+  const text = '鹭'.repeat(32)
+  element.textContent = text
+  assert.equal(element.offsetWidth, 173)
+  assert.ok(env.counters.frameTexts.includes(text))
+  installed.dispose()
+
+  const reload = createCanvasEnv({ storage })
+  install(plugin, reload)
+  assert.equal(makeMeasure(reload).element.offsetWidth, 173)
+  assert.equal(makeMeasure(reload, { text }).element.offsetWidth, 173)
+  assert.equal(reload.counters.createdIframes, 0)
+  assert.equal(reload.counters.canvasReads.length, 0)
+})
+
+// 首字一致不能代表整类；其余代表字有偏差时只禁用相应类别。
+test('终端字宽代理_代表字校验失败不影响另一类快速测宽', () => {
+  const env = createCanvasEnv({ frameWidth: (el) => el.textContent.startsWith('W') ? 161 : 160 })
+  install(loadPlugin(), env)
+  const { element } = makeMeasure(env, { text: 'q'.repeat(32) })
+  assert.equal(element.offsetWidth, 160)
+  element.textContent = 'W'.repeat(32)
+  assert.equal(element.offsetWidth, 161)
+  element.textContent = MEASURE_TEXT
+  assert.equal(element.offsetWidth, 160)
+  const reads = env.counters.frameReads.length
+  element.textContent = '字'.repeat(32)
+  assert.equal(element.offsetWidth, 160)
+  assert.equal(env.counters.frameReads.length, reads)
+})
+
+// 同样的样式与文本遇到新的字体代际或文档语言，必须让镜像重新裁决。
+test('终端字宽代理_字体加载与页面语言变化时不沿用旧的持久宽度', () => {
+  const env = createCanvasEnv({ storage: createMemoryStorage() })
+  install(loadPlugin(), env)
+  const { element } = makeMeasure(env)
+  assert.equal(element.offsetWidth, 160)
+  env.timers.runAll()
+  env.counters.frameWidth = () => 170
+  env.doc.fonts.dispatch('loadingdone')
+  assert.equal(element.offsetWidth, 170)
+  env.doc.documentElement.lang = 'ja'
+  env.counters.frameWidth = () => 180
+  assert.equal(element.offsetWidth, 180)
+  assert.equal(env.counters.canvasReads.at(-1).lang, 'ja')
+  assert.equal(env.counters.frameReads.at(-1).ownerDocument.documentElement.lang, 'ja')
+})
+
+// 旧字体已预热并落盘，字体加载后成功读一次应允许再次预热，避免其他字符一直等到前台实测。
+test('终端字宽代理_字体代际变化后重新空闲预热并更新持久缓存', () => {
+  const plugin = loadPlugin()
+  const storage = createMemoryStorage()
+  const env = createCanvasEnv({ storage })
+  const installed = install(plugin, env)
+  const { element } = makeMeasure(env)
+  assert.equal(element.offsetWidth, 160)
+  env.idle.runAll()
+  env.timers.runAll()
+  env.counters.frameWidth = () => 170
+  env.doc.fonts.dispatch('loadingdone')
+  assert.equal(element.offsetWidth, 170)
+  assert.ok(env.idle.runAll() > 0)
+  const before = env.counters.frameReads.length
+  const text = '─'.repeat(32)
+  element.textContent = text
+  assert.equal(element.offsetWidth, 170)
+  assert.equal(env.counters.frameReads.length, before)
+  installed.dispose()
+  const reload = createCanvasEnv({ storage })
+  install(plugin, reload)
+  assert.equal(makeMeasure(reload, { text }).element.offsetWidth, 170)
+  assert.equal(reload.counters.createdIframes, 0)
+})
+
+// Given 代表字已通过校验, When 待测字返回集合外的宽度, Then 实测该字而不直接采用或套用代表字宽度
+test('终端字宽代理_Canvas遇到未知宽度必须实测', () => {
+  const env = createCanvasEnv()
+  const { counters } = env
+  install(loadPlugin(), env)
+  const { element } = makeMeasure(env)
+  assert.equal(element.offsetWidth, 160)
+  const text = '罄'.repeat(32)
+  counters.canvasWidth = () => 225
+  counters.frameWidth = () => 187
+  element.textContent = text
+  assert.equal(element.offsetWidth, 187)
+  assert.ok(counters.canvasReads.some((read) => read.text === text))
+  assert.equal(counters.frameTexts.at(-1), text)
+  const reads = counters.frameReads.length
+  assert.equal(element.offsetWidth, 187)
+  assert.equal(counters.frameReads.length, reads)
+})
+
+// Given Canvas 不可用或创建失败, When 连续读取冷字, Then 仍在镜像内完成测量
+test('终端字宽代理_Canvas上下文不可用不关闭镜像', () => {
+  for (const OffscreenCanvas of [
+    class { getContext() { return null } },
+    class { constructor() { throw new Error('canvas blocked') } },
+  ]) {
+    const env = createFakeEnv()
+    env.win.OffscreenCanvas = OffscreenCanvas
+    install(loadPlugin(), env)
+    const { element } = makeMeasure(env)
+    assert.equal(element.offsetWidth, 160)
+    element.textContent = '楷'.repeat(32)
+    assert.equal(element.offsetWidth, 160)
+    assert.equal(env.counters.frameTexts.at(-1), element.textContent)
+    assert.equal(env.counters.mainReads.length, 0)
+  }
+})
+
+// Given Canvas 校验已通过, When 后续测量抛错或返回非有限值, Then 本次和后续镜像测量都可用
+test('终端字宽代理_Canvas运行时异常保留镜像服务', () => {
+  for (const fail of [() => { throw new Error('measureText failed') }, () => NaN]) {
+    const env = createCanvasEnv()
+    const { counters } = env
+    install(loadPlugin(), env)
+    const { element } = makeMeasure(env)
+    assert.equal(element.offsetWidth, 160)
+    counters.canvasWidth = fail
+    counters.frameWidth = () => 181
+    element.textContent = '筝'.repeat(32)
+    assert.equal(element.offsetWidth, 181)
+    assert.ok(counters.canvasReads.some((read) => read.text === element.textContent))
+    assert.equal(counters.frameTexts.at(-1), element.textContent)
+    element.textContent = 'e\u0301'.repeat(32)
+    assert.equal(element.offsetWidth, 181)
+    assert.equal(counters.frameTexts.at(-1), element.textContent)
+    assert.equal(counters.mainReads.length, 0)
+  }
+})
+
+// Given 不符合 xterm 单字重复格式或不在安全字符集, When 测宽, Then 不尝试 Canvas
+test('终端字宽代理_复杂字符和非标准测量文本只读镜像', () => {
+  const env = createCanvasEnv({ frameWidth: () => 171 })
+  install(loadPlugin(), env)
+  const { element } = makeMeasure(env)
+  for (const text of [
+    '', 'A'.repeat(31), 'A'.repeat(33), 'A'.repeat(31) + 'B', '甲乙'.repeat(16),
+    'e\u0301'.repeat(32), '\u0301'.repeat(32), '\u200d'.repeat(32), '\u{1f680}'.repeat(32),
+    '\u3400'.repeat(32), '\u{20000}'.repeat(32), '\u2500'.repeat(32), '\u001f'.repeat(32), '\u007f'.repeat(32),
+  ]) {
+    element.textContent = text
+    assert.equal(element.offsetWidth, 171)
+    assert.equal(env.counters.frameTexts.at(-1), text)
+    assert.equal(env.counters.canvasReads.length, 0, JSON.stringify(text))
+  }
+})
+
+// Given 样式无法由 Canvas 等价表达, When 读取重复汉字, Then 保留镜像的排版结果
+test('终端字宽代理_非默认间距盒模型和字体特性不尝试Canvas', () => {
+  const env = createCanvasEnv({ frameWidth: () => 171 })
+  install(loadPlugin(), env)
+  for (const computed of [
+    { 'letter-spacing': '1px' }, { 'word-spacing': '2px' }, { 'text-indent': '3px' },
+    { 'padding-right': '1px' }, { 'border-left-width': '1px', 'border-left-style': 'solid' },
+    { 'font-feature-settings': '"liga" 0' }, { 'font-variation-settings': '"wght" 650' },
+    { 'font-variant-east-asian': 'full-width' }, { 'font-size-adjust': '0.5' }, { 'font-stretch': '75%' },
+  ]) {
+    const { element } = makeMeasure(env, { computed })
+    const frames = env.counters.frameReads.length
+    assert.equal(element.offsetWidth, 171)
+    assert.equal(env.counters.frameReads.length, frames + 1, JSON.stringify(computed))
+    assert.equal(env.counters.canvasReads.length, 0, JSON.stringify(computed))
+  }
+})
+
+// Given 已校验的样式, When 字体代际、DPR 或字体栈变化, Then 新条件下重新校验再复用
+for (const [change, invalidate] of [
+  ['字体代际', (env) => env.doc.fonts.dispatch('loadingdone')],
+  ['DPR', (env) => { env.win.devicePixelRatio = 2 }],
+  ['字体栈', (env, element) => {
+    element.computed = { 'font-family': 'Consolas, monospace' }
+    element.setAttribute('style', 'font-family: Consolas, monospace')
+  }],
+]) {
+  test(`终端字宽代理_${change}变化后重新校验Canvas`, () => {
+    const env = createCanvasEnv()
+    const { counters } = env
+    install(loadPlugin(), env)
+    const { element } = makeMeasure(env)
+    assert.equal(element.offsetWidth, 160)
+    const before = counters.frameReads.length
+    invalidate(env, element)
+    assert.equal(element.offsetWidth, 160)
+    const calibrated = counters.frameReads.length
+    assert.ok(calibrated > before)
+    element.textContent = '麓'.repeat(32)
+    assert.equal(element.offsetWidth, 160)
+    assert.equal(counters.frameReads.length, calibrated)
+    assert.ok(counters.canvasReads.some((read) => read.text === element.textContent))
+  })
+}
+
+// Given ASCII 已在前台校验, When 空闲预热, Then 可见 ASCII 无额外布局, 符号仍实测且预热结果可命中
+test('终端字宽代理_空闲预热共享Canvas校验和宽度缓存', () => {
+  const env = createCanvasEnv()
+  const { counters } = env
+  install(loadPlugin(), env)
+  const { element } = makeMeasure(env, { text: 'A'.repeat(32) })
+  assert.equal(element.offsetWidth, 160)
+  const before = counters.frameTexts.length
+  const reads = counters.canvasReads.length
+  const writes = counters.mainTextWrites.length
+  env.idle.runAll()
+  const warmed = counters.canvasReads.slice(reads).find(({ text }) => /^[!-~]/.test(text))
+  assert.ok(warmed)
+  const prewarmed = counters.frameTexts.slice(before)
+  assert.equal(prewarmed.some((value) => /^[!-~]/.test(value)), false)
+  assert.ok(prewarmed.includes('\u2500'.repeat(32)))
+  assert.equal(counters.mainTextWrites.length, writes)
+  const warmedReads = counters.canvasReads.length
+  const warmedFrames = counters.frameReads.length
+  element.textContent = warmed.text
+  assert.equal(element.offsetWidth, 160)
+  assert.equal(counters.canvasReads.length, warmedReads)
+  assert.equal(counters.frameReads.length, warmedFrames)
+})
 
 // Given 补丁启用且页面只有普通元素, When 读取宽度, Then 走原生且不创建 iframe
 test('终端字宽代理_普通元素直通且懒建iframe', () => {
