@@ -7,7 +7,7 @@
 // 旧 runs.json 首次启动一次性迁移为分片并改名 .bak。
 
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 
 import { createRunsStore, RUNS_KEEP_PER_JOB } from './runs-shards.mjs'
@@ -71,12 +71,13 @@ function createCollection({ file, link, idKey }) {
     if (broken) throw new Error('数据文件已损坏已备份,已暂停写入以防数据丢失: ' + file)
   }
 
-  async function persistLocked() {
+  async function persistLocked(draft) {
     await mkdir(dirname(file), { recursive: true })
     const tmp = file + TMP_SUFFIX
-    const text = JSON.stringify(rows)
+    const text = JSON.stringify(draft)
     await writeFile(tmp, text, 'utf8')
     await renameWithRetry(tmp, file)
+    rows = draft
     const name = basename(file)
     link.persistCounts[name] = (link.persistCounts[name] ?? 0) + 1
     link.persistBytes[name] = (link.persistBytes[name] ?? 0) + Buffer.byteLength(text, 'utf8')
@@ -103,15 +104,19 @@ function createCollection({ file, link, idKey }) {
           await rename(file, file + BAK_SUFFIX).catch(() => {})
         }
       } catch (error) {
-        if (!isMissing(error)) {
-          broken = true
-          await rename(file, file + BAK_SUFFIX).catch(() => {})
+        if (isMissing(error)) {
+          // 上次损坏已备份、主文件尚未恢复:重启后仍保持锁定与告警,不能静默当空集可写
+          const backupPresent = await stat(file + BAK_SUFFIX).then(() => true, () => false)
+          if (backupPresent) broken = true
+          return
         }
+        broken = true
+        await rename(file, file + BAK_SUFFIX).catch(() => {})
       }
     },
     list(filter) {
       const source = filter ? rows.filter(filter) : rows
-      // 对外浅拷贝:防调用方原地修改污染内存态(mutate 以 Object.assign 原地生效)
+      // 对外浅拷贝,避免调用方改写缓存行的顶层字段
       return source.map((row) => ({ ...row }))
     },
     get(id) {
@@ -121,9 +126,12 @@ function createCollection({ file, link, idKey }) {
     // 读改写经共享互斥链串行化;链上失败不传播到后续写,调用方 await 本次结果感知单次失败
     mutate(fn) {
       assertUsable()
+      if (link.closed) return Promise.reject(new Error('存储已关闭，拒绝旧实例写入'))
       const result = link.chain.then(async () => {
-        const outcome = await fn(rows)
-        if (outcome !== false) await persistLocked()
+        // 从前一次提交生成独立草稿,嵌套字段的修改也只在替换文件成功后可见
+        const draft = structuredClone(rows)
+        const outcome = await fn(draft)
+        if (outcome !== false) await persistLocked(draft)
         return outcome
       })
       link.chain = result.catch(() => {})
@@ -155,13 +163,15 @@ function createCollection({ file, link, idKey }) {
       return updated
     },
     // 运行时回填:不推进配置版本(updatedAt),只记 runtimeUpdatedAt。
-    // patch 可以是函数:读改写发生在同一临界区内,避免「先读后写」把并发改动的字段覆盖回旧值
+    // 函数补丁在写链内读取最新行;返回 false 放弃本次写入,不更新运行时版本
     async updateRuntime(id, patch) {
       let updated
       await this.mutate((list) => {
         const row = list.find((item) => item[idKey] === id)
         if (row === undefined) return false
-        applyPatch(row, typeof patch === 'function' ? patch(row) ?? {} : patch)
+        const changes = typeof patch === 'function' ? patch(row) ?? {} : patch
+        if (changes === false) return false
+        applyPatch(row, changes)
         row.runtimeUpdatedAt = Date.now()
         updated = { ...row }
       })
@@ -178,13 +188,14 @@ function createCollection({ file, link, idKey }) {
           outcome.reason = 'conflict'
           return false
         }
-        if (Object.keys(patch).length === 0) {
+        const changes = typeof patch === 'function' ? patch(row) : patch
+        if (Object.keys(changes).length === 0) {
           outcome.ok = true
           outcome.reason = null
           outcome.row = { ...row }
           return false
         }
-        applyPatch(row, patch)
+        applyPatch(row, changes)
         row.updatedAt = nextConfigVersion(row.updatedAt)
         outcome.ok = true
         outcome.reason = null
@@ -353,9 +364,10 @@ export async function createStore({ dir }) {
     },
     // 写链排空:等待已提交 mutate 全部结束(不报告写失败);卸载与测试清理前调用,缩小与删除的竞态面
     flush: () => link.chain.catch(() => {}),
-    // 兼容旧调用面:分片后端无数据库句柄,close 仅排空写链
+    // 先封存写入口再排空，超时的旧执行不能用旧缓存重写下一代的数据。
     async close() {
-      await link.chain.catch(() => {})
+      link.closed = true
+      await link.chain
     },
     // 导入/导出/校验:与分片目录等价的 JSON 数组文本(备份、外部脚本、迁移用)
     async importRunsJson(text, { replace = false } = {}) {
@@ -388,6 +400,9 @@ export async function createStore({ dir }) {
       get broken() {
         return runsBase.broken
       },
+      get corruptShards() {
+        return runsBase.corruptShards
+      },
       list: (jobId) => (jobId ? runsBase.list(jobId) : runsBase.list()),
       get: (runId) => runsBase.get(runId),
       create: (data) => runsBase.create(data),
@@ -408,4 +423,3 @@ export async function createStore({ dir }) {
     },
   }
 }
-

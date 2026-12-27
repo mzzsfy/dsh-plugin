@@ -49,7 +49,7 @@ export function formatMatches(matches) {
 export function buildSearchTool(definitionsOf) {
   return defineTool({
     name: TOOL_SEARCH_NAME,
-    description: '按需检索延迟加载的工具:输入正则模式(不区分大小写,匹配工具名与描述),返回命中工具的完整定义。需要当前工具列表中没有的能力时调用,拿到定义后即可直接调用该工具。',
+    description: '按需查询本步可见的工具说明和参数。按正则匹配工具名与描述，不区分大小写。查询不授予权限，调用仍受宿主限制。',
     parameters: {
       pattern: { type: 'string', required: true, description: '正则模式,匹配工具名与描述' },
       limit: { type: 'integer', description: `最多返回条数(默认 ${DEFAULT_LIMIT},上限 ${MAX_LIMIT})` },

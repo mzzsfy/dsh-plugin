@@ -4,11 +4,11 @@
 // 测试直接对这里做纯函数断言。十项编号与需求一致,条件不成立时不占位。
 
 import { badgeTextOfRun } from './format.js'
-import { hasFailureMark } from '../lib/state.mjs'
+import { exitCodeOf, hasFailureMark, isTerminal } from '../lib/state.mjs'
 
 // 第 5 项固定的一句:VS Code 直接运行与看板运行的差异说明(只读)
 export const VSCODE_RUN_DIFF_TEXT =
-  '在 VS Code 里直接运行这条任务只执行 command、args、options，在宿主本地运行，不经过执行目标，也不执行 beforeRun 与 build；VS Code 会替换 ${workspaceFolder} 这类任务变量，看板不替换、命令原样交给目标内的外壳。'
+  '在 VS Code 里直接运行这条任务只执行 command、args、options，在宿主本地运行，不经过执行目标，也不执行看板的启动前步骤；VS Code 会替换 ${workspaceFolder} 这类任务变量，看板不替换、命令原样交给目标内的外壳。'
 
 // 第 6 项:配置因此不可运行的原因 → 一句人话
 const RUNNABLE_REASON_TEXT = Object.freeze({
@@ -31,17 +31,16 @@ export const RECONCILE_NOTE_TEXT = Object.freeze({
   'command-changed': (note) => (note.cleared === true ? '命令已在 VS Code 中被清空' : '命令已在 VS Code 中被修改'),
 })
 
-// 第 7 项:准备阶段正在执行哪一步 → 一句人话(记录只有 building/starting 两态,
-// build 与 beforeRun 共用 building,分不出是哪一步)
+// 准备中的记录只区分启动前步骤与主命令拉起。
 const PREPARE_STEP_TEXT = Object.freeze({
-  building: '正在执行准备步骤（build 或 beforeRun）',
-  starting: '正在拉起主命令',
+  building: '正在执行准备步骤',
+  starting: '正在准备运行环境或启动主命令',
 })
 
-// 名额持有者正在执行的步骤(r24 L350:固定顺序 build → beforeRun → 拉起主命令)
+// 名额持有者正在执行的步骤。
 const HOLDER_PHASE_TEXT = Object.freeze({
   build: 'build',
-  beforeRun: 'beforeRun',
+  beforeRun: '启动前步骤',
   starting: '主命令拉起',
 })
 const phaseTextOf = (phase) => HOLDER_PHASE_TEXT[phase] ?? phase
@@ -106,16 +105,16 @@ export function detailLinesOf({
   // 2 当前徽章名;未确认态、停止处理中带那句辅助标记(badgeTextOfRun 已带)
   if (record !== null) push('badge', badgeTextOfRun(state))
 
-  // 3 失败类终态:失败阶段 + 原因文本 + 退出码
+  // 3 失败类终态:失败阶段 + 原因文本
   if (record !== null && hasFailureMark(state) === true) {
     const stage = record.failureStage ?? null
     const detail = record.failureDetail ?? null
-    // 原因文本里已经写明「退出码不可得」时不重复这一句
-    const exit = Number.isInteger(record.exitCode)
-      ? `退出码 ${record.exitCode}`
-      : (detail !== null && detail.includes('退出码不可得') ? null : '退出码不可得')
-    const parts = [stage === null ? null : `失败阶段：${stage}`, detail, exit].filter((part) => part !== null)
+    const parts = [stage === null ? null : `失败阶段：${stage}`, detail].filter((part) => part !== null)
     push('failure', parts.join('；'))
+  }
+  // 3 退出码:所有已确认终态统一追加一行,未知值归一为 UNKNOWN_EXIT_CODE
+  if (record !== null && isTerminal(state) === true) {
+    push('exit-code', `退出码 ${exitCodeOf(record.exitCode)}`)
   }
 
   // 4 历史提示:有值就显示,不论记录此刻是什么状态

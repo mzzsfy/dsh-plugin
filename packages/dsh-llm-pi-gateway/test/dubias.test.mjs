@@ -143,6 +143,7 @@ test('回答数字不足目标三分之二时不计有效样本,并说明原因'
     onSample: (index, note) => seen.push(note),
   })
   assert.equal(outcome.decision, 'unscorable', '199/300 不足三分之二,三条都不该进评分')
+  assert.deepEqual(outcome.samples.map(sample => sample.complete), [false, false, false])
   assert.equal(outcome.usedOutputs, undefined)
   assert.equal(seen[0].numbers, NUMBERS, '数字个数如实暴露')
   assert.match(seen[0].reason, /不足.*三分之二/, '原因点明数字不足')
@@ -164,6 +165,7 @@ test('回答数字达到目标三分之二时正常计有效样本', async () =>
   }
   const outcome = await identifyModel({ provider: 'p', model: 'enough' }, route)
   assert.equal(outcome.decision, 'scored', '恰为三分之二即有效')
+  assert.deepEqual(outcome.samples.map(sample => sample.complete), [true, true, true])
   assert.equal(outcome.usedOutputs, 3)
 })
 

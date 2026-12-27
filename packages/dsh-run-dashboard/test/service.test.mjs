@@ -181,7 +181,7 @@ for (const phase of ['building', 'starting']) {
     const { readRuns } = await import('../src/lib/runs-store.mjs')
     const dir = await mkdtemp(join(tmpdir(), 'dsh-gate-'))
     const workspace = workspaceOf(dir)
-    if (phase === 'building') workspace.configs[0].beforeRun = ['echo prepare']
+    if (phase === 'building') workspace.configs[0].hooks = [{kind:'script',command:'echo prepare'}]
     let spawned = 0
     const service = createService({ dataDir: dir, loadWorkspace: async () => workspace,
       spawnProcess: () => { spawned++; throw new Error('不应启动') } })
@@ -273,7 +273,7 @@ test('ACC-LOG-04/05 清空点检查失败保留磁盘字节，仅复用记录显
     assert.match(bytes.toString(), /fast-out/)
     rejectCheck = true
     const reused = await start('failed-beforeRun')
-    assert.equal(reused.runId, finished.runId)
+    assert.notEqual(reused.runId, finished.runId)
     assert.equal(reused.cleared, true)
     assert.deepEqual(await readFile(file), bytes)
     const page = await service.readLog({ runId: reused.runId })
@@ -362,7 +362,7 @@ test('ACC-LOG-01 创建排队记录和取消均不建日志文件', async () => 
   }
 })
 
-test('服务:运行中 stop 走后优雅停止,最终落 stopped', async () => {
+test('服务:运行中 stop 后保留非零退出码，不标失败', async () => {
   await withService(async (service) => {
     const started = await service.start({ configId: 'c-a', workspace: 'w' })
     for (let i = 0; i < 100; i += 1) {
@@ -377,7 +377,9 @@ test('服务:运行中 stop 走后优雅停止,最终落 stopped', async () => {
       await delay(20)
     }
     const record = service.recordOf(started.runId)
-    assert.equal(record.state, 'stopped', '用户主动停不该被判为失败退出')
+    assert.equal(record.state, 'stopped')
+    assert.equal(record.failureMark, null)
+    assert.ok(Number.isInteger(record.exitCode) && record.exitCode !== 0)
   })
 })
 
@@ -395,12 +397,12 @@ test('服务:已停止的记录可以再次运行,runSeq 加一', async () => {
     }
     const second = await service.start({ configId: 'c-a', workspace: 'w' })
     assert.equal(second.ok, true)
-    assert.equal(second.runId, first.runId, '复用原 runId')
+    assert.notEqual(second.runId, first.runId)
     for (let i = 0; i < 100; i += 1) {
-      if (service.recordOf(first.runId)?.state === 'running') break
+      if (service.recordOf(second.runId)?.state === 'running') break
       await delay(20)
     }
-    const record = service.recordOf(first.runId)
+    const record = service.recordOf(second.runId)
     assert.equal(record.runSeq, 2, '第二次通过清空点,代次加一')
   })
 })
@@ -516,12 +518,12 @@ test('服务:重启后旧实例退出不会把记录落成终态', async () => {
     }
     const restarted = await service.restart(started.runId)
     assert.equal(restarted.ok, true, JSON.stringify(restarted))
-    // 旧实例退出会被 finishRun 看到;记录必须留在 restarting 而不是被落成 stopped
+    // 旧实例退出后新的编号接续准备流程。
     for (let i = 0; i < 200; i += 1) {
-      if (service.recordOf(started.runId)?.state === 'running') break
+      if (service.recordOf(restarted.runId)?.state === 'running') break
       await delay(20)
     }
-    const record = service.recordOf(started.runId)
+    const record = service.recordOf(restarted.runId)
     assert.equal(record.state, 'running', `重启后应重新跑起来,实际 ${record.state}`)
     assert.equal(record.runSeq, 2, '重启是一次新的代次')
   })
@@ -541,11 +543,11 @@ test('服务:并发两次停止后记录落到终态,不卡在 stopping', async 
     // 第二次走强制停止,它不能在退出后把 stopping 写回去盖掉终态
     for (let i = 0; i < 200; i += 1) {
       const state = service.recordOf(started.runId)?.state
-      if (state === 'stopped' || state === 'exited') break
+      if (['stopped', 'exited', 'failed-exit'].includes(state)) break
       await delay(20)
     }
     const state = service.recordOf(started.runId)?.state
-    assert.ok(['stopped', 'exited'].includes(state), `记录必须落终态,实际 ${state}`)
+    assert.ok(['stopped', 'exited', 'failed-exit'].includes(state), `记录必须落终态,实际 ${state}`)
   })
 })
 

@@ -19,6 +19,7 @@ import { join } from 'node:path'
 import { configsFingerprintOf, digestOfConfig, flatConfigOf, semanticKeyOfConfig, taskOfConfig } from '../src/lib/config-task.mjs'
 import { emptyLedger, ledgerToDisk, readSupplement, validateLedgerShape, writeSupplement } from '../src/lib/ledger.mjs'
 import { createConfigEditor } from '../src/lib/config-editor.mjs'
+import { createWorkspaceStore } from '../src/lib/workspace.mjs'
 
 const withWorkspace = async (fn) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-sdk-ledger-'))
@@ -58,21 +59,17 @@ const withEditor = async (fn) => {
       'utf8',
     )
     // profile 夹具带合法 run 命令与可选字段:保存端会按 sdk-profile 解析 run 阶段
-    const editor = createConfigEditor({
-      workspace,
-      settings: async () => ({
-        ok: true,
-        settings: {
-          targets: [],
-          sdks: [],
-          sdkProfiles: [
-            { id: 'go-123', schemaVersion: 1, name: 'Go', run: { executable: 'go', args: ['run', { field: 'target' }] }, fields: [{ id: 'target', name: '源文件', type: 'path' }] },
-            { id: 'node-22', schemaVersion: 1, name: 'Node', run: { executable: 'node', args: [{ field: 'entry' }] }, fields: [{ id: 'entry', name: '入口', type: 'path' }] },
-          ],
-        },
-      }),
-      orphanIds: () => new Set(),
+    const settings = async () => ({
+      ok: true,
+      settings: {
+        targets: [], sdks: [],
+        sdkProfiles: [
+          { id: 'go-123', schemaVersion: 1, name: 'Go', run: { executable: 'go', args: ['run', { field: 'target' }] }, fields: [{ id: 'target', name: '源文件', type: 'path' }] },
+          { id: 'node-22', schemaVersion: 1, name: 'Node', run: { executable: 'node', args: [{ field: 'entry' }] }, fields: [{ id: 'entry', name: '入口', type: 'path' }] },
+        ],
+      },
     })
+    const editor = createConfigEditor({ workspace, settings, store: createWorkspaceStore({ settings }), orphanIds: () => new Set() })
     return await fn({ editor, workspace })
   })
 }

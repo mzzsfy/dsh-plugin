@@ -23,7 +23,7 @@ import { isSemver } from './window.mjs'
 import { dismissOnboardingEval, verifyTypedEval, newSessionEval, ONBOARDING_CLEARED_VALUES } from './probe-evals.mjs'
 import { judgeUpstreamSeen, judgeRoundtrip, judgeImportFailures, judgeFinal } from './compat-judges.mjs'
 import { probeHostGate } from './gate-probe.mjs'
-import { PLATFORM_GATED_BUNDLES, COMPAT_CHAT_MESSAGE, COMPAT_ANTHROPIC_MESSAGE } from './compat-criteria.mjs'
+import { expectedBundles, COMPAT_CHAT_MESSAGE, COMPAT_ANTHROPIC_MESSAGE } from './compat-criteria.mjs'
 import { mintSessionCookie } from './activation-probe.mjs'
 import { readActivation } from './activation-source.mjs'
 import { catalogProbeEval, resolveCatalog } from './catalog-probe.mjs'
@@ -289,6 +289,15 @@ async function runLlmVerification(base, token, simulatorPort, workDir) {
   // composer 实际文本为准
   const chatMessage = COMPAT_CHAT_MESSAGE
   const anthropicMessage = COMPAT_ANTHROPIC_MESSAGE
+  // 逐键事件会与切换会话后的草稿同步交错。整段输入，回车前再核对目标和全文。
+  const messageSteps = (text, suffix = '') => {
+    const composer = { selector: '[contenteditable="true"]', text }
+    return [
+      { name: 'type-message' + suffix, insert: composer },
+      { name: 'verify-typed' + suffix, eval: verifyTypedEval },
+      { name: 'send' + suffix, press: 'Enter', requireComposer: composer },
+    ]
+  }
   const llmUserEcho = (userMessage) => `(() => {
     const ce = document.querySelector('[contenteditable="true"]')
     const errors = [...document.querySelectorAll('[class*="error" i], [role="alert"]')].map((el) => el.textContent.trim()).filter(Boolean)
@@ -374,9 +383,7 @@ async function runLlmVerification(base, token, simulatorPort, workDir) {
       name: 'diag-catalog',
       eval: catalogProbeEval(),
     },
-    { name: 'type-message', type: { selector: '[contenteditable="true"]', text: chatMessage } },
-    { name: 'verify-typed', eval: verifyTypedEval },
-    { name: 'send', press: 'Enter' },
+    ...messageSteps(chatMessage),
     { name: 'wait-roundtrip', wait: 10 * 1000 },
     {
       name: 'post-send-state',
@@ -409,9 +416,7 @@ async function runLlmVerification(base, token, simulatorPort, workDir) {
     { name: 'wait-composer-anthropic', wait: 2500 },
     { name: 'dismiss-onboarding-anthropic', eval: dismissOnboardingEval },
     { name: 'wait-after-dismiss-anthropic', wait: 800 },
-    { name: 'type-message-anthropic', type: { selector: '[contenteditable="true"]', text: anthropicMessage } },
-    { name: 'verify-typed-anthropic', eval: verifyTypedEval },
-    { name: 'send-anthropic', press: 'Enter' },
+    ...messageSteps(anthropicMessage, '-anthropic'),
     { name: 'wait-roundtrip-anthropic', wait: 10 * 1000 },
     {
       name: 'post-send-state-anthropic',
@@ -724,14 +729,11 @@ async function main() {
     // activation 与 gate 共用同一会话 cookie:token URL 只负责铸 cookie,宿主
     // 0.2.3-alpha.2 起 /dsh-market/installed 不再接受 token 查询参数。
     // 源按优先级降级(dshmarket → 宿主 Loader 清单),实际使用的源记在 source
+    const expectedLive = expectedBundles(profile.bundleNames)
     let sessionCookie = ''
     if (!args.crashOnly) {
       sessionCookie = await mintSessionCookie(base, token)
       log(`[${args.version}] 会话 cookie ${sessionCookie === '' ? '未取得(activation 将回退 token 查询)' : '已铸'}`)
-      // 平台门控包在 POSIX 按设计不 live,不入 liveAll 期望集
-      const expectedLive = process.platform === 'win32'
-        ? profile.bundleNames
-        : profile.bundleNames.filter((name) => !PLATFORM_GATED_BUNDLES.includes(name))
       checks.activation = await readActivation({
         base,
         token,
@@ -757,12 +759,9 @@ async function main() {
     )
     log(`[${args.version}] browser ok=${checks.browser.ok}`)
 
-    // 插件路由闸门:无 cookie 必须 401/403,带 cookie 必须放行。宿主闸门只挂在它自己的
-    // /api prefix 上,插件 exact/更长 prefix 先命中,漏接线在这里必然变红。
+    // 代表路由同时验匿名拒绝与带会话可用；插件自身的回问由注册点和包内测试验证。
     if (!args.crashOnly) {
-      // activation 的 live 名单(短名)给闸门探针:live 包路由 404 即静默禁用
-      const livePackages = new Set((checks.activation?.live ?? []).map((name) => name.replace(/^@[^/]+\//, '')))
-      checks.gate = await probeHostGate({ base, cookie: sessionCookie, packages: args.only, livePackages })
+      checks.gate = await probeHostGate({ base, cookie: sessionCookie, packages: expectedLive })
       log(`[${args.version}] gate ${checks.gate.ok ? 'ok' : 'FAIL'} (${checks.gate.rows.length} 条路由)`)
       for (const row of checks.gate.rows) log(`[${args.version}]   ${row.ok ? 'OK ' : 'BAD'} ${row.name} ${row.path} 无cookie=${row.anon} 带cookie=${row.auth}`)
     }

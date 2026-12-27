@@ -54,6 +54,14 @@ test('设置UI_缺依赖_静默跳过', () => {
   assert.doesNotThrow(() => plugin.__test.registerSettingsUi({}))
 })
 
+test('PERF-01 任务订阅设置说明无标记的含义、核对入口和总上限', () => {
+  const plugin = loadPlugin({ modules: { react: reactStub } })
+  const section = plugin.__test.UI_SECTIONS.find(s => s.key === 'jobStreamLimit')
+  assert.match(section.description, /未订阅.*不代表没有任务/)
+  assert.match(section.description, /打开会话/)
+  assert.match(section.description, /总上限/)
+})
+
 // Given 设置节定义, When 检查字段, Then 各节与共享配置的键一致
 test('设置UI_节字段与配置同源', () => {
   const plugin = loadPlugin({ modules: { react: reactStub } })

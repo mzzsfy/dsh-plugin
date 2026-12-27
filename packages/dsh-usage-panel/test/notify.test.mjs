@@ -957,3 +957,93 @@ test('账号 notify 覆盖归一: 斜率字段合法保留、非法剔除', () =
   })
   assert.deepEqual(result, { quotaSlope10mPct: 5, balanceSlope10m: null })
 })
+
+test('账号 notify 覆盖归一: quotaThresholdPct 显式 null 保留、非法值剔除', () => {
+  // Given 账号显式关闭用量阈值检查(null)与若干非法值
+  assert.deepEqual(normalizeAccountNotify({ quotaThresholdPct: null }), { quotaThresholdPct: null })
+  // When/Then 非法值仍不落库
+  for (const bad of [0, -1, 101, Number.NaN, Infinity, '80', true, {}]) {
+    assert.deepEqual(normalizeAccountNotify({ quotaThresholdPct: bad }), {}, '非法值须剔除:' + String(bad))
+  }
+})
+
+test('规则合并: 账号显式 null 覆盖全局数值, 未覆盖字段继承全局', () => {
+  // Given 全局六项阈值均为数值
+  const global = {
+    ...defaultNotifySettings(),
+    quotaThresholdPct: 80,
+    balanceThreshold: 20,
+    quotaSlope10mPct: 5,
+    quotaSlope1hPct: 6,
+    balanceSlope10m: 7,
+    balanceSlope1h: 8,
+    resetNotice: true,
+  }
+  // When 账号对六项均显式发送 null
+  const merged = mergeAccountOverride(global, {
+    quotaThresholdPct: null,
+    balanceThreshold: null,
+    quotaSlope10mPct: null,
+    quotaSlope1hPct: null,
+    balanceSlope10m: null,
+    balanceSlope1h: null,
+  })
+  // Then 账号 null 覆盖全局数值(该账号显式关闭该项)
+  assert.equal(merged.quotaThresholdPct, null)
+  assert.equal(merged.balanceThreshold, null)
+  assert.equal(merged.quotaSlope10mPct, null)
+  assert.equal(merged.quotaSlope1hPct, null)
+  assert.equal(merged.balanceSlope10m, null)
+  assert.equal(merged.balanceSlope1h, null)
+  assert.equal(merged.resetNotice, true, '未覆盖字段继承全局')
+  // When 账号仅覆盖 quotaThresholdPct 为 null
+  const partial = mergeAccountOverride(global, { quotaThresholdPct: null })
+  // Then 其余字段仍继承全局数值
+  assert.equal(partial.quotaThresholdPct, null)
+  assert.equal(partial.balanceThreshold, 20)
+  assert.equal(partial.quotaSlope10mPct, 5)
+  assert.equal(partial.quotaSlope1hPct, 6)
+  assert.equal(partial.balanceSlope10m, 7)
+  assert.equal(partial.balanceSlope1h, 8)
+})
+
+test('用量阈值: quotaThresholdPct 非有限数值时跳过阈值告警, 峰值/样本/斜率照常', () => {
+  // Given 用量阈值关闭(null/NaN/Infinity/undefined), 10 分钟用量斜率阈值 10
+  for (const quotaThresholdPct of [null, Number.NaN, Infinity, undefined]) {
+    const rule = {
+      quotaThresholdPct,
+      balanceThreshold: null,
+      resetNotice: true,
+      quotaSlope10mPct: 10,
+      quotaSlope1hPct: null,
+      balanceSlope10m: null,
+      balanceSlope1h: null,
+    }
+    const t0 = 1_000_000
+    // When 首轮 50% 建基线, 10 分钟后升到 99%(上穿常规阈值且超斜率阈值)
+    const first = evaluateAccount({
+      account: quotaAccount(quotaReading(50, 'T1')),
+      rule,
+      state: createNotifyState(),
+      seq: 1,
+      ts: t0,
+    })
+    assert.equal(first.events.length, 0)
+    const next = evaluateAccount({
+      account: quotaAccount(quotaReading(99, 'T1')),
+      rule,
+      state: first.state,
+      seq: 2,
+      ts: t0 + SLOPE_WINDOW_MS['10m'],
+    })
+    // Then 不产生 quota 告警; 峰值/样本照常更新, 斜率告警仍按阈值触发
+    assert.equal(next.events.some((event) => event.kind === KIND_QUOTA), false, '阈值未启用不得告警:' + String(quotaThresholdPct))
+    assert.equal(next.events.length, 1, '仅斜率事件')
+    assert.equal(next.events[0].kind, KIND_SLOPE_QUOTA)
+    assert.equal(next.events[0].detail.value, 49)
+    assert.equal(next.state.windows['5小时'].peak, 99)
+    assert.equal(next.state.windows['5小时'].samples.length, 2)
+    assert.equal(next.state.windows['5小时'].armed, true, '阈值未启用不解除武装')
+    assert.equal(next.state.windows['5小时'].slopeArmed['10m'], false)
+  }
+})

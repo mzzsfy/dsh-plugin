@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, open, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -13,12 +13,24 @@ const LOG_LIMIT = 16 * MIB
 const LONG_LINE = 5 * MIB
 const needle = 'needle'
 
+function resolveWindow(file, windowStartByte = 0, writtenPos) {
+  return async (record, consume) => {
+    const handle = await open(file, 'r')
+    try {
+      const resolved = { runSeq: record.runSeq, clean: true, windowStartByte, writtenPos: writtenPos ?? (await handle.stat()).size }
+      return await consume({ handle, resolved })
+    } finally {
+      await handle.close()
+    }
+  }
+}
+
 async function search(file, wholeWord = false) {
   const record = { runId: 'test', runSeq: 1, cleared: true }
   const deep = createDeepSearch({
     lookup: () => record,
     corrupted: () => false,
-    logPathOf: () => file,
+    windowOfResolved: resolveWindow(file),
     limitBytes: () => LOG_LIMIT,
   })
   const result = await deep.start({ runId: record.runId, pattern: needle, regex: false, wholeWord, caseSensitive: false })
@@ -93,7 +105,7 @@ if (process.argv[2] === '--wide') {
     const file = await logFile(t, needle)
     const deep = createDeepSearch({
       lookup: runId => ({ runId, runSeq: 1, cleared: true }), corrupted: () => false,
-      logPathOf: () => file, limitBytes: () => LOG_LIMIT,
+      windowOfResolved: resolveWindow(file), limitBytes: () => LOG_LIMIT,
     })
     const start = runId => deep.start({ runId, pattern: needle, panelId: 'p', regex: false, wholeWord: false, caseSensitive: true })
     const results = await Promise.all(Array.from({ length: MAX_SNAPSHOTS_PER_PANEL + 2 }, (_, i) => start(String(i))))
@@ -128,8 +140,7 @@ if (process.argv[2] === '--wide') {
     const file = await logFile(t, `head\nabc${needle}\nend`)
     const deep = createDeepSearch({
       lookup: runId => ({ runId, runSeq: 1, cleared: true }), corrupted: () => false,
-      logPathOf: () => file, limitBytes: () => LOG_LIMIT,
-      windowOf: () => ({ startByte: 8, writtenPos: 18 }),
+      windowOfResolved: resolveWindow(file, 8, 18), limitBytes: () => LOG_LIMIT,
     })
     const result = await deep.start({ runId: 'a', pattern: 'abc', regex: false, wholeWord: false, caseSensitive: true })
     assert.equal(result.page.items[0].line, 2)
@@ -149,8 +160,7 @@ if (process.argv[2] === '--wide') {
       const writtenPos = Buffer.byteLength(content)
       const deep = createDeepSearch({
         lookup: runId => ({ runId, runSeq: 1, cleared: true }), corrupted: () => false,
-        logPathOf: () => file, limitBytes: () => LOG_LIMIT,
-        windowOf: () => ({ startByte: writtenPos - MIB, writtenPos }),
+        windowOfResolved: resolveWindow(file, writtenPos - MIB, writtenPos), limitBytes: () => LOG_LIMIT,
       })
       const result = await deep.start({ runId: 'a', pattern: needle, regex: false, wholeWord: false, caseSensitive: true })
       const context = await deep.context({ snapshotId: result.snapshotId, matchIndex: 1 })

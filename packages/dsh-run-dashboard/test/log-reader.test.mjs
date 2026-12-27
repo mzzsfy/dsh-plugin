@@ -52,6 +52,41 @@ const readTail = (file, options) => readTailPage(file, options)
 const readBefore = (file, options) => readBeforeLinePage(file, options)
 const readAfter = (file, options) => readAfterByte(file, options)
 
+// 无关前缀大于整页，窗口与页共用同一份行数和句柄。
+const prefixLines = PAGE_BYTE_BUDGET * 4
+for (const [name, read, options, expected, texts] of [
+  ['尾页', readTail, {}, 3, ['last']],
+  ['上翻', readBefore, { beforeLine: prefixLines + 3 }, 2, ['beta']],
+  ['跟随到末尾', readAfter, { afterByte: prefixLines + 'alpha\nbeta\nlast'.length }, 4, []],
+  ['跟随末行', readAfter, { afterByte: prefixLines + 'alpha\nbeta\n'.length }, 3, ['last']],
+  ['窗口内首个完整行', readAfter, { afterByte: 0, windowStart: prefixLines + 1 }, 2, ['beta']],
+]) {
+  test(`已量总行数:${name}不再扫描整份日志`, async () => {
+    const content = '\n'.repeat(prefixLines) + 'alpha\nbeta\nlast'
+    await withFile(content, async file => {
+      const source = await open(file, 'r')
+      try {
+        const { totalLines } = await measureLog(source, content.length)
+        let bytes = 0
+        const handle = {
+          async read(...args) {
+            const result = await source.read(...args)
+            bytes += result.bytesRead
+            return result
+          },
+        }
+        const page = await read(file, { ...options, at: content.length, handle, knownLines: totalLines, limitLines: 1 })
+        assert.equal(page.firstLine, prefixLines + expected)
+        assert.deepEqual(page.lines.map(line => line.text), texts)
+        if (options.windowStart) assert.deepEqual(page.windowStart, { byte: options.windowStart, line: prefixLines + 1 })
+        assert.ok(bytes < prefixLines, `分页额外读取 ${bytes} 字节`)
+      } finally {
+        await source.close()
+      }
+    })
+  })
+}
+
 // ---- 行切分与解码 ----
 
 test('切分:CRLF 下 \\r 计入行首与字节坐标,行文本保留 \\r', () => {

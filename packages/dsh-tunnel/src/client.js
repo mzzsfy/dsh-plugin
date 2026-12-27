@@ -582,6 +582,7 @@ const CSS = `
 .tu-card__head--toggle .tu-card__actions{padding-right:var(--tu-space-2)}
 .tu-card__title{margin:0;font-size:14px;font-weight:600;white-space:nowrap}
 .tu-card__meta{margin-left:auto;color:var(--tu-text-dim);font-size:12px;white-space:nowrap}
+@media (max-width:520px){.tu-card__head{flex-wrap:wrap}.tu-card__meta{white-space:normal}}
 .tu-card__actions{display:flex;align-items:center;gap:var(--tu-space-2)}
 .tu-list{display:flex;flex-direction:column}
 .tu-row{padding:var(--tu-space-3) var(--tu-space-4);border-bottom:.5px solid var(--tu-border);position:relative}
@@ -884,28 +885,39 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       const [ui, setUi] = useState(null)
       const [lanOrigin, setLanOrigin] = useState('')
       const [error, setError] = useState('')
+      const [persistenceWarning, setPersistenceWarning] = useState('')
       const [probing, setProbing] = useState(false)
       const aliveRef = useRef(true)
       const gateRef = useRef(null)
       const startedRef = useRef(false)
+      const changeVersion = useRef(0)
       const load = useCallback(async () => {
+        const version = changeVersion.current
         setProbing(true)
         const [listOutcome, statusOutcome] = await Promise.all([
           request('GET', '/tunnels?probe=1'),
           request('GET', '/status'),
         ])
-        if (!aliveRef.current) return
+        if (!aliveRef.current || version !== changeVersion.current) return
         setProbing(false)
-        if (listOutcome.ok) {
+        const errors = []
+        if (listOutcome.ok && Array.isArray(listOutcome.data.items)) {
           setRows(listOutcome.data.items)
-          setError('')
-        } else setError(listOutcome.error)
-        if (statusOutcome.ok) {
+          setPersistenceWarning(listOutcome.data.persistenceWarning || '')
+        } else errors.push(listOutcome.error || '隧道列表读取失败')
+        if (statusOutcome.ok && statusOutcome.data.ui) {
           if (typeof statusOutcome.data.lanOrigin === 'string') setLanOrigin(statusOutcome.data.lanOrigin)
-          setUi(statusOutcome.data.ui ?? null)
-        }
+          setUi(statusOutcome.data.ui)
+        } else errors.push(`设置读取失败：${statusOutcome.error || '无有效状态'}。请刷新重试，已有显示仅为上次读取结果。`)
+        setError(errors.join(' '))
       }, [])
       const reload = useCallback(() => gateRef.current?.request(), [])
+      const acceptChange = (result) => {
+        // 写入前启动的快照不能覆盖新告警；继续由公共刷新器合并补拉。
+        changeVersion.current += 1
+        setPersistenceWarning(result.persistenceWarning || '')
+        reload()
+      }
       useEffect(() => {
         aliveRef.current = true
         startedRef.current = false
@@ -926,7 +938,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           gateRef.current = null
         }
       }, [bus, load])
-      return { rows, ui, lanOrigin, error, probing, reload }
+      return { rows, ui, lanOrigin, error, probing, reload, persistenceWarning, acceptChange }
     }
 
     function SetHead({ onAdd, embedded }) {
@@ -1072,7 +1084,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     function TunnelCard({ rows, now, lanOrigin, ui, error, probing, reload, onAdd, onEdit, onToggle, onRemove }) {
       const list = rows ?? []
       const online = list.filter((row) => statusOf(row) === 'online').length
-      const meta = list.length + ' 条' + (list.length > 0 ? ' · ' + online + ' 个在监听 · ' + idlePolicyText(ui) : '')
+      const meta = rows === null ? (error ? '未取得列表' : '读取中…')
+        : list.length + ' 条' + (list.length > 0 ? ' · ' + online + ' 个在监听' + (ui ? ' · ' + idlePolicyText(ui) : '') : '')
       return h('section', { className: 'tu-card', 'aria-label': '已开放隧道' },
         h('div', { className: 'tu-card__head' },
           h('h3', { className: 'tu-card__title' }, '已开放隧道'),
@@ -1080,7 +1093,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           h('div', { className: 'tu-card__actions' },
             h('button', { type: 'button', className: 'tu-button tu-button--sm tu-button--ghost', disabled: probing, onClick: reload }, probing ? '检测中…' : '刷新'))),
         error !== '' ? h('div', { style: { padding: '12px 16px 0' } }, h(Notice, { tone: 'danger' }, error)) : null,
-        rows === null ? h('div', { className: 'tu-skeleton' },
+        rows === null ? error ? null : h('div', { className: 'tu-skeleton' },
           h('div', { className: 'tu-skeleton__line' }),
           h('div', { className: 'tu-skeleton__line' }),
           h('div', { className: 'tu-skeleton__line' }))
@@ -1112,6 +1125,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       }, [saved])
       const minutes = Number(draft)
       const valid = Number.isInteger(minutes) && minutes > IDLE_STOP_MIN && minutes <= IDLE_STOP_MAX
+      const dirty = (enabled ? minutes : IDLE_STOP_MIN) !== saved || (enabled && !valid)
       const save = async () => {
         if (enabled && !valid) {
           setError('分钟数须为 1..' + IDLE_STOP_MAX + ' 整数')
@@ -1131,11 +1145,11 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       return h('section', { className: 'tu-card', 'aria-label': '空闲自动停用' },
         h('div', { className: 'tu-card__head' },
           h('h3', { className: 'tu-card__title' }, '空闲自动停用'),
-          h('span', { className: 'tu-card__meta' }, enabled ? '已开启 · 无请求即停用, 不再对外暴露' : '已关闭 · 一直保持开放'),
+          h('span', { className: 'tu-card__meta' }, (saved > IDLE_STOP_MIN ? `已开启 · ${saved} 分钟` : '已关闭') + (dirty ? ' · 未保存' : '')),
           h('div', { className: 'tu-card__actions' },
-            h('button', { type: 'button', className: 'tu-button tu-button--sm', disabled: saving || (enabled && !valid), onClick: save }, saving ? '保存中…' : '保存'))),
+            h('button', { type: 'button', className: 'tu-button tu-button--sm', disabled: saving || !dirty || (enabled && !valid), onClick: save }, saving ? '保存中…' : '保存'))),
         h('div', { className: 'tu-card__filter' },
-          h(switchToggle, { checked: enabled, label: '无请求时自动停用', onChange: (event) => setEnabled(event.target.checked) }),
+          h(switchToggle, { checked: enabled, disabled: saving, label: '无请求时自动停用', onChange: (event) => setEnabled(event.target.checked) }),
           h('label', { className: 'tu-log__capacity' },
             h('span', null, '超过'),
             h('input', {
@@ -1145,12 +1159,12 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               step: 1,
               className: 'tu-input tu-input--num',
               'aria-label': '空闲停用分钟数',
-              disabled: !enabled,
+              disabled: saving || !enabled,
               value: draft,
               onChange: (event) => setDraft(event.target.value),
             }),
             h('span', null, '分钟')),
-          h('span', { className: 'tu-hint' }, '停用会断开已有连接并保留配置, 重新启用即恢复; 进行中的请求不中断')),
+          h('span', { className: 'tu-hint' }, '开启后，HTTP 请求开始和 WebSocket 握手重新计时，后续帧不续期。在途 HTTP 暂缓停用；到期扫描停用时断开 WebSocket，保留配置。')),
         error === '' ? null : h('div', { style: { padding: '0 16px 8px' } }, h(Notice, { tone: 'danger' }, error)))
     }
 
@@ -1521,7 +1535,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           : await request('PATCH', '/tunnels/' + encodeURIComponent(row.name), body)
         setBusy(false)
         if (!outcome.ok) { setError(outcome.error); return }
-        onSaved()
+        onSaved(outcome.data)
       }
       return h(Modal, { title: mode === 'create' ? '添加隧道' : '编辑隧道', onClose },
         h('div', { className: 'tu-modal__body' },
@@ -1704,6 +1718,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           return
         }
         const notice = stopAllNotice(Number(outcome.data?.stopped))
+        if (outcome.data?.persistenceWarning) {
+          tools.toast?.show(`${notice.text}。${outcome.data.persistenceWarning}`, { kind: 'error' })
+          return
+        }
         tools.toast?.show(notice.text, { kind: notice.kind })
       }
       // 只驱动本地时长重算, 不发请求; 页面恢复可见时立即校准。
@@ -1782,19 +1800,19 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       const [portsVersion, setPortsVersion] = useState(0)
       const [actionError, setActionError] = useState('')
       const now = Date.now()
-      const afterChange = () => {
+      const afterChange = (result) => {
+        data.acceptChange(result)
         setActionError('')
         setPortsVersion((value) => value + 1)
-        data.reload()
       }
       const update = async (row, patch) => {
         const outcome = await request('PATCH', '/tunnels/' + encodeURIComponent(row.name), patch)
-        if (outcome.ok) afterChange()
+        if (outcome.ok) afterChange(outcome.data)
         else setActionError(outcome.error)
       }
       const remove = async (row) => {
         const outcome = await request('DELETE', '/tunnels/' + encodeURIComponent(row.name))
-        if (outcome.ok) afterChange()
+        if (outcome.ok) afterChange(outcome.data)
         else setActionError(outcome.error)
       }
       return h('section', { className: 'tu-set' + (embedded ? ' tu-set--embedded' : '') },
@@ -1804,7 +1822,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           now,
           lanOrigin: data.lanOrigin,
           ui: data.ui,
-          error: data.error || actionError,
+          error: [data.persistenceWarning, data.error, actionError].filter(Boolean).join(' '),
           probing: data.probing,
           reload: data.reload,
           onAdd: () => setDialog({ mode: 'create' }),
@@ -1812,15 +1830,15 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           onToggle: (row) => update(row, rowTogglePatch(row)),
           onRemove: remove,
         }),
-        h(IdleCard, { ui: data.ui, reload: data.reload }),
+        data.ui && h(IdleCard, { ui: data.ui, reload: data.reload }),
         h(PortsCard, { onOpen: (item) => setDialog({ mode: 'create', portItem: item }), refreshKey: portsVersion }),
-        h(LogsCard, { ui: data.ui }),
+        data.ui && h(LogsCard, { ui: data.ui }),
         dialog === null ? null : h(TunnelDialog, {
           mode: dialog.mode,
           row: dialog.row,
           portItem: dialog.portItem,
           onClose: () => setDialog(null),
-          onSaved: () => { setDialog(null); afterChange() },
+          onSaved: (result) => { setDialog(null); afterChange(result) },
         }))
     }
 

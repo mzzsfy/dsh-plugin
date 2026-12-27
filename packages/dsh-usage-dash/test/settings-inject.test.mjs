@@ -40,6 +40,7 @@ const RULE = {
 }
 
 const CONFIGURED_RULES = [RULE, { ...RULE, model: '*/*', price: { ...RULE.price, input: 5 } }]
+const ZERO = { model: '*/*', currency: '¥', conditions: [], price: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }
 
 // sharedStore/sharedPricingStore 单例按 storageDomain 缓存:每例独立 facility
 // 防串扰;表为内存 Map,断言直接读行,不落盘
@@ -217,11 +218,11 @@ test('Config 形态:定价规则读写落在 usage_pricing 域,profile 配置节
   apply(rc.ctx, rc.configRef)
   // When 激活 settings 注入
   rc.activateSettings()
-  // Then GET pricing 空表
+  // Then 首次读取已有兜底，未写入
   const read = await invoke(rc.routes, PATH_PRICING, { method: 'GET' })
   const readParsed = JSON.parse(read.body)
   assert.equal(read.statusCode, 200)
-  assert.deepEqual(readParsed.value.rules, [])
+  assert.deepEqual(readParsed.value, { revision: 0, rules: [ZERO] })
   assert.equal(rc.facility.opened.includes('usage_pricing'), true, '定价域必须打开')
   // When 只给一个模型定价
   const saved = await invokeJson(rc.routes, PATH_PRICING, { payload: { rules: [RULE] } })
@@ -231,12 +232,27 @@ test('Config 形态:定价规则读写落在 usage_pricing 域,profile 配置节
   assert.equal(savedParsed.ok, true)
   assert.equal(rc.editCalls.length, 0, '定价写入不再经 configEditor')
   const row = rc.facility.rows('usage_pricing', 'rules').get('current')
-  assert.deepEqual(row.rules, [RULE])
+  assert.deepEqual(row.rules, [RULE, ZERO])
   assert.equal(row.revision, 1)
-  assert.deepEqual(savedParsed.value.rules, [RULE])
+  assert.deepEqual(savedParsed.value.rules, [RULE, ZERO])
   assert.equal(savedParsed.value.revision, 1)
   assert.equal(rc.configStore.minuteRetentionDays, 7, '其它设置不动')
   assert.equal(Object.hasOwn(rc.configStore, 'pricing'), false, '配置节不得写入定价')
+})
+
+test('COST-01d 首装可直接开启护栏且有有效预算读数，无需预先保存价格', async () => {
+  const rc = makeRc17({ configStore: { budget: { daily: { limit: 1, action: 'block' } } } })
+  apply(rc.ctx, rc.configRef)
+  rc.activateSettings()
+  const enabled = await invokeJson(rc.routes, '/api/usage-dash/features', { payload: { features: { guard: true, sentinel: false, whatif: false } } })
+  assert.equal(enabled.statusCode, 200)
+  const read = await invoke(rc.routes, '/api/usage-dash/budget', { method: 'GET' })
+  const { status } = JSON.parse(read.body).value
+  assert.equal(status.enabled, true)
+  assert.equal(status.currency, '¥')
+  assert.equal(status.budgets[0].spent, 0)
+  assert.equal(status.budgets[0].state, 'ok')
+  assert.equal(rc.facility.rows('usage_pricing', 'rules').size, 0)
 })
 
 test('Config 形态:GET/POST 归一重复 */* 与同模型多条无条件', async () => {
@@ -408,9 +424,42 @@ test('迁移:profile 存量 pricing 规则搬进定价域并从配置节删除',
   assert.equal(Object.hasOwn(rc.configStore, 'pricing'), false, '配置节应删除 pricing')
   assert.equal(rc.configStore.minuteRetentionDays, 7, '其它设置不受影响')
   assert.equal(rc.editCalls.length, 1, '迁移只经一次 profile 编辑')
-  assert.deepEqual(rc.facility.rows('usage_pricing', 'rules').get('current').rules, [RULE])
+  assert.deepEqual(rc.facility.rows('usage_pricing', 'rules').get('current').rules, [RULE, ZERO])
   const read = JSON.parse((await invoke(rc.routes, PATH_PRICING, { method: 'GET' })).body)
-  assert.deepEqual(read.value.rules, [RULE])
+  assert.deepEqual(read.value.rules, [RULE, ZERO])
+})
+
+test('COST-01b 首个 GET 等待旧价写入，避免先看到临时零价', async () => {
+  const rc = makeRc17({ configStore: { pricing: { rules: CONFIGURED_RULES } } })
+  const write = Promise.withResolvers()
+  const open = rc.facility.open
+  rc.facility.open = async spec => {
+    const domain = await open(spec)
+    if (spec.name !== 'usage_pricing') return domain
+    const table = domain.table('rules')
+    return { table: () => ({ ...table, async put(...args) { await write.promise; return table.put(...args) } }) }
+  }
+  apply(rc.ctx, rc.configRef)
+  const pending = invoke(rc.routes, PATH_PRICING, { method: 'GET' })
+  await new Promise(resolve => setImmediate(resolve))
+  write.resolve()
+  assert.deepEqual(JSON.parse((await pending).body).value, { revision: 1, rules: CONFIGURED_RULES })
+})
+
+test('COST-01b 旧价已入域，清理配置延迟时用量接口仍可读', async () => {
+  const rc = makeRc17({ configStore: { pricing: { rules: CONFIGURED_RULES } } })
+  const cleanup = Promise.withResolvers()
+  rc.ctx.get('configEditor').edit = () => cleanup.promise
+  apply(rc.ctx, rc.configRef)
+  const pending = invoke(rc.routes, PATH_PRICING, { method: 'GET' })
+  try {
+    const response = await Promise.race([pending, new Promise(resolve => setImmediate(resolve))])
+    assert.ok(response, '不应等待配置清理')
+    assert.deepEqual(JSON.parse(response.body).value.rules, CONFIGURED_RULES)
+  } finally {
+    cleanup.resolve()
+    await pending
+  }
 })
 
 test('迁移:定价域打开失败时不删配置节(规则不丢)', async () => {
@@ -427,6 +476,35 @@ test('迁移:定价域打开失败时不删配置节(规则不丢)', async () =>
   await new Promise((resolve) => setTimeout(resolve, 20))
   assert.equal(rc.editCalls.length, 0, '导入失败不得删配置节')
   assert.deepEqual(rc.configStore.pricing?.rules, [RULE])
+})
+
+for (const damaged of [null, { ...RULE, model: '*/*', price: {} }, { ...RULE, conditions: [{ kind: 'dailyWindow', from: '25:00', to: '03:00' }] }]) {
+  test(`COST-02 可读坏表保留恢复入口但不参与定价：${JSON.stringify(damaged)}`, async () => {
+    const rc = makeRc17({ configStore: { features: { guard: true }, budget: { daily: { limit: 1, action: 'block' } } } })
+    const stored = { revision: 3, rules: [RULE, damaged] }
+    const table = rc.facility.rows('usage_pricing', 'rules')
+    table.set('current', structuredClone(stored))
+    apply(rc.ctx, rc.configRef)
+    rc.activateSettings()
+    const get = async path => JSON.parse((await invoke(rc.routes, `/api/usage-dash/${path}`, { method: 'GET' })).body).value
+    assert.equal((await get('pricing')).invalid, true)
+    assert.deepEqual(table.get('current'), stored)
+    assert.equal((await get('summary')).currency, null)
+    assert.equal((await get('budget')).status, null)
+    const reset = await invokeJson(rc.routes, PATH_PRICING, { payload: { rules: [] } })
+    assert.deepEqual(JSON.parse(reset.body).value, { revision: 4, rules: [ZERO] })
+    assert.equal((await get('budget')).status.currency, '¥')
+  })
+}
+
+test('COST-02 旧配置损坏时不删除原文，不把空域当作新装免费', async () => {
+  const pricing = { rules: [null] }
+  const rc = makeRc17({ configStore: { pricing } })
+  apply(rc.ctx, rc.configRef)
+  const read = await invoke(rc.routes, PATH_PRICING, { method: 'GET' })
+  assert.equal(read.statusCode, 503)
+  assert.deepEqual(rc.configStore.pricing, pricing)
+  assert.equal(rc.facility.rows('usage_pricing', 'rules').size, 0)
 })
 
 test('迁移:定价域已有规则时不用旧配置覆盖(只重试删键)', async () => {

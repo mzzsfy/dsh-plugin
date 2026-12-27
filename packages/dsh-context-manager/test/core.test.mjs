@@ -1,4 +1,4 @@
-// core 纯函数测试:历史输入提取(G1-G3)/聚合(G4-G5)/搜索过滤/fork 错误文案
+// core 纯函数测试:历史输入提取(G1-G3)/聚合(G4-G5)/搜索过滤/常用提示词
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -7,8 +7,6 @@ const {
   extractUserInputs,
   aggregateInputs,
   filterHistoryInputs,
-  forkFailureText,
-  forkRetryText,
   reorderPrompts,
   renamePromptItem,
   trimPrompts,
@@ -249,38 +247,6 @@ test('历史搜索:条目缺 text 按空串参与匹配,仅命中空查询', () 
   assert.deepEqual(filterHistoryInputs(entries, ''), entries)
   assert.deepEqual(filterHistoryInputs(entries, 'abc'), [entries[1]])
   assert.deepEqual(filterHistoryInputs(entries, 'a'), [entries[1]])
-})
-
-// ── fork 错误文案 ──
-
-test('fork 错误文案:未完成轮/挂载失败/未知码分通道', () => {
-  assert.equal(forkFailureText('session/fork-unavailable'), '该轮尚未完成,不可分叉')
-  assert.equal(forkFailureText('session/workspace-attach-failed'), '分叉成功,但挂载到工作区失败')
-  assert.equal(forkFailureText('gateway/internal'), '分叉失败: gateway/internal')
-  assert.equal(forkFailureText(undefined), '分叉失败: 未知错误')
-})
-
-// ── fork 重试文本提取 ──
-
-test('Given 用户本人多文本块消息, When forkRetryText, Then 文本块按行拼接', () => {
-  const data = {
-    source: { kind: 'user' },
-    content: [{ type: 'text', text: '第一行' }, { type: 'image', attachment: {} }, { type: 'text', text: '第二行' }],
-  }
-  assert.equal(forkRetryText(data), '第一行\n第二行')
-})
-
-test('Given 插件注入/空白/纯图片消息, When forkRetryText, Then 返回 null 不提供重试', () => {
-  assert.equal(forkRetryText({ source: { kind: 'plugin', plugin: 'x' }, content: [{ type: 'text', text: '注入' }] }), null)
-  assert.equal(forkRetryText({ source: { kind: 'user' }, content: [] }), null)
-  assert.equal(forkRetryText({ source: { kind: 'user' }, content: [{ type: 'text', text: '   ' }] }), null)
-  assert.equal(forkRetryText({ source: { kind: 'user' }, content: [{ type: 'image', attachment: {} }] }), null)
-})
-
-test('Given 非对象或畸形 data, When forkRetryText, Then 返回 null 不抛错', () => {
-  assert.equal(forkRetryText(undefined), null)
-  assert.equal(forkRetryText({}), null)
-  assert.equal(forkRetryText({ source: { kind: 'user' } }), null)
 })
 
 // ── 常用提示词:超限裁剪(一次删净)──

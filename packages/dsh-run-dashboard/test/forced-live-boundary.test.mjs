@@ -252,7 +252,7 @@ test('V 档等待:优雅停止到期自动升级强停,stop 在强停上界返�
 for (const force of [false, true]) {
   test(`墙钟先到：${force ? '强制' : '优雅'}信号仍在发送也要落 live，迟到的回执不再推进`, async t => {
     const long = 2 * STOP_BLOCK_BOUND_MS
-    const { service, workspace, stuck, dir } = await makeService({ gracefulMs: long, forceMs: long })
+    const { service, workspace, stuck, dir, dataDir } = await makeService({ gracefulMs: long, forceMs: long })
     const ack = Promise.withResolvers()
     const sent = Promise.withResolvers()
     const now = Date.now
@@ -261,16 +261,26 @@ for (const force of [false, true]) {
       const runId = await startStuck(service, workspace)
       const handle = service.processes.handleOf(runId)
       handle.stopCarrier = () => { sent.resolve(); return ack.promise }
+      const live = Promise.withResolvers()
+      const onChange = id => {
+        if (id === runId && service.recordOf(id)?.state === 'stop-unconfirmed-live') live.resolve()
+      }
+      service.events.on('record-changed', onChange)
+      t.after(() => service.events.off('record-changed', onChange))
       t.mock.method(Date, 'now', () => now() + jump)
       const pending = service.stop({ runId, force })
       await sent.promise
-      jump = 60 * 1000
-      // 等调用方自己的墙钟截止定时器到点(真实定时器不受 Date.now mock 影响)
-      await delay(60)
+      jump = STOP_BLOCK_BOUND_MS
+      // 同步发布先于原子写盘。回执始终扣住，分开验证状态推进和写完即返回。
+      const published = await withUpperBoundDeadline(live.promise, 0)
+      assert.equal(published.timedOut, false, `墙钟到期未发布 live: ${published.elapsed}ms`)
+      await service.store.drainPersist()
       const result = await withUpperBoundDeadline(pending, 0)
       assert.equal(result.timedOut, false, `墙钟到期后仍在等待信号回执: ${result.elapsed}ms`)
       assert.deepEqual(result.value, { ok: true, state: 'stop-unconfirmed-live', outcome: 'stopUnconfirmedLive', reason: null })
       assert.equal(service.recordOf(runId).state, 'stop-unconfirmed-live')
+      const disk = JSON.parse(await readFile(runsPathOf(dataDir), 'utf8'))
+      assert.equal(disk.runs.find(row => row.runId === runId)?.state, 'stop-unconfirmed-live')
       assert.equal(stuck.terminateCalls(), 0)
       ack.reject(new Error('迟到的失败回执'))
       await new Promise(resolve => setImmediate(resolve))
@@ -308,13 +318,13 @@ test('到期零预算复核期间记录已复用，不把下一轮准备改为 l
     const probe = service.processes.probeExit
     t.mock.method(service.processes, 'probeExit', async (id, ms) => {
       if (ms > 0) return probe(id, ms)
-      service.store.reuse(id)
+      service.store.replaceInstance(id, 'replacement')
       return { state: 'unknown', code: null, reason: 'probe-timeout' }
     })
     const reply = await service.stop({ runId, force: true })
     assert.equal(reply.outcome, 'alreadyStopped')
-    assert.equal(reply.reason, 'queued')
-    assert.equal(service.recordOf(runId).state, 'queued')
+    assert.equal(reply.reason, 'not-found')
+    assert.equal(service.recordOf('replacement').state, 'queued')
   } finally {
     stuck.release()
     await service.shutdown()
@@ -322,7 +332,7 @@ test('到期零预算复核期间记录已复用，不把下一轮准备改为 l
   }
 })
 
-test('旧强停回执返回时原 runId 已再次运行，不把新一代判为超时', async t => {
+test('旧强停回执返回时配置已再次运行，不把新一代判为超时', async t => {
   const { service, workspace, stuck, dir } = await makeService()
   try {
     const runId = await startStuck(service, workspace)
@@ -330,13 +340,14 @@ test('旧强停回执返回时原 runId 已再次运行，不把新一代判为�
     t.mock.method(service.processes, 'forceStop', () => ack.promise)
     const pending = service.stop({ runId, force: true })
     const prior = service.recordOf(runId)
-    service.store.update(runId, { runSeq: prior.runSeq + 1 })
+    service.store.replaceInstance(runId, 'replacement')
+    service.store.update('replacement', { state: 'running' })
     ack.resolve({ ok: false, reason: 'force-timeout' })
     const reply = await pending
     assert.equal(reply.outcome, 'alreadyStopped')
-    assert.equal(reply.reason, 'running')
-    assert.equal(service.recordOf(runId).state, 'running')
-    assert.equal(service.recordOf(runId).history, prior.history)
+    assert.equal(reply.reason, 'not-found')
+    assert.equal(service.recordOf('replacement').state, 'running')
+    assert.equal(service.recordOf('replacement').history, prior.history)
   } finally {
     stuck.release()
     await service.shutdown()

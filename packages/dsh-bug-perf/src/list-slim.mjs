@@ -17,6 +17,10 @@ export const KEEP_PROJECTIONS = [
   'subagentTiming',
   'subagent',
   'forkLineage',
+  'workingDirectory',
+  'agentPreset',
+  'agentPresetSelectable',
+  'agentTeam',
 ]
 
 // 缓存有效期:会话增删立即失效,TTL 只兜底标题与运行时状态的漂移。

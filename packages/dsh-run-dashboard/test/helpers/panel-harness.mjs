@@ -144,6 +144,16 @@ export async function loadPlugin({ sessions, workspaces, routes, initialStorage 
   const sseUrls = []
   const sources = []
   const EventSourceStub = eventSourceStub(sseUrls, sources)
+  const busListeners = new Set()
+  const commonToolsStub = {
+    setupCommonTools: () => ({
+      subscribe(listener) {
+        busListeners.add(listener)
+        return () => busListeners.delete(listener)
+      },
+      publish() {},
+    }),
+  }
 
   let entry = null
   // 产物装配时读 window 与 document:用 jsdom 的真实 window,行为与浏览器一致
@@ -165,7 +175,12 @@ export async function loadPlugin({ sessions, workspaces, routes, initialStorage 
       return root
     },
   }
-  const hostRequire = (name) => (name === 'react' ? React : name === 'react-dom/client' ? ReactDOMStub : {})
+  const hostRequire = (name) => {
+    if (name === 'react') return React
+    if (name === 'react-dom/client') return ReactDOMStub
+    if (name === '@mzzsfy/dsh-common-tools/client') return commonToolsStub
+    return {}
+  }
   windowStub.EventSource = EventSourceStub
   dom.window.globalThis.EventSource = EventSourceStub
   run(windowStub, dom.document, hostRequire, {}, {}, fetch, EventSourceStub)
@@ -288,6 +303,13 @@ export async function loadPlugin({ sessions, workspaces, routes, initialStorage 
       await refresh()
     },
     sources,
+    async emitBus(payload) {
+      await React.act(async () => {
+        for (const listener of [...busListeners]) listener(payload)
+      })
+      await refresh()
+    },
+    busListenerCount: () => busListeners.size,
     React,
     Refresh: refresh,
     get pageSession() {

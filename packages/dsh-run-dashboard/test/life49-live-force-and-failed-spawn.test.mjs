@@ -89,8 +89,8 @@ test('ACC-LIFE-49 落 live 后强制停止继续执行但只经探测体现;fail
 
   // 只有下一次会触发探测的调用(list)才推进到已确认终态
   await fx.service.listReport()
-  assert.equal(fx.service.recordOf(runId).state, 'stopped', 'list 的探测把已退出的 live 推进到 stopped')
-  assert.equal(fx.service.recordOf(runId).failureMark ?? null, null)
+  const row = fx.service.recordOf(runId)
+  assert.deepEqual([row.state, row.exitCode, row.failureMark], ['stopped', 9, null], 'list 复探仍认同一实例的强停回执')
 })
 
 test('ACC-LIFE-49 主命令拉起失败落 failed-spawn 且 cleared 为真', async (t) => {

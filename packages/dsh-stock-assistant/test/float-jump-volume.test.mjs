@@ -98,3 +98,33 @@ test('累计量在跨交易日重置时不炸: 相邻差为负的拍按缺量处
   assert.equal(fired, false, '价格只走了 3% 且被重置打断, 不该叫')
   assert.ok(sawVolume === null || sawVolume >= 0, '量能比不能出现负数')
 })
+
+test('刷新间隔变化后判定器改用新采样口径,同一段行情按新拍距判定', () => {
+  const rng = seed => { let state = seed; return () => { state = (state * 1664525 + 1013904223) % 4294967296; return state / 4294967296 } }
+  // 固定样本:3 秒一拍走 4% 斜坡;30 秒口径会把 3 秒拍距当成 30 秒,门槛更钝
+  const random = rng(4), prices = [], volumes = []
+  let price = 10, total = 0
+  for (let index = 0; index < 120; index++) {
+    price *= Math.exp(0.001 * (random() - 0.5) * Math.sqrt(12))
+    total += 1e6 * (0.7 + 0.6 * random())
+    prices.push(price); volumes.push(total)
+  }
+  const base = price
+  for (let index = 1; index <= 60; index++) {
+    total += 1e6 * 2.5 * (0.7 + 0.6 * random())
+    prices.push(base * (1 + 0.04 * index / 60)); volumes.push(total)
+  }
+  const fireTick = (detector, spacing) => {
+    for (let index = 1; index < prices.length; index++) {
+      if (detector.feed({ at: index * spacing, price: prices[index], volume: volumes[index] })?.fire) return index
+    }
+    return null
+  }
+  const config = { ...sensitivityConfig(JUMP_SENSITIVITY.default) }
+  const oldSpacing = fireTick(createJumpDetector({ ...config, spacing: 30_000 }), 3000)
+  const newSpacing = fireTick(createJumpDetector({ ...config, spacing: 3000 }), 3000)
+  assert.notEqual(oldSpacing, newSpacing, '夹具必须对拍距敏感')
+  const switched = createJumpDetector({ ...config, spacing: 30_000 })
+  switched.setSpacing(3000)
+  assert.equal(fireTick(switched, 3000), newSpacing, 'setSpacing 后按新拍距判定')
+})

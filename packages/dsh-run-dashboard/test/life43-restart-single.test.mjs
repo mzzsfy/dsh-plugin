@@ -1,7 +1,7 @@
-// ACC-LIFE-43:同 ID 重启只留一条记录和一个文件,代次递增且新旧输出隔离。
+// ACC-LIFE-43:同配置重启只留一条记录和一个文件，运行编号切换且新旧输出隔离。
 //
 // Given 一个真实临时工作区与隔离数据目录里的同一配置记录
-// When 同 runId 重启,旧进程退出后由新进程接管同一份日志文件
+// When 使用旧编号请求重启，退出后由新编号接管同一份日志文件
 // Then 磁盘上仍只有一条记录、一个日志文件,runSeq 递增,旧代输出从磁盘与日志读取中消失
 
 import { test } from 'node:test'
@@ -73,7 +73,6 @@ const withWorkspace = async (fn) => {
     spawnProcess: (spec) => fake.spawn(spec),
     loadWorkspace: (ws) => store.read(ws),
     scanWorkspace: (ws) => store.scan(ws),
-    inspectWorkspace: (ws) => store.inspect(ws),
     settingsStore,
     workspaceStore: store,
     timings: () => ({ local: { gracefulMs: 300, forceMs: 1500 } }),
@@ -88,7 +87,7 @@ const withWorkspace = async (fn) => {
   }
 }
 
-test('ACC-LIFE-43 同 ID 重启只留一条记录和一个文件,runSeq 递增且新旧输出隔离', async () => {
+test('ACC-LIFE-43 同配置重启换编号且只留一条记录和一个文件，日志换代隔离', async () => {
   await withWorkspace(async ({ service, workspace, dataDir }) => {
     const saved = await service.saveConfig({
       workspace,
@@ -129,24 +128,26 @@ test('ACC-LIFE-43 同 ID 重启只留一条记录和一个文件,runSeq 递增�
     try {
       const restarted = await service.restart(started.runId, { workspace })
       assert.equal(restarted.ok, true, JSON.stringify(restarted))
-      assert.equal(restarted.runId, started.runId, '重启复用同一条记录和 runId')
+      assert.notEqual(restarted.runId, started.runId)
+      assert.equal(restarted.previousRunId, started.runId)
       assert.equal(restarted.state, 'stopping', '受理时进入重启停止段')
       assert.equal(restarted.restartTransaction, 'stopping', '受理时重启事务处于停止段')
 
       const current = await waitValue(() => {
-        const candidate = service.recordOf(started.runId)
+        const candidate = service.recordOf(restarted.runId)
         if (candidate?.state === 'running' && candidate.runSeq === 2) return candidate
         return null
       })
-      assert.ok(current !== null, `重启后必须重新进入 running 并切换代次: ${JSON.stringify(service.recordOf(started.runId))}`)
-      assert.equal(current.runId, started.runId, '同 ID 重启后仍是同一条记录')
+      assert.ok(current !== null, `重启后必须重新进入 running 并切换代次: ${JSON.stringify(service.recordOf(restarted.runId))}`)
+      assert.equal(current.runId, restarted.runId)
+      assert.equal(service.recordOf(started.runId), null)
       assert.equal(current.configId, CONFIG_ID)
       assert.equal(current.runSeq, 2, 'runSeq 从 1 递增到 2')
       assert.equal(current.cleared, true, '第二代已通过清空点')
       assert.notEqual(current.startedAt, first.startedAt, '第二代 startedAt 另行记录')
 
       const secondPage = await waitValue(async () => {
-        const page = await service.readLog({ runId: started.runId })
+        const page = await service.readLog({ runId: restarted.runId })
         const line = page.ok === true ? lineWithPrefix(page.lines, 'LIFE43-new-') : null
         return line === null ? null : { page, line }
       })
@@ -159,7 +160,8 @@ test('ACC-LIFE-43 同 ID 重启只留一条记录和一个文件,runSeq 递增�
       assert.equal(secondPage.page.lines.some((line) => line.text.includes(oldLine)), false, '旧代行不能出现在新代读取中')
       assert.equal(secondPage.page.lines.some((line) => line.text === newLine), true, '新代行可见')
 
-      const stale = await service.readLog({ runId: started.runId, beforeLine: 1, runSeq: 1 })
+      assert.equal((await service.readLog({runId: started.runId})).ok, false)
+      const stale = await service.readLog({ runId: restarted.runId, beforeLine: 1, runSeq: 1 })
       assert.equal(stale.ok, false, JSON.stringify(stale))
       assert.equal(stale.code, 'log/invalid-cursor', '旧代游标必须失效')
       assert.equal(stale.runSeq, 2, '失效响应回带当前代次')
@@ -172,13 +174,13 @@ test('ACC-LIFE-43 同 ID 重启只留一条记录和一个文件,runSeq 递增�
       assert.equal(listResult.ok, true, JSON.stringify(listResult))
       const rows = listResult.runs.filter((item) => item.configId === CONFIG_ID && item.workspace === workspace)
       assert.equal(rows.length, 1, 'list 只返回同 ID 一条记录')
-      assert.equal(rows[0].runId, started.runId)
+      assert.equal(rows[0].runId, restarted.runId)
       assert.equal(rows[0].runSeq, 2)
 
       const runsDoc = JSON.parse(await readFile(join(dataDir, 'runs.json'), 'utf8'))
       const persisted = runsDoc.runs.filter((record) => record.configId === CONFIG_ID && record.workspace === workspace)
       assert.equal(persisted.length, 1, 'runs.json 只留一条同 ID 记录')
-      assert.equal(persisted[0].runId, started.runId)
+      assert.equal(persisted[0].runId, restarted.runId)
       assert.equal(persisted[0].runSeq, 2, '磁盘记录体现新代次')
 
       const logsDir = join(dataDir, 'logs')
@@ -186,11 +188,11 @@ test('ACC-LIFE-43 同 ID 重启只留一条记录和一个文件,runSeq 递增�
       assert.deepEqual(logFiles, [`${CONFIG_ID}.log`], '日志目录只有一个同 ID 文件')
 
       assert.equal(
-        await waitFor(() => frames.some((frame) => frame.kind === FRAME_KINDS.OUTPUT && frame.runId === started.runId && frame.runSeq === 2)),
+        await waitFor(() => frames.some((frame) => frame.kind === FRAME_KINDS.OUTPUT && frame.runId === restarted.runId && frame.runSeq === 2)),
         true,
-        `重启后应收到第二代输出帧: ${JSON.stringify(frames.filter((frame) => frame.runId === started.runId && frame.kind === FRAME_KINDS.OUTPUT))}`,
+        `重启后应收到第二代输出帧: ${JSON.stringify(frames.filter((frame) => frame.runId === restarted.runId && frame.kind === FRAME_KINDS.OUTPUT))}`,
       )
-      const newFrame = frames.find((frame) => frame.kind === FRAME_KINDS.OUTPUT && frame.runId === started.runId && frame.runSeq === 2)
+      const newFrame = frames.find((frame) => frame.kind === FRAME_KINDS.OUTPUT && frame.runId === restarted.runId && frame.runSeq === 2)
       assert.ok(newFrame !== undefined, '重启后应收到第二代输出帧')
       assert.equal(newFrame.text.includes(newLine), true, '第二代帧携带新输出')
       assert.equal(newFrame.text.includes(oldLine), false, '第二代帧不能携带旧输出')

@@ -28,7 +28,7 @@ const EXPECTED_ABANDON = {
   failureMark: 'failed-exit',
   failureStage: '退出',
   failureDetail: '用户放弃确认，退出未被确认',
-  exitCode: null,
+  exitCode: -1,
 }
 
 function makeStuckProcess() {

@@ -58,8 +58,8 @@ test('结束提示判据:隐藏 + 开关关闭 + 进入已确认终态,给;其�
   assert.equal(endNoticeOf({ before: null, after: record('exited'), config: hidden, loadedPath: '/w' }), null)
 })
 
-test('结束提示:四种异常态期间不给;目标不可访问照常给', () => {
-  for (const anomaly of [ANOMALY.STORE_CORRUPTED, ANOMALY.CONFIG_CORRUPTED, ANOMALY.MIGRATION_FAILED, ANOMALY.MIGRATION_COLLISION]) {
+test('结束提示:配置或运行记录损坏期间不给;目标不可访问照常给', () => {
+  for (const anomaly of [ANOMALY.STORE_CORRUPTED, ANOMALY.CONFIG_CORRUPTED]) {
     assert.equal(endNoticeOf({ before: record('running'), after: record('exited'), config: hidden, loadedPath: '/w', anomaly }), null, anomaly)
   }
   assert.ok(endNoticeOf({ before: record('running'), after: record('exited'), config: hidden, loadedPath: '/w', anomaly: ANOMALY.TARGET_UNREACHABLE }) !== null, '目标不可访问照常给')

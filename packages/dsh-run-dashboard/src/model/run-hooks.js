@@ -1,12 +1,14 @@
 // 启动前任务(UI-03)的纯模型:hooks 校验与扁平执行计划。
-// 契约:.work/run-dashboard-reference/idea-targets/sdk-profiles.md(启动前只提供三种操作)、ui.md UI-03。
 // 不执行命令、不拉起进程:这里只产出有序步骤,执行、超时默认值与取消归执行器。
-// hooks 存在时旧字段(build/beforeRun)一律忽略;未设置时按旧字段转换,空字符串脚本步骤保留。
 
 import { resolveProfileRun, resolveSdkCommand, sdkProfileOf } from './sdk-profile.js'
-import { validateBuildShape } from '../lib/prepare.mjs'
 
-const HOOK_KINDS = Object.freeze(['build', 'reference', 'script'])
+const HOOK_FIELDS = {
+  build: ['kind', 'command', 'args', 'cwd', 'timeoutMs'],
+  reference: ['kind', 'configId'],
+  script: ['kind', 'command'],
+}
+const FILE_FIELDS = ['kind', 'file', 'interpreter', 'interpreterArgs', 'args']
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
 const fail = (field, reason) => ({ ok: false, field, reason })
@@ -14,6 +16,7 @@ const failWith = (field, reason, detail) => ({ ok: false, field, reason, detail 
 const chainTextOf = (chain) => chain.join(' → ')
 const commandMissing = (command) => typeof command !== 'string' || command.trim() === ''
 const cwdOf = (config) => config.options?.cwd
+const invalidArgs = values => !Array.isArray(values) || values.some(value => typeof value !== 'string' || value.includes('\0'))
 
 /**
  * 校验 hooks 数组的形状。通过返回 {ok:true};失败返回 {ok:false,field,reason},field 定位到 hooks[i] 及其子字段。
@@ -25,26 +28,35 @@ export function validateHooks(hooks) {
   for (const [index, item] of hooks.entries()) {
     const at = `hooks[${index}]`
     if (!isObject(item)) return fail(at, 'shape')
-    if (!HOOK_KINDS.includes(item.kind)) return fail(`${at}.kind`, 'unknown-kind')
+    if (typeof item.kind !== 'string' || !Object.hasOwn(HOOK_FIELDS, item.kind)) return fail(`${at}.kind`, 'unknown-kind')
+    const file = item.kind === 'script' && Object.hasOwn(item, 'file')
+    if (file && Object.hasOwn(item, 'command')) return fail(`${at}.command`, 'ambiguous-script')
+    const fields = file ? FILE_FIELDS : HOOK_FIELDS[item.kind]
+    const unknown = Object.keys(item).find(key => !fields.includes(key))
+    if (unknown !== undefined) return fail(`${at}.${unknown}`, 'unknown-field')
     if (item.kind === 'build') {
       // 构建最多一次:第二次出现就地定位
       if (buildSeen) return fail(at, 'duplicate-build')
       buildSeen = true
+      if (Object.keys(item).length === 1) continue
+      if (commandMissing(item.command)) return fail(`${at}.command`, 'empty')
+      if (item.command.includes('\0')) return fail(`${at}.command`, 'shape')
+      if (item.args !== undefined && invalidArgs(item.args)) return fail(`${at}.args`, 'shape')
+      if (item.cwd !== undefined && (typeof item.cwd !== 'string' || item.cwd.includes('\0'))) return fail(`${at}.cwd`, 'shape')
+      if (item.timeoutMs !== undefined && (!Number.isSafeInteger(item.timeoutMs) || item.timeoutMs <= 0)) return fail(`${at}.timeoutMs`, 'range')
     }
     if (item.kind === 'reference') {
       if (typeof item.configId !== 'string') return fail(`${at}.configId`, 'shape')
-      if (item.configId === '') return fail(`${at}.configId`, 'empty')
+      if (!item.configId.trim()) return fail(`${at}.configId`, 'empty')
     }
-    if (item.kind === 'script' && Object.hasOwn(item, 'file')) {
-      if (Object.hasOwn(item, 'command')) return fail(`${at}.command`, 'ambiguous-script')
+    if (file) {
       for (const key of ['file', 'interpreter']) {
         if (commandMissing(item[key]) || /[\r\n\0]/.test(item[key])) return fail(`${at}.${key}`, 'shape')
       }
       for (const key of ['interpreterArgs', 'args']) {
-        const values = item[key]
-        if (values !== undefined && (!Array.isArray(values) || values.some(value => typeof value !== 'string' || value.includes('\0')))) return fail(`${at}.${key}`, 'shape')
+        if (item[key] !== undefined && invalidArgs(item[key])) return fail(`${at}.${key}`, 'shape')
       }
-    } else if (item.kind === 'script' && typeof item.command !== 'string') return fail(`${at}.command`, 'shape')
+    } else if (item.kind === 'script' && (typeof item.command !== 'string' || item.command.includes('\0'))) return fail(`${at}.command`, 'shape')
   }
   return { ok: true }
 }
@@ -71,33 +83,17 @@ export function planHooks(config, configs, settings) {
 
 // 单个配置的准备步骤;chain 是当前展开路径上的 configId,供循环判定与链路呈现
 function planOf(config, ctx, chain) {
-  if (Array.isArray(config.hooks)) {
-    const shape = validateHooks(config.hooks)
-    if (shape.ok === false) return { ...shape, detail: chainTextOf(chain) }
-    const steps = []
-    for (const [index, item] of config.hooks.entries()) {
-      const planned = stepsOfHook(item, index, config, ctx, chain)
-      if (planned.ok === false) return planned
-      steps.push(...planned.steps)
-    }
-    return { ok: true, steps }
+  for (const key of ['build', 'beforeRun']) {
+    if (Object.hasOwn(config, key)) return failWith(key, 'unknown-field', chainTextOf(chain))
   }
-  return planLegacy(config, ctx, chain)
-}
-
-// 旧字段转换:build 一步在前,beforeRun 每个字符串一条脚本步骤(与编辑器 hooksOfDraft 同一优先级)
-function planLegacy(config, ctx, chain) {
+  const { hooks = [] } = config
+  const shape = validateHooks(hooks)
+  if (!shape.ok) return { ...shape, detail: chainTextOf(chain) }
   const steps = []
-  if (config.build !== undefined && config.build !== null) {
-    const shape = validateBuildShape(config.build)
-    if (shape.ok === false) return failWith(shape.field, 'shape-invalid', chainTextOf(chain))
-    steps.push(stepOf(config, 'build', config.build.command, config.build.args, config.build.cwd ?? cwdOf(config), config.build.timeoutMs))
-  }
-  const beforeRun = Array.isArray(config.beforeRun) ? config.beforeRun : []
-  for (const [index, line] of beforeRun.entries()) {
-    // 执行器把每一项都当命令行送进目标:非字符串在计划期就拒绝,不留给执行期出垃圾
-    if (typeof line !== 'string') return failWith(`beforeRun[${index}]`, 'shape', chainTextOf(chain))
-    steps.push(stepOf(config, 'script', line, [], cwdOf(config), undefined))
+  for (const [index, item] of hooks.entries()) {
+    const planned = stepsOfHook(item, index, config, ctx, chain)
+    if (!planned.ok) return planned
+    steps.push(...planned.steps)
   }
   return { ok: true, steps }
 }
@@ -109,16 +105,15 @@ function stepsOfHook(item, index, config, ctx, chain) {
     return { ok: true, steps: [{ ...stepOf(config, 'script', item.interpreter, args, cwdOf(config), undefined), fileScript: true }] }
   }
   if (item.kind === 'script') return { ok: true, steps: [stepOf(config, 'script', item.command, [], cwdOf(config), undefined)] }
-  if (item.kind === 'build') return buildStepsOf(at, config, ctx, chain)
+  if (item.kind === 'build') return buildStepsOf(item, at, config, ctx, chain)
   return referenceStepsOf(item, at, config, ctx, chain)
 }
 
-// 构建一步:优先用配置自带的显式构建设置,否则解析当前 SDK profile 的编译命令
-function buildStepsOf(at, config, ctx, chain) {
-  if (config.build !== undefined && config.build !== null) {
-    const shape = validateBuildShape(config.build)
-    if (shape.ok === false) return failWith(shape.field, 'shape-invalid', chainTextOf(chain))
-    return { ok: true, steps: [stepOf(config, 'build', config.build.command, config.build.args, config.build.cwd ?? cwdOf(config), config.build.timeoutMs)] }
+// 只有模板步骤解析 SDK 编译命令，自定义命令不能被改写成 SDK 安装目录下的程序。
+function buildStepsOf(item, at, config, ctx, chain) {
+  if (Object.hasOwn(item, 'command')) {
+    const step = stepOf(config, 'build', item.command, item.args, item.cwd ?? cwdOf(config), item.timeoutMs)
+    return { ok: true, steps: [{ ...step, explicitBuild: true }] }
   }
   if (!config.sdkProfileId) return failWith(at, 'build-unavailable', chainTextOf(chain))
   const profile = sdkProfileOf(ctx.settings, config.sdkProfileId)

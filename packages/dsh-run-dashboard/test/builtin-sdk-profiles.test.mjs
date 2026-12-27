@@ -5,7 +5,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { BUILTIN_SDK_PROFILES } from '../src/model/builtin-sdk-profiles.js'
-import { validateSdkProfile, resolveSdkCommand } from '../src/model/sdk-profile.js'
+import { validateSdkProfile, resolveSdkCommand, sdkCatalog, syncTargetError } from '../src/model/sdk-profile.js'
+import { resolveConfigTarget } from '../src/lib/targets.mjs'
+import { draftFromProfile, profileOfDraft } from '../src/client-sdk-profiles.js'
 
 const profileOf = (id) => BUILTIN_SDK_PROFILES.find((profile) => profile.id === id)
 const expectArgs = (id, stage, values, expected) => {
@@ -14,7 +16,7 @@ const expectArgs = (id, stage, values, expected) => {
 }
 
 test('目录结构:全部通过同一份模型校验且为冻结的内置条目', () => {
-  assert.equal(BUILTIN_SDK_PROFILES.length, 34)
+  assert.equal(BUILTIN_SDK_PROFILES.length, 35)
   for (const profile of BUILTIN_SDK_PROFILES) {
     assert.deepEqual(validateSdkProfile(profile), { ok: true }, profile.id)
     assert.equal(profile.builtin, true, profile.id)
@@ -29,6 +31,58 @@ test('目录结构:标识唯一且简短', () => {
   const ids = BUILTIN_SDK_PROFILES.map((profile) => profile.id)
   assert.equal(new Set(ids).size, ids.length)
   for (const id of ids) assert.match(id, /^[a-z][a-z0-9-]*$/)
+})
+
+test('rsync:本地源与 SSH 目的地保留参数边界，只更新文件，不删除远端多余文件', () => {
+  const source = './my api/'
+  const destination = 'deploy@build-box:/srv/my api/'
+  const defaults = ['rsync', '-rtci', '--protect-args', '--exclude=.*', '--exclude=node_modules/', '--exclude=__pycache__/',
+    '--exclude=venv/', '--exclude=*.pem', '--exclude=*.key', '--exclude=*.p12', '--exclude=*.pfx', '--exclude=*.ppk',
+    '--exclude=id_rsa', '--exclude=id_dsa', '--exclude=id_ecdsa', '--exclude=id_ed25519', '--exclude=id_ecdsa_sk', '--exclude=id_ed25519_sk']
+  expectArgs('rsync', 'version', {}, ['rsync', '--version'])
+  expectArgs('rsync', 'run', { source, destination }, [...defaults, '--', source, destination])
+  expectArgs('rsync', 'run', { source, destination, exclude: '' }, [...defaults, '--', source, destination])
+  expectArgs('rsync', 'run', { source: 'id_parser.go', destination: 'build-box:/srv/api' }, [...defaults, '--', 'id_parser.go', 'build-box:/srv/api/'])
+  const exclude = ['*.log', 'local files/', '--delete']
+  expectArgs('rsync', 'run', { source: 'app.go', destination: 'box:/srv/demo/', exclude }, [
+    ...defaults, '--exclude=*.log', '--exclude=local files/', '--exclude=--delete', '--', 'app.go', 'box:/srv/demo/',
+  ])
+  assert.equal(profileOf('rsync').build, undefined)
+})
+
+test('rsync:复制为自定义模板后排除项仍是模式而非选项或额外源', () => {
+  const copy = profileOfDraft({ ...draftFromProfile(profileOf('rsync')), id: 'my-sync' })
+  const values = { source: './src/', destination: 'box:/srv/demo/', exclude: ['tmp/', '--delete'] }
+  const result = resolveSdkCommand(copy, 'run', values)
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.args.slice(-5), ['--exclude=tmp/', '--exclude=--delete', '--', './src/', 'box:/srv/demo/'])
+  assert.match(syncTargetError(copy, { type: 'ssh' }), /请选择本机/)
+})
+
+test('rsync:拒绝拉取、本地覆盖、越界及不明确的 SSH 目标', () => {
+  const values = { source: './', destination: 'box:/srv/api/' }
+  for (const [field, invalid] of Object.entries({
+    source: ['box:/src/', 'C:/src/', '/src/', '../src/', 'api/../../tmp', ' ', '${workspaceFolder}/', './.ssh/', 'api/node_modules/pkg/', 'api/id_rsa', 'api/test.pem'],
+    destination: ['user@box', '/tmp/local', 'C:/src/', 'box::module', '-bad:/srv/api', 'box:/', 'box:/srv/../', 'box:/a\nb'],
+    exclude: [[''], ['x\ny'], ['!'], ['+ *.key'], ['- *.key'], ['${workspaceFolderBasename}'], [1], 'oops'],
+  })) for (const value of invalid) {
+    const result = resolveSdkCommand(profileOf('rsync'), 'run', { ...values, [field]: value })
+    assert.equal(result.ok, false, String(value))
+    assert.equal(result.field, field)
+  }
+})
+
+test('rsync:远程实例不能让内置同步改在远端运行，同名已有用户模板不受影响', () => {
+  const settings = { targets: [{ type: 'docker-local', image: 'test', targetId: 'box' }],
+    sdks: [{ sdkId: 'bound', type: 'rsync', binDir: '/bin', targetId: 'box' }] }
+  const config = { sdkProfileId: 'rsync', sdkId: 'bound' }
+  assert.match(resolveConfigTarget(settings, config).reason, /请选择本机/)
+  const custom = { schemaVersion: 1, id: 'rsync', name: '已有自定义', run: { executable: 'custom', args: [{ spread: 'exclude' }] },
+    fields: [{ id: 'exclude', name: '参数', type: 'args' }] }
+  settings.sdkProfiles = sdkCatalog([custom])
+  const profile = settings.sdkProfiles.find(item => item.id === 'rsync')
+  assert.deepEqual(resolveSdkCommand(profile, 'run', { exclude: ['a', 'b'] }), { ok: true, command: 'custom', args: ['a', 'b'] })
+  assert.equal(resolveConfigTarget(settings, config).ok, true)
 })
 
 test('java:主类运行按 类路径→JVM 参数→主类→程序参数 顺序,javac 编译输出类目录', () => {

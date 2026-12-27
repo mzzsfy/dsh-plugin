@@ -1,7 +1,7 @@
 // 配置编辑器的纯逻辑与视图层。不碰 DOM,node 里可直接测;client-editor.js 只做接线。
 //
 // 第 3 节的落地点:
-//   1. 入口可用性(封闭:正常与全局设置损坏可用、.vscode 不可写可用、其余四种异常态置灰)
+//   1. 入口可用性(正常与全局设置损坏可用、.vscode 不可写时只读)
 //   2. 左栏顺序、分组、隐藏、取消隐藏;右栏详情按类型分区
 //   3. 保存的最终动作决定选择(新建/另存为切到新 configId;修改已有不变)
 //   4. 覆盖横幅与连续冲突计数
@@ -12,9 +12,6 @@ import {
   CONFLICT_LIMIT,
   COPY_NAME_LIMIT,
   emptyConflictState,
-  overwriteNotice,
-  registerConflict,
-  reloadOnly,
   resetConflicts,
 } from './editor-util.js'
 
@@ -26,8 +23,6 @@ export const PHASE = Object.freeze({
   SETTINGS_CORRUPTED: 'settings-corrupted',
   STORAGE_READONLY: 'storage-path-readonly',
   RUN_STORE_CORRUPTED: 'run-store-corrupted',
-  MIGRATION_FAILED: 'migration-failed',
-  MIGRATION_COLLISION: 'migration-collision',
   CONFIG_CORRUPTED: 'config-corrupted',
   WORKSPACE_UNREADABLE: 'workspace-unreadable',
   NO_WORKSPACE: 'no-workspace',
@@ -36,8 +31,6 @@ export const PHASE = Object.freeze({
 // 第 6 节「配置编辑器入口」的悬停文案,封闭
 export const ENTRY_HOVER = Object.freeze({
   'config-corrupted': '配置读不出来，打开会再次读取并再次失败',
-  'migration-failed': '配置尚未迁移完成',
-  'migration-collision': '配置尚未迁移完成',
   'run-store-corrupted': '运行记录文件损坏，修复后重新加载再新建',
   'workspace-unreadable': '工作区不可访问',
 })
@@ -56,9 +49,6 @@ export function entryStateOf(phase) {
       return { visible: true, enabled: true, hover: null, saveDisabled: true, saveHover: '.vscode 目录不可写' }
     case 'run-store-corrupted':
       return { visible: true, enabled: false, hover: ENTRY_HOVER['run-store-corrupted'], keepVisible: true }
-    case 'migration-failed':
-    case 'migration-collision':
-      return { visible: false, enabled: false, hover: ENTRY_HOVER[phase] }
     case 'config-corrupted':
       return { visible: false, enabled: false, hover: ENTRY_HOVER['config-corrupted'] }
     case 'workspace-unreadable':
@@ -129,20 +119,17 @@ export const SECTION_OF_FIELD = Object.freeze({
   group: 'list',
   order: 'list',
   hidden: 'list',
-  build: 'lifecycle',
-  beforeRun: 'lifecycle',
+  hooks: 'lifecycle',
 })
 
 export const FIELDS_OF_SECTION = Object.freeze({
   task: ['label', 'command', 'args', 'options.cwd', 'options.env'],
   target: ['targetId'],
   list: ['group', 'order', 'hidden'],
-  lifecycle: ['build', 'beforeRun', 'build.command', 'build.args', 'build.cwd', 'build.timeoutMs'],
+  lifecycle: ['hooks'],
 })
 
-// build / beforeRun 的说明:标准输入与伪终端两句话是产品要求写死的
-export const BUILD_HELP = '构建:启动前先跑一次这条命令,失败则不启动。命令必填,参数一行一个,目录与超时可不填。准备命令不能是交互式的（标准输入接空）。未分配伪终端，输出可能被缓冲。'
-export const BEFORE_RUN_HELP = '前置命令:逐条在启动前执行,任一失败则不启动。准备命令不能是交互式的（标准输入接空）。未分配伪终端，输出可能被缓冲。'
+export const HOOKS_HELP = '启动前按顺序执行，任一步骤失败则不启动。准备命令不能是交互式的（标准输入接空）。未分配伪终端，输出可能被缓冲。'
 
 export const ENV_EDITOR_LABEL = '环境变量'
 export const ENV_EDITOR_HELP = '只覆盖本配置的变量，其他变量继承自运行环境。'
@@ -221,19 +208,17 @@ export function payloadOfDraft(draft) {
     },
     group: draft.group === '' || draft.group === undefined ? null : draft.group,
     hidden: draft.hidden === true,
-    build: Array.isArray(draft.build?.args) ? { ...draft.build, args: [...draft.build.args] } : draft.build ?? null,
-    beforeRun: Array.isArray(draft.beforeRun) ? draft.beforeRun : [],
     ...sdkFields,
   }
   // SDK 实例自带执行环境，配置只保存实例引用，不再提交环境引用。
   if (sdkFields.sdkId === undefined) {
     payload.targetId = draft.targetId === '' || draft.targetId === undefined ? null : draft.targetId
   }
-  if (Array.isArray(draft.hooks)) payload.hooks = draft.hooks.map((item) => ({ ...item }))
+  if (Array.isArray(draft.hooks)) payload.hooks = structuredClone(draft.hooks)
   return payload
 }
 
-// 服务端给的配置 → 编辑器草稿(空命令的迁移降级配置保留为空,不替用户编一个字)
+// 服务端给的配置 → 编辑器草稿
 export function draftOf(config) {
   const sdkProfileId = sdkProfileIdOf(config?.sdkProfileId)
   const sdkId = sdkIdOf(config?.sdkId)
@@ -248,9 +233,7 @@ export function draftOf(config) {
     group: config?.group ?? '',
     order: config?.order ?? null,
     hidden: config?.hidden === true,
-    build: config?.build ?? null,
-    beforeRun: Array.isArray(config?.beforeRun) ? [...config.beforeRun] : [],
-    ...(Array.isArray(config?.hooks) ? { hooks: config.hooks.map((item) => ({ ...item })) } : {}),
+    ...(Array.isArray(config?.hooks) ? { hooks: structuredClone(config.hooks) } : {}),
     ...(sdkId === null ? {} : { sdkId }),
     ...(sdkProfileId === null ? {} : { sdkProfileId, sdkValues: sdkValuesOf(config?.sdkValues) }),
   }
@@ -264,7 +247,7 @@ export const linesToArgs = (lines) => (lines ?? []).map((line) => (typeof line =
 export function applyEdit(draft, patch) {
   const next = { ...draft, ...patch }
   if (patch.hooks !== undefined) {
-    next.hooks = Array.isArray(patch.hooks) ? patch.hooks.map((item) => ({ ...item })) : []
+    next.hooks = structuredClone(patch.hooks)
   }
   // 显式 null 表示解除实例引用:更新时省略 sdkId 会沿用旧值,所以解除时写显式 null。
   // 空串同样视为解除,但只清掉草稿里的值,不落显式 null(与旧语义一致)。
@@ -399,33 +382,12 @@ export const NO_SELECTION_TEXT = '未选中'
 
 // ---------- 冲突与覆盖 ----------
 
-// 打开期间磁盘变了:给横幅与两个动作
-export function conflictBannerOf({ selectedId, selectedChanged }) {
-  return {
-    kind: 'conflict',
-    text: '配置文件已被外部修改',
-    files: ['tasks.json', 'dsh-tasks.json'],
-    actions: ['reload', 'overwrite'],
-    highlightSelected: selectedChanged.includes(selectedId),
-  }
-}
-
-// 用户每选一次覆盖算一轮;第二轮之后只允许重新加载
-export function afterOverwriteChoice(state) {
-  const conflict = registerConflict(state.conflict)
-  return { conflict, banner: { kind: 'conflict', actions: reloadOnly(conflict) ? ['reload'] : ['reload', 'overwrite'] } }
-}
-
-export const overwriteAllowed = (state) => state.banner?.actions?.includes('overwrite') === true
-
-// 覆盖的两次确认文案:丢弃的外部改动、被删除任务的数量与可能被占用的任务名
-export function confirmOverwriteText({ diff, restoredCount, protectedLabels, syntaxError }) {
-  const parts = [overwriteNotice({ restoredCount, syntaxError })]
+export function confirmOverwriteText({ diff, canOverwrite }) {
+  const parts = [canOverwrite
+    ? '覆盖将写入当前草稿和待保存的排序，可能替换这些字段上的外部改动，包括 Agent 的保存。其他用户任务会保留。'
+    : '未写入草稿。请先保留草稿内容，再重新加载。']
   const files = diff?.files ?? []
   if (files.length > 0) parts.push(`涉及的文件：${files.join('、')}`)
-  if ((protectedLabels ?? []).length > 0) {
-    parts.push(`以下任务名已被用户任务占用，不会被替换：${protectedLabels.join('、')}`)
-  }
   return parts.join('\n')
 }
 
@@ -454,7 +416,7 @@ export function saveFailureOf(result) {
     return { kind: 'field', parameter: result.parameter ?? null, reason: result.reason ?? null, locked: false }
   }
   if (result?.code === 'config/conflict' || result?.code === 'config/externally-modified') {
-    return { kind: 'conflict', locked: false }
+    return { kind: 'conflict', locked: false, ...(result.diff ? { diff: result.diff } : {}) }
   }
   if (result?.code === 'config/not-found') {
     // 打开期间配置被别处删除:编辑器保持打开,给出「另存为新配置」
@@ -510,12 +472,14 @@ export function rebuildPromptOf(state) {
 // ---------- 复制 ----------
 
 // 复制是立即写盘的独立操作:成功后刷新编辑器自己的外部修改基准,选择不变
-export function afterDuplicate(state, { config, base }) {
+export function afterDuplicate(state, { config, base, revision }) {
   return {
     ...state,
     configs: [...state.configs, config],
     drafts: new Map(state.drafts).set(config.configId, draftOf(config)),
-    base: base ?? state.base,
+    base,
+    revision,
+    saveError: null,
   }
 }
 

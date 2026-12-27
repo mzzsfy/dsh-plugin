@@ -94,14 +94,14 @@ test('正常卸载确认本机进程树已空，下一宿主能复用配置，�
     assert.equal(second.recordOf(runId).state, 'failed-exit')
     const again = await second.start({ configId: 'c-replay', workspace })
     assert.equal(again.ok, true)
-    assert.equal(again.runId, runId)
+    assert.notEqual(again.runId, runId)
   } finally { await second.shutdown() }
-  saved.runs[0].runSeq++
+  saved.runs[0].runId = 'another-instance'
   await writeFile(path, JSON.stringify(saved))
   const third = make()
   try {
     await third.init()
-    assert.equal(third.recordOf(runId).state, 'stop-unconfirmed-live')
+    assert.equal(third.recordOf('another-instance').state, 'stop-unconfirmed-live')
   } finally { await third.shutdown() }
 })
 

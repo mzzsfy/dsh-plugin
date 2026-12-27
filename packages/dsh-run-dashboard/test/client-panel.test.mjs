@@ -235,7 +235,10 @@ test('ACC-WS-02 无工作区可停止其他工作区记录且无配置入口', a
   const doc = plugin.document
   await plugin.click(doc.querySelector('.rd-ball'))
   assert.ok(doc.querySelector('[data-role="no-workspace"]'))
-  await plugin.click(doc.querySelector('.rd-row'))
+  const other = doc.querySelector('[data-role="other-header"]')
+  assert.equal(other.getAttribute('aria-expanded'), 'false')
+  await plugin.click(other)
+  await plugin.click(doc.querySelector('.rd-row[data-run-id="outside"]'))
   assert.doesNotMatch(textOf(doc), /新建配置|编辑配置/)
   assert.equal(doc.querySelector('[data-action="start"]:enabled,[data-action="restart"]:enabled'), null)
   const stop = doc.querySelector('[data-action="stop"]')
@@ -257,6 +260,10 @@ test('ACC-WS-05 无工作区提示位于列表顶部且保留其他工作区记�
   const hint = pane.querySelector('[data-role="no-workspace"]')
   assert.equal(hint.parentElement.firstElementChild, hint)
   assert.match(hint.textContent, /打开一个工作区/)
+  const other = pane.querySelector('[data-role="other-header"]')
+  assert.equal(other.querySelector('.rd-group__title').textContent, '其他工作区(1)')
+  assert.ok(hint.compareDocumentPosition(other) & 4)
+  await plugin.click(other)
   assert.match(pane.textContent, /remote-task/)
   assert.ok(hint.compareDocumentPosition(pane.querySelector('.rd-row')) & 4)
 })
@@ -342,7 +349,7 @@ test('全局订阅:重连先重放 /runs 再并入残留帧,选择随之校正',
   const rowNode = plugin.document.querySelector('.rd-list .rd-row')
   assert.ok(rowNode !== null, '记录行在')
   await plugin.click(rowNode)
-  assert.notEqual(plugin.document.querySelector('.rd-log-pane .rd-empty'), null, '日志面板已打开')
+  assert.notEqual(plugin.document.querySelector('.rd-log-pane'), null, '日志面板已打开')
 
   // 断开再连上:先重放,重放期间到达的帧记残留
   phase = 'reconnect'
@@ -1302,7 +1309,7 @@ test('编辑器:顶部运行配置定位选中的本地配置，不受其他行�
 // 编辑器覆盖/另存/字段错误/复制:全部走真实挂载,失败态从服务端契约回来
 const failureRoutes = (configs, saveReply) => ({ path }) => {
   if (path === '/editor') {
-    return { ok: true, workspace: { id: WS_A.workspaceId, path: '/work/a', title: '工作区 A' }, base: null, revision: 3, configs, groups: [], targets: [], sdks: [], writable: true }
+    return { ok: true, workspace: { id: WS_A.workspaceId, path: '/work/a', title: '工作区 A' }, base: { ledger: { configs }, tasks: [] }, revision: 3, configs, groups: [], targets: [], sdks: [], writable: true }
   }
   if (path === '/editor/save') return saveReply
   if (path === '/editor/duplicate') return saveReply
@@ -1354,12 +1361,15 @@ test('编辑器:配置已被删除时出现「另存为新配置」并能提交'
 })
 
 test('编辑器:复制后编辑器保持打开,原选择与草稿保留,基准取本次响应', async (t) => {
-  const duplicated = { configId: 'cfg-a-copy', name: '已有配置(副本)', label: '已有配置', command: 'node', order: 1 }
+  const duplicated = { configId: 'cfg-a-copy', label: '已有配置 副本', command: 'node', order: 1 }
+  const before = { ledger: { configs: existingConfig }, tasks: [] }
+  const after = { ledger: { configs: [...existingConfig, duplicated] }, tasks: [{ label: duplicated.label, command: 'node' }] }
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
     workspaces: workspacesState(WS_A, WS_B),
     routes: ({ path }) => {
-      if (path === '/editor/duplicate') return { ok: true, config: duplicated, revision: 6, base: { configIdPaper: 'paper-1' } }
+      if (path === '/editor') return { ok: true, configs: existingConfig, revision: 5, base: before }
+      if (path === '/editor/duplicate') return { ok: true, config: duplicated, revision: 6, base: after }
       if (path === '/editor/save') return { ok: true, configId: 'cfg-a-copy', revision: 7, base: null }
       return failureRoutes(existingConfig, { ok: true })({ path })
     },
@@ -1375,13 +1385,14 @@ test('编辑器:复制后编辑器保持打开,原选择与草稿保留,基准�
   const dup = plugin.calls.find((call) => call.path === '/editor/duplicate')
   assert.ok(dup !== undefined, '发出复制请求')
   assert.equal(dup.headers['x-dsh-workspace-id'], WS_A.workspaceId, '打给绑定工作区')
+  assert.deepEqual(JSON.parse(dup.body).base, before, '复制基于打开时的快照，而不是未保存的草稿')
 
   // r24 selectionAfterSave:复制是立即写盘的独立操作,不改变选择
   assert.notEqual(plugin.document.querySelector('.rd-editor'), null, '复制后编辑器仍打开')
   const state = plugin.pageSession.editorState
   assert.equal(state.selectedId, 'cfg-a', '选择仍是原来那条,不跳到副本')
   assert.equal(state.revision, 6, '修订取本次复制响应')
-  assert.deepEqual(state.base, { configIdPaper: 'paper-1' }, '基准取本次复制响应')
+  assert.deepEqual(state.base, after, '基准取本次复制响应')
   assert.equal(state.drafts.has('cfg-a-copy'), true, '副本进了左栏')
   assert.equal(state.drafts.get('cfg-a').label, '改过的名字', '原来的草稿改动保留')
 
@@ -1391,8 +1402,76 @@ test('编辑器:复制后编辑器保持打开,原选择与草稿保留,基准�
   const payload = JSON.parse(String(save.body))
   assert.equal(payload.mode, 'update', '保存的是原配置的修改')
   assert.equal(payload.configuration.configId, 'cfg-a', '存的还是原来那条')
-  assert.deepEqual(payload.base, { configIdPaper: 'paper-1' }, '保存带的是复制响应给的基准')
+  assert.deepEqual(payload.base, after, '保存带的是复制响应给的基准')
   assert.equal(plugin.document.querySelector('.rd-editor'), null, '保存成功后关闭')
+})
+
+test('编辑器:复制遇到外部改动保留草稿，提示未复制，不把覆盖保存当成复制的出口', async t => {
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A, WS_B),
+    routes: failureRoutes(existingConfig, { ok: false, code: 'config/externally-modified' }),
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  const doc = plugin.document
+  await plugin.click(doc.querySelector('.rd-ball'))
+  await plugin.click(doc.querySelector('[data-role="open-configs"]'))
+  await plugin.typeInto(doc.querySelector('[data-field="label"]'), '尚未保存')
+  const pane = doc.querySelector('.rd-editor__right')
+  pane.scrollTop = 300
+  await plugin.click(buttonByText(doc, '复制'))
+  const sent = plugin.calls.find(call => call.path === '/editor/duplicate')
+  assert.deepEqual(JSON.parse(sent.body).base, { ledger: { configs: existingConfig }, tasks: [] })
+  assert.equal(doc.querySelector('[data-field="label"]').value, '尚未保存')
+  assert.equal(pane.scrollTop, 0, '复制失败后提示回到视野内')
+  assert.match(doc.querySelector('[data-banner="text"]')?.textContent ?? '', /已在其他地方修改.*未复制/)
+  assert.equal(buttonByText(doc, '覆盖'), undefined)
+  assert.equal(plugin.calls.some(call => call.path === '/editor/save'), false)
+})
+
+test('编辑器:复制已提交但回执缺少基准，不能继续无保护地写入', async t => {
+  const configs = [{ ...existingConfig[0], hooks: [
+    { kind: 'script', file: 'before.js', interpreter: 'node', interpreterArgs: [], args: [] },
+    { kind: 'script', command: 'echo after' },
+  ] }]
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A, WS_B),
+    routes: failureRoutes(configs, { ok: true, config: { configId: 'copy', label: '副本' }, revision: 4 }),
+  })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  const doc = plugin.document
+  await plugin.click(doc.querySelector('.rd-ball'))
+  await plugin.click(doc.querySelector('[data-role="open-configs"]'))
+  await plugin.typeInto(doc.querySelector('[data-field="label"]'), '原草稿')
+  await editHook(plugin, '[data-hook-row="0"]')
+  await plugin.typeInto(doc.querySelector('[data-hook-field="interpreterArgs"]'), '--trace-warnings')
+  await editHook(plugin, '[data-hook-row="1"]')
+  await plugin.click(buttonByText(doc, '复制'))
+  const sent = plugin.calls.find(call => call.path === '/editor/duplicate')
+  assert.deepEqual(JSON.parse(sent.body).base, { ledger: { configs }, tasks: [] })
+  const label = doc.querySelector('[data-field="label"]')
+  assert.equal(label.value, '原草稿')
+  for (const field of [label, doc.querySelector('[data-field="args"]'), doc.querySelector('[data-env-key]')]) {
+    assert.equal(field.disabled, false)
+    assert.equal(field.readOnly, true)
+  }
+  label.focus()
+  assert.equal(doc.activeElement === label, true, '允许聚焦并复制未保存的文本')
+  assert.equal(buttonByText(doc, '保存').disabled, true)
+  for (const action of ['copy', 'delete', 'scan', 'new']) {
+    const button = doc.querySelector(`[data-editor-action="${action}"]`)
+    assert.equal(button.disabled, true)
+    assert.doesNotMatch(button.title, /目录不可写/)
+  }
+  assert.match(doc.querySelector('[data-banner="text"]')?.textContent ?? '', /已复制.*重新打开/)
+  assert.equal(doc.querySelector('[data-hook-field="command"]').readOnly, true)
+  await plugin.click(doc.querySelector('[data-hook-row="0"]'))
+  const args = doc.querySelector('[data-hook-field="interpreterArgs"]')
+  assert.equal(args?.value, '--trace-warnings', '其他脚本的草稿也能取回')
+  assert.equal(args.readOnly, true)
+  assert.equal(doc.querySelector('[data-hook-action="remove"]').disabled, true)
+  assert.equal(plugin.calls.some(call => call.path === '/editor/save'), false)
 })
 
 test('编辑器:保存失败时遮罩不关,重试成功后关闭', async (t) => {
@@ -1654,8 +1733,10 @@ const buildConfig = [{
   label: '带构建的配置',
   command: 'node',
   order: 0,
-  build: { command: 'npm run build', args: ['--silent', '--prod'], cwd: '/work/a/sub', timeoutMs: 120000 },
+  hooks: [{ kind: 'build', command: 'npm run build', args: ['--silent', '--prod'], cwd: '/work/a/sub', timeoutMs: 120000 }],
 }]
+
+const buildField = (plugin, field) => plugin.document.querySelector(`[data-hook-editor="build"] [data-hook-field="${field}"]`)
 
 async function editHook(plugin, selector) {
   const row = plugin.document.querySelector(`[data-hook-row]${selector}`)
@@ -1677,10 +1758,10 @@ test('编辑器:只改构建命令,保存载荷里其余构建子字段原样保
 
   // 四个构建子字段都在,且各自带当前值
   await editHook(plugin, '[data-hook-kind="build"]')
-  const commandField = plugin.document.querySelector('[data-field="build.command"]')
-  const argsField = plugin.document.querySelector('[data-field="build.args"]')
-  const cwdField = plugin.document.querySelector('[data-field="build.cwd"]')
-  const timeoutField = plugin.document.querySelector('[data-field="build.timeoutMs"]')
+  const commandField = buildField(plugin, 'command')
+  const argsField = buildField(plugin, 'args')
+  const cwdField = buildField(plugin, 'cwd')
+  const timeoutField = buildField(plugin, 'timeoutMs')
   assert.ok(commandField !== null, '有构建命令输入')
   assert.ok(argsField !== null, '有构建参数输入')
   assert.ok(cwdField !== null, '有构建目录输入')
@@ -1695,12 +1776,13 @@ test('编辑器:只改构建命令,保存载荷里其余构建子字段原样保
 
   const save = plugin.calls.filter((call) => call.path === '/editor/save').at(-1)
   const payload = JSON.parse(String(save.body))
-  assert.deepEqual(payload.configuration.build, {
+  assert.deepEqual(payload.configuration.hooks, [{
+    kind: 'build',
     command: 'npm run build:fast',
     args: ['--silent', '--prod'],
     cwd: '/work/a/sub',
     timeoutMs: 120000,
-  }, '只改了 command,args/cwd/timeoutMs 一个不丢')
+  }], '只改了 command,args/cwd/timeoutMs 一个不丢')
 })
 
 test('编辑器:构建的四个子字段都能改并各自落到保存载荷', async (t) => {
@@ -1715,25 +1797,25 @@ test('编辑器:构建的四个子字段都能改并各自落到保存载荷', a
   await plugin.click(plugin.document.querySelector('[data-role="open-configs"]'))
 
   await editHook(plugin, '[data-hook-kind="build"]')
-  const editable = (field) => plugin.document.querySelector(`[data-field="${field}"]`)?.disabled === false
-  for (const field of ['build.command', 'build.args', 'build.cwd', 'build.timeoutMs']) {
-    assert.equal(editable(field), true, `${field} 可编辑`)
+  for (const field of ['command', 'args', 'cwd', 'timeoutMs']) {
+    assert.equal(buildField(plugin, field)?.disabled, false, `${field} 可编辑`)
   }
 
-  await plugin.typeInto(plugin.document.querySelector('[data-field="build.command"]'), 'make')
-  await plugin.typeInto(plugin.document.querySelector('[data-field="build.args"]'), '-j4 --verbose')
-  await plugin.typeInto(plugin.document.querySelector('[data-field="build.cwd"]'), '/work/a/other')
-  await plugin.typeInto(plugin.document.querySelector('[data-field="build.timeoutMs"]'), '60000')
+  await plugin.typeInto(buildField(plugin, 'command'), 'make')
+  await plugin.typeInto(buildField(plugin, 'args'), '-j4 --verbose')
+  await plugin.typeInto(buildField(plugin, 'cwd'), '/work/a/other')
+  await plugin.typeInto(buildField(plugin, 'timeoutMs'), '60000')
   await plugin.click(buttonByText(plugin.document, '保存'))
 
   const save = plugin.calls.filter((call) => call.path === '/editor/save').at(-1)
   const payload = JSON.parse(String(save.body))
-  assert.deepEqual(payload.configuration.build, {
+  assert.deepEqual(payload.configuration.hooks, [{
+    kind: 'build',
     command: 'make',
     args: ['-j4', '--verbose'],
     cwd: '/work/a/other',
     timeoutMs: 60000,
-  }, '四个子字段都按新值落盘')
+  }], '四个子字段都按新值落盘')
 })
 
 test('编辑器:清空构建超时等于去掉这个子字段,不写非法值', async (t) => {
@@ -1748,11 +1830,11 @@ test('编辑器:清空构建超时等于去掉这个子字段,不写非法值', 
   await plugin.click(plugin.document.querySelector('[data-role="open-configs"]'))
 
   await editHook(plugin, '[data-hook-kind="build"]')
-  await plugin.typeInto(plugin.document.querySelector('[data-field="build.timeoutMs"]'), '')
+  await plugin.typeInto(buildField(plugin, 'timeoutMs'), '')
   await plugin.click(buttonByText(plugin.document, '保存'))
 
   const save = plugin.calls.filter((call) => call.path === '/editor/save').at(-1)
-  const build = JSON.parse(String(save.body)).configuration.build
+  const [build] = JSON.parse(String(save.body)).configuration.hooks
   assert.equal(Object.hasOwn(build, 'timeoutMs'), false, '清空后不保留 timeoutMs')
   assert.equal(build.command, 'npm run build', '其余子字段不受影响')
 })
@@ -1940,10 +2022,10 @@ test('生命周期:页面会话结束(同一 factory 再 apply)后回到悬浮�
 })
 
 
-// 每条旧命令各占一行，末尾空串也必须是可编辑的独立步骤。
-test('编辑器:前置命令末尾空项未经编辑时原样保存', async (t) => {
-  for (const before of [['one', ''], ['one', '', '']]) {
-    const withBefore = [{ configId: 'cfg-a', label: '已有配置', command: 'node', order: 0, beforeRun: [...before] }]
+const scripts = commands => commands.map(command => ({ kind: 'script', command }))
+test('编辑器:前置命令顺序和重复项未经编辑时原样保存', async (t) => {
+  for (const before of [['one', 'two'], ['one', 'two', 'two']]) {
+    const withBefore = [{ configId: 'cfg-a', label: '已有配置', command: 'node', order: 0, hooks: scripts(before) }]
     const plugin = await loadPlugin({
       sessions: sessionsState(SESSION_A),
       workspaces: workspacesState(WS_A, WS_B),
@@ -1964,17 +2046,17 @@ test('编辑器:前置命令末尾空项未经编辑时原样保存', async (t) 
     await plugin.typeInto(plugin.document.querySelector('[data-field="label"]'), 'x')
     await plugin.click(buttonByText(plugin.document, '保存'))
     const save = plugin.calls.filter((call) => call.path === '/editor/save').at(-1)
-    assert.deepEqual(JSON.parse(String(save.body)).configuration.beforeRun, before, `未编辑时末尾空项原样保留:${JSON.stringify(before)}`)
+    assert.deepEqual(JSON.parse(String(save.body)).configuration.hooks, scripts(before))
     await plugin.dispose()
   }
 })
 
-test('编辑器:前置命令编辑其它行后,末尾空项仍然保留', async (t) => {
-  const before = ['one', '', 'three', '']
+test('编辑器:前置命令编辑其它行后,重复步骤仍然保留', async (t) => {
+  const before = ['one', 'two', 'three', 'two']
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
     workspaces: workspacesState(WS_A, WS_B),
-    routes: editorRoutes([{ configId: 'cfg-a', label: '已有配置', command: 'node', order: 0, beforeRun: [...before] }]),
+    routes: editorRoutes([{ configId: 'cfg-a', label: '已有配置', command: 'node', order: 0, hooks: scripts(before) }]),
   })
   t.after(() => plugin.dispose())
   await plugin.refresh()
@@ -1984,19 +2066,19 @@ test('编辑器:前置命令编辑其它行后,末尾空项仍然保留', async 
   await editHook(plugin, '[data-hook-row="2"]')
   const field = plugin.document.querySelector('[data-hook-field="command"]')
   assert.equal(field.value, 'three')
-  const edited = ['one', '', 'THREE', '']
+  const edited = ['one', 'two', 'THREE', 'two']
   await plugin.typeInto(field, edited[2])
 
   await plugin.click(buttonByText(plugin.document, '保存'))
   const save = plugin.calls.filter((call) => call.path === '/editor/save').at(-1)
-  assert.deepEqual(JSON.parse(String(save.body)).configuration.hooks, edited.map(command => ({ kind: 'script', command })), '编辑后整体保留,包括两处空项')
+  assert.deepEqual(JSON.parse(String(save.body)).configuration.hooks, scripts(edited))
 })
 
 test('编辑器:前置命令整段清空按既有清空约定处理,得到空数组', async (t) => {
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
     workspaces: workspacesState(WS_A, WS_B),
-    routes: editorRoutes([{ configId: 'cfg-a', label: '已有配置', command: 'node', order: 0, beforeRun: ['one', ''] }]),
+    routes: editorRoutes([{ configId: 'cfg-a', label: '已有配置', command: 'node', order: 0, hooks: scripts(['one', 'two']) }]),
   })
   t.after(() => plugin.dispose())
   await plugin.refresh()
@@ -2269,9 +2351,11 @@ test('ACC-WS-13 编辑器打开时结束页面会话，草稿丢弃且不提交'
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
   const { createConfigEditor } = await import('../src/lib/config-editor.mjs')
+  const { createWorkspaceStore } = await import('../src/lib/workspace.mjs')
   const workspace = await mkdtemp(join(tmpdir(), 'dsh-draft-'))
   t.after(() => rm(workspace, { recursive: true, force: true }))
-  const editor = createConfigEditor({ workspace, settings: async () => ({ ok: true, settings: { targets: [], sdks: [] } }), orphanIds: () => new Set() })
+  const settings = async () => ({ ok: true, settings: { targets: [], sdks: [] } })
+  const editor = createConfigEditor({ workspace, settings, store: createWorkspaceStore({ settings }), orphanIds: () => new Set() })
   const seed = await editor.saveConfiguration({ mode: 'create', configuration: { label: 'seed', command: 'echo' } })
   assert.equal(seed.ok, true, JSON.stringify(seed))
   const snapshot = () => Promise.all(['tasks.json', 'dsh-tasks.json'].map(name => readFile(join(workspace, '.vscode', name))))

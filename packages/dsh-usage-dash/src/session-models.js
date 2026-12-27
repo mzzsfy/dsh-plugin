@@ -102,7 +102,7 @@ const sampleOf = (state, event, usage, route) => {
   const previous = state.last !== null && state.last.turn === turn && state.last.step === step
     ? state.last
     : null
-  if (previous !== null && bucketsEqual(previous.buckets, buckets)) return state
+  if (previous !== null && previous.hour === hour && previous.model === route && bucketsEqual(previous.buckets, buckets)) return state
   if (previous === null && bucketsAreZero(buckets)) return state
   let hours = state.hours
   if (previous !== null) hours = writeBuckets(hours, previous.hour, previous.model, previous.buckets, -1)

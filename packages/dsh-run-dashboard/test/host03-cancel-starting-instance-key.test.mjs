@@ -1,5 +1,4 @@
-// ACC-HOST-03: 拉起阶段被取消时终结帧只在终止不了的情况下附实例标识
-// (终止成功了那句提示与标识都不写)。
+// ACC-HOST-03: 只有确认终止才发终结帧，未确认保留控制入口。
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -46,7 +45,11 @@ async function runCancelInStarting(t, forceOk) {
   assert.equal(service.recordOf(runId).state, 'starting', '取消发生在 starting')
   service.processes.forceStop = async () => (forceOk ? { ok: true } : { ok: false, reason: 'forced-failed' })
   const stopped = await service.stop({ runId })
-  assert.equal(stopped.outcome, 'cancelled')
+  assert.equal(stopped.outcome, forceOk ? 'cancelled' : 'stopUnconfirmedLive')
+  if (!forceOk) {
+    assert.equal(service.recordOf(runId).state,'stop-unconfirmed-live')
+    assert.match(service.recordOf(runId).history,/退出未确认/)
+  }
   const cancelled = frames.find((f) => f.kind === FRAME_KINDS.END && f.reason === 'cancelled')
   gate.resolve()
   await startPromise.catch(() => {})
@@ -57,11 +60,9 @@ async function runCancelInStarting(t, forceOk) {
   return cancelled
 }
 
-test('ACC-HOST-03 拉起阶段取消且终止不了:终结帧带实例标识与提示', async (t) => {
+test('ACC-HOST-03 拉起阶段取消未确认保留记录，不发终结帧', async (t) => {
   const cancelled = await runCancelInStarting(t, false)
-  assert.ok(cancelled, '收到 cancelled 终结帧')
-  assert.equal(typeof cancelled.instanceKey, 'string', '终止不了时带实例标识')
-  assert.match(cancelled.notice, /拉起阶段被取消/)
+  assert.equal(cancelled, undefined)
 })
 
 test('ACC-HOST-03 拉起阶段取消且终止成功:终结帧不带实例标识与提示', async (t) => {

@@ -141,7 +141,7 @@ test('日志末尾:失败记录显示失败阶段、原因与退出码，不在�
   const text = failureItem.textContent ?? ''
   assert.match(text, /失败阶段：退出/, '失败阶段')
   assert.match(text, /异常退出/, '原因文本')
-  assert.match(text, /退出码 3/, '退出码')
+  assert.equal(feedback.querySelector('[data-item="exit-code"]')?.textContent, '退出码 3', '退出码单独成行')
   assert.equal(feedback.querySelector('[data-item="log-path"]'), null, '普通日志路径不进反馈块')
   assert.equal(feedback.querySelector('[data-item="name"]'), null, '显示名不进反馈块')
   assert.equal(feedback.querySelector('[data-item="badge"]'), null, '徽章不进反馈块')
@@ -435,7 +435,7 @@ test('行内异常反馈按异常清单顺序排列:失败在前、历史在后'
   const row = plugin.document.querySelector('.rd-list .rd-row')
   await plugin.click(row)
   const items = [...feedbackOf(plugin).querySelectorAll('[data-item]')].map((node) => node.getAttribute('data-item'))
-  assert.deepEqual(items, ['failure', 'history'], '顺序就是异常清单的顺序')
+  assert.deepEqual(items, ['failure', 'exit-code', 'history'], '顺序就是异常清单的顺序')
 })
 
 test('选中行滚动:选中行不完整可见时列表区只滚一次让它可见;比列表区高时对齐顶部', async (t) => {

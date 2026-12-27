@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import {
   LOG_MEMORY_DEFAULT_MIB,
   TARGET_HASH_KEYS,
+  TARGET_REQUIRED,
   TARGET_TYPES,
   createSettingsStore,
   emptySettings,
@@ -73,11 +74,13 @@ test('设置:写读往返保持一致', async () => {
   })
 })
 
-test('目标 ID:五种类型都有固定的哈希键清单', () => {
+test('目标 ID:每种类型都有固定的哈希键清单', () => {
   for (const type of TARGET_TYPES) {
     assert.ok(Array.isArray(TARGET_HASH_KEYS[type]), `${type} 必须有哈希键清单`)
   }
   assert.deepEqual(TARGET_HASH_KEYS.local, ['sdkId'])
+  assert.deepEqual(TARGET_HASH_KEYS['docker-wsl'], ['distro', 'image'])
+  assert.deepEqual(TARGET_REQUIRED['docker-wsl'], ['distro', 'image'])
   assert.deepEqual(TARGET_HASH_KEYS['docker-remote'], ['sshHost', 'image', 'volumes', 'ports'])
   for (const keys of Object.values(TARGET_HASH_KEYS)) assert.equal(keys.includes('cwd'), false, '运行路径不属于目标')
 })
@@ -107,6 +110,47 @@ test('目标规范化:只保留该类型用到的参数', () => {
 
 test('目标规范化:认不出的类型返回 null', () => {
   assert.equal(normalizeTarget({ type: 'k8s', name: 'x' }), null)
+})
+
+test('WSL Docker:同发行版、镜像规范化去重，改发行版、镜像或引擎均独立', async () => {
+  await withDir(async (dir) => {
+    const store = createSettingsStore({ dataDir: dir })
+    const base = { type: 'docker-wsl', distro: '研发 Ubuntu-24.04', image: 'team/node:24' }
+    const result = await store.upsertTargets([
+      { ...base, distro: ' 研发 Ubuntu-24.04 ', image: ' team/node:24 ', name: ' 研发 ', serverId: 'local', ports: ['80'], user: 'root' },
+      { ...base, name: '别名' },
+      { ...base, distro: 'Debian' },
+      { ...base, image: 'team/node:22' },
+      { ...base, type: 'docker-local' },
+      { ...base, type: 'wslc' },
+    ])
+    assert.equal(result.ok, true)
+    assert.equal(result.targetIds.length, 6)
+    assert.equal(result.targetIds[0], 'f528cd0bcd0f5aa5')
+    assert.equal(result.targetIds[1], result.targetIds[0])
+    assert.equal(new Set(result.targetIds).size, 5)
+    const { settings } = await store.read()
+    assert.equal(settings.targets.length, 5)
+    assert.deepEqual(settings.targets[0], { ...base, name: '研发', targetId: 'f528cd0bcd0f5aa5' })
+  })
+})
+
+test('WSL Docker:拒绝缺失或危险的发行版和镜像，整批不写入且指出错误字段', async () => {
+  await withDir(async (dir) => {
+    const store = createSettingsStore({ dataDir: dir })
+    const base = { type: 'docker-wsl', distro: 'Debian', image: 'node:24' }
+    for (const [field, values] of [
+      ['distro', [undefined, null, 1, '', '   ', '--help', ' -d', 'A/B', 'A\\B', 'C:Ubuntu', 'A\0B', 'A\n', '\tA', 'A\x7fB', 'A\u2028B']],
+      ['image', [undefined, null, 1, '', '   ', ' -v', 'node alpine', 'node\0:24']],
+    ]) {
+      for (const value of values) {
+        const invalid = { ...base, [field]: value }
+        assert.equal(normalizeTarget(invalid), null, JSON.stringify(invalid))
+        assert.deepEqual(await store.upsertTargets([base, invalid]), { ok: false, field, reason: 'invalid' })
+      }
+    }
+    assert.equal((await store.read()).missing, true)
+  })
 })
 
 test('先查后建:同参数重复提交只留下一条', async () => {
@@ -175,6 +219,7 @@ test('删除:目标与 SDK 各自能被移除', async () => {
     const loaded = await readSettings(dir)
     assert.equal(loaded.settings.targets.length, 0)
     assert.equal(loaded.settings.sdks.length, 0)
+    assert.equal('retiredGlobalIds' in JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8')), false)
   })
 })
 
@@ -187,80 +232,18 @@ test('设置:落盘内容带版本号', async () => {
   })
 })
 
-test('设置:旧版本文件里的目标读入时丢弃不迁移', async () => {
-  await withDir(async (dir) => {
-    await writeSettings(dir, emptySettings())
-    // 模拟旧版文件:目标带运行路径(cwd),版本号是旧的
-    await writeFile(join(dir, 'settings.json'), `${JSON.stringify({
-      version: 1,
-      targets: [
-        { type: 'ssh', name: '旧主机', serverId: 's1', sshHost: 'box', cwd: '/srv/app' },
-        { type: 'docker-local', name: '旧容器', image: 'node:22-alpine', cwd: '/work' },
-      ],
-      sdks: [],
-    }, null, 2)}\n`, 'utf8')
-    const loaded = await readSettings(dir)
-    assert.equal(loaded.ok, true)
-    assert.deepEqual(loaded.settings.targets, [], '旧模型的目标直接清空')
-    // 清理后写回即按当前版本落盘,旧目标不再出现
-    await writeSettings(dir, loaded.settings)
-    assert.equal(JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8')).version, 2)
-  })
-})
-
-// ---- 迁移补建:只补不覆盖 ----
-
-test('迁移补建:同 ID 已存在的 SDK 原样保留,用户改过的字段不被冲掉', async () => {
+test('R-ENV 只接受当前设置版本，拒绝读写不兼容文件且保留原文', async () => {
   await withDir(async (dir) => {
     const store = createSettingsStore({ dataDir: dir })
-    // 用户先自己改过一条 SDK
-    await store.upsertSdks([{ sdkId: 'go', name: '用户改过的名字', binDir: '/user/bin', isDefault: true }])
-    const result = await store.ensureEntries({ sdks: [{ sdkId: 'go', name: '迁移默认名', binDir: '/migrated/bin' }] })
-    assert.equal(result.ok, true)
-    assert.deepEqual(result.sdks, [{ sdkId: 'go', created: false }], '已存在:这一项没有补建')
-    const loaded = await readSettings(dir)
-    assert.equal(loaded.settings.sdks.length, 1)
-    assert.equal(loaded.settings.sdks[0].name, '用户改过的名字', '迁移不得覆盖用户改过的显示名')
-    assert.equal(loaded.settings.sdks[0].binDir, '/user/bin', '迁移不得覆盖用户改过的路径')
-    assert.equal(loaded.settings.sdks[0].isDefault, true)
-  })
-})
-
-test('迁移补建:缺失的 SDK 与目标同一次落盘补齐,二次调用全部复用', async () => {
-  await withDir(async (dir) => {
-    const store = createSettingsStore({ dataDir: dir })
-    const first = await store.ensureEntries({
-      sdks: [{ sdkId: 'go', binDir: '/go' }],
-      targets: [{ type: 'wslc', image: 'node:24', cwd: '/w' }],
-    })
-    assert.equal(first.applied, true)
-    assert.equal(first.sdks[0].created, true)
-    assert.equal(first.targets[0].created, true)
-    const loaded = await readSettings(dir)
-    assert.equal(loaded.settings.sdks.length, 1)
-    assert.equal(loaded.settings.targets.length, 1)
-
-    const second = await store.ensureEntries({
-      sdks: [{ sdkId: 'go', binDir: '/go' }],
-      targets: [{ type: 'wslc', image: 'node:24', cwd: '/w' }],
-    })
-    assert.equal(second.applied, false, '第二次什么也没补')
-    assert.equal(second.sdks[0].created, false)
-    assert.equal(second.targets[0].created, false)
-    const again = await readSettings(dir)
-    assert.equal(again.settings.sdks.length, 1, '幂等:不会建出重复条目')
-    assert.equal(again.settings.targets.length, 1)
-  })
-})
-
-test('迁移补建:没有可补的项时不落盘', async () => {
-  await withDir(async (dir) => {
-    const store = createSettingsStore({ dataDir: dir })
-    const result = await store.ensureEntries({})
-    assert.equal(result.ok, true)
-    assert.equal(result.applied, false)
-    // 文件压根没建出来
-    await assert.rejects(readFile(join(dir, 'settings.json'), 'utf8'))
+    const file = join(dir, 'settings.json')
+    for (const version of [1, undefined, '2', null, 3]) {
+      const raw = JSON.stringify({ version, targets: [{ type: 'docker-local', image: 'node:22', cwd: '/work' }], sdks: [] })
+      await writeFile(file, raw)
+      const refused = { ok: false, reason: 'settings-corrupted' }
+      assert.deepEqual(await store.read(), refused, String(version))
+      assert.deepEqual(await store.setLogMemory(8), refused)
+      assert.equal(await readFile(file, 'utf8'), raw)
+    }
   })
 })
 
@@ -302,19 +285,16 @@ test('日志内存上限:非法值不落盘,已存的值保持不变', async () 
   })
 })
 
-test('ACC-SETTINGS-09 设置保存和面板迁移并发时两种提交顺序都保留完整内容', async () => {
+test('ACC-SETTINGS-09 设置、SDK 与目标并发保存时两种提交顺序都保留完整内容', async () => {
   for (const saveFirst of [true, false]) {
     await withDir(async (dir) => {
       const store = createSettingsStore({ dataDir: dir })
       const save = () => store.setLogMemory(64)
-      const migrate = () => store.ensureEntries({
-        sdks: [{ sdkId: 'go', binDir: '/go' }],
-        targets: [{ type: 'local', sdkId: 'go' }],
-      })
-      const writes = saveFirst ? [save(), migrate()] : [migrate(), save()]
+      const sdk = () => store.upsertSdks([{ sdkId: 'go', binDir: '/go' }])
+      const target = () => store.upsertTargets([{ type: 'local', sdkId: 'go' }])
+      const writes = saveFirst ? [save(), sdk(), target()] : [target(), sdk(), save()]
       const results = await Promise.all(writes)
-      assert.equal(results[saveFirst ? 0 : 1].ok, true)
-      assert.equal(results[saveFirst ? 1 : 0].applied, true)
+      assert.ok(results.every(result => result.ok))
       const disk = JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8'))
       assert.equal(disk.logMemoryLimitMiB, 64)
       assert.deepEqual(disk.sdks.map(item => item.sdkId), ['go'])
@@ -323,7 +303,7 @@ test('ACC-SETTINGS-09 设置保存和面板迁移并发时两种提交顺序都�
   }
 })
 
-test('日志内存上限:保存时保留目标、SDK 与迁移下来的条目', async () => {
+test('日志内存上限:保存时保留目标与 SDK', async () => {
   await withDir(async (dir) => {
     const store = createSettingsStore({ dataDir: dir })
     await store.upsertSdks([{ sdkId: 'go', binDir: '/go' }])

@@ -51,25 +51,37 @@ test('校验:脚本命令必须是字符串,空字符串合法', () => {
   assert.deepEqual(validateHooks([{ kind: 'script', command: '' }]), { ok: true })
 })
 
-test('校验:三类合法列表通过,附加字段不拒绝', () => {
+test('校验:各类任务只允许其声明的字段', () => {
   assert.deepEqual(validateHooks([
-    { kind: 'build', note: 'x' },
+    { kind: 'build' },
     { kind: 'reference', configId: 'other' },
     { kind: 'script', command: 'echo hi' },
   ]), { ok: true })
+  for (const item of [{ kind: 'build' }, { kind: 'reference', configId: 'other' }, { kind: 'script', command: 'x' }, { kind: 'script', file: 'x', interpreter: 'node' }]) {
+    assert.deepEqual(validateHooks([{ ...item, note: 'x' }]), { ok: false, field: 'hooks[0].note', reason: 'unknown-field' })
+  }
 })
 
-// ---------- planHooks · 旧字段兼容 ----------
+test('校验:显式构建的命令、参数、目录和超时逐字段定位', () => {
+  for (const [key, values] of Object.entries({
+    command: ['', ' ', null, 'bad\0name', 3], args: ['x', [1], ['bad\0arg'], null],
+    cwd: [false, 'a\0b', null], timeoutMs: [0, -1, 1.5, null, '3', Number.MAX_SAFE_INTEGER + 1],
+  })) for (const value of values) {
+    const result = validateHooks([{ kind: 'script', command: '' }, { kind: 'build', command: 'npm', [key]: value }])
+    assert.equal(result.ok, false, `${key}: ${value}`)
+    assert.equal(result.field, `hooks[1].${key}`)
+  }
+})
 
-test('计划:未设 hooks 时旧 build 转为一步,cwd/timeoutMs 透传,args 是副本', () => {
-  const config = { configId: 'app', command: 'node server', options: { cwd: 'root' }, build: { command: 'npm', args: ['run', 'build'], cwd: 'sub', timeoutMs: 120000 } }
+test('计划:显式构建的 cwd/timeoutMs 透传,args 是副本', () => {
+  const config = { configId: 'app', command: 'node server', options: { cwd: 'root' }, hooks: [{ kind: 'build', command: 'npm', args: ['run', 'build'], cwd: 'sub', timeoutMs: 120000 }] }
   const planned = planHooks(config, [config], {})
-  assert.deepEqual(planned, { ok: true, steps: [{ kind: 'build', config, command: 'npm', args: ['run', 'build'], cwd: 'sub', timeoutMs: 120000 }] })
-  assert.notEqual(planned.steps[0].args, config.build.args)
+  assert.deepEqual(planned, { ok: true, steps: [{ kind: 'build', explicitBuild: true, config, command: 'npm', args: ['run', 'build'], cwd: 'sub', timeoutMs: 120000 }] })
+  assert.notEqual(planned.steps[0].args, config.hooks[0].args)
 })
 
-test('计划:未设 hooks 时 beforeRun 依序转为脚本步骤,空字符串保留', () => {
-  const config = { configId: 'app', options: { cwd: 'root' }, beforeRun: ['echo a', '', 'echo b'] }
+test('计划:脚本步骤依序展开,空字符串保留', () => {
+  const config = { configId: 'app', options: { cwd: 'root' }, hooks: ['echo a', '', 'echo b'].map(command => ({ kind: 'script', command })) }
   assert.deepEqual(planHooks(config, [config], {}), {
     ok: true,
     steps: [
@@ -80,10 +92,11 @@ test('计划:未设 hooks 时 beforeRun 依序转为脚本步骤,空字符串保
   })
 })
 
-test('计划:旧字段顺序 build 在前,beforeRun 在后', () => {
-  const config = { configId: 'app', build: { command: 'make' }, beforeRun: ['echo one', 'echo two'] }
+test('计划:显式构建保持步骤位置,省略目录继承当前配置', () => {
+  const config = { configId: 'app', options: { cwd: 'root' }, hooks: [{ kind: 'script', command: 'echo one' }, { kind: 'build', command: 'make' }, { kind: 'script', command: 'echo two' }] }
   const planned = planHooks(config, [config], {})
-  assert.deepEqual(planned.steps.map((step) => [step.kind, step.command]), [['build', 'make'], ['script', 'echo one'], ['script', 'echo two']])
+  assert.deepEqual(planned.steps.map((step) => [step.kind, step.command]), [['script', 'echo one'], ['build', 'make'], ['script', 'echo two']])
+  assert.equal(planned.steps[1].cwd, 'root')
 })
 
 test('计划:无任何准备字段时给空步骤', () => {
@@ -91,28 +104,34 @@ test('计划:无任何准备字段时给空步骤', () => {
   assert.deepEqual(planHooks(config, [config], {}), { ok: true, steps: [] })
 })
 
-test('计划:hooks 与旧字段并存时 hooks 优先,旧字段忽略', () => {
-  const config = { configId: 'app', build: { command: 'legacy' }, beforeRun: ['legacy-line'], hooks: [{ kind: 'script', command: 'hooks-line' }] }
-  assert.deepEqual(planHooks(config, [config], {}), {
-    ok: true,
-    steps: [{ kind: 'script', config, command: 'hooks-line', args: [], cwd: undefined, timeoutMs: undefined }],
-  })
+test('计划:无论有无 hooks 均拒绝顶层 build 和 beforeRun,引用同样拒绝', () => {
+  const root = { configId: 'root', hooks: [{ kind: 'reference', configId: 'app' }] }
+  for (const invalid of [{ build: { command: 'x' } }, { beforeRun: ['x'] }, { build: null }, { beforeRun: [] }]) {
+    for (const extra of [{}, { hooks: [] }]) {
+      const config = { configId: 'app', command: 'run', ...invalid, ...extra }
+      const failure = { ok: false, field: Object.keys(invalid)[0], reason: 'unknown-field' }
+      assert.deepEqual(planHooks(config, [config], {}), { ...failure, detail: 'app' })
+      assert.deepEqual(planHooks(root, [root, config], {}), { ...failure, detail: 'root → app' })
+    }
+  }
 })
 
-test('计划:旧 beforeRun 非字符串在计划期拒绝并定位', () => {
-  const config = { configId: 'app', beforeRun: ['echo a', 42] }
-  assert.deepEqual(planHooks(config, [config], {}), { ok: false, field: 'beforeRun[1]', reason: 'shape', detail: 'app' })
+test('计划:非数组不能视为空步骤', () => {
+  for (const hooks of [null, {}, 'x']) {
+    const config = { configId: 'app', hooks }
+    assert.deepEqual(planHooks(config, [config], {}), { ok: false, field: 'hooks', reason: 'shape', detail: 'app' })
+  }
 })
 
 // ---------- planHooks · 构建步骤 ----------
 
-test('计划:hooks 构建优先使用 config.build', () => {
-  const config = { configId: 'app', sdkProfileId: 'go', sdkValues: goValues, build: { command: 'custom', args: ['x'] }, hooks: [{ kind: 'build' }] }
+test('计划:显式构建不解析 SDK 编译参数', () => {
+  const config = { configId: 'app', sdkProfileId: 'go', hooks: [{ kind: 'build', command: 'custom', args: ['x'] }] }
   const planned = planHooks(config, [config], goSettings)
-  assert.deepEqual(planned, { ok: true, steps: [{ kind: 'build', config, command: 'custom', args: ['x'], cwd: undefined, timeoutMs: undefined }] })
+  assert.deepEqual(planned, { ok: true, steps: [{ kind: 'build', explicitBuild: true, config, command: 'custom', args: ['x'], cwd: undefined, timeoutMs: undefined }] })
 })
 
-test('计划:hooks 构建无 config.build 时按 SDK profile 解析编译命令', () => {
+test('计划:模板构建按 SDK profile 解析编译命令', () => {
   const config = { configId: 'app', sdkProfileId: 'go', sdkValues: goValues, options: { cwd: 'root' }, hooks: [{ kind: 'build' }] }
   assert.deepEqual(planHooks(config, [config], goSettings), {
     ok: true,
@@ -133,9 +152,11 @@ test('计划:profile 不存在定位 sdkProfileId,profile 无编译命令时构�
   assert.deepEqual(planHooks(config, [config], { sdkProfiles: [nodeProfile] }), { ok: false, field: 'hooks[0]', reason: 'build-unavailable', detail: 'app' })
 })
 
-test('计划:config.build 形状坏时定位到具体字段', () => {
-  const config = { configId: 'app', build: { args: ['x'] }, hooks: [{ kind: 'build' }] }
-  assert.deepEqual(planHooks(config, [config], {}), { ok: false, field: 'build.command', reason: 'shape-invalid', detail: 'app' })
+test('计划:模板构建拒绝单独附带参数、目录或超时', () => {
+  for (const fields of [{ args: ['x'] }, { cwd: '.' }, { timeoutMs: 3 }]) {
+    const config = { configId: 'app', sdkProfileId: 'go', sdkValues: goValues, hooks: [{ kind: 'build', ...fields }] }
+    assert.deepEqual(planHooks(config, [config], goSettings), { ok: false, field: 'hooks[0].command', reason: 'empty', detail: 'app' })
+  }
 })
 
 // ---------- planHooks · 引用展开 ----------

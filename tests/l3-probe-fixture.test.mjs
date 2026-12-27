@@ -2,10 +2,11 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
-import { mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { dismissOnboardingEval, verifyTypedEval, newSessionEval, ONBOARDING_CLEARED_VALUES } from '../scripts/compat/probe-evals.mjs'
+import { browserSkip } from './probe-browser-support.mjs'
 
 /**
  * l3-probe fixture 页自测(探针的探针):用本地静态 fixture 页(无宿主,秒级)
@@ -13,20 +14,11 @@ import { dismissOnboardingEval, verifyTypedEval, newSessionEval, ONBOARDING_CLEA
  *   1. FIND-020-1 防线:弹窗在场发话被吞时,verify 必须暴露 composer 空
  *   2. new-session 谓词必须真点「新建会话」按钮(诱饵首按钮零点击)
  *   3. 文案/结构漂移产生可区分的 infra 哨兵(later-not-found 等),不混入产品判定
- * 浏览器不可用环境(CI 未装 playwright chromium)整文件显式跳过,理由登记。
+ * 没有可用浏览器时整文件显式跳过,理由登记。
  */
 
 const repo = join(import.meta.dirname, '..')
 const fixturePath = join(repo, 'scripts', 'compat', 'test-fixture', 'index.html')
-
-let browserReady = false
-try {
-  const playwright = await import('playwright')
-  browserReady = existsSync(playwright.chromium.executablePath())
-} catch {
-  browserReady = false
-}
-const browserSkip = { skip: browserReady ? false : '浏览器不可用(未安装 playwright chromium),fixture 自测跳过' }
 
 function startFixtureServer(t) {
   const html = readFileSync(fixturePath, 'utf8')
@@ -147,6 +139,57 @@ test('fixture_弹窗在场发话被吞_verify必须暴露composer空', { ...brow
   // FIND-020-1:弹窗输入框 autoFocus 抢焦点,type 不抛错但文本整段落入弹窗——
   // 判定必须依赖 verify 的 composer 实际文本,此处 composer 必须为空
   assert.equal(JSON.parse(valueOf('verify-typed').value).composerText, '')
+})
+
+test('对话探针整段输入，内容被改写或焦点转移时不按回车', browserSkip, async t => {
+  const server = await startFixtureServer(t)
+  t.after(() => server.close())
+  const url = `http://127.0.0.1:${server.address().port}/?variant=no-dialog`
+  const composer = { selector: '[contenteditable="true"]', text: '回复:anth' }
+  const { valueOf } = await runProbe(t, url, [
+    { name: 'watch', eval: `(() => {
+      window.inputs = window.sends = 0
+      document.addEventListener('input', () => window.inputs++)
+      document.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); window.sends++ } })
+    })()` },
+    { name: 'enter', insert: composer },
+    { name: 'verify', eval: verifyTypedEval },
+    { name: 'send', press: 'Enter', requireComposer: composer },
+    { name: 'existing', insert: composer },
+    { name: 'stale', press: 'Enter', requireComposer: composer },
+    { name: 'new-draft', eval: `document.querySelector('#composer').textContent = ''` },
+    { name: 'refill', insert: composer },
+    { name: 'blur', eval: `document.querySelector('#decoy').focus()` },
+    { name: 'wrong-target', press: 'Enter', requireComposer: composer },
+    { name: 'next-draft', eval: `document.querySelector('#composer').textContent = ''` },
+    { name: 'retype', insert: composer },
+    { name: 'truncate', eval: `(() => { const el = document.querySelector('#composer'); el.focus(); el.textContent = 'h' })()` },
+    { name: 'partial', press: 'Enter', requireComposer: composer },
+    { name: 'last-draft', eval: `document.querySelector('#composer').textContent = ''` },
+    { name: 'before-replace', insert: composer },
+    { name: 'replace', eval: `(() => {
+      const old = document.querySelector('#composer')
+      const copy = old.cloneNode(true)
+      old.replaceWith(copy)
+      copy.focus()
+      return document.activeElement === copy && copy.textContent === old.textContent
+    })()` },
+    { name: 'replaced', press: 'Enter', requireComposer: composer },
+    { name: 'result', eval: '[window.inputs, window.sends]' },
+  ], { allowStepFailure: true })
+  assert.equal(valueOf('enter').ok, true)
+  assert.equal(JSON.parse(valueOf('verify').value).composerText, composer.text)
+  assert.equal(valueOf('send').ok, true)
+  assert.equal(valueOf('refill').ok, true)
+  assert.equal(valueOf('retype').ok, true)
+  assert.equal(valueOf('wrong-target').ok, false)
+  assert.equal(valueOf('existing').ok, false)
+  assert.equal(valueOf('stale').ok, false)
+  assert.equal(valueOf('partial').ok, false)
+  assert.equal(valueOf('before-replace').ok, true)
+  assert.equal(valueOf('replace').value, true)
+  assert.equal(valueOf('replaced').ok, false)
+  assert.deepEqual(valueOf('result').value, [4, 1])
 })
 
 test('fixture_不可dismiss变体_infra哨兵可区分且判定为假', { ...browserSkip }, async t => {

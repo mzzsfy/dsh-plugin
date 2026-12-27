@@ -13,7 +13,7 @@ test('ACC-LOGV-67 容器日志目录的工作区标识是 canonical 路径 SHA-2
   const expected = createHash('sha256').update(workspace, 'utf8').digest('hex').slice(0, 32)
   assert.equal(workspaceIdOf(workspace), expected, '标识 = canonical 路径 SHA-256 前 32 位')
   assert.match(workspaceIdOf(workspace), /^[0-9a-f]{32}$/, '是 32 位十六进制')
-  const path = logPathIn('/data', workspace, 'svc', { container: true })
+  const path = logPathIn('/data', workspace, 'svc', { container: true, hostDir: CONTAINER_LOG_HOST_DIR })
   assert.equal(path, join(CONTAINER_LOG_HOST_DIR, expected, 'svc.log'), '容器内日志目录 = 固定根/标识/文件名')
   assert.equal(CONTAINER_LOG_ROOT, '/var/log/dsh-run', '容器内根与持有机固定目录同形')
   assert.equal(CONTAINER_LOG_HOST_DIR, CONTAINER_LOG_ROOT, '持有机固定目录与容器内路径同形')

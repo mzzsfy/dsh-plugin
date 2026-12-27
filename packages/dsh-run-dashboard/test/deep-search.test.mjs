@@ -40,62 +40,10 @@ const withDir = async (fn) => {
   }
 }
 
-// 一份可控的运行记录 + 内存里的日志文件
-const createHarness = () => {
-  const records = new Map()
-  const files = new Map()
-  // 保留窗口:窗口起点与 DSH 写入位置上界。缺省时深搜按「整个文件都是窗口」处理
-  const windows = new Map()
-  let corrupted = false
-  let limit = DEFAULT_LIMIT
-  // 记录消失的原因:清理与因取消、中断删除要分开报
-  const removed = new Map()
-  const deep = createDeepSearch({
-    lookup: (runId) => records.get(runId) ?? null,
-    corrupted: () => corrupted,
-    logPathOf: (record) => record.logFile,
-    limitBytes: () => limit,
-    windowOf: (record) => windows.get(record.runId) ?? null,
-    deletedOf: (runId) => removed.get(runId) === 'cleared',
-  })
-  return {
-    deep,
-    records,
-    files,
-    // 记录被清理
-    clear: (runId) => {
-      records.delete(runId)
-      removed.set(runId, 'cleared')
-    },
-    // 记录因取消、准备中断被删除
-    cancel: (runId, reason = 'cancelled') => {
-      records.delete(runId)
-      removed.set(runId, reason)
-    },
-    setCorrupted: (value) => {
-      corrupted = value
-    },
-    setLimit: (value) => {
-      limit = value
-    },
-    // 窗口起点与写入位置上界:startByte 是窗口里最老的那个字节,writtenPos 是 DSH 写入位置
-    setWindow: (runId, { startByte, writtenPos }) => {
-      windows.set(runId, { startByte, writtenPos })
-    },
-    addRun: (runId, { cleared = true, runSeq = 1, logFile, content = '' } = {}) => {
-      records.set(runId, { runId, cleared, runSeq, logFile })
-      files.set(logFile, content)
-    },
-    write: (logFile, content) => {
-      files.set(logFile, content)
-    },
-  }
-}
-
 // 建一个跑在临时目录里的 harness:每条记录一个真实日志文件
 const withHarness = async (fn) => {
   return withDir(async (dir) => {
-    const harness = createHarness()
+    const harness = createResolvedHarness()
     const fileOf = (name) => join(dir, `${name}.log`)
     const addRun = async (name, options = {}) => {
       const logFile = fileOf(name)
@@ -141,7 +89,7 @@ const lines = (...items) => `${items.join('\n')}\n`
 const repeat = (text, count) => Array.from({ length: count }, (_, index) => `${text}-${index}`)
 
 /**
- * 同句柄适配器的 harness 变体:按生产形态提供 windowOfResolved(record, consume)。
+ * 按生产形态提供 windowOfResolved(record, consume)。
  *
  * consume({ handle, resolved }) 在文件关闭前被调用,resolved 与生产同形
  * (total / windowStartByte / writtenPos / runSeq / replaced / oldRunSeq / clean)。
@@ -151,19 +99,23 @@ const createResolvedHarness = () => {
   const records = new Map()
   const windows = new Map()
   let corrupted = false
+  let limit = DEFAULT_LIMIT
   const removed = new Map()
   // 每次 resolve 的观察结果;测试可以覆盖它来模拟换代/替换
   let observer = null
   const deep = createDeepSearch({
     lookup: (runId) => records.get(runId) ?? null,
     corrupted: () => corrupted,
-    logPathOf: (record) => record.logFile,
-    limitBytes: () => DEFAULT_LIMIT,
+    limitBytes: () => limit,
     deletedOf: (runId) => removed.get(runId) === 'cleared',
-    // 只给同步窗口作为退路,主路径让它走 consume 形态
-    windowOf: (record) => windows.get(record.runId) ?? null,
     windowOfResolved: async (record, consume) => {
-      const handle = await open(record.logFile, 'r')
+      let handle
+      try {
+        handle = await open(record.logFile, 'r')
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error
+        return { clean: false, runSeq: record.runSeq, detail: 'file-missing' }
+      }
       try {
         const { size } = await handle.stat()
         const window = windows.get(record.runId) ?? null
@@ -177,7 +129,7 @@ const createResolvedHarness = () => {
           replaced: false,
         }
         const resolved = observer === null ? base : { ...base, ...observer(record, base) }
-        return consume === undefined ? resolved : await consume({ handle, resolved })
+        return await consume({ handle, resolved })
       } finally {
         await handle.close()
       }
@@ -187,6 +139,15 @@ const createResolvedHarness = () => {
     deep,
     records,
     addRun: (runId, { cleared = true, runSeq = 1, logFile }) => records.set(runId, { runId, cleared, runSeq, logFile }),
+    clear(runId) {
+      records.delete(runId)
+      removed.set(runId, 'cleared')
+    },
+    cancel(runId, reason = 'cancelled') {
+      records.delete(runId)
+      removed.set(runId, reason)
+    },
+    setLimit(value) { limit = value },
     setWindow: (runId, window) => windows.set(runId, window),
     setCorrupted: (value) => {
       corrupted = value
@@ -202,6 +163,52 @@ const nonNegative = (value) => (Number.isFinite(value) === false ? 0 : Math.max(
 
 const search = (deep, runId, pattern, extra = {}) =>
   deep.start({ runId, pattern, caseSensitive: false, wholeWord: false, regex: false, ...extra })
+
+test('深搜:适配器不交付句柄时，发起、翻页与上下文都不能改按路径读取', async () => {
+  await withDir(async dir => {
+    const file = join(dir, 'visible.log')
+    await writeFile(file, 'hit\n')
+    const record = { runId: 'r', cleared: true, runSeq: 1, logFile: file }
+    let outcome
+    const deep = createDeepSearch({
+      lookup: () => record, limitBytes: () => DEFAULT_LIMIT, corrupted: () => false,
+      async windowOfResolved(record, consume) {
+        if (outcome) return outcome
+        const handle = await open(record.logFile, 'r')
+        try {
+          return await consume({ handle, resolved: { runSeq: record.runSeq, clean: true, writtenPos: 4, windowStartByte: 0 } })
+        } finally {
+          await handle.close()
+        }
+      },
+    })
+    const { snapshotId } = await search(deep, 'r', 'hit')
+    assert.ok(snapshotId)
+    outcome = { clean: false, runSeq: 1, reason: 'log/unreadable', detail: 'permission-denied' }
+    const denied = { ok: false, code: 'log/unreadable', reason: 'permission-denied' }
+    assert.deepEqual(await deep.page({ snapshotId, page: 1 }), denied)
+    assert.deepEqual(await deep.context({ snapshotId, matchIndex: 1 }), denied)
+    assert.deepEqual(await search(deep, 'r', 'hit', { panelId: 'other' }), denied)
+    outcome = { ok: true, clean: true, runSeq: 1, writtenPos: 4, windowStartByte: 0 }
+    assert.equal((await deep.context({ snapshotId, matchIndex: 1 })).code, 'log/unreadable')
+    assert.equal((await deep.page({ snapshotId, page: 1 })).code, 'log/unreadable')
+    assert.equal((await search(deep, 'r', 'hit')).code, 'log/unreadable')
+    assert.equal(deep.liveCount(), 0)
+  })
+})
+
+test('深搜:解析排队期间退回未清空状态，不误报日志缺失', async () => {
+  const record = { runId: 'r', cleared: true, runSeq: 1 }
+  const deep = createDeepSearch({
+    lookup: () => record, limitBytes: () => DEFAULT_LIMIT, corrupted: () => false,
+    async windowOfResolved(record) {
+      record.cleared = false
+      return { clean: true, cleared: false, runSeq: record.runSeq, writtenPos: 0, windowStartByte: 0 }
+    },
+  })
+  assert.deepEqual(await search(deep, 'r', 'hit'), { ok: false, code: 'log/search-rejected', reason: 'not-cleared' })
+  assert.equal(deep.liveCount(), 0)
+})
 
 test('深搜:发起成功时六个字段齐全,第 1 页结构固定', async () => {
   await withHarness(async ({ deep, addRun }) => {
@@ -790,6 +797,33 @@ test('深搜:外部截短让翻页与上下文一起失效', async () => {
     const context = await deep.context({ snapshotId, matchIndex: 1 })
     assert.equal(context.code, 'log/invalid-cursor')
     assert.equal(deep.liveCount(), 0, '截短之后快照当场失效,不惰性等下一次调用')
+  })
+})
+
+/**
+ * Given 快照建立后同 inode 文件被截短并重写到不小于旧长度
+ * When  翻页或打开上下文
+ * Then  旧快照失效,不能把旧命中与旧坐标套在新内容上
+ */
+test('深搜:同 inode 截短后重写至不小于旧长度,快照同样失效', async () => {
+  await withHarness(async ({ deep, addRun }) => {
+    const file = await addRun('r1', { content: 'hit one\nhit two\nhit three\n' })
+    const { snapshotId, fileBytes } = await search(deep, 'r1', 'hit')
+    const rewritten = 'HIT one\nhit two\nhit three\nhit four\n'
+    const handle = await open(file, 'r+')
+    try {
+      await handle.truncate(0)
+      await handle.write(Buffer.from(rewritten), 0, Buffer.byteLength(rewritten), 0)
+    } finally {
+      await handle.close()
+    }
+    assert.ok((await stat(file)).size >= fileBytes, '重写后的文件不小于快照长度')
+    const paged = await deep.page({ snapshotId, page: 1 })
+    assert.equal(paged.code, 'log/invalid-cursor')
+    assert.equal(paged.runSeq, 1)
+    const context = await deep.context({ snapshotId, matchIndex: 1 })
+    assert.equal(context.code, 'log/invalid-cursor')
+    assert.equal(deep.liveCount(), 0, '内容改写后快照当场失效')
   })
 })
 
@@ -1945,11 +1979,11 @@ test('深搜:非法 UTF-8 按字节给替换字符,不吞后面合法的字节',
  * Then  只按发起那一刻的字节给结果:追加的内容不进命中、不进上下文
  */
 test('深搜:快照冻结,发起之后追加的命中与上下文都不算', async () => {
-  await withHarness(async ({ deep, addRun, write, fileOf }) => {
+  await withHarness(async ({ deep, addRun }) => {
     const logFile = await addRun('r1', { content: lines('hit one', 'plain') })
     const first = await search(deep, 'r1', 'hit')
     assert.equal(first.totalMatches, 1)
-    await write(logFile, lines('hit one', 'plain', 'hit after', 'hit after too'))
+    await writeFile(logFile, lines('hit after', 'hit after too'), { flag: 'a' })
     const again = await deep.page({ snapshotId: first.snapshotId, page: 1 })
     assert.equal(again.ok, true)
     assert.equal(again.page.items.length, 1, '快照里的命中表不因追加而变长')

@@ -309,6 +309,29 @@ async function withPatchedTimers(run) {
 
 const gateway = (RemoteStream) => ({ [GATEWAY_CLIENT_ID]: { RemoteStream } })
 
+test('PERF-02 延迟注入任务与连接服务时，订阅上限、主动重连均可用', async () => {
+  await withPatchedTimers(async () => {
+    const { window } = fakeEnv()
+    const plugin = loadPlugin({ window })
+    const ctx = makeCtx([])
+    const callbacks = {}
+    ctx.inject = ([dep], callback) => { callbacks[dep] = callback }
+    const dispose = plugin.apply(ctx)
+    await settle()
+    let reconnects = 0
+    let watched = 0
+    const jobs = { watchRows() { watched++; return () => {} } }
+    callbacks.jobs({ jobs })
+    callbacks.connection({ connection: { reconnect() { reconnects++ } } })
+    try {
+      window.__dshBugPerf.actions.reconnect()
+      jobs.watchRows('root')
+      jobs.watchRows('root')
+      assert.deepEqual([watched, reconnects], [1, 1])
+    } finally { dispose() }
+  })
+})
+
 // Given 已装载的客户端插件被 effect 清理, When 清理执行, Then 所有定时器归零且宿主面回到原实现
 test('生命周期_apply_effect清理还原全部补丁', async () => {
   await withPatchedTimers(async (intervals) => {

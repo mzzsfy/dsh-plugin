@@ -54,7 +54,7 @@ export function createSdkFields({ h, hooks, ArgumentsInput } = {}) {
   }
 
   // 单个字段的控件:非开关字段回传控件节点;onChange 只回传本字段新值
-  function FieldControl({ field, value, disabled, onChange }) {
+  function FieldControl({ field, value, disabled, textProps, onChange }) {
     if (field.type === 'switch') {
       return h(SwitchControl, {
         fieldId: field.id,
@@ -77,7 +77,7 @@ export function createSdkFields({ h, hooks, ArgumentsInput } = {}) {
         key: 'control',
         className: 'rd-editor__input',
         value,
-        disabled,
+        ...textProps,
         spellCheck: false,
         placeholder: field.placeholder ?? undefined,
         'data-field': field.id,
@@ -91,7 +91,7 @@ export function createSdkFields({ h, hooks, ArgumentsInput } = {}) {
       className: 'rd-editor__input',
       type: 'text',
       value: textOf(value),
-      disabled,
+      ...textProps,
       spellCheck: false,
       placeholder: field.placeholder ?? undefined,
       'data-field': field.id,
@@ -100,13 +100,13 @@ export function createSdkFields({ h, hooks, ArgumentsInput } = {}) {
     })
   }
 
-  function FieldRow({ field, value, disabled, onChange }) {
+  function FieldRow({ field, value, disabled, textProps, onChange }) {
     if (field.type === 'switch') {
       return h(FieldControl, { field, value, disabled, onChange })
     }
     return h('label', { className: 'rd-editor__field' }, [
       h('span', { key: 'label', className: 'rd-editor__field-label' }, field.name),
-      h(FieldControl, { key: 'control', field, value, disabled, onChange }),
+      h(FieldControl, { key: 'control', field, value, disabled, textProps, onChange }),
     ])
   }
   // args 输入:受控文本,由 ArgumentsInput 保留输入中的原文;提交时解析成参数数组
@@ -119,7 +119,7 @@ export function createSdkFields({ h, hooks, ArgumentsInput } = {}) {
     })
   }
 
-  return function SdkFields({ profile, values, onChange, disabled }) {
+  return function SdkFields({ profile, values, onChange, disabled, textProps = { disabled } }) {
     const fields = Array.isArray(profile?.fields) ? profile.fields : []
     const current = values && typeof values === 'object' && !Array.isArray(values) ? values : {}
     const [visible, setVisible] = useState({})
@@ -139,6 +139,7 @@ export function createSdkFields({ h, hooks, ArgumentsInput } = {}) {
         field,
         value: current[field.id],
         disabled,
+        textProps,
         onChange: (value) => onChange({ ...current, [field.id]: value }),
       }))
     }

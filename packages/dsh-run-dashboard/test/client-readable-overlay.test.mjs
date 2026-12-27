@@ -38,7 +38,7 @@ test('全局设置损坏与文件级损坏并列：提示分开出现且修好�
     ok: false, code: 'store/corrupted', store: 'settings', reason: 'settings-corrupted',
     path: '/isolated/settings.json',
   }
-  scan = () => ({ ok: false, code: 'config/corrupted', reason: 'syntax-error', detail: 'JSON 语法错误', workspace: '/work/a', tasksPath: '/work/a/.vscode/tasks.json', supplementPath: '/work/a/.dsh/run/configs.json', legacyPath: null })
+  scan = () => ({ ok: false, code: 'config/corrupted', reason: 'syntax-error', detail: 'JSON 语法错误', workspace: '/work/a', tasksPath: '/work/a/.vscode/tasks.json', supplementPath: '/work/a/.vscode/dsh-tasks.json' })
   await panel.React.act(async () => {
     await reload(panel)
   })

@@ -1,6 +1,4 @@
-// 准备阶段:build 与 beforeRun。第 5 节的唯一出处。
-//
-// 有序步骤按计划执行；旧配置先 build 后 beforeRun，最后才拉起主命令。
+// 准备阶段只执行已展开的有序步骤。
 // 一条命令的退出码非 0,或跑到自己的超时上界,就是失败;被信号终止按非 0 算。
 // 超时之后先终止整棵进程树,再落失败终态——只放弃等待的话,旧的构建进程还在目标里占端口。
 //
@@ -9,8 +7,9 @@
 
 import { monotonicNow } from './clock.mjs'
 import { forwardOutput, rangeCleared } from './process-output.mjs'
+import { imageInvocation, isContainerTargetType } from './targets.mjs'
 
-// 准备步骤的默认超时。省略 timeoutMs 时用它,beforeRun 的每一条也用它。
+// 准备步骤省略 timeoutMs 时的默认超时。
 export const DEFAULT_STEP_TIMEOUT_MS = 60 * 1000
 // 杀进程树自己也有上界,到期按「终止不了」处理
 export const KILL_TREE_TIMEOUT_MS = 5 * 1000
@@ -19,27 +18,6 @@ export const KILL_TREE_TIMEOUT_MS = 5 * 1000
 export const GRACE_BEFORE_FORCE_MS = 500
 // 单次睡眠切片的长度:每段睡完对一次单调时钟,休眠期间不流逝
 const CLOCK_SLICE_MS = 50
-
-// build.timeoutMs 的值域:正整数。0 与负数不可接受,省略时取默认
-export const isBuildTimeoutValid = (value) => value === undefined || value === null || (Number.isInteger(value) && value > 0)
-
-/**
- * build 字段的形状校验。文件里读到不合法按 shape-invalid、经 Agent 传入按 config/invalid,
- * 由调用方按来源选错误码;这里只回答「合不合法、哪个字段」
- */
-export function validateBuildShape(build) {
-  if (build === undefined || build === null) return { ok: true }
-  if (typeof build !== 'object' || Array.isArray(build)) return { ok: false, field: 'build', reason: 'shape' }
-  if (typeof build.command !== 'string' || build.command.trim() === '') {
-    return { ok: false, field: 'build.command', reason: 'empty' }
-  }
-  if (build.args !== undefined && (!Array.isArray(build.args) || build.args.some((item) => typeof item !== 'string'))) {
-    return { ok: false, field: 'build.args', reason: 'shape' }
-  }
-  if (build.cwd !== undefined && typeof build.cwd !== 'string') return { ok: false, field: 'build.cwd', reason: 'shape' }
-  if (!isBuildTimeoutValid(build.timeoutMs)) return { ok: false, field: 'build.timeoutMs', reason: 'range' }
-  return { ok: true }
-}
 
 // 等到单调时钟走过 ms,或者 exited 先落定。返回 'exited' 或 'timeout'
 async function waitStep(ms, exited) {
@@ -61,6 +39,7 @@ async function waitStep(ms, exited) {
 async function runStep({ invocation, spawnProcess, timeoutMs, onOutput, killTree, onStarted }) {
   const startedAt = monotonicNow()
   const elapsed = () => monotonicNow() - startedAt
+  if (timeoutMs !== null && timeoutMs <= 0) return { ok: false, reason: 'timeout', detail: '准备步骤已超时', elapsedMs: elapsed() }
   let child
   try {
     child = invocation.kind === 'ssh' ? spawnProcess(invocation) : spawnProcess({
@@ -74,24 +53,15 @@ async function runStep({ invocation, spawnProcess, timeoutMs, onOutput, killTree
     return { ok: false, reason: 'spawn-failed', detail: String(error?.message ?? error), elapsedMs: elapsed() }
   }
 
-  const output = forwardOutput(child, chunk => onOutput?.(chunk))
-
-  // 等退出事实;done 是宿主给的,Node 形状的 child 退到 exit 事件
-  const exited = new Promise((resolve) => {
-    if (child?.done !== undefined && typeof child.done.then === 'function') {
-      child.done.then(
-        (value) => resolve({ code: value?.exitCode ?? null, signal: value?.signal ?? null }),
-        (error) => resolve({ code: null, signal: String(error?.code ?? 'spawn-failed') }),
-      )
-      return
-    }
-    if (typeof child?.on === 'function') {
-      child.on('exit', (code, signal) => resolve({ code, signal }))
-      child.on('error', (error) => resolve({ code: null, signal: String(error?.code ?? 'error') }))
-      return
-    }
-    resolve({ code: null, signal: 'no-child' })
-  })
+  if (typeof child?.done?.then !== 'function') {
+    try { killTree(child) } catch { /* 无退出证据，按未确认处理 */ }
+    return { ok: false, reason: 'unconfirmed', treeAlive: true, detail: '执行通道未提供 done，进程退出未确认', elapsedMs: elapsed() }
+  }
+  const output = forwardOutput(child, (chunk, stream) => onOutput?.(chunk, stream))
+  const exited = child.done.then(
+    value => ({ code: value?.exitCode ?? null, signal: value?.signal ?? null }),
+    error => { output.detach(); return { code: null, signal: String(error?.code ?? 'spawn-failed') } },
+  )
 
   // 命令、后代和管道全部结束才能推进。取消时也要停止观察，不等原步骤超时。
   const observation = new AbortController()
@@ -104,7 +74,8 @@ async function runStep({ invocation, spawnProcess, timeoutMs, onOutput, killTree
     output.detach()
     cancelled.resolve()
   } })
-  const verdict = await waitStep(timeoutMs, Promise.race([completed, cancelled.promise]))
+  const settled = Promise.race([completed, cancelled.promise])
+  const verdict = timeoutMs === null ? await settled : await waitStep(timeoutMs, settled)
   if (observation.signal.aborted) return { ok: false, reason: 'cancelled', elapsedMs: elapsed() }
   let treeAlive = false
   if (verdict === 'timeout') {
@@ -157,35 +128,95 @@ async function runStep({ invocation, spawnProcess, timeoutMs, onOutput, killTree
   return { ok: true, elapsedMs: elapsed() }
 }
 
-/**
- * 执行准备阶段。
- * @param config 配置(含 build / beforeRun)
- * @param makeInvocation (composed, cwd, slot) => Promise<invocation>,把命令行送进目标并物化成可执行的 argv
- * @returns {ok:true, elapsedMs} | {ok:false, phase:'build'|'beforeRun', reason, detail, field?}
- *
- * 空 build.command 不静默跳过:它在账本校验里就该被拒(shape-invalid / config/invalid),
- * 能走到这里的只剩「省略了 build」与「build.command 合法」两种
- */
-export async function runPrepare({ config, steps, makeInvocation, spawnProcess, killTree, onOutput, compose, onStarted, onStep }) {
-  if (!steps) {
-    const build = config?.build
-    const shape = validateBuildShape(build)
-    if (!shape.ok) return { ok: false, phase: 'build', reason: 'invalid-shape', field: shape.field, detail: `${shape.field} 不合法(${shape.reason})` }
-    steps = build ? [{ ...build, kind: 'build', cwd: build.cwd ?? config?.options?.cwd }] : []
-    for (const command of config?.beforeRun ?? []) steps.push({ kind: 'script', command, cwd: config?.options?.cwd })
+export class ImagePreparationError extends Error {}
+
+// 查询不是子进程。即使宿主没有响应取消信号，停止也必须能释放准备名额。
+async function checkEngine({ argv, env }, resolveExecutable, onStarted, timeoutMs) {
+  if (!argv || !resolveExecutable) return
+  const [file] = argv
+  const controller = new AbortController()
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)])
+  const cancelled = Promise.withResolvers()
+  const abort = () => cancelled.reject(signal.reason)
+  signal.addEventListener('abort', abort, { once: true })
+  onStarted?.({ cancelLookup: () => controller.abort() })
+  try {
+    await Promise.race([resolveExecutable(file, env, signal), cancelled.promise])
+  } catch (error) {
+    if (controller.signal.aborted) throw error
+    if (signal.aborted) return `查找 ${file} 命令超时。`
+    if (error?.code === 'ENOENT' || /not found|no such file|找不到/i.test(error?.message)) return `找不到 ${file} 命令，请检查运行环境和宿主 PATH。`
+    return `无法定位 ${file} 命令，请检查宿主 PATH 和执行权限。`
+  } finally {
+    signal.removeEventListener('abort', abort)
   }
-  for (const step of steps) {
+}
+
+// inspect 的成功输出可能含镜像环境变量，不进入日志。只保留有限的错误诊断。
+const INSPECT_ERROR_BYTES = 8 * 1024
+function imageMissing(error, image) {
+  // 只认引擎明确指向该镜像的错误。不能按子串判定，镜像名也可能是 image 或 store。
+  const message = error.replace(/^(?:Error(?: response from daemon)?|错误)[:：]\s*/i, '')
+  const match = /^(?:No such (?:image|object)|image not found):\s*(\S+)$/i.exec(message)
+    ?? /^image ['"]([^'"]+)['"] not found$/i.exec(message)
+    ?? /^(?:找不到|未找到)(?:映像|镜像)[:：]?\s*['"]?([^'"\s。]+)['"]?[。.]?$/.exec(message)
+    ?? /^(?:映像|镜像)\s*['"]?([^'"\s]+?)['"]?\s*不存在。?$/.exec(message)
+  return match?.[1] === image || match?.[1] === `${image}:latest`
+}
+
+const remaining = deadline => Math.max(0, Math.ceil(deadline - monotonicNow()))
+export async function prepareImage({ target, container, resolveExecutable, spawnProcess, onStarted, onOutput, heading, deadline = null }) {
+  const fail = async (message, step) => {
+    await heading(message)
+    const error = new ImagePreparationError(message)
+    if (step?.treeAlive) error.treeAlive = true
+    throw error
+  }
+  if (!target.image || /^-|[\x00-\x20\x7f]/.test(target.image)) return fail('镜像名称无效，请检查运行环境。')
+  const inspect = imageInvocation(target, container, 'inspect')
+  const checkDeadline = Math.min(deadline ?? Infinity, monotonicNow() + DEFAULT_STEP_TIMEOUT_MS)
+  const problem = await checkEngine(inspect, resolveExecutable, onStarted, remaining(checkDeadline))
+  if (problem) return fail(problem)
+  const options = { spawnProcess, onStarted, killTree: child => child.terminate() }
+  let diagnostic = Buffer.alloc(0)
+  const checked = await runStep({
+    ...options, invocation: inspect, timeoutMs: remaining(checkDeadline),
+    onOutput(chunk, stream) {
+      if (stream !== 'stderr' || diagnostic.length >= INSPECT_ERROR_BYTES) return
+      diagnostic = Buffer.concat([diagnostic, Buffer.from(chunk).subarray(0, INSPECT_ERROR_BYTES - diagnostic.length)])
+    },
+  })
+  if (checked.ok) return
+  const error = diagnostic.toString().trim()
+  if (checked.reason !== 'non-zero' || !imageMissing(error, target.image)) return fail(`检查镜像失败：${error || checked.detail || checked.reason}`, checked)
+  await heading(`正在拉取镜像：${target.image}`)
+  // 主命令的镜像可持续下载到用户停止。前置步骤仍与其下载共用原有超时。
+  const pulled = await runStep({
+    ...options, invocation: imageInvocation(target, container, 'pull'), onOutput,
+    timeoutMs: deadline === null ? null : remaining(deadline),
+  })
+  if (!pulled.ok) return fail(`拉取镜像失败：${pulled.detail ?? pulled.reason}`, pulled)
+  await heading(`镜像拉取完成：${target.image}`)
+}
+
+export async function runPrepare({ steps, makeInvocation, spawnProcess, killTree, onOutput, compose, onStarted, onStep, onStepComplete }) {
+  if (!Array.isArray(steps)) throw new TypeError('steps 必须是数组')
+  for (const [index, step] of steps.entries()) {
     const phase = step.kind === 'build' ? 'build' : 'beforeRun'
-    onStep?.(phase)
+    const timeoutMs = step.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS
+    const deadline = isContainerTargetType(step.target?.type) ? monotonicNow() + timeoutMs : null
     let invocation
     try {
+      await onStep?.(phase, step, index)
       const line = step.kind === 'script' ? step.command : compose(step.command, step.args, step)
-      invocation = await makeInvocation(line, step.cwd, phase, step)
+      invocation = await makeInvocation(line, step.cwd, phase, step, deadline)
     } catch (error) {
-      return { ok: false, phase, reason: 'spawn-failed', detail: String(error?.message ?? error) }
+      return { ok: false, phase, reason: 'spawn-failed', detail: String(error?.message ?? error), ...(error?.treeAlive && { treeAlive: true }) }
     }
-    const result = await runStep({ invocation, spawnProcess: spec => spawnProcess(spec, step), timeoutMs: step.timeoutMs ?? DEFAULT_STEP_TIMEOUT_MS, onStarted, onOutput, killTree })
+    const result = await runStep({ invocation, spawnProcess: spec => spawnProcess(spec, step), timeoutMs: deadline === null ? timeoutMs : remaining(deadline), onStarted, onOutput, killTree })
     if (!result.ok) return { ...result, phase }
+    try { await onStepComplete?.(step) }
+    catch (error) { return { ok: false, phase, reason: 'step-result-failed', detail: error.message } }
   }
 
   return { ok: true }

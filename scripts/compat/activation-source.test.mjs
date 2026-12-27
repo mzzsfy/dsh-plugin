@@ -4,7 +4,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -24,8 +24,6 @@ function workDir() {
   const dir = mkdtempSync(join(tmpdir(), 'compat-activation-source-'))
   return { dir, manifest: join(dir, 'package.json') }
 }
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 // 0.2 形态:dshmarket 路由给出 activation + diagnostics
 function dshMarketBody(states, findings = []) {
@@ -175,6 +173,79 @@ test('dshmarket 404(0.3 拒绝装载)时降级到宿主清单', async () => {
     await new Promise((resolve) => server.close(resolve))
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('市场缺席按轮计数，单次 404 后恢复仍优先市场诊断', async t => {
+  for (const cookie of ['', 'stale=1']) for (const missing of [1, Infinity]) {
+    const { dir } = workDir()
+    let requests = 0
+    const { server, base } = await routes({
+      '/dsh-market/installed': req => {
+        if (req.headers.cookie) return { status: 401 }
+        return ++requests <= missing ? { status: 404 } : { body: dshMarketBody(ALL_LIVE_MARKET) }
+      },
+      '/api/pluginInventory/list': { body: inventoryBody(ALL_LIVE_ENTRIES) },
+    })
+    t.after(() => { server.close(); rmSync(dir, { recursive: true, force: true }) })
+    const result = await readActivation({ base, cookie, bundleNames: BUNDLES, workDir: dir, pollMs: 0, maxAttempts: 5 })
+    assert.equal(requests, 2)
+    assert.equal(result.source, missing === 1 ? 'dsh-market' : 'plugin-inventory')
+    assert.equal(result.liveAll, true)
+  }
+})
+
+test('只读清单遇到连接中断可重新取证，持续失败保留错误类型', async t => {
+  for (const failures of [1, Infinity]) {
+    let requests = 0
+    const { server, base } = await serve((req, res) => {
+      if (++requests <= failures) return req.socket.destroy()
+      res.end(inventoryBody(ALL_LIVE_ENTRIES))
+    })
+    t.after(() => server.close())
+    const result = await readActivation({ base, bundleNames: BUNDLES, sources: ['plugin-inventory'] })
+    assert.equal(requests, 2)
+    assert.equal(result.liveAll, failures === 1)
+    if (failures === Infinity) {
+      assert.equal(result.source, null)
+      assert.match(result.attempts[0].error, /^(TypeError|UND_ERR_SOCKET|ECONNRESET)$/)
+    }
+  }
+})
+
+test('拒绝响应正文断流仍按已知状态处理：市场换认证，清单不重试', async t => {
+  const { dir } = workDir()
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async url => {
+    const { pathname, searchParams } = new URL(url)
+    const inventory = pathname === '/api/pluginInventory/list'
+    calls.push(inventory ? 'inventory' : searchParams.has('token') ? 'token' : 'cookie')
+    return { status: inventory ? 403 : 401, async text() { throw new TypeError('terminated') } }
+  })
+  const result = await readActivation({ base: 'http://dsh.invalid', cookie: 'stale=1', bundleNames: BUNDLES, workDir: dir, pollMs: 0, maxAttempts: 3 })
+  assert.deepEqual(calls, ['cookie', 'token', 'inventory'])
+  assert.deepEqual(result.attempts.map(a => a.status), [401, 403])
+  assert.equal(result.liveAll, false)
+})
+
+test('已有市场诊断时后续 404 不得被无诊断清单洗绿', async t => {
+  const { dir } = workDir()
+  const raw = dshMarketBody(ALL_LIVE_MARKET, [{ code: 'dependency-missing' }])
+  let requests = 0
+  const { server, base, seen } = await routes({
+    '/dsh-market/installed': () => ++requests === 1
+      ? { body: raw }
+      : { status: 404 },
+    '/api/pluginInventory/list': { body: inventoryBody(ALL_LIVE_ENTRIES) },
+  })
+  t.after(() => { server.close(); rmSync(dir, { recursive: true, force: true }) })
+  const result = await readActivation({ base, bundleNames: BUNDLES, workDir: dir, pollMs: 0, maxAttempts: 3 })
+  assert.equal(result.source, 'dsh-market')
+  assert.equal(result.findingsCount, 1)
+  assert.equal(result.bodySample, raw)
+  assert.equal(readFileSync(join(dir, 'installed.json'), 'utf8'), raw)
+  assert.equal(seen.includes('/api/pluginInventory/list'), false)
+  assert.equal(judgeActivationSnapshot(result), false)
 })
 
 test('宿主清单里失败的条目不算 live,并保留诊断', async () => {

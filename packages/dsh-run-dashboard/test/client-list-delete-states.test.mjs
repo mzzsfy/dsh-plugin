@@ -20,7 +20,7 @@ const reloadButton = (document) =>
 const rowOf = (document, configId) => document.querySelector(`.rd-list .rd-row[data-config-id="${configId}"]`)
 const menuItemOf = (document, id) => document.querySelector(`[data-role="row-menu"] [data-menu-item="${id}"]`)
 
-// 五种异常态的 /scan 响应与各自期望的悬停文案(需求 L72/L76/L79/L80/L269)
+// 异常态的 /scan 响应与各自期望的悬停文案
 const CORRUPTED_FILE_SCAN = {
   ok: false,
   code: 'config/corrupted',
@@ -29,17 +29,6 @@ const CORRUPTED_FILE_SCAN = {
   workspace: '/work/a',
   tasksPath: '/work/a/.vscode/tasks.json',
   supplementPath: '/work/a/.vscode/dsh-tasks.json',
-  legacyPath: null,
-}
-const MIGRATION_FAILED_SCAN = {
-  ok: false,
-  code: 'config/corrupted',
-  reason: 'migration-failed',
-  detail: 'legacy configs.json: Unexpected token } in JSON at position 12',
-  workspace: '/work/a',
-  tasksPath: '/work/a/.vscode/tasks.json',
-  supplementPath: '/work/a/.vscode/dsh-tasks.json',
-  legacyPath: '/work/a/.dsh/run/configs.json',
 }
 const UNREACHABLE_SCAN = { ok: false, code: 'workspace/unavailable', reason: 'directory-unreadable' }
 
@@ -51,7 +40,9 @@ const deleteItemOf = async (plugin, configId = 'c1') => {
   assert.ok(row !== null, `配置行 ${configId} 在`)
   await plugin.contextMenu(row)
   assert.ok(plugin.document.querySelector('[data-role="row-menu"]') !== null, '右键菜单出现')
-  for (const id of ['editConfig', 'duplicate', 'deleteConfig']) assert.equal(menuItemOf(plugin.document, id), null)
+  for (const id of ['duplicate', 'deleteConfig']) assert.equal(menuItemOf(plugin.document, id), null)
+  const edit = menuItemOf(plugin.document, 'editConfig')
+  assert.equal(edit.disabled, plugin.document.querySelector('[data-role="open-configs"]').disabled)
   await plugin.keyDown(plugin.document.activeElement, 'Escape')
   const entry = plugin.document.querySelector('[data-role="open-configs"]')
   if (entry.disabled) return { disabled: true, title: entry.title, item: entry }
@@ -114,48 +105,14 @@ test('ACC-LIST-56 `.vscode` 不可写:删除配置出现、置灰,悬停「`.vsc
   assert.equal(deletes.length, 0, '置灰项不发 DELETE')
 })
 
-// 其余四种异常态:首次展开即进入(目标不可访问由 /scan 失败进入;文件级损坏/迁移失败首次展开为读取失败态,补一次成功读取后再进入)
+// 先成功读取，再模拟配置损坏或目标不可访问。
 const setupAndEnter = async (mode) => {
-  if (mode.kind === 'file') {
-    const plugin = await loadPlugin({
-      sessions: sessionsState(SESSION_A),
-      workspaces: workspacesState(WS_A, WS_B),
-      routes: ({ path }) => {
-        if (path === '/scan') return mode.mode === 'ok' ? scanOf('/work/a', [config('c1', 1000)], [], []) : CORRUPTED_FILE_SCAN
-        if (path === '/runs') return { ok: true, runs: [] }
-        return { ok: true }
-      },
-    })
-    await plugin.refresh()
-    await plugin.click(plugin.document.querySelector('.rd-ball'))
-    assert.ok(rowOf(plugin.document, 'c1') !== null, '正常态先载入配置行')
-    mode.mode = 'corrupted'
-    await plugin.click(reloadButton(plugin.document))
-    return plugin
-  }
-  if (mode.kind === 'migration') {
-    const plugin = await loadPlugin({
-      sessions: sessionsState(SESSION_A),
-      workspaces: workspacesState(WS_A, WS_B),
-      routes: ({ path }) => {
-        if (path === '/scan') return mode.mode === 'ok' ? scanOf('/work/a', [config('c1', 1000)], [], []) : MIGRATION_FAILED_SCAN
-        if (path === '/runs') return { ok: true, runs: [] }
-        return { ok: true }
-      },
-    })
-    await plugin.refresh()
-    await plugin.click(plugin.document.querySelector('.rd-ball'))
-    assert.ok(rowOf(plugin.document, 'c1') !== null, '正常态先载入配置行')
-    mode.mode = 'migration'
-    await plugin.click(reloadButton(plugin.document))
-    return plugin
-  }
-  // 目标不可访问:首次展开就能进入,已加载列表保持上一份(这里首次展开无上一份,先成功再切)
+  const failure = mode.kind === 'file' ? CORRUPTED_FILE_SCAN : UNREACHABLE_SCAN
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
     workspaces: workspacesState(WS_A, WS_B),
     routes: ({ path }) => {
-      if (path === '/scan') return mode.mode === 'ok' ? scanOf('/work/a', [config('c1', 1000)], [], []) : UNREACHABLE_SCAN
+      if (path === '/scan') return mode.mode === 'ok' ? scanOf('/work/a', [config('c1', 1000)], [], []) : failure
       if (path === '/runs') return { ok: true, runs: [] }
       return { ok: true }
     },
@@ -193,75 +150,6 @@ test('ACC-LIST-56 目标不可访问:运行配置入口置灰,悬停「工作区
   const before = plugin.calls.length
   await plugin.click(state.item)
   assert.equal(plugin.calls.length, before, '点置灰的删除配置不发请求')
-  assert.equal(plugin.document.querySelector('[data-role="confirm"]'), null, '不弹二次确认')
-})
-
-test('ACC-LIST-56 迁移失败:运行配置入口置灰,悬停「配置尚未迁移完成」', async (t) => {
-  const mode = { kind: 'migration', mode: 'ok' }
-  const plugin = await setupAndEnter(mode)
-  t.after(() => plugin.dispose())
-  assert.equal(plugin.pageSession.state.loadFailure, 'migration-failed', '进入迁移失败')
-  assert.ok(rowOf(plugin.document, 'c1') !== null, '迁移失败下配置行仍在')
-  const state = await deleteItemOf(plugin)
-  assert.equal(state.disabled, true, '删除配置置灰')
-  assert.equal(state.title, '配置尚未迁移完成', '悬停文案(L269)')
-})
-
-test('ACC-LIST-56 迁移撞名(L78 五种之一):运行配置入口置灰,悬停「配置尚未迁移完成」', async (t) => {
-  const mode = { mode: 'ok' }
-  const plugin = await loadPlugin({
-    sessions: sessionsState(SESSION_A),
-    workspaces: workspacesState(WS_A, WS_B),
-    routes: ({ path }) => {
-      if (path === '/scan') return mode.mode === 'ok' ? scanOf('/work/a', [config('c1', 1000)], [], []) : {
-        ...MIGRATION_FAILED_SCAN,
-        reason: 'migration-collision',
-      }
-      if (path === '/runs') return { ok: true, runs: [] }
-      return { ok: true }
-    },
-  })
-  t.after(() => plugin.dispose())
-  await plugin.refresh()
-  await plugin.click(plugin.document.querySelector('.rd-ball'))
-  assert.ok(rowOf(plugin.document, 'c1') !== null, '正常态先载入配置行')
-  mode.mode = 'collision'
-  await plugin.click(reloadButton(plugin.document))
-  assert.equal(plugin.pageSession.state.loadFailure, 'migration-collision', '进入迁移撞名')
-  const state = await deleteItemOf(plugin)
-  assert.equal(state.disabled, true, '删除配置置灰')
-  assert.equal(state.title, '配置尚未迁移完成', '悬停文案沿用迁移失败那一句(L291)')
-})
-
-test('ACC-LIST-57 迁移失败下删除配置按文件级损坏那一份规则:置灰悬停读失败文案的迁移版,不弹确认不写盘', async (t) => {
-  const mode = { mode: 'ok' }
-  const plugin = await loadPlugin({
-    sessions: sessionsState(SESSION_A),
-    workspaces: workspacesState(WS_A, WS_B),
-    routes: ({ path }) => {
-      if (path === '/scan') return mode.mode === 'ok' ? scanOf('/work/a', [config('c1', 1000)], [], []) : MIGRATION_FAILED_SCAN
-      if (path === '/runs') return { ok: true, runs: [] }
-      return { ok: true }
-    },
-  })
-  t.after(() => plugin.dispose())
-  await plugin.refresh()
-  await plugin.click(plugin.document.querySelector('.rd-ball'))
-  assert.ok(rowOf(plugin.document, 'c1') !== null, '正常态先载入配置行')
-  mode.mode = 'migration'
-  await plugin.click(reloadButton(plugin.document))
-  const block = plugin.document.querySelector('[data-role="read-failure"]')
-  assert.ok(block !== null, '迁移失败读取失败提示出现')
-  assert.equal(block.getAttribute('data-kind'), 'migration', '迁移失败档位')
-  const anomaly = [...plugin.document.querySelectorAll('[data-notice-kind="anomaly"]')].map((node) => node.textContent)
-  assert.deepEqual(anomaly, ['读取工作区失败：旧配置迁移失败'], '原因文案在顶部异常态提示')
-  assert.doesNotMatch(anomaly.join('、'), /配置文件损坏/, '不写文件级损坏的文案')
-  const state = await deleteItemOf(plugin)
-  assert.equal(state.disabled, true, '删除配置置灰')
-  assert.equal(state.title, '配置尚未迁移完成', '悬停文案')
-  const before = plugin.calls.length
-  await plugin.click(state.item)
-  assert.equal(plugin.calls.length, before, '点置灰删除配置不发请求')
   assert.equal(plugin.document.querySelector('[data-role="confirm"]'), null, '不弹二次确认')
 })
 

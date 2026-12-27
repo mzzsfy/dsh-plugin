@@ -97,20 +97,21 @@ test('ACC-LIFE-36 排队中的重启准备段清空点检查失败落 failed-bef
   dropConfigs = true
   aChild.release()
   const failed = await waitFor(() => {
-    const record = service.recordOf(runId)
+    const record = service.recordOf(restarted.runId)
     return record?.state === 'failed-beforeRun' ? record : null
   })
-  assert.ok(failed, `A 清空点检查失败落 failed-beforeRun:实测 ${JSON.stringify(service.recordOf(runId))}`)
+  assert.ok(failed, `A 清空点检查失败落 failed-beforeRun:实测 ${JSON.stringify(service.recordOf(restarted.runId))}`)
+  assert.equal(failed.restartTransaction, null)
   assert.equal(failed.failureMark, 'failed-beforeRun')
   assert.equal(failed.failureStage, '清空点')
   assert.equal(failed.queued, false)
   // 成为孤儿终态记录:配置已不在账本里,孤儿行仍保留;记录保留,不再占用队列/名额
-  assert.notEqual(service.recordOf(runId), null, '记录保留为孤儿终态记录')
+  assert.notEqual(service.recordOf(restarted.runId), null, '记录保留为孤儿终态记录')
   assert.equal(service.queue.isIdle(), true, '名额已释放')
   // 孤儿行:保留记录但无配置可运行,restart 是 not-restartable(已确认终态)
-  const again = await service.restart(runId, { workspace })
+  const again = await service.restart(restarted.runId, { workspace })
   assert.equal(again.ok, false, JSON.stringify(again))
-  assert.equal(service.recordOf(runId).state, 'failed-beforeRun')
+  assert.equal(service.recordOf(restarted.runId).state, 'failed-beforeRun')
 })
 
 test('ACC-LIFE-36 两种未确认状态下清理入口禁用且请求被拒', () => {

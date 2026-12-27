@@ -1,8 +1,7 @@
 /**
  * 持续工作:AI 未声明结案就结束回合时,补一条用户消息把它拉回。
  *
- * 装配层只做四件事:注入提示词规则、挂上恢复引擎、冷启动扫描存储会话、
- * 暴露设置面板。判定与调度分别住在 closure / engine / scan。
+ * 装配提示词、恢复引擎、冷启动扫描和界面接口。判定与调度分别住在 closure / engine / scan。
  */
 
 import z from '@deepseek-ai/schemastery'
@@ -10,7 +9,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 import { DEFAULTS, resolveConfig } from './config.mjs'
-import { createEngine } from './engine.mjs'
+import { createEngine, ERROR_DELAYS_MS } from './engine.mjs'
 import { probeConnectivity } from './offline.mjs'
 import { recoveryJournal } from './recovery-journal.mjs'
 import { attachReminder } from './reminder.mjs'
@@ -269,6 +268,7 @@ export async function apply(ctx, config) {
           signal: state.abort.signal,
           isActive,
           isRealtimeRecovering: (id, events) => scanEngine.ownsRecovery(id, events),
+          isRetryStopped: scanEngine.isRetryStopped,
           recoverFromScan: (id, events, messageId, submit) => isActive()
             ? scanEngine.recoverFromScan(id, events, messageId, submit)
             : 'pending',
@@ -392,6 +392,28 @@ export async function apply(ctx, config) {
   })
 
   ctx.inject(['webServer'], (serverCtx) => {
+    serverCtx.effect(() => serverCtx.webServer.register({
+      kind: 'exact',
+      path: '/api/keep-working/retry',
+      handler: withRouteGate(ctx, async (req, res) => {
+        res.setHeader('cache-control', 'no-store')
+        const read = req.method === 'GET'
+        if (!read && req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' })
+        let sessionId, seq
+        try {
+          if (read) sessionId = new URL(req.url ?? '/', 'http://dsh.invalid').searchParams.get('sessionId')
+          else ({ sessionId, seq } = (await readJsonBody(req)) ?? {})
+        } catch (error) {
+          return sendRouteError(res, error)
+        }
+        if (typeof sessionId !== 'string' || !sessionId.trim() || (!read && (!Number.isSafeInteger(seq) || seq < 0))) {
+          return sendJson(res, 400, { ok: false, error: '会话或报错序号无效' })
+        }
+        if (!engine || streams.engine !== engine) return sendJson(res, 503, { ok: false, error: '自动继续暂不可用' })
+        if (read) return sendJson(res, 200, { ok: true, retry: engine.pendingRetry(sessionId) })
+        sendJson(res, 200, { ok: true, stopped: engine.stopRetry(sessionId, seq) })
+      }),
+    }), 'keep-working retry route')
     serverCtx.effect(
       () =>
         serverCtx.webServer.register({
@@ -399,7 +421,7 @@ export async function apply(ctx, config) {
           path: '/api/keep-working/config',
           handler: withRouteGate(ctx, async (req, res) => {
             if (req.method === 'GET') {
-              sendJson(res, 200, { ok: true, value: currentConfig(), defaults: panelDefaults() })
+              sendJson(res, 200, { ok: true, value: currentConfig(), defaults: panelDefaults(), retryDelaysMs: ERROR_DELAYS_MS })
               return
             }
             if (req.method !== 'POST') {

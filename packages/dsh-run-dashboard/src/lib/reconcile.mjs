@@ -10,7 +10,7 @@
 import { semanticKeyOfConfig, semanticKeyOfTask, taskCopyOf, taskLabelOf } from './config-task.mjs'
 
 // 任务与配置「内容一致」的比对:任务文件 cwd 恒写 ${workspaceFolder},账本副本的缺省 cwd 是 null,
-// 两者按同一把尺子归一(workspace.mjs 的 taskLabel 校验、对账、迁移用的是同一组语义键)
+// 两者按同一把尺子归一(workspace.mjs 的 taskLabel 校验和对账用的是同一组语义键)
 const sameContent = (task, config) => semanticKeyOfTask(task) === semanticKeyOfConfig(config)
 
 // 先于命令采纳:同名任务里只有首条被拿来做归属校验。

@@ -8,7 +8,6 @@ import { ANOMALY } from './visibility.js'
 export const READ_FAILURE_TITLE = '读取工作区失败'
 export const TARGET_UNREACHABLE_TITLE = '工作区目录不可访问'
 export const TARGET_UNREACHABLE_HINT = '目录恢复可访问后，执行重新加载工作区即可恢复'
-export const MIGRATION_HINT = '修复旧配置文件后执行重新加载工作区将自动重试迁移'
 
 // 细分原因 → 那一句原因(L240 表格按 reason 取显示名)
 const REASON_TEXT = Object.freeze({
@@ -21,8 +20,6 @@ const REASON_TEXT = Object.freeze({
   'duplicate-entry': '数组里有重复元素',
   'tasks-file-missing': '任务文件缺失',
   'storage-path-invalid': '.vscode 位置不能当目录来读',
-  'migration-failed': '旧配置迁移失败',
-  'migration-collision': '迁移产物撞名',
 })
 
 const FILE_ACTIONS = Object.freeze([
@@ -34,11 +31,6 @@ const TASKS_MISSING_ACTIONS = Object.freeze([
   Object.freeze({ id: 'retry', label: '重新解析并重试' }),
   Object.freeze({ id: 'rebuild-tasks', label: '重建任务文件' }),
   Object.freeze({ id: 'open-dir', label: '打开所在目录' }),
-])
-const MIGRATION_ACTIONS = Object.freeze([
-  Object.freeze({ id: 'retry', label: '重新执行迁移' }),
-  Object.freeze({ id: 'open-files', label: '打开两个文件' }),
-  Object.freeze({ id: 'list-detail', label: '列出解析错误' }),
 ])
 
 /**
@@ -60,23 +52,11 @@ export function readFailureOf({ anomaly = ANOMALY.NONE, loadFailure = null, deta
       detail: null,
     }
   }
-  if (anomaly !== ANOMALY.CONFIG_CORRUPTED && anomaly !== ANOMALY.MIGRATION_FAILED && anomaly !== ANOMALY.MIGRATION_COLLISION) {
-    return null
-  }
+  if (anomaly !== ANOMALY.CONFIG_CORRUPTED) return null
   const reason = typeof loadFailure === 'string' ? loadFailure : null
   const reasonText = reason === null ? null : (REASON_TEXT[reason] ?? null)
   const text = typeof detail === 'string' && detail !== '' ? detail : null
-  if (anomaly === ANOMALY.MIGRATION_FAILED || anomaly === ANOMALY.MIGRATION_COLLISION) {
-    return {
-      kind: 'migration',
-      title: READ_FAILURE_TITLE,
-      reasonText,
-      hint: MIGRATION_HINT,
-      actions: MIGRATION_ACTIONS,
-      detail: text,
-    }
-  }
-  const actions = anomaly === ANOMALY.CONFIG_CORRUPTED && reason === 'tasks-file-missing' ? TASKS_MISSING_ACTIONS : FILE_ACTIONS
+  const actions = reason === 'tasks-file-missing' ? TASKS_MISSING_ACTIONS : FILE_ACTIONS
   return {
     kind: 'config-corrupted',
     title: READ_FAILURE_TITLE,

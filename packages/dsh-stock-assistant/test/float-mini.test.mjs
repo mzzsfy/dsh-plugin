@@ -113,9 +113,13 @@ test('悬浮球不展示陈旧标记与错误文案, 只把它们留在读屏文
   const { FloatBall } = await load()
   const stale = FloatBall({ current: items[order[1]], last: 9.1, pct: -1, stale: true, error: '' })
   assert.match(stale.props['aria-label'], /数据已过时/)
-  const failed = FloatBall({ current: items[order[1]], last: 9.1, pct: -1, stale: false, error: '融断' })
+  const unknown = FloatBall({ current: items[order[1]], last: 9.1, unknown: true })
+  assert.match(unknown.props['aria-label'], /价格时刻未知/)
+  assert.match(unknown.props.className, /ssb-float-ball-stale/)
+  const failed = FloatBall({ current: items[order[1]], last: 9.1, pct: -1, stale: true, unknown: true, error: '融断' })
   assert.match(failed.props['aria-label'], /更新失败：融断/)
   assert.doesNotMatch(failed.props['aria-label'], /数据已过时/, '错误态不再重复陈旧')
+  assert.doesNotMatch(failed.props.className, /ssb-float-ball-stale/)
 })
 
 test('标题条保留一键缩小, 换形态只靠列表与返回', async () => {

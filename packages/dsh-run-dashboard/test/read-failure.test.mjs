@@ -4,7 +4,6 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
-  MIGRATION_HINT,
   READ_FAILURE_TITLE,
   TARGET_UNREACHABLE_HINT,
   TARGET_UNREACHABLE_TITLE,
@@ -43,15 +42,6 @@ test('读取失败提示:任务文件缺失时第二个动作是重建任务文�
     ['rebuild-tasks', '重建任务文件'],
     ['open-dir', '打开所在目录'],
   ])
-})
-
-test('读取失败提示:迁移失败给迁移的文案与指引,动作换成重新执行迁移', () => {
-  const failure = readFailureOf({ anomaly: 'migration-failed', loadFailure: 'migration-failed', detail: '旧文件解析不了' })
-  assert.equal(failure.kind, 'migration')
-  assert.equal(failure.hint, MIGRATION_HINT)
-  assert.equal(failure.reasonText, '旧配置迁移失败')
-  assert.deepEqual(failure.actions.map((action) => action.label), ['重新执行迁移', '打开两个文件', '列出解析错误'])
-  assert.equal(readFailureOf({ anomaly: 'migration-collision', loadFailure: 'migration-collision' }).kind, 'migration')
 })
 
 test('读取失败提示:目标不可访问只有提示与指引,不带三个动作', () => {

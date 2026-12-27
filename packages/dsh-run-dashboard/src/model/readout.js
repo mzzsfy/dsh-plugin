@@ -111,7 +111,6 @@ export function readScanResponse(body, hint = {}) {
             workspace: text(body.workspace) ?? null,
             tasks: text(body.tasksPath) ?? null,
             supplement: text(body.supplementPath) ?? null,
-            legacy: text(body.legacyPath) ?? null,
           }
         : null,
       ...empty,
@@ -182,7 +181,13 @@ export function applyRunFrame(runs, frame) {
     delete record.kind
     const index = runs.findIndex((row) => row.runId === runId)
     // 状态帧不携带持有机与日志路径，只有同一代能沿用上次 /runs 的结论。
-    if (index === -1) return [...runs, { ...record, logOriginUnknown: true }]
+    if (index === -1) {
+      // 新实例的日志代次可从头计数；只替换同一工作区的同一配置，不继承旧实例字段。
+      const remaining = record.workspace && record.configId
+        ? runs.filter(row => row.workspace !== record.workspace || row.configId !== record.configId)
+        : runs
+      return [...remaining, { ...record, logOriginUnknown: true }]
+    }
     const next = [...runs]
     // 旧代次的晚到帧不能把新代次盖回去
     if (Number.isInteger(runs[index].runSeq) && runs[index].runSeq > runSeq) return runs

@@ -11,6 +11,12 @@ import { DEFAULT_TIMEOUT_MS, SESSION_UNAVAILABLE_REASON } from './config.mjs'
 // 名称随任务清单回给每个 agent,需要上限;提示词长度由请求体上限约束,不在此另设
 export const JOB_NAME_MAX = 120
 
+// 宿主显式身份优先，普通分叉也有 parentSession。
+export function isSubagentHeader(header) {
+  return header?.origin === 'subagent'
+    || (header?.origin === undefined && header?.parentSession != null && header.delegationDepth >= 1)
+}
+
 // 任务级错误文案:路由层 MESSAGES 展开引用,工具层按 code 映射
 export const JOB_MESSAGES = {
   jobNotFound: '任务不存在',

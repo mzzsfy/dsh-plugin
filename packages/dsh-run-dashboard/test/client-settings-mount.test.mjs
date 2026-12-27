@@ -28,12 +28,16 @@ function settingsRoutes(state) {
       { serverId: 'engine-dev', name: '开发引擎', transport: 'ssh', sshHost: 'dev-engine' },
     ] }
     if (path === '/targets' && method === 'POST') {
-      const payload = JSON.parse(String(body ?? '{}')).target
+      const { target: payload, base } = JSON.parse(String(body ?? '{}'))
       if (state.saveTargetSpy !== null) return state.saveTargetSpy(payload)
-      const target = { targetId: `t-${state.targets.length + 1}`, name: payload.name, type: payload.type, ...payload }
-      state.targets.push(target)
+      const targetId = base?.targetId ?? `t-${state.targets.length + 1}`
+      const target = payload.type === 'docker' && payload.serverId === 'local'
+        ? { targetId, name: payload.name, type: 'docker-local', image: payload.image }
+        : { ...payload, targetId }
+      if (base) state.targets = state.targets.map(item => item.targetId === targetId ? target : item)
+      else state.targets.push(target)
       state.writes.push({ path, method, payload })
-      return { ok: true, target }
+      return { ok: true, targetIds: [targetId], targets: state.targets }
     }
     if (path === '/targets' && method === 'DELETE') {
       const targetId = new URLSearchParams(search ?? '').get('targetId')
@@ -59,12 +63,12 @@ function settingsRoutes(state) {
     if (path === '/sdks' && method === 'DELETE') {
       const params = new URLSearchParams(search ?? '')
       const sdkId = params.get('sdkId')
-      // 与生产服务同一口径:被目标引用且未带 force 时拒绝并返回引用列表
+      // 只能列出已知引用，删除始终需要面板确认。
       const references = state.targets
         .filter((item) => item.type === 'local' && item.sdkId === sdkId)
         .map((item) => ({ targetId: item.targetId, name: item.name }))
       state.writes.push({ path, method, sdkId, force: params.get('force') === 'true' })
-      if (references.length > 0 && params.get('force') !== 'true') return { ok: false, code: 'config/invalid', reason: 'sdk-in-use', references }
+      if (params.get('force') !== 'true') return { ok: false, code: 'config/invalid', reason: 'sdk-in-use', references }
       state.sdks = state.sdks.filter((item) => item.id !== sdkId)
       return { ok: true, sdkId, references }
     }
@@ -87,7 +91,7 @@ function settingsRoutes(state) {
       if (state.settingsReply !== null) return state.settingsReply
       return { ok: true, settings: { ...state.settings } }
     }
-    if (path === '/environments' || path === '/environments?localOnly=true') return state.environments
+    if (path === '/environments' && search === '?localOnly=true&section=wsl') return state.environments
     if (path === '/runs') return { ok: true, runs: [] }
     if (path === '/scan') return { ok: true, workspace: '/work/a', revision: 1, configs: [], groups: [], runs: [] }
     return { ok: true }
@@ -234,9 +238,9 @@ async function mountSettings(state) {
     async dispose() {
       if (disposed) return
       disposed = true
-      for (const cleanup of cleanups.splice(0)) cleanup()
-      await settleOnce(React, 8)
       await React.act(async () => {
+        for (const cleanup of cleanups.splice(0)) cleanup()
+        await settleOnce(React, 8)
         sectionRoot.unmount()
         for (const root of roots.splice(0)) root.unmount()
         await settleOnce(React, 6)
@@ -459,6 +463,8 @@ test('ACC-TARGET-13 目标与 SDK 解耦:目标表单无 SDK 字段,删除默认
   assert.equal(view.field('target-sdkId'), null, '新建目标不再渲染 SDK 选择')
   await view.click(view.button('SDK'))
   await view.click(view.document.querySelector('[aria-label="删除 SDK preferred"]'))
+  await view.click(view.field('sdk-delete-force'))
+  assert.deepEqual(state.sdks.map(item => item.id), ['other'])
   await view.click(view.button('执行目标'))
   await view.click(view.field('target-tab-container'))
   await view.select(view.field('target-serverId'), 'local')
@@ -493,7 +499,7 @@ test('设置区:SDK 实例选择所属运行环境,空为本机落 null,选中�
   assert.deepEqual(options.map((option) => option.textContent), [
     '本机',
     'WSL 构建 · WSL 直连 · Ubuntu-24.04',
-    '容器集群 · 运行容器 · 本机 Docker · jdk',
+    '容器集群 · 运行容器 · Docker Desktop · jdk',
     'WSL 构建 · WSL 直连 · Debian',
     '构建机 · 运行容器 · SSH · dev-a · node:22-alpine',
     '构建机 · 运行容器 · SSH · dev-b · node:22-alpine',
@@ -588,10 +594,15 @@ test('设置区:删除目标与删除 SDK 各自打对路由', async (t) => {
   state.sdks = [{ id: 'sdk-1', type: 'node', label: 'Node', bin: '/opt/node/bin', available: true, isDefault: false }]
   const view = await mountSettings(state)
   t.after(() => view.dispose())
+  await view.click(view.button('执行目标'))
   await view.click(view.field('target-tab-wsl'))
-  const targetRemoveButton = view.document.querySelector('button[aria-label="删除目标 已有目标"]')
-  assert.ok(targetRemoveButton !== null, '删除按钮带无障碍名')
-  await view.click(targetRemoveButton)
+  await view.click(view.document.querySelector('button[data-target-id="t-1"]'))
+  await view.click(view.field('target-remove'))
+  assert.equal(view.calls.some(call => call.method === 'DELETE'), false)
+  await view.click(view.field('target-cancel-remove'))
+  assert.equal(view.calls.some(call => call.method === 'DELETE'), false)
+  await view.click(view.field('target-remove'))
+  await view.click(view.field('target-confirm-remove'))
   const targetRemove = view.calls.find((call) => call.path === '/targets' && call.method === 'DELETE')
   assert.ok(targetRemove !== undefined, '删的是目标')
   assert.match(targetRemove.search, /targetId=t-1/)
@@ -602,7 +613,16 @@ test('设置区:删除目标与删除 SDK 各自打对路由', async (t) => {
   const sdkCall = view.calls.find((call) => call.path === '/sdks' && call.method === 'DELETE')
   assert.ok(sdkCall !== undefined, '删的是 SDK')
   assert.match(sdkCall.search, /sdkId=sdk-1/)
-  assert.doesNotMatch(sdkCall.search, /force=true/, '无引用的 SDK 一次删除,不带 force')
+  assert.doesNotMatch(sdkCall.search, /force=true/)
+  const dialog = view.field('sdk-delete-confirm')
+  assert.ok(dialog && !dialog.closest('[hidden]'), '无已知引用，也必须在关闭编辑器时显示确认框')
+  assert.match(dialog.textContent, /未打开的工作区/)
+  assert.match(dialog.textContent, /Node/)
+  assert.equal(dialog.querySelector('ul'), null)
+  assert.equal(state.sdks.length, 1)
+  await view.click(view.field('sdk-delete-force'))
+  assert.equal(state.sdks.length, 0)
+  assert.deepEqual(state.writes.filter(item => item.path === '/sdks').map(item => item.force), [false, true])
 })
 
 test('设置区:删除被引用 SDK 先列出引用并等确认,确认后带 force 删且不改绑', async (t) => {
@@ -619,6 +639,8 @@ test('设置区:删除被引用 SDK 先列出引用并等确认,确认后带 for
   await view.click(view.document.querySelector('button[aria-label="删除 SDK Node"]'))
   const confirmBox = view.document.querySelector('[data-settings="sdk-delete-confirm"]')
   assert.ok(confirmBox !== null, '被引用时弹二次确认')
+  assert.equal(confirmBox.closest('[hidden]'), null)
+  assert.match(confirmBox.textContent, /未打开的工作区/)
   assert.match(confirmBox.textContent, /绑 Node 的目标/, '确认框列出引用目标名')
   assert.match(confirmBox.textContent, /另一个引用/, '多个引用全部列出')
   assert.doesNotMatch(confirmBox.textContent, /容器目标/, '不引用它的目标不出现在列表')
@@ -1079,9 +1101,15 @@ test('设置页层次:保存后保留展开结果与反馈,关闭编辑区不丢
   await view.click(view.button('新建目标'))
   assert.equal(view.field('target-editor').hidden, false, '保存目标后留在编辑区')
   assert.match(view.document.querySelector('[data-target-id]').textContent, /新容器/)
-  assert.equal(view.field('target-name').value, '', '保存后清空目标草稿')
-  assert.equal(view.field('target-image').value, '')
-  assert.equal(view.field('target-new').getAttribute('aria-expanded'), 'true')
+  assert.equal(view.field('target-name').value, '新容器', '保存后继续编辑刚创建的目标')
+  assert.equal(view.field('target-image').value, 'node:22-alpine')
+  assert.equal(view.field('target-new').getAttribute('aria-expanded'), 'false')
+  assert.equal(view.document.querySelector('[data-target-id]').getAttribute('aria-expanded'), 'true')
+  const [created] = state.targets
+  await view.type(view.field('target-image'), 'node:24')
+  await view.click(view.button('保存目标'))
+  assert.deepEqual(state.targets, [{ ...created, image: 'node:24' }])
+  assert.match(view.document.querySelector('[data-target-id]').textContent, /node:24/)
   await view.click(view.field('target-cancel'))
   assert.equal(view.field('target-editor').hidden, true)
   await view.click(view.field('target-new'))

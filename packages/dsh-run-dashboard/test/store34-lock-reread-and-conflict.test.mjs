@@ -10,11 +10,10 @@ import { join } from 'node:path'
 import { diffSnapshot } from '../src/editor-util.js'
 import { createConfigEditor } from '../src/lib/config-editor.mjs'
 
-const MIGRATED = { sourceFingerprint: null, completedAt: '2026-01-01T00:00:00.000Z', globalIds: [] }
 const ledgerOf = (configs) => ({
   version: 1,
   txn: { seq: 1, state: 'committed', tasksDigest: 'd', configsDigest: 'd' },
-  migration: MIGRATED, retiredIds: [], groups: [], configs,
+  retiredIds: [], groups: [], configs,
 })
 const task = (label, command = 'echo', args = []) => ({ label, type: 'process', command, args, options: {} })
 const diskConfig = (configId, label, args = []) => ({

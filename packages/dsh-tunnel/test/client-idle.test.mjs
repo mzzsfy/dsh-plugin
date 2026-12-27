@@ -52,6 +52,8 @@ test('Given 默认偏好 When 渲染设置分区 Then 空闲停用卡片默认�
   assert.match(text, /空闲自动停用/)
   assert.match(text, /无请求时自动停用/)
   assert.match(text, /已开启/, '默认必须开启')
+  assert.match(text, /HTTP.*握手.*帧.*不续期/)
+  assert.match(text, /在途 HTTP.*暂缓.*断开.*WebSocket/)
   assert.match(text, /空闲 10 分钟自动停用/, '列表头要暴露当前策略')
   const checkbox = findInput(tree, 'checkbox')
   assert.equal(checkbox.props.checked, true)
@@ -84,12 +86,51 @@ test('Given 关闭开关 When 保存 Then 写回 0 且输入框禁用', async ()
   const tree = harness.renderSection()
   const disabledMinutes = findAll(tree, (node) => node.props?.['aria-label'] === '空闲停用分钟数')[0]
   assert.equal(disabledMinutes.props.disabled, true)
-  assert.match(textOf(tree), /已关闭/, '关闭态文案')
+  assert.match(textOf(tree), /已开启.*未保存/, 'TUN-02 草稿不得冒充生效')
+  assert.doesNotMatch(textOf(tree), /已关闭/)
   const save = findButton(tree, '保存')
   save.props.onClick()
   await tick()
   const saved = harness.requests.find((entry) => entry.url === '/api/tunnel/ui-settings' && entry.method === 'POST')
   assert.deepEqual(saved.body, { idleStopMinutes: 0 })
+  assert.match(textOf(harness.renderSection()), /空闲停用已关闭/)
+})
+
+test('TUN-02 状态请求失败不展示默认值，重试恢复显式关闭', async () => {
+  const options = { rows: [liveRow], ui: { idleStopMinutes: 0 }, statusFailure: '状态不可用' }
+  const h = createClientHarness(options)
+  h.activate()
+  const idleSwitch = tree => findAll(tree, node => node.props?.['aria-label'] === '无请求时自动停用')[0]
+  assert.equal(idleSwitch(h.renderSection()), undefined)
+  await tick()
+  const tree = h.renderSection()
+  assert.match(textOf(tree), /状态不可用.*刷新/)
+  assert.equal(idleSwitch(tree), undefined)
+  assert.doesNotMatch(textOf(tree), /已开启|空闲 10 分钟自动停用/)
+  options.statusFailure = undefined
+  findButton(tree, '刷新').props.onClick()
+  await tick()
+  assert.equal(idleSwitch(h.renderSection()).props.checked, false)
+})
+
+test('TUN-02 保存被拒，草稿不覆盖已确认的停用策略', async () => {
+  const h = createClientHarness({ ui: { idleStopMinutes: 0 }, saveFailure: '写入被拒' })
+  h.activate()
+  h.renderSection()
+  await tick()
+  findInput(h.renderSection(), 'checkbox').props.onChange({ target: { checked: true } })
+  await findButton(h.renderSection(), '保存').props.onClick()
+  const tree = h.renderSection()
+  assert.match(textOf(tree), /已关闭.*未保存.*写入被拒/)
+  assert.equal(findInput(tree, 'checkbox').props.checked, true)
+})
+
+test('TUN-05 空表仍展示删除未持久化的风险', async () => {
+  const h = createClientHarness({ rows: [], persistenceWarning: '写盘失败，重启可能恢复旧表' })
+  h.activate()
+  h.renderSection()
+  await tick()
+  assert.match(textOf(h.renderSection()), /写盘失败.*重启/)
 })
 
 test('Given 服务端阈值变化 When 重渲染 Then 回填新值; 仅后台刷新不覆盖编辑中的数字', async () => {

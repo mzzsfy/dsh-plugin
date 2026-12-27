@@ -256,6 +256,7 @@ test('不可拖的行:孤儿行、其他工作区的行、临时显示的行按�
   await plugin.click(plugin.document.querySelector('.rd-ball'))
   const otherHead = plugin.document.querySelector('[data-role="other-header"]')
   assert.ok(otherHead !== null, '其他工作区分组头在')
+  await plugin.click(otherHead)
   withRects(plugin, new Map([
     ['c1', { top: 0, bottom: 20 }],
     ['rd-list', { top: 0, bottom: 1000 }],
@@ -273,7 +274,7 @@ test('不可拖的行:孤儿行、其他工作区的行、临时显示的行按�
   assert.equal(orphan.getAttribute('aria-selected'), 'true', '孤儿行点击仍选中')
   // 其他工作区的行:以分组头为落点目标同样零写盘
   const other = [...plugin.document.querySelectorAll('.rd-row')].find((node) => node.getAttribute('data-run-id') === 'r-b')
-  assert.ok(other !== null, '其他工作区的行在')
+  assert.ok(other, '其他工作区的行在')
   await dragRow(plugin, other, { from: 70, moves: [76, 70], to: 70, target: otherHead })
   assert.equal(writes(plugin).length, 0, '其他工作区的行不写盘')
   // 临时显示的行:先选中记录行,再把它的配置改成隐藏 → 行按 temp 留在屏上,按下不拖、不写盘
@@ -393,4 +394,45 @@ test('整组拖动:拖分组头把整组平移到落点区间,组内间隔保持
   const units = buildUnits({ configs: db.configs, groups: db.groups })
   assert.equal(unitsAreSpaced(units), true)
   assert.deepEqual(units.map((unit) => (unit.kind === 'config' ? unit.config.configId : `group:${unit.name}`)), ['c', 'group:G', 'd'], '整组排到 c 与 d 之间')
+})
+
+test('临时任务行与临时分组不参与拖动，也不作为排序落点', async (t) => {
+  const id = 'ai-once:95d115f9-e8a0-4623-a61b-f7bc7423d37a'
+  const { routes } = makeDragRoutes({
+    configs: [
+      config('c1', 1000),
+      config(id, 2000, { group: 'by-ai-once', ephemeral: true,
+        onceRun: record(id, id, 'exited', WS_A.path, { cleared: true, exitCode: 0, logPath: '/logs/task.log' }) }),
+    ],
+    groups: [{ name: 'by-ai-once', collapsed: false, lastOrder: null, createdSeq: 1, ephemeral: true }],
+  })
+  const plugin = await loadPlugin({ sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A, WS_B), routes })
+  t.after(() => plugin.dispose())
+  await plugin.refresh()
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  const once = rowOf(plugin, id)
+  const head = plugin.document.querySelector('.rd-group[data-group-name="by-ai-once"]')
+  assert.ok(once !== null, '临时任务行在')
+  assert.ok(head !== null, '临时分组头在')
+  withRects(plugin, new Map([
+    ['c1', { top: 0, bottom: 20 }],
+    ['group:by-ai-once', { top: 20, bottom: 40 }],
+    [id, { top: 40, bottom: 60 }],
+    ['rd-list', { top: 0, bottom: 1000 }],
+  ]), t)
+
+  await dragRow(plugin, once, { from: 50, moves: [56, 25], to: 25 })
+  assert.equal(writes(plugin).length, 0, '临时任务行不可拖动')
+  assert.equal(plugin.document.querySelector('.rd-row--dragging'), null)
+
+  await dragRow(plugin, head, { from: 30, moves: [36, 60], to: 60 })
+  assert.equal(writes(plugin).length, 0, '临时分组头不可拖动')
+  assert.equal(plugin.document.querySelector('.rd-row--dragging'), null)
+
+  await dragRow(plugin, rowOf(plugin, 'c1'), { from: 10, moves: [16, 30], to: 30, target: head })
+  await dragRow(plugin, rowOf(plugin, 'c1'), { from: 10, moves: [16, 50], to: 50, target: once })
+  assert.equal(writes(plugin).length, 0, '临时分组不作为其他配置的落点')
+  assert.equal(plugin.document.querySelector('.rd-row--drop-before'), null)
+  assert.equal(plugin.document.querySelector('.rd-row--drop-after'), null)
+  assert.equal(plugin.document.querySelector('.rd-row--drop-into'), null)
 })

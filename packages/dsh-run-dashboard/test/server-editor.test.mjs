@@ -221,7 +221,7 @@ test('编辑器:复制立即写盘,副本名按任务名与配置名的并集判
   )
 })
 
-test('编辑器:另存为新配置不沿用草稿的 label,不分组、排末尾、不隐藏', async () => {
+test('编辑器:另存为新配置在撞名时自动改名，保留草稿分组和隐藏设置', async () => {
   await withWorkspace(async ({ editor }) => {
     const created = await editor.saveConfiguration({ configuration: configOf({ hidden: true, group: '组一' }), mode: 'create' })
     assert.equal(created.ok, true)
@@ -233,8 +233,8 @@ test('编辑器:另存为新配置不沿用草稿的 label,不分组、排末尾
     assert.equal(saved.ok, true, JSON.stringify(saved))
     assert.notEqual(saved.configId, created.configId)
     assert.equal(saved.config.label, 'svc 副本')
-    assert.equal(saved.config.group, null)
-    assert.equal(saved.config.hidden, false)
+    assert.equal(saved.config.group, '组一')
+    assert.equal(saved.config.hidden, true)
   })
 })
 
@@ -279,7 +279,7 @@ test('缺任务重建经工作区锁提交：已存在的任务不当作被篡�
   await mkdir(dataDir, { recursive: true })
   const settingsStore = createSettingsStore({ dataDir })
   const workspaceStore = createWorkspaceStore({ dataDir, settingsStore })
-  const editor = createConfigEditor({ workspace, workspaceStore, settings: async () => ({ ok: true, settings: { targets: [{ targetId: 't-local', type: 'local', name: '本机' }], sdks: [{ sdkId: 'sdk-1', type: 'node' }] } }) })
+  const editor = createConfigEditor({ workspace, store: workspaceStore, settings: async () => ({ ok: true, settings: { targets: [{ targetId: 't-local', type: 'local', name: '本机' }], sdks: [{ sdkId: 'sdk-1', type: 'node' }] } }) })
   const created = await editor.saveConfiguration({ configuration: configOf(), mode: 'create' })
   assert.equal(created.ok, true, JSON.stringify(created))
   await unlink(join(workspace, '.vscode', 'tasks.json'))
@@ -296,7 +296,7 @@ test('缺任务重建经工作区锁提交：已存在的任务不当作被篡�
   assert.deepEqual(tasks.tasks[0].args, ['changed'])
 })
 
-test('编辑器:tasks.json 有语法错误时保存被拒,覆盖才继续', async () => {
+test('编辑器:tasks.json 有语法错误时保存被拒', async () => {
   await withWorkspace(
     async ({ editor, workspace }) => {
       const rejected = await editor.saveConfiguration({ configuration: configOf(), mode: 'create' })

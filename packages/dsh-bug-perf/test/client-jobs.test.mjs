@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { normalizeConfig } from '../src/config.mjs'
 
 const source = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8')
 
@@ -102,6 +103,57 @@ const install = ({ jobs = fakeJobs(), workspaces = fakeWorkspaces(ARCHIVED), uiS
   })
   return { plugin, jobs, doc, workspaces, uiSession, result }
 }
+
+test('PERF-01 未订阅与缺快照不是空；有证据才按每个会话返回数量', () => {
+  const { jobs, result, doc } = install({ options: { base: 5, max: 5 } })
+  const rows = { root: [{ id: 'a' }], child: [], grandchild: [{ id: 'b' }, { id: 'c' }], outside: [] }
+  jobs.state = { getSnapshot: () => ({ rows }) }
+  const ids = ['root', 'child', 'grandchild', 'orphan', 'cycle', 'outside', 's7']
+  for (const id of ids) jobs.watchRows(id)
+  assert.deepEqual(jobs.watched, ids.slice(0, 5))
+  assert.deepEqual(ids.map(id => result.state.roster(id)), [
+    { status: 'observed', count: 1 }, { status: 'observed', count: 0 }, { status: 'observed', count: 2 },
+    { status: 'unknown' }, { status: 'unknown' }, { status: 'unwatched' }, { status: 'unwatched' },
+  ])
+  doc.clickOn('outside')
+  assert.deepEqual(result.state.roster('root'), { status: 'unwatched' })
+  assert.deepEqual(result.state.roster('outside'), { status: 'observed', count: 0 })
+  jobs.state.getSnapshot = () => { throw Error('offline') }
+  assert.deepEqual(result.state.roster('outside'), { status: 'unknown' })
+  assert.equal(jobs.watched.length, 6, '读取诊断不额外开流')
+})
+
+test('PERF-02 归档更新已排队时卸载，微任务不得复活监听', async () => {
+  const { jobs, result, workspaces } = install()
+  jobs.watchRows('s1')
+  workspaces.archive(['s1'])
+  result.dispose()
+  await Promise.resolve()
+  assert.equal(workspaces.listeners(), 0)
+  assert.deepEqual(jobs.released, ['s1'])
+})
+
+test('PERF-02 淘汰后同键重建，旧订阅释放不影响新流', () => {
+  const { jobs, result, doc } = install({ options: { base: 1, max: 1 } })
+  const releaseOld = jobs.watchRows('s1')
+  doc.clickOn('s2')
+  doc.clickOn('s1')
+  releaseOld()
+  assert.deepEqual(result.state.keys, ['s1'])
+  assert.deepEqual(jobs.released, ['s1', 's2'])
+})
+
+test('PERF-03 小数阈值主客端均按整条截断，窗口与总数不超限', () => {
+  for (const normalize of [normalizeConfig, loadPlugin().__test.normalizeConfig]) {
+    const options = normalize({ jobStreamLimit: { base: 4.9, max: 5.1 } }).jobStreamLimit
+    const { jobs, result, doc } = install({ options })
+    for (const id of ['a', 'b', 'c', 'd', 'e']) jobs.watchRows(id)
+    assert.equal(result.state.windowUsed, 4)
+    doc.clickOn('e')
+    doc.clickOn('f')
+    assert.equal(result.state.active, 5)
+  }
+})
 
 // Given 未归档会话数量未到默认窗口, When 逐行订阅, Then 都建立流
 test('任务流_未归档会话_窗口内放行', () => {
@@ -329,7 +381,7 @@ test('任务流_归档快照未就绪_按未归档处理', () => {
   const { jobs, result } = install({ workspaces })
   for (const id of ['s1', 's2', 's3']) jobs.watchRows(id)
   assert.deepEqual(jobs.watched, ['s1', 's2', 's3'])
-  assert.equal(result.state.archived, 0)
+  assert.equal(result.state.archived, null)
   assert.equal(workspaces.listeners(), 1)
 })
 
@@ -340,7 +392,7 @@ test('任务流_归档快照pending转ready_收敛回收', async () => {
   const { jobs, result } = install({ workspaces })
   jobs.watchRows('s1')
   jobs.watchRows('s2')
-  assert.equal(result.state.archived, 0)
+  assert.equal(result.state.archived, null)
   workspaces.ready(['s1'])
   await new Promise((resolve) => setTimeout(resolve, 0))
   assert.deepEqual(jobs.released, ['s1'])
@@ -366,7 +418,7 @@ test('任务流_归档集合形状异常_未知且不缓存', () => {
   jobs.watchRows('s2')
   assert.deepEqual(jobs.watched, ['s1', 's2'])
   assert.equal(result.state.rejected, 0)
-  assert.equal(result.state.archived, 0)
+  assert.equal(result.state.archived, null)
   // 同一快照对象修正集合后必须重新解析; 若把未知当空集缓存, s1 不会被回收
   workspaces.repair(['s1'])
   jobs.watchRows('s3')

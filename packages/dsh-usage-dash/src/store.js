@@ -11,6 +11,7 @@ import { z } from 'zod'
 import { PROVIDER_UNSET, splitRequestSegments } from './pricing.js'
 import { normalizeSessionId } from './session-id.js'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { openUsageStorage, usageStoreRoot } from './usage-storage.js'
 
@@ -549,6 +550,14 @@ export class UsageStore {
     this.sessionPending = new Map()
     this.sessionSeen = new Set()
     this.flushTimer = undefined
+    // 内存行已改、但分片落盘失败:待下轮只重试落盘,不重放增量
+    this.storageDirty = false
+    // 实时增量落盘确认标记:有未确认落盘的实时写入时存在,崩溃后据此在下次启动重建
+    this.liveDirtyPath = undefined
+    this.liveDirty = false
+    this.liveDirtyGen = 0
+    this.liveDirtyWrite = undefined
+    this.recoveringLive = false
     // ready 永远 resolve:打开失败转降级,操作按调用失败,逃逸拒绝会拖垮宿主
     // storage 是存储服务本身(非域层):只有一个用途——绕开域层的 name 独占去读老单文件库
     this.ready = this.initialize(facility, options.storage).catch((err) => {
@@ -567,6 +576,9 @@ export class UsageStore {
     this.minuteTable = this.storage.minute
     this.cursorDocument = this.storage.cursor
     this.backupDocument = this.storage.backup
+    this.liveDirtyPath = join(this.storage.root, '.live-dirty')
+    this.liveDirty = existsSync(this.liveDirtyPath)
+    this.recoveringLive = this.liveDirty
     this.legacySnapshot = await readLegacySnapshot(resolveKvFacet(storage), storage)
     const minuteLegacy = await readMinuteLegacySnapshot(resolveKvFacet(storage), storage)
     // 主域没读到但分钟域有数据:只补行,不覆盖已经读到的 global
@@ -726,6 +738,7 @@ export class UsageStore {
   async record(sample, options = {}) {
     await this.ready
     this.requireTable()
+    if (options.live === true) await this.markLiveDirty()
     const nowMs = this.now()
     const model = sample.turn ? MODEL_TURNS : sample.model ? sample.model : MODEL_UNKNOWN
     const provider = sample.turn ? PROVIDER_UNSET : providerOf(model)
@@ -777,6 +790,7 @@ export class UsageStore {
     if (typeof normalized !== 'string' || normalized === '' || !Number.isFinite(time)) return
     await this.ready
     this.requireSessionTable()
+    if (options.live === true) await this.markLiveDirty()
     const nowMs = this.now()
     const workspaceId = normalizeWorkspaceId(options.workspaceId)
     const column = options.subagent === true ? 'subagents' : 'sessions'
@@ -809,6 +823,60 @@ export class UsageStore {
     if (added) this.scheduleFlush()
   }
 
+  // 首个未确认落盘的实时写入先落标记:崩溃后下次启动据此重建,已确认落盘才清
+  async markLiveDirty() {
+    if (this.liveDirtyPath === undefined) return
+    this.liveDirtyGen += 1
+    if (this.liveDirtyWrite !== undefined) return this.liveDirtyWrite
+    if (this.liveDirty) return
+    this.liveDirty = true
+    const write = writeFile(this.liveDirtyPath, '').catch((error) => {
+      this.liveDirty = false
+      throw error
+    })
+    try {
+      this.liveDirtyWrite = write
+      await write
+    } finally {
+      if (this.liveDirtyWrite === write) this.liveDirtyWrite = undefined
+    }
+  }
+
+  liveRecoveryNeeded() {
+    return this.recoveringLive
+  }
+
+  async finishLiveRecovery() {
+    if (this.liveDirtyPath === undefined) {
+      this.recoveringLive = false
+      return
+    }
+    await this.markChain.catch(() => {})
+    this.recoveringLive = false
+    await this.clearLiveDirtyIfSettled()
+  }
+
+  async clearLiveDirtyIfSettled() {
+    if (!this.liveDirty || this.recoveringLive || this.liveDirtyPath === undefined || this.liveDirtyWrite !== undefined) return
+    if (this.pending.size > 0 || this.sessionPending.size > 0 || this.storageDirty || this.wipeInFlight) return
+    const gen = this.liveDirtyGen
+    try {
+      await unlink(this.liveDirtyPath)
+    } catch (error) {
+      if (error?.code !== 'ENOENT') return
+    }
+    if (this.liveDirtyGen !== gen) {
+      // 删除期间新实时写入到达:重写标记,不能丢崩溃恢复依据
+      try {
+        await writeFile(this.liveDirtyPath, '')
+      } catch {
+        // 保持 dirty,下轮落盘后重试清理
+      }
+      return
+    }
+    this.liveDirty = false
+  }
+
   scheduleFlush() {
     if (this.flushTimer !== undefined) return
     this.flushTimer = setTimeout(() => {
@@ -822,11 +890,19 @@ export class UsageStore {
   flushNow() {
     const run = this.markChain.then(async () => {
       await this.ready
-      if (this.pending.size === 0 && this.sessionPending.size === 0) return
+      if (this.pending.size === 0 && this.sessionPending.size === 0 && !this.storageDirty) {
+        await this.clearLiveDirtyIfSettled()
+        return
+      }
       try {
         await this.flushBatch()
+        this.storageDirty = false
+        await this.clearLiveDirtyIfSettled()
       } catch (err) {
         this.onFlushError?.(err)
+        // applyDelta 失败已重排回 pending;分片落盘失败则保留脏标记,两者都需下轮重试
+        // 打开失败降级时没有可重试的表,不排无限重试
+        if (this.table !== undefined) this.scheduleFlush()
       }
     })
     this.markChain = run.then(() => {}, () => {})
@@ -858,12 +934,17 @@ export class UsageStore {
     })
     if (failures.length > 0) throw new AggregateError(failures, 'usage store flush failed')
     // applyDelta 只改内存分片;真正落盘在每个脏分片一次整份替换
-    await this.storage.buckets.flush()
-    await this.storage.minute.flush()
+    try {
+      await this.storage.buckets.flush()
+      await this.storage.minute.flush()
+    } catch (err) {
+      this.storageDirty = true
+      throw err
+    }
   }
 
   async flushSessions() {
-    if (this.sessionPending.size === 0) return
+    if (this.sessionPending.size === 0 && !this.storageDirty) return
     const table = this.requireSessionTable()
     const batch = this.sessionPending
     this.sessionPending = new Map()
@@ -882,7 +963,12 @@ export class UsageStore {
       failures.push(outcome.reason)
     }
     if (failures.length > 0) throw new AggregateError(failures, 'usage store session flush failed')
-    await this.storage.sessions.flush()
+    try {
+      await this.storage.sessions.flush()
+    } catch (err) {
+      this.storageDirty = true
+      throw err
+    }
   }
 
   async applySessionEntry(table, key, entry) {

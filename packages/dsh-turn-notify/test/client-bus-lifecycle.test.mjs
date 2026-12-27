@@ -65,7 +65,7 @@ function fixture(name, { manual = false } = {}) {
         fiber: { entry: { options: { name: `@mzzsfy/${name}` } } },
         get: () => ({ list: { subscribe: () => () => {}, getSnapshot: () => ({}) } }),
         slots: { inject() {}, register() {} },
-        // PR #3 起运行标记经 ctx.inject(['jobs','uiSession']) 嵌套 effect,
+        // 运行标记经 ctx.inject(['jobs','uiSession.sessionStatus']) 嵌套 effect,
         // 桩同步形态:注入即回调,内层 effect 沿用本桩,disposer 收集一致
         inject(_names, fn) {
           fn({
@@ -73,7 +73,9 @@ function fixture(name, { manual = false } = {}) {
               ? { state: { getSnapshot: () => ({ rows: {} }), subscribe: () => () => {}, watchRows: () => () => {} } }
               : service === 'contextMenus'
                 ? { register: () => () => {} }
-                : { sessionStatus: { getSnapshot: () => new Map(), subscribe: () => () => {} } },
+                : service === 'uiSession.sessionStatus'
+                  ? { getSnapshot: () => new Map(), subscribe: () => () => {} }
+                  : {},
             effect,
           })
         },

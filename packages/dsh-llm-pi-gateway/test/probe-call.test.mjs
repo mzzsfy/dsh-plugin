@@ -50,6 +50,22 @@ test('resolveProbeCall:宿主 prepareCall 优先', async () => {
   assert.equal(calls[0].via, 'llm.prepareCall')
 })
 
+test('巡检在准备凭据期间被停止，准备完成不得补发上游请求', async () => {
+  for (const via of ['host', 'adapter']) {
+    let calls = 0
+    const controller = new AbortController()
+    const prepareCall = async () => {
+      controller.abort()
+      return { stream() { calls++ } }
+    }
+    const { llm, adapter } = makeLlm({ prepareCall: via === 'host' ? prepareCall : undefined })
+    adapter.prepareCall = prepareCall
+    const route = resolveProbeCall(llm, 'echo-openai', 'm1')
+    await assert.rejects(route.streamSimple({ signal: controller.signal }), { name: 'AbortError' })
+    assert.equal(calls, 0)
+  }
+})
+
 test('resolveProbeCall:reasoningEffort 与 maxTokens 交给宿主 prepareCall', async () => {
   const { llm, calls } = makeLlm()
   const target = resolveProbeCall(llm, 'echo-openai', 'm1')

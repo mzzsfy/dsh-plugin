@@ -140,9 +140,9 @@ const RUN = { prepared: '尚未开始', submitted: '已提交', running: '运行
     function commandId() { return `cmd-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}` }
     function newTaskId() { return `task-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}` }
     function tokenText(total, coverage) {
-      if (coverage === 'unknown' || total === null || total === undefined) return 'token 未知'
-      if (coverage === 'partial') return `已知 ${total} token · 不完整`
-      return `${total} token`
+      if (!Number.isSafeInteger(total) || total < 0) return 'token 未知'
+      if (coverage === 'complete') return `${total} token`
+      return total > 0 || coverage === 'partial' ? `已知 ${total} token · 不完整` : 'token 未知'
     }
     function controlText(task) {
       const result = [CONTROL[task.controlState] ?? '控制状态待核对']
@@ -666,22 +666,33 @@ const RUN = { prepared: '尚未开始', submitted: '已提交', running: '运行
         if (!target) { setNotice('当前没有可推进的子项：待实施与待验收项均已处理。'); setConfirmDispatch(false); return }
         setWriting(true)
         const accepting = target.phase === 'accept'
+        // 请求中途断开也能按同一执行记录核对，不用模糊匹配任务下的其他 Run。
+        const runId = commandId()
         setNotice(accepting ? '正在派发独立验收。' : '正在派发实施。')
         try {
           const result = await api.post('task', {
             action: 'dispatch',
             taskId: task.taskId,
+            runId,
             workItemId: target.workItemId,
             phase: target.phase,
             content: `${accepting ? '独立验收任务' : '实施任务'}：${task.title}`,
           })
-          setConfirmDispatch(false)
-          setNotice(accepting
+          if (!result?.state || result.state === 'unknown' || result.state === 'prepared') {
+            setNotice({ taskId: task.taskId, runId: result?.runId ?? runId })
+          } else if (result.state === 'rejected') setNotice('派发失败：宿主已拒绝派发输入。')
+          else setNotice(accepting
             ? `已派发独立验收，验收会话 ${result.sessionId ?? '已登记'}。通过后任务可结案。`
             : `已派发实施，执行会话 ${result.sessionId ?? '已登记'}。完成后回报会出现在详情。`)
+        } catch (error) {
+          const refused = error.code === 'SESSION_ADAPTER_UNAVAILABLE' || error.code === 'DISPATCH_REJECTED'
+          const uncertain = error.code === 'DISPATCH_UNCONFIRMED' || (!refused && (!error.status || error.status >= 500))
+          setNotice(uncertain ? { taskId: task.taskId, runId: error.runId ?? runId } : `派发失败：${error.message ?? error}`)
+        } finally {
+          setConfirmDispatch(false)
           await refresh()
-        } catch (error) { setNotice(`派发失败：${error.message ?? error}`) }
-        finally { setWriting(false) }
+          setWriting(false)
+        }
       }
       function selectTask(task, event) {
         returnFocus.current = event?.currentTarget ?? null
@@ -755,6 +766,14 @@ const RUN = { prepared: '尚未开始', submitted: '已提交', running: '运行
 
       const items = data?.items ?? []
       const selectedSummary = items.find((task) => task.taskId === selected) ?? (detail?.taskId === selected ? detail : null) ?? selectedModelSummary ?? (selected ? { taskId: selected, title: selected } : null)
+      const pendingDispatch = typeof notice === 'object' ? notice : null
+      useEffect(() => {
+        if (!pendingDispatch) return
+        const { taskId, runId } = pendingDispatch
+        const confirmed = task => task?.taskId === taskId && task.runs?.some(run =>
+          run.runId === runId && ['submitted', 'running', 'settled', 'rejected', 'interrupted'].includes(run.state))
+        if (confirmed(detail) || data?.items?.some(confirmed)) setNotice(current => current === pendingDispatch ? '' : current)
+      }, [pendingDispatch, detail, data])
       const filtered = items.filter((task) => (!workspace || task.projectWorkspaceId === workspace) && (!search || `${task.taskId} ${task.title}`.toLowerCase().includes(search.toLowerCase())))
       const workspaceIds = data?.workspaceIds ?? []
       const groupStates = Object.fromEntries(GROUPS.map((group) => [group.key, group.states]))
@@ -769,14 +788,16 @@ const RUN = { prepared: '尚未开始', submitted: '已提交', running: '运行
 
       function renderRun(task, run) {
         const started = Boolean(run.startedAt)
+        const startLabel = run.state === 'prepared' || run.state === 'submitted' ? '尚未开始' : '未记录开始时间'
         const open = run.state === 'running' && started
         const seconds = started && run.endedAt ? Math.max(0, Math.round((run.endedAt - run.startedAt) / 1000)) : null
         return h('article', { className: 'bs-run', key: `${task.taskId}:${run.runId}`, 'data-run-id': run.runId },
           h('div', { className: 'bs-run__head' }, h('strong', null, `${run.runId} · ${PHASE[run.phase] ?? '阶段待核对'} · 第 ${run.attemptOrdinal ?? 1} 次`), h('span', { className: `bs-status${open ? ' bs-status--warn' : ''}` }, RUN[run.state] ?? '状态待核对')),
-          h('div', { className: 'bs-run__seg' }, started ? h('span', null, `开始 ${new Date(run.startedAt).toLocaleString()}`) : h('span', null, '尚未开始'), run.endedAt ? h('span', null, `结束 ${new Date(run.endedAt).toLocaleString()}`) : open ? h('span', null, '运行中') : null, seconds !== null ? h('span', null, `墙钟 ${seconds} 秒`) : null, h('span', null, modelText(run)), h('span', null, tokenText(run.tokenTotal, run.usageCoverage))),
+          h('div', { className: 'bs-run__seg' }, started ? h('span', null, `开始 ${new Date(run.startedAt).toLocaleString()}`) : h('span', null, startLabel), run.endedAt ? h('span', null, `结束 ${new Date(run.endedAt).toLocaleString()}`) : open ? h('span', null, '运行中') : null, seconds !== null ? h('span', null, `墙钟 ${seconds} 秒`) : null, h('span', null, modelText(run)), h('span', null, tokenText(run.tokenTotal, run.usageCoverage))),
           run.stopObserved === 'pending' ? h('span', { className: 'bs-status bs-status--warn' }, '停止未核对') : null,
           run.stopObserved === 'unreachable' ? h('span', { className: 'bs-status bs-status--warn' }, '停止未核对：会话不可达') : null,
-          run.dispatchError ? h('span', { className: 'bs-banner__error' }, `派发失败：${run.dispatchError}`) : null,
+          run.state === 'unknown' ? h('span', { className: 'bs-status bs-status--warn' }, '派发结果待核对，请查看执行会话，勿重复派发。') : null,
+          run.state === 'rejected' && run.dispatchError ? h('span', { className: 'bs-banner__error' }, `派发失败：${run.dispatchError}`) : null,
           run.usageDiagnostic ? h('span', { className: 'bs-banner__error' }, `用量未能并入台账：${run.usageDiagnostic.message}`) : null,
           run.reportDiagnostic ? h('span', { className: run.reportDiagnostic.adoptable ? 'bs-status bs-status--warn' : 'bs-banner__error' }, diagnosticText(run.reportDiagnostic)) : null,
           h('div', { className: 'bs-run__head' }, h('span', { className: 'bs-setting-note' }, run.sessionId ? `会话 ${run.sessionId}` : '会话记录不可用'), h('button', { className: 'bs-btn', disabled: !accessibleSessions.has(run.sessionId), title: accessibleSessions.has(run.sessionId) ? '打开已有会话，不创建或发送消息' : '会话不可用；保留历史引用', onClick: () => openSession(run.sessionId) }, accessibleSessions.has(run.sessionId) ? '打开会话' : '会话不可用')),
@@ -827,7 +848,7 @@ const RUN = { prepared: '尚未开始', submitted: '已提交', running: '运行
               h('section', { className: 'bs-detail__group' }, h('strong', { className: 'bs-detail__label' }, '工作项'), ...((value.workItems ?? []).length ? value.workItems.map((work) => h('div', { key: work.workItemId }, `${work.title} · ${WORK[work.state] ?? work.state}${work.dependencyWorkItemIds?.length ? ` · 依赖 ${work.dependencyWorkItemIds.join(', ')}` : ''}`)) : [h('span', { key: 'none' }, '尚无工作项')])),
               h('section', { className: 'bs-detail__group' }, h('strong', { className: 'bs-detail__label' }, '执行记录'), ...((value.runs ?? []).length ? [...value.runs].sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0)).map((run) => renderRun(value, run)) : [h('span', { key: 'none' }, '尚无 Run 记录')])),
               h('section', { className: 'bs-detail__group' }, h('strong', { className: 'bs-detail__label' }, '验收结果'), ...((value.reports ?? []).length ? value.reports.map((report) => h('div', { key: report.reportId }, `${VERDICT[report.verdict] ?? report.verdict}${report.historical ? ' · 历史记录' : ''} · ${report.issues?.length ?? 0} 项问题`)) : [h('span', { key: 'none' }, '尚无验收结果')])),
-              h('section', { className: 'bs-detail__group' }, h('strong', { className: 'bs-detail__label' }, '累计用量'), h('span', null, tokenText(value.usage?.tokenTotal, value.usage?.coverage))),
+              h('section', { className: 'bs-detail__group' }, h('strong', { className: 'bs-detail__label' }, '累计用量'), h('span', null, tokenText(value.usage?.tokenTotal, value.usage?.coverage)), h('span', { className: 'bs-setting-note' }, '仅统计本任务各次执行和验收已结算的用量，不含管理员对话。未上报不等于零。')),
             ) : null,
           ),
         )
@@ -882,7 +903,7 @@ const RUN = { prepared: '尚未开始', submitted: '已提交', running: '运行
           ? h('button', { className: 'bs-btn bs-btn--danger', disabled: adminPending, onClick: () => startAdmin(true) }, '再次点击确认重建')
           : h('button', { className: 'bs-btn', disabled: adminPending, onClick: () => setAdminRebuildConfirm(true) }, '重建管理员会话')
         return h('section', { className: 'bs-chat' },
-          h('div', { className: 'bs-chat__head' }, h('div', null, h('h2', null, '管理员'), h('p', null, '交代目标、确认方案、接收汇报；任务创建与授权也能在任务页直接完成')), h('div', { className: 'bs-toolbar' }, adminPending ? h('span', { className: 'bs-setting-note' }, '正在创建会话') : null, rebuild)),
+          h('div', { className: 'bs-chat__head' }, h('div', null, h('h2', null, '管理员'), h('p', null, '发送消息会调用模型，对话用量不计入任务。任务派发后另计执行用量。')), h('div', { className: 'bs-toolbar' }, adminPending ? h('span', { className: 'bs-setting-note' }, '正在创建会话') : null, rebuild)),
           h('div', { className: 'bs-chat__note' }, h('span', null, '重建只换管理员会话，任务与历史记录保留。'), adminRebuildConfirm ? h('button', { className: 'bs-btn bs-btn--quiet', onClick: () => setAdminRebuildConfirm(false) }, '取消') : null),
           h(AdminConversation, { sessionId: administrator, sessions, conversation, SessionProvider, renderSlot, pending: adminPending, createSession: createAdminSession, firstMessage, onFirstMessage: updateFirstMessage, onError: setSessionMessage }),
         )
@@ -908,7 +929,8 @@ const RUN = { prepared: '尚未开始', submitted: '已提交', running: '运行
           backend === 'legacy' ? h('span', { className: 'bs-banner__error', role: 'alert' }, '宿主仍在运行旧版后端：重启 dsh 后才能新建、授权和派发') : null,
           loadError ? h('span', { className: 'bs-banner__error' }, '连接中断，当前执行状态尚不可确认') : null,
           sessionMessage ? h('span', { className: 'bs-banner__error' }, sessionMessage) : null,
-          notice ? h('span', { className: notice.includes('失败') ? 'bs-banner__error' : 'bs-banner__ok', role: 'status' }, notice) : null,
+          pendingDispatch ? h('span', { className: 'bs-status bs-status--warn', role: 'status' }, '派发结果待核对，请刷新查看执行记录，勿重复派发。') : null,
+          !pendingDispatch && notice ? h('span', { className: notice.includes('失败') ? 'bs-banner__error' : 'bs-banner__ok', role: 'status' }, notice) : null,
         ),
         h('div', { className: 'bs-views', role: 'tablist', 'aria-label': '视图' },
           ...['tasks', 'assistant'].map((key) => h('button', { key, className: 'bs-view', role: 'tab', 'aria-selected': view === key, onClick: () => setView(key) }, key === 'tasks' ? '任务' : '助手')),
@@ -933,7 +955,7 @@ const RUN = { prepared: '尚未开始', submitted: '已提交', running: '运行
     function Panel({ ctx, bus, SessionProvider, renderSlot }) {
       const api = {
         get: async (path, signal) => { const response = await fetch(API + path, { signal }); const body = await response.json().catch(() => null); if (!response.ok) throw Object.assign(new Error(body?.error ?? `请求失败 (${response.status})`), { code: body?.code, status: response.status }); return body },
-        post: async (path, body) => { const response = await fetch(API + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) }); const result = await response.json().catch(() => null); if (!response.ok) throw Object.assign(new Error(result?.error ?? `请求失败 (${response.status})`), { code: result?.code, status: response.status }); return result },
+        post: async (path, body) => { const response = await fetch(API + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) }); const result = await response.json().catch(() => null); if (!response.ok) throw Object.assign(new Error(result?.error ?? `请求失败 (${response.status})`), { code: result?.code, status: response.status, runId: result?.runId }); return result },
       }
       return h(App, { api, sessions: ctx.sessions, conversation: ctx.conversation, uiWorkspace: ctx.uiWorkspace, SessionProvider, renderSlot, bus })
     }

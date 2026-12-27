@@ -54,6 +54,55 @@ export async function refreshDetector() {
   return { builtAt: loaded.builtAt }
 }
 
+function finishedSample({ stopReason, errorMessage }) {
+  return stopReason && !errorMessage && !['error', 'timeout', 'aborted', 'abort'].includes(stopReason)
+}
+
+function fullRanking(decision, prediction, usedOutputs) {
+  return decision === 'scored' && usedOutputs === IDENTIFY_CHALLENGES && typeof prediction === 'string' && prediction.trim() !== ''
+}
+
+// 手动评分允许残缺回答；解锁巡检还需逐条确认数字达标且流正常结束。
+export function isVerifiedIdentification(result) {
+  return !result.error && fullRanking(result.decision, result.prediction, result.usedOutputs)
+    && Array.isArray(result.samples) && result.samples.length === IDENTIFY_CHALLENGES
+    && result.samples.every(sample => sample?.complete === true && finishedSample(sample))
+}
+
+// 巡检不走手动识别的并发和重发路径；旧回答仅用于本地评分。
+export async function sampleFingerprint(req, route, previous, signal, onSend) {
+  signal.throwIfAborted()
+  const { sdk, loaded } = detectorForTest ?? await interruptible(detector(), AbortSignal.any([signal, AbortSignal.timeout(IDENTIFY_TIMEOUT_MS)]))
+  const [challenge] = sdk.generateChallenges(1)
+  const effort = req.reasoningEffort ?? IDENTIFY_REASONING_EFFORT
+  const answer = await ask(req, route, challenge.prompt, 0, effort, { signal, onSend })
+  signal.throwIfAborted()
+  if (!finishedSample(answer)) {
+    const retry = effort === 'off' && nextReasoningRetry(answer.errorMessage)
+    return { outputs: previous, retry, error: retry ? '上游不支持关闭思考，下轮改用低等级' : '请求失败或超时，下轮再试' }
+  }
+  const numbers = sdk.parseNumbers(answer.text).length
+  if (numbers < challenge.expected_count * VALID_SAMPLE_RATIO) {
+    return { outputs: previous, error: incompleteReason(numbers, challenge.expected_count, answer) }
+  }
+  const { text, ttftMs, speed } = answer
+  const outputs = [...previous, { text, expected_count: challenge.expected_count, ttftMs, speed }].slice(-IDENTIFY_CHALLENGES)
+  if (outputs.length < IDENTIFY_CHALLENGES) return { outputs }
+  const result = loaded.analyze(outputs.map(({ text, expected_count }) => ({ text, expected_count })))
+  if (!fullRanking(result.decision, result.prediction, result.used_outputs)) {
+    return { outputs, error: '参考库未给出完整排名' }
+  }
+  return {
+    outputs,
+    ttftMs: averageOrNull(outputs.map(item => item.ttftMs)),
+    speed: averageOrNull(outputs.map(item => item.speed)),
+    match: {
+      id: result.prediction, name: result.prediction_name || result.prediction,
+      probability: Number.isFinite(result.probability) ? result.probability : null,
+    },
+  }
+}
+
 // 一次模型运行只持有自己的挑战和思考等级。重试复用同一挑战，不增加样本。
 export async function identifyModel(req, route, hooks = {}) {
   hooks.signal?.throwIfAborted()
@@ -109,6 +158,15 @@ export async function identifyModel(req, route, hooks = {}) {
       return { ...fields, decision: 'unscorable', error: upstreamError || samples.find(sample => sample.reason)?.reason || '模型没有按挑战格式返回整数序列' }
     }
     const analysis = loaded.analyze(usable)
+    // 只在宿主内部交接最后一次尝试的回答，绝不把正文附在结果摘要上。
+    if (fullRanking(analysis.decision, analysis.prediction, analysis.used_outputs) && completed.every(finishedSample)) {
+      hooks.onWindow?.({
+        outputs: completed.map(({ text, expected_count, ttftMs, speed }) => ({ text, expected_count, ttftMs, speed })),
+        match: { id: analysis.prediction, name: analysis.prediction_name || analysis.prediction,
+          probability: Number.isFinite(analysis.probability) ? analysis.probability : null },
+        ttftMs: fields.ttftMs, speed: fields.speed, retry: effort === 'low' && req.reasoningEffort !== 'low' ? effort : null,
+      })
+    }
     return {
       ...fields,
       decision: analysis.decision,
@@ -214,7 +272,7 @@ async function ask(req, route, prompt, index, effort, hooks) {
   const timer = setTimeout(() => controller.abort(), IDENTIFY_TIMEOUT_MS)
   try {
     signal.throwIfAborted()
-    const stream = await interruptible(route.streamSimple(options), signal)
+    const stream = await interruptible(route.streamSimple(options, hooks.onSend), signal)
     iterator = stream[Symbol.asyncIterator]()
     while (true) {
       signal.throwIfAborted()

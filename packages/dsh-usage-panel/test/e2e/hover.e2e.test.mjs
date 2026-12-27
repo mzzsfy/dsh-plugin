@@ -219,6 +219,21 @@ test('余额多币种各自成图,标题按币种固定顺序', async () => {
   assert.deepEqual(pageErrors, [])
 })
 
+test('BAL-01 余额估算依据在窄卡片内可见，不撑破预测行', async () => {
+  const card = page.locator('.up-card:has(.up-trend)').first()
+  const line = card.locator('.up-forecast')
+  await resetHover()
+  await line.evaluate(node => { node.style.width = '200px' })
+  try {
+    const notes = await line.locator('.up-forecast__item').allTextContents()
+    assert.match(notes[0], /CNY 观测 .*按累计下降估算.*日均消耗 ¥3\.60/)
+    assert.match(notes[1], /USD 观测 .*余额无变化/)
+    assert.equal(await line.evaluate(node => node.scrollWidth <= node.clientWidth), true)
+  } finally {
+    await line.evaluate(node => { node.style.width = '' })
+  }
+})
+
 async function assertBridge(index, expectedBelow) {
   const cards = page.locator('.up-card:has(.up-trend)')
   const card = cards.nth(index)
@@ -227,6 +242,10 @@ async function assertBridge(index, expectedBelow) {
   await hoverReading(card)
   const trend = card.locator('.up-trend')
   await trend.waitFor({ state: 'visible' })
+  await trend.evaluate(async (node) => {
+    await Promise.all(node.getAnimations().map((animation) => animation.finished.catch(() => {})))
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+  })
   const gapPoint = await page.evaluate((cardIndex) => {
     const list = [...document.querySelectorAll('.up-card')].filter((node) => node.querySelector('.up-trend'))
     const card = list[cardIndex]
@@ -291,7 +310,27 @@ test('默认向下弹层:指针跨过卡片与弹层间隙时弹层不消失,可
 })
 
 test('末尾卡向上弹层:指针跨过卡片与弹层间隙时弹层不消失,可移入并保持', async () => {
-  await assertBridge(1, false)
+  await resetHover()
+  try {
+    await page.evaluate(() => {
+      const root = document.getElementById('root')
+      root.style.overflowY = 'auto'
+      root.style.height = '420px'
+      root.style.marginTop = '96px'
+      const cards = [...document.querySelectorAll('.up-card')].filter((node) => node.querySelector('.up-trend'))
+      cards[cards.length - 1].scrollIntoView({ block: 'end' })
+    })
+    await assertBridge(1, false)
+  } finally {
+    await page.evaluate(() => {
+      const root = document.getElementById('root')
+      root.style.overflowY = ''
+      root.style.height = ''
+      root.style.marginTop = ''
+      root.scrollTop = 0
+    })
+    await resetHover()
+  }
 })
 
 test('趋势图时间范围:默认 24 小时,切换 7 天后重绘更长的历史', async () => {

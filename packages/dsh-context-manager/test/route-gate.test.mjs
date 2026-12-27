@@ -11,6 +11,8 @@ function ctxWith(admission) {
   }
 }
 
+const admitted = () => ctxWith({ kind: 'allow', peer: { signal: { aborted: false } } })
+
 function makeRes() {
   const res = { status: null, body: null, headers: null, ended: false }
   res.writeHead = (status, headers) => {
@@ -28,10 +30,11 @@ function req(method, headers) {
   return { method, headers: headers || {} }
 }
 
-test('G1 无 bail/宿主准入缺失时放行', () => {
+test('G1 无 bail 的精简上下文放行，已有 bail 但无裁决时拒绝', () => {
   const res = makeRes()
-  assert.equal(rejectUnadmitted(ctxWith(undefined), { headers: {} }, res), false)
-  assert.equal(res.ended, false)
+  assert.equal(rejectUnadmitted(ctxWith(undefined), { headers: {} }, res), true)
+  assert.equal(res.status, 503)
+  assert.equal(res.ended, true)
   assert.equal(rejectUnadmitted({ get: () => undefined }, { headers: {} }, makeRes()), false)
 })
 
@@ -57,7 +60,7 @@ test('G4 withRouteGate 拒绝时业务不执行,放行时透传', async () => {
   await blocked(req('POST', { 'content-type': 'application/json' }), makeRes())
   assert.equal(called, 0)
   const seen = []
-  const pass = withRouteGate(ctxWith(undefined), async (request, response) => { seen.push(request, response) })
+  const pass = withRouteGate(admitted(), async (request, response) => { seen.push(request, response) })
   const request = req('GET', {})
   const res = makeRes()
   await pass(request, res)
@@ -71,7 +74,7 @@ test('C1 无 Origin 的非浏览器请求放行', () => {
 
 test('G5 withHostGate 保持纯宿主闸门语义(其余包共用副本)', async () => {
   let called = 0
-  const handler = withHostGate(ctxWith(undefined), async () => { called += 1 })
+  const handler = withHostGate(admitted(), async () => { called += 1 })
   await handler(req('POST', { origin: 'http://evil.example' }), makeRes())
   assert.equal(called, 1, 'withHostGate 不做写守卫,只回问宿主闸门')
 })
@@ -83,7 +86,7 @@ test('C2 Origin 与 Host 同源放行(大小写不敏感)', () => {
 })
 
 test('C3 跨源或非法 Origin 一律 403', () => {
-  for (const origin of ['http://evil.example', 'null', 'http://127.0.0.1:9999', 'not a url']) {
+  for (const origin of ['', 'http://evil.example', 'null', 'http://127.0.0.1:9999', 'not a url']) {
     const res = makeRes()
     assert.equal(rejectCrossOrigin(req('POST', { host: '127.0.0.1:3080', origin }), res), true, origin)
     assert.equal(res.status, 403)
@@ -118,7 +121,7 @@ test('C6 content-type 按 essence 精确比较:子串混入的伪装形态一律
 
 test('C5 withRouteGate:POST 跨源先于业务;GET 不受 Origin/JSON 约束', async () => {
   let called = 0
-  const handler = withRouteGate(ctxWith(undefined), async () => { called += 1 })
+  const handler = withRouteGate(admitted(), async () => { called += 1 })
   const cross = makeRes()
   await handler(req('POST', { host: '127.0.0.1:3080', origin: 'http://evil.example', 'content-type': 'application/json' }), cross)
   assert.equal(cross.status, 403)

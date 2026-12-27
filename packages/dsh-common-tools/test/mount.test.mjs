@@ -87,6 +87,15 @@ const STYLE_ID = 'dsh-common-tools-toast-style'
 test.beforeEach(() => { mock.timers.enable({ apis: ['setTimeout'] }) })
 test.afterEach(() => { mock.timers.reset() })
 
+test('TOAST-01 常驻消息被新通知挤出，关闭其余通知不恢复旧提示', () => {
+  const { mod: { toast } } = loadModule(makeState())
+  toast.show('最早', { sticky: true })
+  const ids = ['A', 'B', 'C', 'D'].map(text => toast.show(text))
+  assert.deepEqual(toast.__test.getItems().map(row => row.id), ids)
+  for (const id of ids) toast.dismiss(id)
+  assert.deepEqual(toast.__test.getItems(), [])
+})
+
 test('首次 show 惰性挂载:容器挂 body、样式挂 head', () => {
   const state = makeState()
   const { mod } = loadModule(state)

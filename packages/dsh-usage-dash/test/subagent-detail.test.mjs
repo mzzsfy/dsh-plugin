@@ -64,6 +64,31 @@ test('Given 子代理模型无价 When 生成明细 Then 计入未定价且不�
   assert.equal(detail.rows[0].unpricedModels, 1)
 })
 
+test('COST-09b 子代理有用量但全部无价，行和总计都不报免费', () => {
+  const view = subagentUsageViewOf(subagentDetailOf(byId, 'A', {}, []), zhT, '¥')
+  assert.equal(view.rows[0].amount, '—')
+  assert.equal(view.totals.amount, '—')
+  assert.match(view.footnotes.join(' '), /未定价/)
+})
+
+test('COST-09b 明确免费的子代理即使金额为零也显示已估价的合计', () => {
+  const free = [rule('*/*', { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 })]
+  const view = subagentUsageViewOf(subagentDetailOf({ A: byId.A, B: byId.B }, 'A', {}, free), zhT, '¥')
+  assert.equal(view.rows[0].amount, '¥0.0000')
+  assert.equal(view.totals.amount, '≈ ¥0.0000')
+  assert.deepEqual(view.footnotes, [])
+})
+
+test('COST-09b 同一子代理部分有价，保留小计并在该行说明缺口', () => {
+  const hours = [...byId.B.projectionValues.usageDashModelUsage.hours, { time, model: 'q/other', outputTokens: 20 }]
+  const projections = { B: { values: { usageDashModelUsage: { hours } } } }
+  const view = subagentUsageViewOf(subagentDetailOf(byId, 'A', projections, rules), zhT, '¥')
+  assert.equal(view.rows[0].amount, '¥0.0060')
+  assert.match(view.rows[0].note, /1 个模型未定价/)
+  assert.equal(view.totals.amount, '≈ ¥0.0060')
+  assert.match(view.footnotes.join(' '), /1 个模型未定价/)
+})
+
 test('Given 投影仓带小时 When 生成明细 Then 优先用投影仓数据', () => {
   const projections = {
     B: {

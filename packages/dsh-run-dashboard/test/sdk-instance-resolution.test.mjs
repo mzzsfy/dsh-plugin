@@ -26,6 +26,19 @@ test('不存在或类型不符均拒绝，绝不回落其他版本', () => {
   }
 })
 
+test('R-ENV 已绑本机目标的 SDK 改到另一执行环境后，不在本机加载其工具或变量', () => {
+  const moved = { ...settings, sdks: [{ ...settings.sdks[0], targetId: 'linux' }] }
+  const result = resolveConfigTarget(moved, { targetId: 'legacy' }, 'win32')
+  assert.equal(result.ok, false)
+  assert.equal(result.reason, 'sdk-unavailable')
+})
+
+test('R-ENV 从本机目标取得的 SDK 同样需要与配置模板类型一致', () => {
+  const result = resolveConfigTarget(settings, { targetId: 'legacy', sdkProfileId: 'java' })
+  assert.equal(result.ok, false)
+  assert.equal(result.reason, 'sdk-unavailable')
+})
+
 test('WSL 能力只由 Windows 宿主提供，旧 WSLC 目标在其他宿主不可运行', () => {
   assert.equal(supportsWslHost('win32'), true)
   for (const platform of ['linux', 'darwin', 'freebsd']) {

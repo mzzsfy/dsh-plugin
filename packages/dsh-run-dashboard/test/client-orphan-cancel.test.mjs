@@ -61,7 +61,7 @@ async function fixture(t) {
   }))
   await save('before', '组内前项', 1000, { group })
   await save('after', '组内后项', 3000, { group })
-  await save('build', '编译服务', 2000, { group, hidden: true, build: { command: 'node', args: ['--version'] } })
+  await save('build', '编译服务', 2000, { group, hidden: true, hooks: [{ kind: 'build', command: 'node', args: ['--version'] }] })
 
   const start = configId => {
     const pending = service.start({ workspace, configId })

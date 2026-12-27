@@ -1,9 +1,17 @@
 // 配置路由接线测试:handler 真实调用守卫,拒绝路径必须回 403/415 而不是抛错
-import { test } from 'node:test'
+import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import { apply } from '../src/index.js'
+
+// 路由测试会登记真实待发回执，不能读写外部会话或上次中断的测试记录。
+const home = mkdtempSync(join(tmpdir(), 'kw-route-'))
+process.env.DSH_HOME = home
+after(() => rmSync(home, { recursive: true, force: true }))
 
 function makeRes() {
   const res = { status: null, payload: null, ended: false }
@@ -97,7 +105,7 @@ async function makeHarness({ settings, value = {} } = {}) {
   await apply(ctx, { scanOnBoot: false })
   const handler = routes.get('/api/keep-working/config')
   assert.ok(handler, '配置路由必须注册')
-  return { handler, writes, handlers, ctx, sections }
+  return { handler, retry: routes.get('/api/keep-working/retry'), writes, handlers, ctx, sections }
 }
 
 const PATH = '/api/keep-working/config'
@@ -107,6 +115,80 @@ async function post(handler, body) {
   await handler(makeReq({ body, headers: { 'content-type': 'application/json' } }), res)
   return res
 }
+
+test('不继续接口：按实际整数上限下发次数和剩余时间，取消不推进次数', async () => {
+  const { retry, ctx, handlers, writes } = await makeHarness({ value: { maxGoalFailures: 6.5 } })
+  assert.equal(typeof retry, 'function')
+  const session = { id: 'retry-route', header: {} }
+  const events = []
+  const get = ctx.get
+  ctx.get = name => {
+    if (name === 'workspaceRegistry') return { archivedSessionIds: [] }
+    if (name === 'sessionQuery') return { observeSession: async () => ({ header: session.header, events }) }
+    return get(name)
+  }
+  const read = async sessionId => {
+    const res = makeRes()
+    await retry({ ...makeReq({ method: 'GET' }), url: `/api/keep-working/retry?sessionId=${sessionId}` }, res)
+    assert.equal(res.status, 200)
+    assert.equal(res.headers['cache-control'], 'no-store')
+    return res.payload.retry
+  }
+  const emit = async (type, data) => {
+    const event = { seq: events.length, type, data }
+    events.push(event)
+    await handlers.get('session/event')(session, event)
+  }
+  assert.equal(await read(session.id), null)
+  for (const turn of [1, 2]) {
+    await emit('turn/start', { turn })
+    await emit('turn/end', { turn, reason: { kind: 'error', error: { code: 'AUTH', message: '不应出现在界面接口' } } })
+    assert.equal(await read('other'), null)
+    const item = await read(session.id)
+    assert.deepEqual(item, { seq: events.length - 1, remainingMs: item.remainingMs, attempt: 1, limit: 7 })
+    assert.ok(item.remainingMs >= 0 && item.remainingMs <= 1_000)
+    const click = seq => post(retry, { sessionId: session.id, seq })
+    if (turn === 2) assert.deepEqual((await click(1)).payload, { ok: true, stopped: false })
+    assert.deepEqual((await click(item.seq)).payload, { ok: true, stopped: true })
+    assert.equal(await read(session.id), null)
+    assert.deepEqual((await click(item.seq)).payload, { ok: true, stopped: false })
+  }
+  await emit('turn/start', { turn: 3 })
+  assert.deepEqual(writes, [])
+})
+
+test('不继续接口：复用宿主授权、同源和 JSON 闸门，校验会话与错误序号', async () => {
+  const { retry, ctx } = await makeHarness()
+  assert.equal(typeof retry, 'function')
+  for (const body of [{}, null, [], { sessionId: ' ', seq: 1 }, { sessionId: 'x', seq: -1 },
+    { sessionId: 'x', seq: '2' }, { sessionId: 'x', seq: 2.5 }, { sessionId: 'x', seq: 2 ** 54 }]) {
+    assert.equal((await post(retry, body)).status, 400)
+  }
+  const check = async (options, status) => {
+    const res = makeRes()
+    if (status === 401) res.end = text => assert.equal(text, 'unauthorized')
+    await retry(makeReq(options), res)
+    assert.equal(res.status, status)
+  }
+  await check({ method: 'GET' }, 400)
+  await check({ method: 'OPTIONS' }, 405)
+  await check({ headers: { origin: 'http://evil.example' } }, 403)
+  await check({ headers: { 'content-type': 'text/plain' } }, 400)
+  ctx.bail = () => ({ kind: 'deny', status: 401 })
+  await check({ method: 'GET' }, 401)
+  await check({ method: 'POST' }, 401)
+})
+
+test('设置接口：下发报错重试间隔，不作为设置项保存', async () => {
+  const { handler, writes } = await makeHarness()
+  const get = makeRes()
+  await handler(makeReq({ method: 'GET' }), get)
+  assert.deepEqual(get.payload.retryDelaysMs, [1000, 4000, 16000, 64000, 180000])
+  assert.equal(get.payload.defaults.maxGoalFailures, 4)
+  assert.ok(!Object.hasOwn(get.payload.defaults, 'retryDelaysMs'))
+  await post(handler, { retryDelaysMs: [9999], maxGoalFailures: 3 })
+  assert.deepEqual(writes.map(({ patch }) => patch), [{ maxGoalFailures: 3 }])
+})
 
 test('目标开关不一致时 GET 与无关保存如实回读,不允许直接改 resumeGoals', async () => {
   const { handler, writes } = await makeHarness({ value: { resumeGoals: false, resumePausedGoals: true } })

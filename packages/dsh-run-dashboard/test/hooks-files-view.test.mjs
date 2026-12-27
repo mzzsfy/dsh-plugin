@@ -6,11 +6,12 @@ import { test } from 'node:test'
 import assert from './helpers/dom-assert.mjs'
 import { disableAct, enableAct, installDom, loadReact, loadReactDom, settleOnce } from './helpers/real-dom.mjs'
 import { createRunHooks, hooksOfDraft } from '../src/client-run-hooks.js'
+import { drag } from './helpers/draft-sort.mjs'
 
 let shared = null
 function rig() {
+  enableAct()
   if (shared === null) {
-    enableAct()
     shared = { dom: installDom(), React: loadReact(), ReactDOM: loadReactDom() }
   }
   return shared
@@ -24,8 +25,7 @@ const configs = () => [
 function mount(initialDraft, options = {}) {
   const { React, ReactDOM, dom } = rig()
   const h = React.createElement
-  const hooks = { useState: React.useState, useRef: React.useRef }
-  const RunHooks = createRunHooks({ h, hooks, toolIcon: () => null })
+  const RunHooks = createRunHooks({ h, hooks: React, toolIcon: () => null })
   let draft = { configId: 'self', ...initialDraft }
   const edits = []
   let root
@@ -175,9 +175,8 @@ test('参数输入保留尾随空格与未闭合引号,失焦后按规范格式�
   await view.dispose()
 })
 
-test('旧脚本文本脚本原样打开为文本形态并保持 {kind,command}', async () => {
-  const legacy = { kind: 'script', command: 'echo old' }
-  const view = mount({ hooks: [legacy] })
+test('文本脚本原样打开为文本形态并保持 {kind,command}', async () => {
+  const view = mount({ hooks: [{ kind: 'script', command: 'echo old' }] })
   await view.mount()
   await openScriptEditor(view)
   assert.equal(view.formRadio('text').checked, true)
@@ -187,8 +186,8 @@ test('旧脚本文本脚本原样打开为文本形态并保持 {kind,command}',
   await view.dispose()
 })
 
-test('旧 beforeRun 仍转换为文本脚本,因带 file 的项被识别为脚本文件', async () => {
-  const view = mount({ build: { command: 'x' }, beforeRun: ['npm test'] })
+test('构建与文本脚本共用列表，带 file 的项被识别为脚本文件', async () => {
+  const view = mount({ hooks: [{ kind: 'build', command: 'x' }, { kind: 'script', command: 'npm test' }] })
   await view.mount()
   assert.equal(view.row(1).getAttribute('data-hook-kind'), 'script')
   assert.equal(view.row(1).textContent.includes('npm test'), true)
@@ -206,7 +205,7 @@ test('文件脚本与文本脚本混排:排序后保存再重开,顺序与各字
   const view = mount({ hooks: saved })
   await view.mount()
   await view.click(view.row(1))
-  await view.click(view.action('down'))
+  await drag(rig().React, view.host, 1, 2, 'after')
   assert.deepEqual(view.currentDraft().hooks, [saved[0], saved[2], saved[1], saved[3]])
   const persisted = JSON.parse(JSON.stringify(view.currentDraft().hooks))
   await view.dispose()

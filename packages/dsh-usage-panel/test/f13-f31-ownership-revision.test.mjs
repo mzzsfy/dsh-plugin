@@ -283,6 +283,40 @@ test('F31-b 总线桥:一次总线广播桥成一次 window 数据变更事件,�
   assert.equal(bridge.dispatched.length, 2, '卸载后总线桥必须解除')
 })
 
+test('U5 同 id 账号编辑保存后进行中的旧查询不被新账号复用', async () => {
+  const { ctx, routes } = makeCtx()
+  apply(ctx)
+  const pending = []
+  const original = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = () => {
+    calls += 1
+    return new Promise((resolve) => {
+      pending.push(() => resolve({ ok: true, status: 200, text: async () => JSON.stringify(KIMI_BODY) }))
+    })
+  }
+  try {
+    await saveAccounts(routes, [{ id: 'acct-edit', name: '旧账号', type: 'kimi', apiKey: 'sk-old' }])
+    const first = call(routes, '/api/usage-panel/query', makeReq('POST', { id: 'acct-edit' }))
+    for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(calls, 1, '首轮查询已进入上游')
+    const saved = await saveAccounts(routes, [{ id: 'acct-edit', name: '新账号', type: 'kimi', apiKey: 'sk-new' }])
+    assert.equal(saved.status, 200)
+    const second = call(routes, '/api/usage-panel/query', makeReq('POST', { id: 'acct-edit' }))
+    for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(calls, 2, '编辑后的新账号必须重新查询,不能复用旧对象的在途 promise')
+    pending.shift()()
+    const oldResult = await first
+    assert.equal(oldResult.payload.ok, false, '旧账号结果只能作为孤儿丢弃')
+    pending.shift()()
+    const newResult = await second
+    assert.equal(newResult.payload.ok, true)
+    assert.equal(newResult.payload.account.name, '新账号')
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
 // U7:删除账号的配置已落盘,但历史清理写盘失败时不得静默吞掉(否则磁盘残留旧历史,
 // 面板看起来「删除成功」,下次任意 persist 才把它覆盖,期间导出/备份都含已删账号数据)
 test('U7 删除账号后历史落盘失败:响应告警 + 日志可见,磁盘未被静默改写', async () => {

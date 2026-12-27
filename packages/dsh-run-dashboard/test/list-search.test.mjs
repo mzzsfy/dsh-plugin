@@ -17,9 +17,9 @@ const config = {
   args: ['run', 'dev'],
   options: { cwd: 'C:\\repo\\apps\\api', env: { API_SECRET: 'top-secret-value' } },
   group: '后端服务',
-  build: { command: 'npm', args: ['run', 'build'] },
-  beforeRun: ['node scripts/check.js'],
   hooks: [
+    { kind: 'build', command: 'npm', args: ['run', 'bundle'], cwd: 'web/dist' },
+    { kind: 'script', command: 'node scripts/check.js' },
     { kind: 'script', command: 'node scripts/hook.js' },
     { kind: 'script', file: 'scripts/prep.sh', interpreter: 'bash', interpreterArgs: ['-e'], args: ['--check'] },
     { kind: 'reference', configId: 'setup-config' },
@@ -37,12 +37,13 @@ test('配置搜索:名称、ID、命令、参数、目录、分组与准备命�
   const text = configSearchTextOf(config)
   for (const query of [
     'API 服务', 'api-dev', 'npm run dev', 'apps/api', '后端服务',
-    'npm run build', 'scripts/check.js', 'scripts/hook.js', 'bash -e prep.sh --check', 'setup-config',
+    'npm run bundle web/dist', 'scripts/check.js', 'scripts/hook.js', 'bash -e prep.sh --check', 'setup-config',
   ]) {
     assert.equal(listSearchMatches(text, query), true, `应命中: ${query}`)
   }
   assert.equal(listSearchMatches(text, 'api 不存在'), false, '多个关键词必须全部命中')
   assert.equal(listSearchMatches(text, 'top-secret-value'), false, '环境变量值不进入搜索索引')
+  assert.equal(configSearchTextOf({ build: { command: 'old' }, beforeRun: ['obsolete'] }), '')
 })
 
 test('记录搜索:状态词、失败阶段、失败原因与退出码都能命中', () => {
@@ -64,4 +65,6 @@ test('记录搜索:状态词、失败阶段、失败原因与退出码都能命�
     assert.equal(listSearchMatches(text, query), true, `应命中: ${query}`)
   }
   assert.equal(listSearchMatches(text, '运行中'), false)
+  const unknown = recordSearchTextOf({ runId: 'run-unknown', configId: 'api-dev', state: 'failed-exit', exitCode: null })
+  assert.equal(listSearchMatches(unknown, '退出码 -1'), true, '已确认终态未知退出码统一为 -1')
 })

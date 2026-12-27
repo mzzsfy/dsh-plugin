@@ -7,6 +7,7 @@ import { join } from 'node:path'
 
 const FETCH_TIMEOUT_MS = 10 * 1000
 const BODY_SAMPLE_CHARS = 200
+const ABSENT_ROUTE_CONFIRMATIONS = 2
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -62,6 +63,7 @@ export async function probeActivation({
   let lastStatus = 0
   let lastAuth = modes[0]
   let lastSeen = null
+  let consecutiveMissing = 0
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     let retry = true
@@ -76,13 +78,15 @@ export async function probeActivation({
         res = await fetchWithTimeout(`${base}${path}`, { headers }, timeoutMs)
       } catch {
         // 未就绪/超时:同一轮不再换路,交给下一轮轮询
+        lastRaw = ''
         lastStatus = 0
         lastAuth = mode
         break
       }
       lastStatus = res.status
       lastAuth = mode
-      lastRaw = await res.text()
+      // 响应体中断不改变已知的认证结论。
+      lastRaw = await res.text().catch(() => '')
       if (res.status !== 200) {
         const authRejected = res.status === 401 || res.status === 403
         // cookie 被闸门拒绝时换 token 再试一次;两条都拒绝即认证失败终态
@@ -93,7 +97,7 @@ export async function probeActivation({
       try {
         const seen = activationShape(JSON.parse(lastRaw), bundleNames)
         if (seen === null) break
-        lastSeen = seen
+        lastSeen = { seen, raw: lastRaw, auth: mode }
         if (seen.liveAll && seen.findingsCount === 0) {
           writeFileSync(join(workDir, 'installed.json'), lastRaw, 'utf8')
           return { ...seen, auth: lastAuth, status: lastStatus, bodySample: '' }
@@ -101,13 +105,16 @@ export async function probeActivation({
       } catch { /* 非 JSON(认证页/未就绪),继续轮询 */ }
       break
     }
-    if (!retry) break
+    // 以整轮最后一种认证方式为准，首次缺席仍给启动中的路由一次就绪机会。
+    consecutiveMissing = lastStatus === 404 ? consecutiveMissing + 1 : 0
+    if (!retry || (!lastSeen && consecutiveMissing >= ABSENT_ROUTE_CONFIRMATIONS)) break
     if (attempt < maxAttempts) await sleep(pollMs)
   }
 
-  writeFileSync(join(workDir, 'installed.json'), lastRaw || '(空响应)', 'utf8')
+  // 诊断、状态与原文必须来自同一次响应，后续断线不能抹掉已经观察到的错误。
+  writeFileSync(join(workDir, 'installed.json'), lastSeen?.raw ?? (lastRaw || '(空响应)'), 'utf8')
+  if (lastSeen) return { ...lastSeen.seen, auth: lastSeen.auth, status: 200, bodySample: lastSeen.raw.slice(0, BODY_SAMPLE_CHARS) }
   const bodySample = lastRaw.slice(0, BODY_SAMPLE_CHARS)
-  if (lastSeen !== null) return { ...lastSeen, auth: lastAuth, status: lastStatus, bodySample }
   return {
     liveAll: false,
     notLive: [...bundleNames],

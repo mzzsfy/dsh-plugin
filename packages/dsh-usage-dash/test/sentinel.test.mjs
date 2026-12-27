@@ -586,6 +586,19 @@ test('Given 观测到用户消息 When 检测 Then 按真实空闲时长抑制 q
   assert.equal(ctx.listeners.size, 0)
 })
 
+for (const [type, origin, expected] of [['user/message', 'subagent', true], ['turn/start', 'user', false]]) {
+  test(`COST-04 ${origin} 的 ${type} 按会话来源决定是否刷新用户活动`, async () => {
+    const store = makeStore({ daily: dailyRows(), minute: [makeRow(minuteKey(NOW - 45 * MS_PER_MINUTE, 'UTC'), { requests: 0 })] })
+    const ctx = makeCtx()
+    const { handle } = install({ store, ctx })
+    ctx.emit('session/event', { header: { origin, parentSession: 'root', delegationDepth: 2 } }, { type, time: NOW - 5 * MS_PER_MINUTE })
+    await handle.refresh()
+    const quiet = handle.status().events.some(event => event.kind === 'quiet-burn')
+    handle.dispose()
+    assert.equal(quiet, expected)
+  })
+}
+
 test('Given 投影配置 When 挂载 Then status 回显归一后的阈值与开关', async () => {
   const { handle } = install({
     store: makeStore({ daily: dailyRows() }),

@@ -284,10 +284,12 @@ const createMirrorController = new Function(
 const MANAGER_START = CLIENT_SRC.indexOf('function createExpandManager(')
 const MANAGER_END = CLIENT_SRC.indexOf('function useExpandSnapshot(')
 assert.ok(MANAGER_START >= 0 && MANAGER_END > MANAGER_START, 'client.js 扩写管理器切片定位失败')
-const createMirrorManager = new Function(
-  'EXPAND_STATE_STORAGE_PREFIX',
+const createMirrorManagerRaw = new Function(
+  'EXPAND_STATE_STORAGE_PREFIX', 'api', 'EXPAND_CONFIG_URL', 'EXPAND_AUTO_SEND_SHARED_KEY',
   CLIENT_SRC.slice(MANAGER_START, MANAGER_END) + '; return createExpandManager',
 )
+const createMirrorManager = (prefix, api, configUrl) =>
+  createMirrorManagerRaw(prefix, api, configUrl, 'cxExpandAutoSendShared')
 const SHORTCUT_START = CLIENT_SRC.indexOf('function isExpandShortcut(')
 const SHORTCUT_END = CLIENT_SRC.indexOf('\n}', SHORTCUT_START)
 assert.ok(SHORTCUT_START >= 0 && SHORTCUT_END > SHORTCUT_START, 'client.js 扩写快捷键切片定位失败')
@@ -543,7 +545,7 @@ test('源码契约:扩写快捷键校验输入框焦点并挂文档捕获监听'
   assert.ok(body.includes('current.open'))
   assert.ok(body.includes("typeof useInput === 'function'"))
   assert.ok(body.includes('controller.syncComposer('))
-  assert.ok(body.includes('readComposer: () => ({'))
+  assert.ok(body.includes('readComposer: () => composerRef.current'))
   assert.ok(body.includes('controller.focus()'))
   assert.ok(body.includes('isExpandFocusArea(active)'))
   assert.ok(body.includes('isComposerInputFocused(document.activeElement)'))
@@ -590,7 +592,7 @@ test('控制器:打开时带入输入框草稿,流式完成后直接发送并关
     assert.equal(snap.resultStale, false)
     assert.equal(snap.focusReason, 'result')
     assert.equal(snap.autoSendRemainingMs, 10 * 1000)
-    assert.equal(controller.send(), true)
+    assert.equal(await controller.send(), true)
     assert.deepEqual(writes, ['扩写结果'])
     assert.deepEqual(actions, [['setDraft', '扩写结果'], ['submit']])
     assert.equal(controller.getSnapshot().open, false)
@@ -631,7 +633,7 @@ test('控制器:流式增量按行解析并实时更新,最终用 done 文本', 
     assert.equal(controller.getSnapshot().error, '')
     assert.ok(controller.getSnapshot().autoSendRemainingMs > 0, '成功完成后启动倒计时')
     assert.deepEqual(writes, [], '倒计时结束前不得提前发送')
-    assert.equal(controller.send(), true)
+    assert.equal(await controller.send(), true)
     assert.deepEqual(writes, ['最终文本'])
   } finally {
     controller.dispose()
@@ -649,7 +651,7 @@ test('控制器:HTTP 与流内错误进入失败态,半截结果可编辑后发�
     assert.match(controller.getSnapshot().error, /模型调用失败/)
     assert.equal(controller.getSnapshot().result, '')
     assert.equal(controller.getSnapshot().open, true)
-    assert.equal(controller.send(), false)
+    assert.equal(await controller.send(), false)
     controller.close()
 
     controller.open('s1', { original: '流错误', phase: 'plain', inputActions })
@@ -683,7 +685,7 @@ test('控制器:流错误后修改原文保留半截结果并标记过期', asyn
     assert.equal(snap.showResult, true)
     assert.equal(snap.resultStale, true)
     assert.equal(snap.error, '')
-    assert.equal(controller.send(), false)
+    assert.equal(await controller.send(), false)
     controller.editResult('手动修正')
     snap = controller.getSnapshot()
     assert.equal(snap.phase, 'result')
@@ -2016,7 +2018,7 @@ test('控制器:写入输入框异常时不提交并保留悬浮窗', async () =
     controller.expand()
     await waitFor(() => controller.getSnapshot().phase === 'result')
     inputActions.setDraft = () => { throw new Error('写入失败') }
-    assert.equal(controller.send(), false)
+    assert.equal(await controller.send(), false)
     assert.equal(controller.getSnapshot().open, true)
     assert.match(controller.getSnapshot().error, /写入输入框异常/)
     assert.deepEqual(writes, [])
@@ -2038,7 +2040,7 @@ test('控制器:发送调用同步抛错时保留悬浮窗并可重试发送', a
       submitAttempts += 1
       throw new Error('发送被拒绝')
     }
-    assert.equal(controller.send(), false)
+    assert.equal(await controller.send(), false)
     assert.equal(submitAttempts, 1)
     assert.equal(controller.getSnapshot().open, true)
     assert.match(controller.getSnapshot().error, /发送调用异常/)
@@ -2547,7 +2549,7 @@ test('源码契约:风格行只提供档位选择,不显示下次生成生效', 
 })
 
 test('源码契约:扩写按钮与悬浮窗根带 --cx-* token 作用域', () => {
-  const line = CLIENT_SRC.split('\n').find((item) => item.includes('.cx-hist, .cx-clone-overlay, .cx-card, .cx-sid'))
+  const line = CLIENT_SRC.split('\n').find((item) => item.includes('.cx-hist, .cx-clone-overlay, .cx-card,'))
   assert.ok(line, '未找到 token 定义选择器')
   assert.ok(line.includes('.cx-expand'))
   assert.ok(line.includes('.cx-expand-btn'))
@@ -2636,6 +2638,53 @@ function makeMemoryStateStore() {
   }
 }
 
+for (const conflict of [{ draft: '历史回填' }, { phase: 'submitting' }, { occurrences: [] }]) {
+  test('EXP-03 生成前已冲突，不给宿主离页代发权限：' + Object.keys(conflict)[0], async t => {
+    const h = makeControllerHarness()
+    t.after(h.controller.dispose)
+    const live = { draft: '原文', phase: 'plain', attachmentIds: [], occurrences: [{ ref: 'a', clipboardText: '@a' }] }
+    h.controller.setConfig({ enabled: true })
+    h.controller.open('s1', { input: { ...h.inputActions, state: { getSnapshot: () => live } } })
+    Object.assign(live, conflict)
+    h.controller.expand()
+    await waitFor(() => h.controller.getSnapshot().phase === 'result')
+    assert.equal(JSON.parse(h.requests.find(r => r.url === '/api/context/expand').body).hostAutoSend, false)
+    assert.equal(h.controller.send(), false)
+    assert.deepEqual(h.writes, [])
+  })
+}
+
+test('EXP-03 流式生成中引用改变再恢复，取消本次并保留手发', async t => {
+  const h = makeControllerHarness()
+  t.after(h.controller.dispose)
+  const live = { draft: '原文', phase: 'plain', attachmentIds: [], occurrences: [{ ref: 'a', clipboardText: '@a' }] }
+  h.controller.setConfig({ enabled: true })
+  h.controller.open('s1', { input: { ...h.inputActions, state: { getSnapshot: () => live } } })
+  h.controller.expand()
+  h.controller.syncComposer('s1', { ...live, occurrences: [{ ref: 'b', clipboardText: '@a' }] })
+  h.controller.syncComposer('s1', live)
+  await waitFor(() => h.controller.getSnapshot().phase === 'result')
+  assert.equal(h.cancelCalls.length, 1)
+  assert.equal(h.controller.getSnapshot().autoSendPending, false)
+  assert.equal(h.controller.send(), true)
+  assert.equal(h.writes[0].references[0].ref, 'a')
+})
+
+test('EXP-03 宿主回执迟到清理时，不得清除文本相同但引用已替换的草稿', async t => {
+  const claim = deferred()
+  const h = makeControllerHarness({ autoSendDelayMs: 1, autoSendClaimImpl: () => claim.promise })
+  t.after(h.controller.dispose)
+  const live = { draft: '原文', phase: 'plain', attachmentIds: [], occurrences: [{ ref: 'a', clipboardText: '@a' }] }
+  h.controller.setConfig({ enabled: true })
+  h.controller.open('s1', { input: { ...h.inputActions, state: { getSnapshot: () => live } } })
+  h.controller.expand()
+  await waitFor(() => h.claimCalls.length === 1)
+  live.occurrences = [{ ref: 'new', clipboardText: '@a' }]
+  claim.resolve(jsonResponse({ owner: 'host', state: 'sent' }))
+  await waitFor(() => !h.controller.getSnapshot().open)
+  assert.deepEqual(h.writes, [])
+})
+
 test('控制器:发送扩写结果保留引用芯片与原附件', async () => {
   const harness = makeControllerHarness({ autoSendDelayMs: 100000, autoSendTickMs: 1000 })
   const live = {
@@ -2669,7 +2718,7 @@ test('控制器:发送扩写结果保留引用芯片与原附件', async () => {
     harness.controller.expand()
     await waitFor(() => harness.controller.getSnapshot().phase === 'result')
     harness.controller.cancelAutoSend()
-    assert.equal(harness.controller.send(), true)
+    assert.equal(await harness.controller.send(), true)
     assert.equal(writes.length, 1, '写入输入框应一次完成')
     const finalDraft = writes[0]
     assert.equal(typeof finalDraft, 'object', '有引用芯片时必须按语义草稿写入')
@@ -3098,6 +3147,256 @@ test('扩写管理器:每会话独立控制器,切换只改变可见会话并保
   }
 })
 
+test('EXP-01 管理器关闭取消前后台任务，迟到认领和重新开启均不追发，只有新任务恢复', async t => {
+  const pending = deferred()
+  const writes = []
+  const clients = new Map()
+  const manager = createMirrorManager('cxExpandState.v1.', async (_url, options) => {
+    const patch = JSON.parse(options.body)
+    writes.push(patch)
+    return patch
+  }, '/api/context/expand-config')({
+    storage: makeMemoryStateStore(),
+    createController(id) {
+      const h = makeControllerHarness({
+        autoSendDelayMs: id === 's1' ? 1 : 10000,
+        autoSendClaimImpl: () => pending.promise,
+      })
+      clients.set(id, h)
+      return h.controller
+    },
+  })
+  t.after(manager.dispose)
+  manager.setConfig({ enabled: true })
+  for (const id of ['s1', 's2']) {
+    manager.forSession(id)
+    manager.open(id, { original: '原文', inputActions: clients.get(id).inputActions })
+    manager.expand()
+  }
+  const first = clients.get('s1')
+  const second = clients.get('s2')
+  await waitFor(() => first.claimCalls.length === 1 && manager.getSnapshot().phase === 'result')
+  assert.equal(manager.getSnapshot().autoSendEnabled, true)
+  const saving = manager.setAutoSendEnabled(false)
+  assert.equal(manager.getSnapshot().autoSendPending, false)
+  assert.equal(first.controller.getSnapshot().autoSendPending, false)
+  await saving
+  assert.equal(second.cancelCalls.length, 1)
+  assert.equal(first.cancelCalls.length, 1)
+  assert.equal(manager.forSession('next').getSnapshot().autoSendEnabled, false)
+  await manager.setAutoSendEnabled(true)
+  pending.resolve(jsonResponse({ owner: 'client', state: 'client' }))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(first.actions, [])
+  assert.equal(manager.getSnapshot().autoSendPending, false)
+  assert.deepEqual(writes, [{ autoSendEnabled: false }, { autoSendEnabled: true }])
+  manager.expand()
+  await waitFor(() => manager.getSnapshot().phase === 'result')
+  assert.equal(manager.getSnapshot().autoSendPending, true)
+})
+
+test('EXP-01 恢复逾期结果须等待配置，关闭时取消，保留手发', async t => {
+  const config = deferred()
+  const h = makeControllerHarness({ apiImpl: url => url.endsWith('expand-config') ? config.promise : {} })
+  t.after(h.controller.dispose)
+  h.controller.restore('s1', { open: true, phase: 'result', result: '旧结果', jobId: 'job-expired',
+    autoSendPending: true, autoSendDueAt: Date.now() - 1 })
+  h.controller.attachComposer('s1', { inputActions: h.inputActions })
+  await sleep(5)
+  assert.equal(h.claimCalls.length, 0)
+  assert.equal(h.controller.send(), false)
+  assert.equal(h.claimCalls.length, 0)
+  config.resolve({ enabled: true, autoSendEnabled: false })
+  await waitFor(() => h.controller.getSnapshot().enabled)
+  assert.equal(h.controller.getSnapshot().autoSendPending, false)
+  assert.equal(h.cancelCalls.length, 1)
+  assert.deepEqual(h.actions, [])
+  assert.equal(h.controller.send(), true)
+  assert.deepEqual(h.writes, ['旧结果'])
+})
+
+test('EXP-01 关闭后新生成、流中关闭后重接都不授权；再开不复活原任务', async t => {
+  const gate = deferred()
+  const store = makeMemoryStateStore()
+  const h = makeControllerHarness({ stateStore: store, fetchImpl: () => gate.promise })
+  t.after(h.controller.dispose)
+  h.controller.setConfig({ enabled: true })
+  h.controller.open('s1', { original: '原文', inputActions: h.inputActions })
+  h.controller.expand()
+  h.controller.setConfig({ enabled: true, autoSendEnabled: false })
+  assert.equal(h.cancelCalls.length, 1)
+  const persisted = JSON.parse(store.getItem('cxExpandState.v1.s1'))
+  gate.resolve(ndjsonResponse([lineEvent({ type: 'done', text: '结果' })]))
+  await waitFor(() => h.controller.getSnapshot().phase === 'result')
+  assert.equal(h.controller.getSnapshot().autoSendPending, false)
+  const next = makeControllerHarness()
+  t.after(next.controller.dispose)
+  next.controller.setConfig({ enabled: true, autoSendEnabled: true })
+  next.controller.restore('s1', persisted)
+  next.controller.attachComposer('s1', { inputActions: next.inputActions })
+  await waitFor(() => next.controller.getSnapshot().phase === 'result')
+  assert.equal(next.controller.getSnapshot().autoSendPending, false)
+  next.controller.setConfig({ enabled: true, autoSendEnabled: false })
+  next.controller.expand()
+  await waitFor(() => next.controller.getSnapshot().phase === 'result')
+  const requests = next.requests.filter(r => r.url === '/api/context/expand')
+  assert.deepEqual(requests.map(r => JSON.parse(r.body).hostAutoSend), [false, false])
+  assert.equal(next.controller.getSnapshot().autoSendPending, false)
+})
+
+test('EXP-01 倒计时已到，撤销结果返回前不能再手发，已发只清理', async t => {
+  const cancel = deferred()
+  const claim = deferred()
+  const h = makeControllerHarness({ autoSendDelayMs: 1, autoSendCancelImpl: () => cancel.promise,
+    autoSendClaimImpl: () => claim.promise })
+  t.after(h.controller.dispose)
+  h.controller.setConfig({ enabled: true })
+  h.controller.open('s1', { original: '原文', inputActions: h.inputActions })
+  h.controller.expand()
+  await waitFor(() => h.claimCalls.length === 1)
+  h.controller.setConfig({ enabled: true, autoSendEnabled: false })
+  assert.equal(h.controller.send(), false)
+  cancel.resolve(jsonResponse({ state: 'sent' }))
+  claim.resolve(jsonResponse({ owner: 'host', state: 'sent' }))
+  await waitFor(() => !h.controller.getSnapshot().open)
+  assert.deepEqual(h.actions, [])
+})
+
+function makeExpandPage(t, storage, options = {}) {
+  const h = makeControllerHarness({ ...options, stateStore: storage })
+  const manager = createMirrorManager('cxExpandState.v1.', async (_url, request) => JSON.parse(request.body), '/api/context/expand-config')({
+    storage, createController: id => id ? h.controller : makeControllerHarness().controller,
+  })
+  t.after(manager.dispose)
+  manager.setConfig({ enabled: true })
+  manager.open('s1', { original: '原文', inputActions: h.inputActions })
+  return { ...h, manager }
+}
+
+for (const reopen of [false, true]) {
+  test('EXP-06 同源另一页关闭' + (reopen ? '再开启' : '') + '，未收到通知也不能按迟到授权发送', async t => {
+    const store = makeMemoryStateStore()
+    const gate = deferred()
+    const a = makeExpandPage(t, store, { autoSendDelayMs: 1, autoSendClaimImpl: () => gate.promise })
+    const b = makeExpandPage(t, store)
+    a.manager.expand()
+    await waitFor(() => a.claimCalls.length > 0)
+    await b.manager.setAutoSendEnabled(false)
+    if (reopen) await b.manager.setAutoSendEnabled(true)
+    gate.resolve(jsonResponse({ owner: 'client', state: 'client' }))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(a.actions, [])
+    const snap = a.manager.getSnapshot()
+    assert.equal(snap.open, true)
+    assert.equal(snap.result, '扩写结果')
+    assert.equal(snap.autoSendEnabled, reopen)
+    assert.equal(snap.autoSendPending, false)
+  })
+}
+
+test('EXP-07 逾期撤销未回包时刷新，恢复先核实；旧页面回执不能清新页状态', async t => {
+  const store = makeMemoryStateStore()
+  const oldCancel = deferred()
+  const a = makeControllerHarness({ stateStore: store, autoSendDelayMs: 1, autoSendClaimImpl: () => deferred().promise,
+    autoSendCancelImpl: () => oldCancel.promise })
+  a.controller.setConfig({ enabled: true })
+  a.controller.open('s1', { original: '原文', inputActions: a.inputActions })
+  a.controller.expand()
+  await waitFor(() => a.claimCalls.length > 0)
+  a.controller.cancelAutoSend()
+  a.controller.dispose()
+  const nextCancel = deferred()
+  const b = makeControllerHarness({ stateStore: store, autoSendCancelImpl: () => nextCancel.promise })
+  t.after(b.controller.dispose)
+  b.controller.setConfig({ enabled: true })
+  const key = 'cxExpandState.v1.s1'
+  b.controller.restore('s1', JSON.parse(store.getItem(key)))
+  b.controller.attachComposer('s1', { inputActions: b.inputActions })
+  assert.equal(await b.controller.send(), false)
+  assert.deepEqual(b.actions, [])
+  assert.equal(b.cancelCalls.length, 1)
+  oldCancel.resolve(jsonResponse({ state: 'sent' }))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.ok(store.getItem(key), '旧控制器已销毁，不删除恢复后的草稿')
+  nextCancel.resolve(jsonResponse({ state: 'sent' }))
+  await waitFor(() => !b.controller.getSnapshot().open)
+  assert.deepEqual(b.actions, [])
+})
+
+for (const source of ['认领', '撤销']) {
+  test('EXP-08 ' + source + '迟到的已发回执只对应旧稿，保留新编辑和提示', async t => {
+    const gate = deferred()
+    const h = makeControllerHarness({ autoSendDelayMs: 1, autoSendClaimImpl: () => gate.promise,
+      autoSendCancelImpl: () => source === '撤销' ? gate.promise : jsonResponse({ state: 'canceled' }) })
+    t.after(h.controller.dispose)
+    h.controller.setConfig({ enabled: true })
+    h.controller.open('s1', { original: '原文', inputActions: h.inputActions })
+    h.controller.expand()
+    await waitFor(() => h.claimCalls.length > 0)
+    if (source === '认领') h.controller.editResult('新结果')
+    else h.controller.setOriginal('新原文')
+    gate.resolve(jsonResponse(source === '认领' ? { owner: 'host', state: 'sent' } : { state: 'sent' }))
+    await new Promise(resolve => setImmediate(resolve))
+    const snap = h.controller.getSnapshot()
+    assert.equal(snap.open, true)
+    assert.equal(source === '认领' ? snap.result : snap.original, source === '认领' ? '新结果' : '新原文')
+    assert.match(snap.error, /旧稿已发送/)
+    assert.equal(await h.controller.send(), false)
+    assert.deepEqual(h.actions, [])
+    h.controller.expand()
+    await waitFor(() => h.controller.getSnapshot().phase === 'result')
+    assert.equal(h.controller.getSnapshot().error, '')
+  })
+}
+
+for (const outcome of ['已发', '未决', '网络异常', '已改稿', '附件变化', '引用变化', '允许']) {
+  test('EXP-09 倒计时期间手发等待认领并复核：' + outcome, async t => {
+    const gate = deferred()
+    const h = makeControllerHarness({ autoSendClaimImpl: () => gate.promise })
+    t.after(h.controller.dispose)
+    const live = { draft: '原文', phase: 'plain', attachmentIds: [], occurrences: [] }
+    h.controller.setConfig({ enabled: true })
+    h.controller.open('s1', { inputActions: h.inputActions, readComposer: () => live })
+    h.controller.expand()
+    await waitFor(() => h.controller.getSnapshot().phase === 'result')
+    const sending = h.controller.send()
+    assert.deepEqual(h.actions, [], '认领前不得写入')
+    assert.equal(h.claimCalls.length, 1)
+    assert.equal(h.claimCalls[0].manual, true)
+    assert.ok(h.claimCalls[0].clientId)
+    assert.equal(await h.controller.send(), false, '同页并发手发不可重入')
+    if (outcome === '已改稿') h.controller.editResult('新内容')
+    if (outcome === '附件变化') live.attachmentIds = ['new-file']
+    if (outcome === '引用变化') live.occurrences = [{ ref: 'new', clipboardText: '@new' }]
+    if (outcome === '网络异常') gate.reject(new Error('网络异常'))
+    else if (outcome === '已发') gate.resolve(jsonResponse({ owner: 'host', state: 'sent' }))
+    else if (outcome === '未决') gate.resolve(jsonResponse({ owner: 'host', state: 'sending' }))
+    else gate.resolve(jsonResponse({ owner: 'client', state: 'client' }))
+    await sending
+    assert.deepEqual(h.actions, outcome === '允许' ? [['setDraft', '扩写结果'], ['submit']]
+      : outcome === '已发' ? [['setDraft', '']] : [])
+    if (outcome === '未决' || outcome === '网络异常') assert.match(h.controller.getSnapshot().error, /确认/)
+  })
+}
+
+test('EXP-01 保存和撤销失败分别提示，不能自动重开或声称撤销成功', async t => {
+  const h = makeControllerHarness({ autoSendTickMs: 1, autoSendCancelImpl: () => errorResponse('断线') })
+  const manager = createMirrorManager('cxExpandState.v1.', async () => { throw new Error('网络错误') }, '/api/context/expand-config')({
+    storage: makeMemoryStateStore(), createController: id => id ? h.controller : makeControllerHarness().controller,
+  })
+  t.after(manager.dispose)
+  manager.setConfig({ enabled: true })
+  manager.open('s1', { original: '原文', inputActions: h.inputActions })
+  manager.expand()
+  await waitFor(() => manager.getSnapshot().phase === 'result')
+  await manager.setAutoSendEnabled(false)
+  await waitFor(() => h.cancelCalls.length === 3)
+  assert.equal(manager.getSnapshot().autoSendEnabled, false)
+  assert.match(manager.getSnapshot().autoSendSaveError, /未保存/)
+  assert.match(manager.getSnapshot().autoSendCancelError, /未确认/)
+  assert.deepEqual(h.actions, [])
+})
+
 test('控制器:自动发送截止时间随状态持久化,恢复后按原剩余时间继续', async () => {
   const store = makeMemoryStateStore()
   const first = makeControllerHarness({
@@ -3123,6 +3422,7 @@ test('控制器:自动发送截止时间随状态持久化,恢复后按原剩余
     assert.equal(second.controller.getSnapshot().autoSendPending, true)
     assert.equal(second.controller.getSnapshot().autoSendRemainingMs, 0, '输入面未接入时暂不启动计时')
     assert.equal(second.controller.attachComposer('s1', { inputActions: second.inputActions }), true)
+    await waitFor(() => second.controller.getSnapshot().enabled)
     const remaining = second.controller.getSnapshot().autoSendRemainingMs
     assert.ok(remaining > 50000 && remaining <= 60000, '恢复后必须沿用原剩余时间而非重新计时')
     second.controller.cancelAutoSend()
@@ -3426,7 +3726,7 @@ test('控制器:自动发送过期未认领时手动发送先确认宿主,宿主
       autoSendDueAt: Date.now() - 1,
     }), true)
     assert.equal(harness.controller.attachComposer('s1', { inputActions: harness.inputActions }), true)
-    assert.equal(harness.controller.send(), true)
+    assert.equal(await harness.controller.send(), true)
     await waitFor(() => harness.controller.getSnapshot().open === false, 1000)
     await waitFor(() => harness.claimCalls.length === 1, 1000)
     assert.equal(harness.claimCalls[0].jobId, 'job-manual-overdue')

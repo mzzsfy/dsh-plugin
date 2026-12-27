@@ -11,6 +11,49 @@ import { createStore } from '../src/store.mjs'
 import { createLogger } from '../src/logger.mjs'
 import { createExecutor } from '../src/executor.mjs'
 import { createSessionDriver } from '../src/session-driver.mjs'
+import { createScheduler } from '../src/scheduler.mjs'
+
+for (const accepted of [true, false]) {
+  test(`JOB-10: 旧实例卸载超时，迟到回执不能覆盖新绑定和追加历史 (accepted=${accepted})`, async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'cron-handoff-'))
+    t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }))
+    const store = await createStore({ dir })
+    const job = await store.jobs.create({ name: 'handoff', kind: 'session', session: { mode: 'pinned', pinnedSessionId: '' } })
+    const started = Promise.withResolvers(), reply = Promise.withResolvers()
+    const sessionRunner = createSessionDriver({ getSessionController: () => ({
+      create: async () => ({ sessionId: 'old' }),
+      prompt: async () => { started.resolve(); return reply.promise },
+    }), logSystem: () => {} })
+    const executor = createExecutor({ store, logger: {}, sessionRunner, settleTimeoutMs: 0 })
+    const [id] = await executor.dispatch(job, 'manual')
+    await started.promise
+    await executor.stop()
+    await store.close()
+    const next = await createStore({ dir })
+    await createScheduler({ store: next, executor: {} }).recover()
+    await next.jobs.update(job.id, { session: { mode: 'pinned', pinnedSessionId: 'new' } })
+    await next.runs.create({ runId: 'newer', jobId: job.id, status: 'success' })
+    await next.close()
+    reply.resolve({ accepted })
+    await waitFor(() => executor.status().active === 0)
+    const disk = await createStore({ dir })
+    assert.equal(disk.jobs.get(job.id).session.pinnedSessionId, 'new')
+    assert.equal(disk.runs.get(id).status, 'interrupted')
+    assert.equal(disk.runs.get('newer').status, 'success')
+    await disk.close()
+  })
+}
+
+test('JOB-10: flush 后仍可写，close 收尾已受理写入且封存全部集合', async t => {
+  const { store } = await makeExecutor(t)
+  await store.flush()
+  const pending = store.jobs.create({ id: 'before-close' })
+  await store.close()
+  assert.equal((await pending).id, 'before-close')
+  await assert.rejects(store.jobs.updateRuntime('before-close', { lastStatus: 'fail' }), /关闭/)
+  await assert.rejects(store.envs.create({ name: 'late' }), /关闭/)
+  await assert.rejects(store.runs.create({ runId: 'late', jobId: 'before-close' }), /关闭/)
+})
 
 async function makeExecutor(t, { jobsBroken = false, logLines = [], runner: runnerOverride } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'cron-board-exec-'))
@@ -52,7 +95,7 @@ async function waitFor(predicate, timeoutMs = 2 * 1000) {
 
 async function dispatchAndSettle(executor, store, jobId) {
   const [runId] = await executor.dispatch({ ...JOB_BASE, id: jobId }, 'manual')
-  // 等执行链完整落定:runs 终态内存生效早于写链持久化,任务卡回填在其后才可见,以回填为收尾信号
+  // 任务卡回填在运行终态持久化之后，以回填为收尾信号
   // 信号为任务级(同名任务任一单元回填即满足),非特定 run 级;当前调用点无依赖特定 run 落定的断言
   await waitFor(() => store.jobs.get(jobId)?.lastStatus !== undefined)
   return runId
@@ -153,7 +196,7 @@ test(`C${lost ? 6 : 5} Given accepted pinned run awaiting terminal record, When 
     await executor.dispatch(job, 'cron')
     await waitFor(() => executor.status().active === 1)
     assert.deepEqual(created, lost ? ['s-1', 's-2'] : ['s-1'])
-    assert.deepEqual(prompts, lost ? ['s-1', 's-2'] : ['s-1'])
+    assert.deepEqual(prompts, lost ? ['s-1', 's-2'] : ['s-1', 's-1'])
   } finally {
     release.resolve()
     await waitFor(() => executor.status().active === 0)
@@ -161,6 +204,46 @@ test(`C${lost ? 6 : 5} Given accepted pinned run awaiting terminal record, When 
   assert.equal(store.jobs.get(job.id).session.pinnedSessionId, lost ? 's-2' : 's-1')
 })
 }
+
+test('JOB-06: 用户在投递期间改绑,回执仍指向实际收件会话但不能覆盖用户新选择', async t => {
+  const { store } = await makeExecutor(t)
+  const job = await store.jobs.create({ ...JOB_BASE, kind: 'session', session: { mode: 'pinned', pinnedSessionId: '' } })
+  const sessionRunner = createSessionDriver({ getSessionController: () => ({
+    create: async () => ({ sessionId: 'created' }),
+    async prompt() {
+      await store.jobs.update(job.id, { session: { ...job.session, pinnedSessionId: 'chosen' } })
+      return { accepted: true }
+    },
+  }) })
+  const executor = createExecutor({ store, logger: {}, sessionRunner })
+  const [id] = await executor.dispatch(job, 'manual')
+  await executor.settle()
+  assert.equal(store.jobs.get(job.id).session.pinnedSessionId, 'chosen')
+  assert.equal(store.runs.get(id).sessionId, 'created')
+  assert.equal(store.runs.get(id).status, 'success')
+  assert.doesNotMatch(store.runs.get(id).message, /已创建并绑定/)
+})
+
+test('JOB-01D: 成功后历史终态写失败只补写原结果,不重新投递', async (t) => {
+  const { store } = await makeExecutor(t)
+  const job = await store.jobs.create({ ...JOB_BASE, kind: 'session', session: { mode: 'fresh' } })
+  const update = store.runs.update
+  let sent = 0, failed = false
+  store.runs.update = async (id, patch) => {
+    if (!failed && patch.status === 'success') { failed = true; throw new Error('写失败') }
+    return update(id, patch)
+  }
+  const executor = createExecutor({ store, logger: {}, sessionRunner: { run: async () => {
+    sent++
+    return { status: 'success', sessionId: 'accepted', message: '已投递会话' }
+  } } })
+  const [id] = await executor.dispatch(job, 'manual')
+  await executor.settle()
+  assert.equal(sent, 1)
+  assert.equal(store.runs.get(id).status, 'success')
+  assert.equal(store.runs.get(id).sessionId, 'accepted')
+  assert.equal(store.jobs.get(job.id).lastStatus, 'success')
+})
 
 test('executor:会话任务 outcome.model 写入运行记录', async (t) => {
   // Given 会话 runner 返回 model 标签
@@ -582,6 +665,27 @@ test('F03: stopJob 只清目标任务,其余任务继续', async (t) => {
   await waitFor(() => store.runs.get(extra)?.status !== undefined)
 })
 
+test('JOB-03: 单次停用未提交时其他任务唤醒队列,禁用失败的任务不得偷跑', async t => {
+  const started = []
+  const { store, executor } = await makeExecutor(t, { runner: { run: async ({ job }) => {
+    started.push(job.id)
+    return { status: 'success' }
+  } } })
+  const once = await store.jobs.create({ ...JOB_BASE, id: 'once', runOnce: true })
+  const other = await store.jobs.create({ ...JOB_BASE, id: 'other' })
+  const entered = Promise.withResolvers(), release = Promise.withResolvers()
+  store.jobs.update = async () => { entered.resolve(); await release.promise; throw new Error('停用写失败') }
+  const first = executor.dispatch(once, 'cron')
+  await entered.promise
+  await executor.dispatch(other, 'manual')
+  await executor.settle()
+  release.resolve()
+  await assert.rejects(first, /停用写失败/)
+  assert.deepEqual(started, ['other'])
+  assert.equal(store.runs.list('once')[0].status, 'cancelled')
+  assert.equal(store.jobs.get('once').enabled, true)
+})
+
 test('C2: runOnce 禁用写失败时回滚 queued 记录且不残留内存队列', async (t) => {
   const { store, executor } = await makeExecutor(t)
   await store.jobs.create({ ...JOB_BASE, id: 'j-once-fail', runOnce: true })
@@ -708,9 +812,11 @@ test('N17: logSink.append 写入失败被吸收并留痕,不产生未处理 reje
   await store.jobs.create({ ...JOB_BASE, id: 'j-log-fail' })
   // When 执行并写日志失败
   const [runId] = await executor.dispatch({ ...JOB_BASE, id: 'j-log-fail' }, 'manual')
-  await waitFor(() => logLines.length === 1)
+  // 告警早于终态提交，不能作为收尾信号。
+  await executor.settle()
   // Then 运行本身成功,日志失败经 logSystem 留痕
   assert.equal(store.runs.get(runId).status, 'success')
+  assert.equal(logLines.length, 1)
   assert.match(logLines[0], /日志写入失败/)
   assert.match(logLines[0], /磁盘已满/)
 })

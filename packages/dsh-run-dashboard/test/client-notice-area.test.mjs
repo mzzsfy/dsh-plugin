@@ -51,7 +51,7 @@ test('显式读回失败也按完成结算清除旧拒绝', async (t) => {
     sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A),
     routes: ({ path, method }) => {
       if (path === '/scan') {
-        if (scanFails) return { ok: false, code: 'config/corrupted', reason: 'syntax-error', detail: 'JSON 语法错误', workspace: '/work/a', tasksPath: '/work/a/.vscode/tasks.json', supplementPath: '/work/a/.dsh/run/configs.json' }
+        if (scanFails) return { ok: false, code: 'config/corrupted', reason: 'syntax-error', detail: 'JSON 语法错误', workspace: '/work/a', tasksPath: '/work/a/.vscode/tasks.json', supplementPath: '/work/a/.vscode/dsh-tasks.json' }
         return scanOf('/work/a', [config('c1', 1000)], [], [])
       }
       if (path === '/runs' && method === 'POST') return { ok: false, code: 'run/conflict', reason: '已有活动态记录' }
@@ -231,7 +231,7 @@ test('`.vscode` 不可写:/scan 的 writable:false 显示顶部提示,运行可�
   assert.equal(hide.title, '.vscode 目录不可写')
   const run = plugin.document.querySelector('[data-menu-item="run"]')
   assert.equal(run.disabled, false, '运行不写配置文件,照常可用')
-  assert.equal(plugin.document.querySelector('[data-menu-item="editConfig"]'), null)
+  assert.equal(plugin.document.querySelector('[data-menu-item="editConfig"]').disabled, false, '只读时仍可打开配置')
   const edit = plugin.document.querySelector('[data-role="open-configs"]')
   assert.equal(edit.disabled, false, '编辑器入口可用')
 })

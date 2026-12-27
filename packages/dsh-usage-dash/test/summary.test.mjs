@@ -155,12 +155,15 @@ for (const [from, to, todayCost, cycleCost, action] of [
     assert.equal(summary.cycle.requests, 6)
     assert.equal(summary.spark.at(-1).cost, todayCost)
     assert.deepEqual(store.calls.rangeRows.map(({ g }) => g), ['D', 'H', 'M'])
-    const expectedSpent = { daily: todayCost ?? 0, monthly: cycleCost }
+    const expectedSpent = todayCost === null ? null : { daily: todayCost, monthly: cycleCost }
     assert.deepEqual(await readSpent(deps), expectedSpent)
     const status = await buildBudgetStatus(deps)
-    assert.equal(status.budgets[0].spent, expectedSpent.daily)
-    assert.equal(status.action, action)
-    assert.deepEqual(store.calls.rangeRows.slice(3).map(({ g }) => g), ['D', 'H', 'D', 'H', 'M'])
+    if (todayCost === null) assert.equal(status, null)
+    else {
+      assert.equal(status.budgets[0].spent, expectedSpent.daily)
+      assert.equal(status.action, action)
+    }
+    assert.deepEqual(store.calls.rangeRows.slice(3).map(({ g }) => g), todayCost === null ? ['D', 'H', 'D', 'H'] : ['D', 'H', 'D', 'H', 'M'])
   })
 }
 
@@ -243,14 +246,10 @@ test('Given 显式免费与未匹配行混合 When buildSummary Then 已定价�
   assert.equal(summary.spark.at(-1).cost, 0)
 })
 
-test('Given 全量用量未定价 When 读取预算 Then 已计价支出和速率仍按零评估', async () => {
+test('COST-02 定价不可用时已花和预算评估不可用，不宣称支出为零', async () => {
   const deps = makeDeps(makeStore(allRows()), { rules: [], budget: { config: budgetConfig } })
-  assert.deepEqual(await readSpent(deps), { daily: 0, monthly: 0 })
-  const status = await buildBudgetStatus(deps)
-  assert.equal(status.budgets[0].spent, 0)
-  assert.equal(status.ratePerHour, 0)
-  assert.equal(status.action, 'none')
-  assert.equal(status.eta, null)
+  assert.equal(await readSpent(deps), null)
+  assert.equal(await buildBudgetStatus(deps), null)
 })
 
 test('Given store 无 flushNow When buildSummary Then 跳过落盘直接读', async () => {

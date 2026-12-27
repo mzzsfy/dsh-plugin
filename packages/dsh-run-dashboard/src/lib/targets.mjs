@@ -1,10 +1,11 @@
 // 执行通道:把一条命令送进目标环境。第 4 节的唯一出处。
 //
-// 五种目标最后都归结为「在某个承载里跑一条命令」:
+// 各类目标最后都归结为「在某个承载里跑一条命令」:
 //   local       —— 宿主 subprocess 直接起进程
 //   wsl-bare    —— wsl.exe -d <distro> sh -lc <cmd>
 //   wslc        —— wslc run --rm --memory <m> <image> sh -lc <cmd>
-//   docker-local —— docker run --rm <image> sh -lc <cmd>(本机 docker)
+//   docker-local —— docker --host <本机端点> run ...
+//   docker-wsl   —— 在指定 WSL 发行版内调用 Docker
 //   docker-remote —— ssh <host> docker run --rm <image> sh -lc <cmd>
 //
 // 各段怎么拼(管道、重定向、&&)交给目标内的外壳;args 按目标自己的引号规则转义后追加。
@@ -13,7 +14,9 @@
 import { statSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 
-import { TARGET_REQUIRED } from './settings.mjs'
+import { TARGET_REQUIRED, validDockerDistro } from './settings.mjs'
+import { sdkProfileOf, syncTargetError } from '../model/sdk-profile.js'
+import { localEngineArgv, localEngineEnv, wslDockerRun } from './local-engine.mjs'
 import { serverIdOf, validHost } from './docker-servers.mjs'
 import { sshArgv } from './ssh.mjs'
 import { sshHostControl, sshHostRun } from './ssh-host.mjs'
@@ -24,9 +27,10 @@ export const CONTAINER_MEMORY = '1g'
 // 容器类目标的工作目录在镜像内,统一落在挂载点上
 export const CONTAINER_WORK_ROOT = '/work'
 export const supportsWslHost = (platform = process.platform) => platform === 'win32'
-// 容器内日志根目录:r24 L665 固定;按工作区标识分子目录,挂载宿主侧的固定目录
+export const requiresWindows = type => ['wsl-bare', 'wslc', 'docker-wsl'].includes(type)
+// 容器内日志根目录固定，挂载到引擎所在主机的日志目录。
 export const CONTAINER_LOG_ROOT = '/var/log/dsh-run'
-// 持有机上承接容器内日志的固定目录(挂载目录的选法,见需求第 13 节实现契约)
+// SSH 远端与非 Windows 宿主的挂载源。Windows 由服务传入带盘符的目录。
 export const CONTAINER_LOG_HOST_DIR = '/var/log/dsh-run'
 
 // `target/unavailable` 的三种 reason(第 12 节封闭清单)。
@@ -37,8 +41,7 @@ export const TARGET_UNAVAILABLE_REASON = Object.freeze({
   PLACEHOLDER: 'placeholder',
 })
 
-// 这个 targetId 是不是迁移或同步留下的占位目标。settings 在读入时会把可用条目过滤掉,
-// 外部进程写进来的条目带着这些前缀,就说明它不是用户建的目标
+// 未落实的占位目标不能用于启动。
 export const PLACEHOLDER_ID_PREFIXES = Object.freeze(['placeholder-', '__placeholder__'])
 
 export const isPlaceholderTargetId = (targetId) =>
@@ -47,8 +50,7 @@ export const isPlaceholderTargetId = (targetId) =>
 /**
  * 目标是否可用于启动。返回 {ok:true, target, sdk?} 或 {ok:false, reason, target?}
  *
- * 一个配置的 targetId 必须指向一个具体目标,没有「不指目标就跑在本机」这条回落:
- * 迁移产生的不可用占位目标、缺必填参数的残目标都按 placeholder 拒绝
+ * 未选择环境使用本机；显式选择的目标不可用时绝不回落到本机。
  */
 export function resolveTarget(settings, targetId, instanceId = null) {
   if (targetId === null || targetId === undefined || targetId === '') {
@@ -77,6 +79,9 @@ export function resolveTarget(settings, targetId, instanceId = null) {
     }
   }
 
+  if (target.type === 'docker-wsl' && !validDockerDistro(target.distro)) {
+    return { ok: false, reason: TARGET_UNAVAILABLE_REASON.PLACEHOLDER, target, field: 'distro' }
+  }
   // SSH 环境只由勾选作为运行目标的连接派生:找不到该连接即不可用
   if (target.type === 'ssh') {
     const server = target.server ?? (target.serverId ? settings?.dockerServers?.find(item => serverIdOf(item) === target.serverId) : null)
@@ -99,7 +104,7 @@ export function resolveTarget(settings, targetId, instanceId = null) {
 function resolveLocalSdk(settings, target, sdkId) {
   if (sdkId === null || sdkId === undefined || sdkId === '') return { ok: true, target, sdk: null }
   const sdk = (settings.sdks ?? []).find((item) => item.sdkId === sdkId)
-  if (sdk === undefined) return { ok: false, reason: TARGET_UNAVAILABLE_REASON.SDK, target }
+  if (!sdk || (sdk.targetId && sdk.targetId !== target.targetId)) return { ok: false, reason: TARGET_UNAVAILABLE_REASON.SDK, target }
   if (typeof sdk.binDir !== 'string' || sdk.binDir.trim() === '') return { ok: false, reason: TARGET_UNAVAILABLE_REASON.SDK, target, sdk }
   // bin 目录不存在是「此刻不可用」:用户装好之后同一个条目自动可用
   try {
@@ -111,12 +116,16 @@ function resolveLocalSdk(settings, target, sdkId) {
 // 安装实例决定唯一环境；只有系统命令直接指定环境。
 export function resolveConfigTarget(settings, config, hostPlatform = process.platform) {
   const instance = config.sdkId ? settings?.sdks?.find(item => item.sdkId === config.sdkId) : null
-  if (config.sdkId && (!instance || (config.sdkProfileId && instance.type !== config.sdkProfileId))) {
-    return { ok: false, reason: TARGET_UNAVAILABLE_REASON.SDK }
-  }
+  if (config.sdkId && !instance) return { ok: false, reason: TARGET_UNAVAILABLE_REASON.SDK }
   const targetId = instance ? instance.targetId ?? null : config.targetId
   const resolved = resolveTarget(settings, targetId, config.sdkId)
-  if (!supportsWslHost(hostPlatform) && ['wsl-bare', 'wslc'].includes(resolved.target?.type)) {
+  const sdk = instance ?? resolved.sdk
+  if (sdk && config.sdkProfileId && sdk.type !== config.sdkProfileId) return { ok: false, reason: TARGET_UNAVAILABLE_REASON.SDK }
+  if (resolved.ok && config.sdkProfileId && resolved.target.type !== 'local') {
+    const reason = syncTargetError(sdkProfileOf(settings, config.sdkProfileId), resolved.target)
+    if (reason) return { ok: false, reason, target: resolved.target }
+  }
+  if (!supportsWslHost(hostPlatform) && requiresWindows(resolved.target?.type)) {
     return { ok: false, reason: 'platform-unsupported', target: resolved.target }
   }
   if (!resolved.ok || !instance || resolved.target.type === 'local') return resolved
@@ -217,7 +226,7 @@ export function mergeEnv({ base, sdk, overrides, platform }) {
  */
 // cwd 是这次启动的运行路径:宿主/承载内的工作目录,由启动时指定(配置的 options.cwd 或启动参数),
 // 不属于目标定义。targetCwd 是远端/容器目标在目标环境内的已解析工作目录(见 remote-project.mjs)。
-export function buildInvocation({ target, sdk, composed, cwd, hostWorkspace, envOverrides, platform, hostEnv, instance, runId, targetCwd, mountRoot, projectId }) {
+export function buildInvocation({ target, sdk, composed, cwd, hostWorkspace, envOverrides, platform, hostEnv, instance, containerTag, runId, targetCwd, mountRoot, projectId, containerLogHostDir = CONTAINER_LOG_HOST_DIR }) {
   if (target.type === 'local') {
     const env = mergeEnv({ base: hostEnv, sdk, overrides: envOverrides, platform })
     if (platform === 'windows') {
@@ -230,38 +239,47 @@ export function buildInvocation({ target, sdk, composed, cwd, hostWorkspace, env
   // 承载类:宿主侧仍要带宿主环境,否则连 wslc / docker / ssh 本身都找不到
   const hostEnvForCarrier = { ...hostEnv }
   const inner = sdk?.binDir ? `export PATH=${posixQuote(sdk.binDir)}:"$PATH"; ${composed}` : composed
+  const taskEnv = { ...sdk?.env, ...envOverrides }
   const hostCwd = typeof cwd === 'string' && cwd !== '' ? cwd : undefined
-  // 配置声明的环境变量不展开进命令行,作为承载的环境变量传进去(宿主环境不整体透传)
-  const carrierEnv = mergeEnv({ base: hostEnvForCarrier, sdk: null, overrides: { ...sdk?.env, ...envOverrides }, platform })
   const carrier = typeof instance === 'string' && instance !== '' ? instance : runId
   if (target.type === 'ssh') {
-    const command = sshHostRun({ instance: carrier, cwd: targetCwd, composed, env: { ...sdk?.env, ...envOverrides }, binDir: sdk?.binDir })
+    const command = sshHostRun({ instance: carrier, cwd: targetCwd, composed, env: taskEnv, binDir: sdk?.binDir })
     return remoteInvocation(target, command, hostEnvForCarrier)
   }
   if (target.type === 'wsl-bare') {
     const argv = ['wsl.exe', '-d', target.distro, '--cd', targetCwd]
     if (typeof target.user === 'string' && target.user !== '') argv.push('-u', target.user)
-    argv.push('sh', '-lc', inner)
+    const { exports } = carrierEnvArgs(taskEnv, target.type, hostEnvForCarrier)
+    argv.push('--exec', 'sh', '-lc', exports + inner)
     return { kind: 'carrier', argv, env: hostEnvForCarrier, cwd: hostCwd }
   }
   const mountAt = mountRoot ?? targetCwd
-  const carried = [...containerEnvArgs({ ...sdk?.env, ...envOverrides }, target.type === 'docker-remote'), ...dockerVolumeArgs(target, hostWorkspace ?? cwd, mountAt), ...logMountArgs(target), ...dockerExtraArgs(target)]
-  if (target.type === 'wslc') {
-    const argv = ['wslc', 'run', '--rm', '--memory', CONTAINER_MEMORY, '--name', containerNameOf(carriedOf(carrier)), ...carried, '-w', targetCwd, target.image, 'sh', '-lc', inner]
-    return { kind: 'carrier', argv, env: carrierEnv, cwd: hostCwd }
-  }
-  if (target.type === 'docker-local') {
-    const argv = ['docker', 'run', '--rm', '--memory', CONTAINER_MEMORY, '--name', containerNameOf(carriedOf(carrier)), ...carried, '-w', targetCwd, target.image, 'sh', '-lc', inner]
-    return { kind: 'carrier', argv, env: carrierEnv, cwd: hostCwd }
+  const carried = ['--rm', '--memory', CONTAINER_MEMORY, '--name', containerNameOf(carrier ?? ''),
+    '--label', `${CONTAINER_LABEL}=${containerTag ?? newCarrierInstance()}`,
+    ...dockerExtraArgs(target)]
+  const command = ['-w', targetCwd, target.image, 'sh', '-lc', inner]
+  if (target.type !== 'docker-remote') {
+    const hostPlatform = platform === 'windows' ? 'win32' : platform ?? process.platform
+    const engineEnv = localEngineEnv(target, hostEnvForCarrier, { managed: true })
+    const env = { ...engineEnv }
+    const { flags, exports } = carrierEnvArgs(taskEnv, target.type, env)
+    carried.push(...flags)
+    command[command.length - 1] = exports + inner
+    const source = hostWorkspace ?? hostCwd
+    const argv = target.type === 'docker-wsl'
+      ? wslDockerRun(target, [...carried, ...command], source, mountAt, containerLogHostDir, CONTAINER_LOG_ROOT)
+      : localEngineArgv(target, ['run', ...carried, ...dockerVolumeArgs(target, source, mountAt), ...logMountArgs(containerLogHostDir), ...command], hostPlatform)
+    return { kind: 'carrier', argv, env, cwd: hostCwd, hostPlatform, engineEnv }
   }
   // docker-remote:命令经 SSH 送到持有机,由那边的 docker 执行
-  if (target.type !== 'docker-remote') throw new Error('未知的运行环境')
+  for (const [key, value] of Object.entries(taskEnv)) if (key) carried.push('-e', `${key}=${value}`)
+  carried.push(...dockerVolumeArgs(target), ...logMountArgs(CONTAINER_LOG_HOST_DIR))
   if (projectId !== undefined) {
     if (!/^[0-9a-f]{32}$/.test(projectId)) throw new Error('无效的项目交付标识')
     // 交付副本挂到项目根,命令的工作目录落在根下的实际运行路径
     carried.push('--mount', `type=bind,src=/tmp/dsh-rd-project-${projectId}/files,dst=${mountAt}`)
   }
-  const remote = ['docker', 'run', '--rm', '--memory', CONTAINER_MEMORY, '--name', containerNameOf(carriedOf(carrier)), ...carried, '-w', targetCwd, target.image, 'sh', '-lc', inner]
+  const remote = ['docker', 'run', ...carried, ...command]
   return remoteInvocation(target, remote.map(posixQuote).join(' '), hostEnvForCarrier)
 }
 
@@ -270,29 +288,52 @@ function remoteInvocation(target, command, hostEnvForCarrier) {
   return { kind: 'carrier', argv: sshArgv(target.server ?? target, command), env: hostEnvForCarrier }
 }
 
+// 镜像和容器必须位于同一个引擎。沿用 run 的环境和 SSH 认证方式，不传容器运行参数。
+export function imageInvocation(target, container, action) {
+  const args = ['image', action, target.image]
+  if (target.type === 'docker-remote') return remoteInvocation(target, ['docker', ...args].map(posixQuote).join(' '), container.env)
+  const argv = localEngineArgv(target, args, container.hostPlatform)
+  return { kind: 'carrier', argv, env: container.engineEnv ?? localEngineEnv(target, container.env, { managed: true }), cwd: container.cwd }
+}
+
 // 一次启动事务的承载实例标识:每次启动唯一生成,不复用。
 // 上一轮运行遗留的承载残留不会与新一轮的承载重名,也不会抢占它
 export const newCarrierInstance = () => randomUUID().replace(/-/g, '')
 
-const carriedOf = (instance) => (typeof instance === 'string' ? instance : '')
+// 准备与主命令共用事务名，但每次创建临时容器都有自己的启动标签。
+const CONTAINER_LABEL = 'dsh.run-dashboard.launch'
+export const newCarrierBinding = (target, instance = newCarrierInstance()) => ({
+  target, instance, containerTag: isContainerTargetType(target.type) ? newCarrierInstance() : undefined,
+})
 
-// 配置声明的环境变量传给承载:docker 走 -e 键(值由宿主环境带过去),
-// 这样值里带空格、引号也不会被外壳重新解释
-function containerEnvArgs(envOverrides, remote) {
-  const out = []
-  for (const key of Object.keys(envOverrides ?? {})) {
-    if (key === '') continue
-    // 远端 Docker 看不到启动器的环境，键值作为同一个经 POSIX 转义的参数传递。
-    out.push('-e', remote ? `${key}=${envOverrides[key]}` : key)
+const validEnvEntry = (key, value) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && typeof value === 'string' && !value.includes('\0')
+export const wslEnvironmentValid = env => Object.entries(env ?? {}).every(([key, value]) => validEnvEntry(key, value))
+
+// 进入 WSL 或本机容器后才还原变量，不改变宿主查找路径，也不把值写进命令行。
+function carrierEnvArgs(envOverrides, type, env) {
+  const flags = [], aliases = [], assignments = []
+  const reserved = new Set([...Object.keys(env), ...Object.keys(envOverrides)].map(key => key.toUpperCase()))
+  let index = 0
+  for (const [key, value] of Object.entries(envOverrides)) {
+    if (!validEnvEntry(key, value)) throw new Error('环境变量名须为有效标识符，值须为不含空字符的字符串')
+    let alias
+    do { alias = `DSH_RD_ENV_${index++}` } while (reserved.has(alias))
+    env[alias] = value
+    if (type !== 'wsl-bare') flags.push('-e', alias)
+    aliases.push(alias)
+    assignments.push(`${key}="$${alias}"`)
   }
-  return out
+  if ((type === 'docker-wsl' || type === 'wsl-bare') && aliases.length) {
+    const key = Object.keys(env).find(key => key.toUpperCase() === 'WSLENV') ?? 'WSLENV'
+    env[key] = aliases.map(key => `${key}/u`).join(':')
+  }
+  return { flags, exports: aliases.length ? `export ${assignments.join(' ')}; unset ${aliases.join(' ')}; ` : '' }
 }
 
 // 容器类目标日志目录的挂载参数:把持有机上的固定目录绑进容器的日志根目录。
 // 容器内按 /var/log/dsh-run/<工作区标识>/ 写的文件落在持有机该目录下,容器重建后路径仍有效
-function logMountArgs(target) {
-  if (isContainerTargetType(target.type) === false) return []
-  return ['-v', `${CONTAINER_LOG_HOST_DIR}:${CONTAINER_LOG_ROOT}`]
+function logMountArgs(hostDir) {
+  return hostDir ? ['-v', `${hostDir}:${CONTAINER_LOG_ROOT}`] : []
 }
 
 // 工作区挂进容器:宿主机路径挂到目标环境内的运行路径(启动时指定的 cwd)
@@ -304,44 +345,62 @@ function dockerVolumeArgs(target, cwd, targetCwd) {
   return out
 }
 
-// 容器命名:停止时靠这个名字找回承载并销毁。
+// 容器名只用于查询，不能作为删除依据。
 // 名字取承载实例标识,不取 runId——承载实例标识每次启动唯一生成,所以同一个 runId
 // 第二次启动的承载与第一次不同名,上一轮没清掉的残留不会被新一轮抢占
 export const CONTAINER_NAME_PREFIX = 'dsh-rd-'
 
 export const containerNameOf = (instance) => `${CONTAINER_NAME_PREFIX}${String(instance).replace(/[^a-zA-Z0-9]/g, '').slice(0, 40)}`
 
-/**
- * 停止容器类目标:不能只杀本地的客户端进程,那只是断了连接,容器还在目标里跑。
- * 按名字销毁承载,再确认它真的没了。
- */
-export function stopCarrierArgv({ target, instance, force = true }) {
+const fullContainerId = id => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)
+
+export function stopCarrierArgv({ target, instance, containerId, force = true, hostPlatform }) {
   if (typeof instance !== 'string' || instance === '') return null
   if (target.type === 'ssh') return remoteControlArgv(target, sshHostControl(instance, force ? 'kill' : 'stop'))
-  const name = containerNameOf(instance)
+  if (!fullContainerId(containerId)) return null
   if (target.type === 'docker-remote') {
-    return remoteControlArgv(target, `docker rm -f ${posixQuote(name)}`)
+    return remoteControlArgv(target, `docker rm ${force ? '-f ' : ''}${posixQuote(containerId)}`)
   }
-  if (target.type === 'docker-local') return ['docker', 'rm', '-f', name]
-  if (target.type === 'wslc') return ['wslc', 'rm', '-f', name]
+  if (isContainerTargetType(target.type)) return localEngineArgv(target, ['rm', ...(force ? ['-f'] : []), containerId], hostPlatform)
   return null
 }
 
-// 承载是否真的消失了:docker / wslc 的 inspect 查不到这个名字就是清掉了。
-// 容器类目标才需要问;其余目标没有可查的承载
-export function carrierInspectArgv({ target, instance }) {
+// 密码 SSH 的控制通道只收短回执，不传配置、环境或健康检查日志。
+const INSPECT_FORMAT = `[{"Name":{{json .Name}},"Id":{{json .Id}},"Config":{"Labels":{"${CONTAINER_LABEL}":{{json (index .Config.Labels "${CONTAINER_LABEL}")}}}},"State":{"Status":{{json .State.Status}},"Running":{{.State.Running}},"Paused":{{.State.Paused}},"Restarting":{{.State.Restarting}},"Pid":{{.State.Pid}}}}]`
+
+export function carrierInspectArgv({ target, instance, hostPlatform }) {
   if (typeof instance !== 'string' || instance === '') return null
   if (target.type === 'ssh') return remoteControlArgv(target, sshHostControl(instance, 'inspect'))
   const name = containerNameOf(instance)
   if (target.type === 'docker-remote') {
-    return remoteControlArgv(target, `docker inspect ${posixQuote(name)}`)
+    const format = target.server?.auth === 'password' ? ` --format ${posixQuote(INSPECT_FORMAT)}` : ''
+    return remoteControlArgv(target, `docker inspect${format} ${posixQuote(name)}`)
   }
-  if (target.type === 'docker-local') return ['docker', 'inspect', name]
-  if (target.type === 'wslc') return ['wslc', 'inspect', name]
+  if (isContainerTargetType(target.type)) return localEngineArgv(target, ['inspect', name], hostPlatform)
   return null
 }
 
-export const isContainerTargetType = (type) => type === 'wslc' || type === 'docker-local' || type === 'docker-remote'
+// 命令成功只表示查到了对象。只有本实例已退出，才允许按残留处理。
+export function containerInspectState(result, binding) {
+  const { instance, containerTag, containerId } = binding ?? {}
+  if (typeof instance !== 'string' || !instance || typeof result?.stdout !== 'string') return 'unknown'
+  let rows
+  try { rows = JSON.parse(result.stdout) } catch { return 'unknown' }
+  if (!Array.isArray(rows) || rows.length !== 1) return 'unknown'
+  const { Name: name, State: state, Config: config, Id: id } = rows[0] ?? {}
+  const expected = containerNameOf(instance)
+  if (name !== `/${expected}` && name !== expected) return 'unknown'
+  if (!containerTag || config?.Labels?.[CONTAINER_LABEL] !== containerTag || !fullContainerId(id)) return 'unknown'
+  if (containerId !== undefined && containerId !== id) return 'unknown'
+  binding.containerId = id
+  if (state?.Running === true) return 'live'
+  if (state?.Running !== false || state.Status !== 'exited') return 'unknown'
+  const { Paused = false, Restarting = false, Pid = 0 } = state
+  if (Paused !== false || Restarting !== false || Pid !== 0) return 'unknown'
+  return 'dirty'
+}
+
+export const isContainerTargetType = type => ['wslc', 'docker-local', 'docker-wsl', 'docker-remote'].includes(type)
 
 function remoteControlArgv(target, command) {
   return target.server?.auth === 'password' ? [command] : sshArgv(target.server ?? target, command)

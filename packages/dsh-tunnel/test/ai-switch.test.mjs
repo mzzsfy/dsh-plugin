@@ -29,6 +29,7 @@ function createToolsService() {
 function createCtx({ tools, settings, configEditor, fiber } = {}) {
   const events = new Map()
   const effectDisposers = []
+  const injectCalls = []
   const runEffect = (fn) => {
     const disposer = fn()
     if (typeof disposer === 'function') effectDisposers.push(disposer)
@@ -47,9 +48,12 @@ function createCtx({ tools, settings, configEditor, fiber } = {}) {
       return () => { events.set(event, events.get(event).filter((cb) => cb !== handler)) }
     },
     effect: runEffect,
-    inject(names, cb) { cb({ tools, settings, effect: runEffect }) },
+    inject(names, cb) {
+      const result = cb({ tools, settings, effect: runEffect })
+      injectCalls.push({ names, cb, cleanup: typeof result === 'function' ? result : undefined })
+    },
   }
-  return { ctx, events, effectDisposers, published }
+  return { ctx, events, effectDisposers, published, injectCalls }
 }
 
 // legacy mock settings: 与 tunnel.test.mjs 同款语义(内存存储 + watch 登记 + 手动触发)
@@ -87,7 +91,7 @@ async function applyPlugin(config = {}, services = {}) {
   const webServer = new FakeHost()
   await webServer.listen()
   webServer.installFallback('host-fallback')
-  const { ctx, events, effectDisposers } = createCtx({ ...services, tools })
+  const { ctx, events, effectDisposers, injectCalls } = createCtx({ ...services, tools })
   ctx.webServer = webServer
   const full = { connectTimeoutMs: 10 * 1000, dataDir: defaultDataDir(), ...config }
   const dispose = apply(ctx, full)
@@ -96,7 +100,7 @@ async function applyPlugin(config = {}, services = {}) {
     for (const disposer of effectDisposers.reverse()) disposer()
     return webServer.dispose()
   }
-  return { webServer, tools, events, dispose: disposeAll }
+  return { webServer, tools, events, injectCalls, dispose: disposeAll }
 }
 
 async function callApi(webServer, method, path, body) {
@@ -275,6 +279,21 @@ test('插件停用回收工具注册', async () => {
   assert.deepEqual(tools.names().sort(), [...TOOL_NAMES].sort())
   dispose()
   assert.deepEqual(tools.names(), [])
+})
+
+// cordis inject 在依赖服务换代时卸载旧子 fiber(调用其返回的清理函数)再重新执行回调
+test('tools 服务换代: 新服务重新注册 AI 工具,旧服务不残留', async () => {
+  const { tools, injectCalls, dispose } = await applyPlugin()
+  const toolsCall = injectCalls.find((call) => call.names.includes('tools'))
+  try {
+    assert.deepEqual(tools.names().sort(), [...TOOL_NAMES].sort())
+    const next = createToolsService()
+    toolsCall.cleanup?.()
+    const result = toolsCall.cb({ tools: next, settings: undefined, effect: (fn) => fn() })
+    toolsCall.cleanup = typeof result === 'function' ? result : undefined
+    assert.deepEqual(next.names().sort(), [...TOOL_NAMES].sort(), '新工具服务应重新注册 AI 工具')
+    assert.deepEqual(tools.names(), [], '旧工具服务的注册应已清理')
+  } finally { dispose() }
 })
 
 test('Config volatile 标记面: 偏好字段 live, dataDir 不进 UI', async () => {

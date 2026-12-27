@@ -92,8 +92,8 @@ export function workspaceTitleForSession({ workspaces, sessionId, cwd }) {
 /** 子 agent 会话判定:origin 为权威;无 origin 的旧记录按 parentSession + delegationDepth(普通 fork 的 depth 为 0,不算)。 */
 export function isDerivedSessionHeader(header) {
   if (!header) return false
-  if (header.origin === 'subagent') return true
-  return header.parentSession !== undefined && (header.delegationDepth ?? 0) >= 1
+  if (header.origin !== undefined) return header.origin === 'subagent'
+  return Boolean(header.parentSession) && (header.delegationDepth ?? 0) >= 1
 }
 
 /**
@@ -272,9 +272,7 @@ export function projectDeletedRows(deleted, sessionsById) {
   return [...deleted]
     .sort((left, right) => right.deletedAt - left.deletedAt)
     .map((item) => ({
-      sessionId: item.sessionId,
-      path: item.path,
-      deletedAt: item.deletedAt,
+      ...item,
       title: (byId[item.sessionId] && byId[item.sessionId].displayTitle) || item.sessionId,
     }))
 }
@@ -325,4 +323,3 @@ export function filterArchiveRows(rows, query) {
   if (needle === '') return list
   return list.filter((row) => String(row.title ?? '').toLowerCase().includes(needle))
 }
-

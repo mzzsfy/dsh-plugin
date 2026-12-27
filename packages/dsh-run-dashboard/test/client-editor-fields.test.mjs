@@ -14,7 +14,7 @@ import { FIELDS_OF_SECTION } from '../src/editor-page.js'
 
 import { disableAct, enableAct, installDom, loadReact, loadReactDom, settleOnce } from './helpers/real-dom.mjs'
 import { createEditorView } from '../src/client-editor-view.js'
-import { FIELD_PLACEHOLDER, TARGET_PLACEHOLDER, placeholderOf, targetSuggestionsOf } from '../src/client-editor.js'
+import { FIELD_PLACEHOLDER, TARGET_PLACEHOLDER, openConfigEditor, placeholderOf, targetSuggestionsOf } from '../src/client-editor.js'
 import { openedState, applyEdit, payloadOfDraft, draftOf } from '../src/editor-page.js'
 
 // ---------- placeholder:提示,不是值 ----------
@@ -27,11 +27,6 @@ test('placeholder:各编辑字段给出建议文案,未知字段返回 null', ()
   assert.equal(placeholderOf('options.cwd'), '留空用工作区根')
   assert.equal(placeholderOf('options.env'), '一行一个 KEY=VALUE')
   assert.equal(placeholderOf('group'), '留空为未分组')
-  assert.equal(placeholderOf('build.command'), '如 npm run build')
-  assert.equal(placeholderOf('build.args'), placeholderOf('args'))
-  assert.equal(placeholderOf('build.cwd'), '留空跟随运行目录')
-  assert.equal(placeholderOf('build.timeoutMs'), '正整数毫秒，留空用默认值')
-  assert.equal(placeholderOf('beforeRun'), '一行一条前置命令')
   assert.equal(placeholderOf('order'), '留空排在列表末尾')
   assert.equal(placeholderOf('不存在的字段'), null)
 })
@@ -286,7 +281,7 @@ test('单行参数保留输入中的空格和引号，批量环境变量保持�
 test('渲染:各文本字段带 placeholder,值优先于 placeholder,手输不受限', async () => {
   const view = await mountEditor()
   try {
-    await view.render(renderState({ configs: [{ configId: 'cfg-a', label: '已有配置', command: 'node', order: 0, build: { command: 'make' } }] }))
+    await view.render(renderState({ configs: [{ configId: 'cfg-a', label: '已有配置', command: 'node', order: 0, hooks: [{ kind: 'build', command: 'make' }] }] }))
     assert.equal(view.inputOf('label').getAttribute('placeholder'), '如 dev-server')
     assert.equal(view.inputOf('command').getAttribute('placeholder'), FIELD_PLACEHOLDER.command)
     assert.equal(view.inputOf('options.cwd').getAttribute('placeholder'), '留空用工作区根')
@@ -296,7 +291,7 @@ test('渲染:各文本字段带 placeholder,值优先于 placeholder,手输不�
     await view.React.act(async () => view.container.querySelector('[data-hook-row="0"]').click())
     await view.React.act(async () => view.container.querySelector('[data-hook-action="edit"]').click())
     // 数字字段
-    assert.equal(view.inputOf('build.timeoutMs').getAttribute('placeholder'), '正整数毫秒，留空用默认值')
+    assert.ok(view.container.querySelector('[data-hook-editor="build"] [data-hook-field="timeoutMs"]')?.placeholder)
     // 有值时不显示 placeholder(属性在,但浏览器不渲染占位)
     assert.equal(view.inputOf('command').value, 'node')
     // 手输照常回写草稿:placeholder 不拦输入
@@ -370,7 +365,7 @@ test('渲染:统一 SDK 下拉严格限选现存系统环境', async () => {
     const options = [...select.querySelectorAll('option')]
     assert.deepEqual(options.map((node) => node.getAttribute('value')), ['', '__system:t-local', '__system:t-docker'])
     // 两级:一级是运行环境(optgroup 标题),二级是该环境默认工具链或该环境下的 SDK
-    assert.deepEqual(options.map((node) => node.textContent), ['本机默认环境', '使用该环境默认工具链', '使用该环境默认工具链'])
+    assert.deepEqual(options.map((node) => node.textContent), ['本机默认环境', '本地 · 本机 · 默认工具链', '容器 · Docker · 默认工具链'])
     assert.deepEqual([...select.querySelectorAll('optgroup')].map((node) => node.getAttribute('label')), ['本机', '本地 · 本机', '容器 · Docker'])
     await view.typeInto(select, '__system:t-local')
     assert.deepEqual(view.calls.at(-1), ['edit', 'cfg-a', { sdkId: null, targetId: 't-local' }])
@@ -381,6 +376,59 @@ test('渲染:统一 SDK 下拉严格限选现存系统环境', async () => {
     assert.equal(empty.value, '')
   } finally {
     await view.dispose()
+  }
+})
+
+test('运行于收起后仍能区分 WSL、Docker 和同名镜像的不同环境，重开只按目标标识选中', async () => {
+  const view = await mountEditor()
+  const targets = [
+    { targetId: 'deb', name: 'debian', type: 'wsl-bare', distro: 'Debian' },
+    { targetId: 'alpine', name: '本地alpine', type: 'docker-local', image: 'alpine' },
+    { targetId: 'ci', name: '构建', type: 'docker-local', image: 'alpine' },
+  ]
+  try {
+    for (const [targetId, label] of [['alpine', '本地alpine · Docker · alpine'], ['deb', 'debian · WSL · Debian'], ['ci', '构建 · Docker · alpine']]) {
+      await view.render(renderState({ targets, configs: [{ configId: 'cfg-a', command: 'node', label: '启动', targetId }] }))
+      const select = view.inputOf('sdkId')
+      assert.equal(select.value, `__system:${targetId}`)
+      assert.equal(select.options[select.selectedIndex].label, `${label} · 默认工具链`)
+    }
+    await view.typeInto(view.inputOf('sdkId'), '__system:alpine')
+    assert.deepEqual(view.calls.at(-1), ['edit', 'cfg-a', { sdkId: null, targetId: 'alpine' }])
+  } finally {
+    await view.dispose()
+  }
+})
+
+for (const hostPlatform of ['win32', 'linux']) test(`${hostPlatform} 编辑器按宿主平台展示容器引擎和所属 SDK`, async t => {
+  const view = await mountEditor()
+  t.after(() => view.dispose())
+  const payload = {
+    ok: true, hostPlatform, configs: [{ configId: 'cfg-a', label: '启动', command: 'node', targetId: 'w' }],
+    targets: [
+      { type: 'wslc', targetId: 'c', image: 'node' },
+      { type: 'docker-local', targetId: 'd', image: 'node' },
+      { type: 'docker-wsl', targetId: 'w', distro: 'Debian', image: 'node' },
+    ],
+    sdks: [{ sdkId: 'sdk-w', name: 'Node', targetId: 'w', binDir: '/bin' }],
+  }
+  const { state } = await openConfigEditor({ entry: 'manage', configId: 'cfg-a', request: async path => path === '/editor' ? payload : null })
+  await view.render(state)
+  const select = view.inputOf('sdkId')
+  assert.equal(select.value, '__system:w')
+  const active = [...select.options].filter(option => !option.disabled)
+  if (hostPlatform === 'win32') {
+    assert.deepEqual(active.map(item => item.label), ['本机默认环境', 'WSLC · node · 默认工具链',
+      'Docker Desktop · node · 默认工具链', 'WSL Docker · Debian · node · 默认工具链', 'Node（WSL Docker · Debian · node · /bin）'])
+    await view.typeInto(select, 'sdk-w')
+    assert.deepEqual(view.calls.at(-1), ['edit', 'cfg-a', { sdkId: 'sdk-w', targetId: 'w' }])
+  } else {
+    assert.deepEqual(active.map(item => item.label), ['本机默认环境', 'Docker · node · 默认工具链'])
+    assert.equal(select.selectedOptions[0].disabled, true, '失效目标保留待修复，不能切换为本机')
+    state.drafts.get('cfg-a').sdkId = 'sdk-w'
+    await view.render(state)
+    assert.equal(select.value, 'sdk-w')
+    assert.equal(select.selectedOptions[0].disabled, true, '绑定失效目标的 SDK 也必须保留待修复')
   }
 })
 

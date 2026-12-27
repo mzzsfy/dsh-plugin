@@ -101,6 +101,50 @@ const withRoutes = async (fn) => {
 const saveSdk = (call, sdk) => call('/sdks', { method: 'POST', body: { sdk } })
 const probe = (call, sdkId) => call('/sdks/test', { method: 'POST', body: { sdkId } })
 
+test('运行文件方案经真实编辑器路由确认、重新读取、请求初始化和关闭，不保存连接身份', async () => {
+  await withRoutes(async ({ call, dataDir, workspace, spawns }) => {
+    const post = async (path, body) => (await call(path, { method: 'POST', body })).body
+    const { serverId: targetId } = await post('/docker-servers', { server: { name: '预览', transport: 'ssh', sshHost: 'example.invalid', auth: 'agent', port: 22, username: 'tester' }, asEnvironment: true })
+    await writeFile(join(workspace, 'app.js'), 'only-in-workspace')
+    await writeFile(join(workspace, 'package.json'), '{}')
+    const configuration = { label: 'web', command: 'node', args: ['app.js'], targetId }
+    const created = await post('/editor/save', { mode: 'create', configuration })
+    assert.ok(created.ok, JSON.stringify(created))
+    const project = (action, overrides) => post('/editor/project', { workspace: dataDir, targetId, configId: created.configId, action, ...overrides })
+    const input = { mode: 'direct', root: '.', extras: [], exclude: ['test'], init: { policy: 'manual', command: 'npm ci', watch: ['package.json'] } }
+    assert.equal((await project('read')).plan, null)
+    const { plan } = await project('preview', input)
+    assert.deepEqual(plan.paths, ['app.js', 'package.json'])
+    assert.equal((await project('confirm', { ...input, revision: plan.revision })).ok, true)
+    assert.deepEqual((await project('read')).plan.init, input.init)
+    assert.equal((await project('reinit')).plan.force, true)
+    const folder = join(dataDir, 'project-plans')
+    const [name] = await readdir(folder)
+    assert.doesNotMatch(await readFile(join(folder, name), 'utf8'), /tester|example\.invalid|only-in-workspace/)
+    assert.equal((await project('disable')).ok, true)
+    assert.equal((await project('read')).plan, null)
+    assert.deepEqual(spawns, [])
+  })
+})
+
+test('配置已删除时计划文件清理异常不造成假失败', async () => {
+  await withRoutes(async ({ call, dataDir, workspace }) => {
+    const post = async (path, body) => (await call(path, { method: 'POST', body })).body
+    await writeFile(join(workspace, 'app.js'), 'console.log(1)')
+    const configuration = { label: 'web', command: 'node', args: ['app.js'] }
+    const { configId } = await post('/editor/save', { mode: 'create', configuration })
+    const request = { configId, targetId: null, action: 'preview' }
+    const { plan } = await post('/editor/project', request)
+    assert.ok((await post('/editor/project', { ...request, action: 'confirm', revision: plan.revision })).ok)
+    const dir = join(dataDir, 'project-plans')
+    const [name] = await readdir(dir)
+    await rm(join(dir, name))
+    await mkdir(join(dir, name))
+    assert.equal((await call(`/configs?configId=${configId}`, { method: 'DELETE' })).body.ok, true)
+    assert.equal((await call('/editor')).body.configs.some(c => c.configId === configId), false)
+  })
+})
+
 test('项目清单经编辑器路由独立确认：不信任请求体工作区，重开可读，损坏不回退，关闭不改任务', async () => {
   await withRoutes(async ({ call, dataDir, workspace, spawns }) => {
     const post = async (path, body) => (await call(path, { method: 'POST', body })).body

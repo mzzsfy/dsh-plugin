@@ -63,6 +63,22 @@ test('子会话与分支血缘投影保留在列表 block 中', () => {
   assert.deepEqual(Object.keys(slim.projections.values).sort(), Object.keys(values).sort())
 })
 
+test('列表行消费的工作目录/预设/团队投影保留,非白名单投影仍被裁掉', () => {
+  const values = {
+    title: '根',
+    workingDirectory: '/workspace/project',
+    agentPreset: 'dev',
+    agentPresetSelectable: true,
+    agentTeam: { members: ['a'] },
+    contextHeaders: [{ pad: 'x'.repeat(64) }],
+  }
+  const slim = slimItem(item('root', values), KEEP_PROJECTIONS)
+  assert.deepEqual(Object.keys(slim.projections.values).sort(), [
+    'agentPreset', 'agentPresetSelectable', 'agentTeam', 'title', 'workingDirectory',
+  ])
+  assert.equal(slim.projections.values.contextHeaders, undefined)
+})
+
 test('形状不符的条目原样返回', () => {
   const bare = { sessionId: 'c' }
   assert.equal(slimItem(bare, ['title']), bare)

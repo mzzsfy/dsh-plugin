@@ -149,20 +149,20 @@ test('编辑器:字段级错误落在字段上,不另挂横幅', async () => {
   }
 })
 
+const review = { selectedId: 'cfg-a', action: SAVE_ACTION.UPDATE, base: { ledger: { configs: [] }, tasks: [] } }
+
 test('编辑器:冲突横幅带「重新加载」与「覆盖」两个出口,点了各自回调', async () => {
   const view = await mountEditor()
   try {
     const state = baseState({
-      // 打开期间磁盘变了:横幅来自状态里的 banner,动作清单由冲突计数定
-      banner: { kind: 'conflict', actions: ['reload', 'overwrite'] },
-      saveError: { kind: 'conflict', locked: false, diff: { files: ['tasks.json'] }, restoredCount: 0, protectedLabels: [], syntaxError: false },
+      banner: { kind: 'conflict', review },
+      saveError: { kind: 'conflict', locked: false, diff: { files: ['tasks.json'] } },
     })
     await view.render(state)
     const banner = view.el('[data-banner="conflict"]')
     assert.ok(banner !== null, '冲突横幅挂出来了')
     assert.match(view.text(), /配置文件已被外部修改/, '横幅写明冲突')
-    // r24 L119:逐条列出覆盖的后果
-    assert.match(view.text(), /覆盖将丢弃打开编辑器之后对 DSH 任务和运行配置的全部外部改动/)
+    assert.match(view.text(), /覆盖将写入当前草稿和待保存的排序/)
     assert.match(view.text(), /包括 Agent 的保存/)
     assert.match(view.text(), /涉及的文件：tasks\.json/, '列出涉及的文件')
     const actions = view.els('.rd-editor__banner-action')
@@ -186,17 +186,16 @@ test('编辑器:冲突横幅带「重新加载」与「覆盖」两个出口,点
   }
 })
 
-test('编辑器:覆盖的后果按 r24 逐条写,恢复数与占用名都写出', async () => {
+test('编辑器:冲突横幅标出涉及的文件，不宣称覆盖其他用户任务', async () => {
   const view = await mountEditor()
   try {
     await view.render(baseState({
-      banner: { kind: 'conflict', actions: ['reload', 'overwrite'] },
-      saveError: { kind: 'conflict', locked: false, diff: { files: ['tasks.json', 'dsh-tasks.json'] }, restoredCount: 2, protectedLabels: ['我的任务'], syntaxError: false },
+      banner: { kind: 'conflict', review },
+      saveError: { kind: 'conflict', locked: false, diff: { files: ['tasks.json', 'dsh-tasks.json'] } },
     }))
     const text = view.text()
-    assert.match(text, /覆盖将丢弃打开编辑器之后对 DSH 任务和运行配置的全部外部改动,恢复 2 个被删除的任务,包括 Agent 的保存/, '恢复数写进后果')
+    assert.match(text, /其他用户任务会保留/)
     assert.match(text, /涉及的文件：tasks\.json、dsh-tasks\.json/)
-    assert.match(text, /以下任务名已被用户任务占用，不会被替换：我的任务/)
   } finally {
     await view.dispose()
   }
@@ -205,11 +204,10 @@ test('编辑器:覆盖的后果按 r24 逐条写,恢复数与占用名都写出'
 test('编辑器:第二次冲突之后横幅只剩「重新加载」,没有覆盖出口', async () => {
   const view = await mountEditor()
   try {
-    // 轮次由 state.conflict 定:两轮已满,横幅只剩重新加载(不再看 banner.actions)
     await view.render(baseState({
-      banner: { kind: 'conflict', actions: ['reload', 'overwrite'] },
+      banner: { kind: 'conflict', review },
       conflict: { rounds: 2 },
-      saveError: { kind: 'conflict', locked: false, diff: { files: ['tasks.json'] }, restoredCount: 0 },
+      saveError: { kind: 'conflict', locked: false, diff: { files: ['tasks.json'] } },
     }))
     const actions = view.els('.rd-editor__banner-action')
     assert.deepEqual(actions.map((node) => node.getAttribute('data-action')), ['reload'], '只留重新加载')
@@ -218,14 +216,15 @@ test('编辑器:第二次冲突之后横幅只剩「重新加载」,没有覆盖
   }
 })
 
-test('编辑器:任务文件有语法错误时冲突文案换成语法错误那一句', async () => {
+test('编辑器:复核不完整时只能重新加载，不能用旧横幅声明的动作覆盖', async () => {
   const view = await mountEditor()
   try {
     await view.render(baseState({
       banner: { kind: 'conflict', actions: ['reload', 'overwrite'] },
-      saveError: { kind: 'conflict', locked: false, diff: { files: ['tasks.json'] }, syntaxError: true, restoredCount: 0 },
+      saveError: { kind: 'conflict', locked: false, diff: { files: ['tasks.json'] } },
     }))
-    assert.match(view.text(), /磁盘文件当前有语法错误,覆盖将丢弃打开编辑器之后对它的全部外部改动,包括期间新增的用户任务/)
+    assert.match(view.text(), /未写入草稿/)
+    assert.equal(view.el('[data-action="overwrite"]'), null)
   } finally {
     await view.dispose()
   }
@@ -235,10 +234,10 @@ test('编辑器:冲突横幅里选中项被改过时多一句提示', async () =
   const view = await mountEditor()
   try {
     await view.render(baseState({
-      banner: { kind: 'conflict', actions: ['reload', 'overwrite'], highlightSelected: true },
+      banner: { kind: 'conflict', review, highlightSelected: true },
       saveError: { kind: 'conflict', locked: false, diff: { files: ['tasks.json'] } },
     }))
-    assert.match(view.text(), /你在编辑器里还有未保存的改动,重新加载会丢掉它,覆盖会丢掉刚才那一次保存/)
+    assert.match(view.text(), /当前配置也被修改过。重新加载会丢弃未保存的草稿/)
   } finally {
     await view.dispose()
   }
@@ -249,7 +248,7 @@ test('编辑器:覆盖动作没有注入时按钮置灰并写明原因,编辑器
   try {
     await view.render(
       baseState({
-        banner: { kind: 'conflict', actions: ['reload', 'overwrite'] },
+        banner: { kind: 'conflict', review },
         saveError: { kind: 'conflict', locked: false, diff: { files: ['tasks.json'] } },
       }),
       { onOverwrite: undefined, onReload: undefined },

@@ -30,6 +30,7 @@ function harness(initialLayers, initialConfig = {}) {
   const tools = {
     layers: { global: { tools: { data: globalData } }, scoped },
     visible: (scope) => visibleMap(scope),
+    get: (name, scope) => visibleMap(scope).get(name),
     getAll: (scope) => {
       if (initialConfig.getAllThrows === true) {
         const error = new Error('getAll failed')
@@ -125,16 +126,36 @@ test('0.3 可见面:tool_search 模型步内取 exec.toolStep.declarations,无 t
   const searchTool = h.registered.get(TOOL_SEARCH_NAME)
   assert.ok(searchTool, 'tool_search 已注册')
   // 模型步内:只声明了 web_fetch,检索面只应看到 web_fetch
-  const stepResult = await searchTool.execute({ pattern: 'web' }, {
+  const stepResult = await searchTool.execute({ pattern: 'read|web' }, {
     agent: 'agent#1',
-    toolStep: { declarations: [{ name: 'web_fetch', description: '抓网页', parameters: {} }] },
+    toolStep: { agent: 'agent#1', declarations: [h.definitionOf('global', 'web_fetch')] },
   })
   assert.equal(stepResult.count, 1)
   assert.ok(stepResult.text.includes('web_fetch'))
+  const denied = await searchTool.execute({ pattern: 'read' }, {
+    agent: 'agent#1', toolStep: { agent: 'agent#1', declarations: [] },
+  })
+  assert.equal(denied.count, 0, 'TOOL-01 已预载也不得绕过空准入集')
   // 无 toolStep:退回 getAll(声明面) 的注册视图
   const plainResult = await searchTool.execute({ pattern: 'read' }, { agent: 'agent#1' })
   assert.equal(plainResult.count, 1)
   assert.ok(plainResult.text.includes('read'))
+})
+
+test('TOOL-04 步内不检索已撤销、同名换代或其他代理步骤的声明', async () => {
+  const h = harness({ global: { read: { name: 'read' }, removed: { name: 'removed' }, live: { name: 'live' } } })
+  h.applyRow()
+  const toolStep = { agent: 'A', declarations: h.tools.getAll('A') }
+  const search = agent => h.registered.get(TOOL_SEARCH_NAME).execute({ pattern: '^(read|removed|live)$' }, { agent, toolStep })
+  assert.equal((await search('A')).count, 3)
+  h.tools.layers.global.tools.data.delete('removed')
+  h.tools.layers.global.tools.data.set('read', { definition: { name: 'read' } })
+  const remaining = await search('A')
+  assert.equal(remaining.count, 1)
+  assert.match(remaining.text, /### live/)
+  assert.equal((await search('B')).count, 0)
+  h.tools.get = () => { throw Object.assign(new Error('unloaded'), { name: 'ToolRegistryUnavailableError' }) }
+  assert.equal((await search('A')).count, 0, '步骤进行中卸载根，不退回注册集合')
 })
 
 test('0.3 可见面:无 root 装配 getAll 抛出时退回 visible', async () => {

@@ -381,7 +381,7 @@ test('准备中取消:仍在终止的 build 成功后不带实例标识键，记
       configuration: {
         configId: 'prepare-cancel', label: '准备取消', command: process.execPath,
         args: ['-e', 'setInterval(()=>{},1000)'], options: { cwd: workspace, env: {} },
-        build: { command: build, timeoutMs: 60000 },
+        hooks: [{ kind:'build', command: build, timeoutMs: 60000 }],
       },
     }, { workspace })
     assert.equal(saved.ok, true, JSON.stringify(saved))

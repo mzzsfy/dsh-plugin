@@ -14,6 +14,7 @@
     PACKAGE_NAME: () => PACKAGE_NAME,
     STYLE_ID: () => STYLE_ID,
     TARGET_PLACEHOLDER: () => TARGET_PLACEHOLDER,
+    applyOverwriteConflict: () => applyOverwriteConflict,
     applySaveFailure: () => applySaveFailure,
     bannerOf: () => bannerOf,
     cancelEditing: () => cancelEditing,
@@ -23,36 +24,33 @@
     fieldSectionsOf: () => fieldSectionsOf,
     mountOverlay: () => mountOverlay,
     openConfigEditor: () => openConfigEditor,
+    orderDrafts: () => orderDrafts,
     placeholderOf: () => placeholderOf,
-    recheckBeforeOverwrite: () => recheckBeforeOverwrite,
     reloadEditor: () => reloadEditor,
     removeEditorStyle: () => removeEditorStyle,
     reorderDraft: () => reorderDraft,
     reselectDraft: () => reselectDraft,
+    reviewConflictForOverwrite: () => reviewConflictForOverwrite,
     submitDuplicate: () => submitDuplicate,
     submitOverwrite: () => submitOverwrite,
     submitRebuild: () => submitRebuild,
     submitSave: () => submitSave,
-    systemTargetSuggestionsOf: () => systemTargetSuggestionsOf,
+    switchDraft: () => switchDraft,
     targetSuggestionsOf: () => targetSuggestionsOf,
     toolbarOf: () => toolbarOf,
     unmountOverlay: () => unmountOverlay
   });
 
   // src/editor-util.js
+  var isEditorBase = (base) => Array.isArray(base?.ledger?.configs) && Array.isArray(base?.tasks) && (base.managedTaskLabels === void 0 || Array.isArray(base.managedTaskLabels) && base.managedTaskLabels.every((label) => typeof label === "string"));
   var CONFLICT_LIMIT = 2;
   var emptyConflictState = () => ({ rounds: 0 });
+  function registerConflict(state) {
+    return { rounds: (state?.rounds ?? 0) + 1 };
+  }
   var resetConflicts = () => emptyConflictState();
   var reloadOnly = (state) => (state?.rounds ?? 0) >= CONFLICT_LIMIT;
-  function overwriteNotice({ restoredCount, syntaxError }) {
-    if (syntaxError === true) {
-      return "磁盘文件当前有语法错误,覆盖将丢弃打开编辑器之后对它的全部外部改动,包括期间新增的用户任务";
-    }
-    const base = "覆盖将丢弃打开编辑器之后对 DSH 任务和运行配置的全部外部改动";
-    const restored = restoredCount > 0 ? `,恢复 ${restoredCount} 个被删除的任务` : "";
-    return `${base}${restored},包括 Agent 的保存`;
-  }
-  var SELECTED_CONFLICT_HINT = "你在编辑器里还有未保存的改动,重新加载会丢掉它,覆盖会丢掉刚才那一次保存";
+  var SELECTED_CONFLICT_HINT = "当前配置也被修改过。重新加载会丢弃未保存的草稿。";
 
   // src/editor-page.js
   var PHASE = Object.freeze({
@@ -60,16 +58,12 @@
     SETTINGS_CORRUPTED: "settings-corrupted",
     STORAGE_READONLY: "storage-path-readonly",
     RUN_STORE_CORRUPTED: "run-store-corrupted",
-    MIGRATION_FAILED: "migration-failed",
-    MIGRATION_COLLISION: "migration-collision",
     CONFIG_CORRUPTED: "config-corrupted",
     WORKSPACE_UNREADABLE: "workspace-unreadable",
     NO_WORKSPACE: "no-workspace"
   });
   var ENTRY_HOVER = Object.freeze({
     "config-corrupted": "配置读不出来，打开会再次读取并再次失败",
-    "migration-failed": "配置尚未迁移完成",
-    "migration-collision": "配置尚未迁移完成",
     "run-store-corrupted": "运行记录文件损坏，修复后重新加载再新建",
     "workspace-unreadable": "工作区不可访问"
   });
@@ -112,23 +106,21 @@
     group: "list",
     order: "list",
     hidden: "list",
-    build: "lifecycle",
-    beforeRun: "lifecycle"
+    hooks: "lifecycle"
   });
   var FIELDS_OF_SECTION = Object.freeze({
     task: ["label", "command", "args", "options.cwd", "options.env"],
     target: ["targetId"],
     list: ["group", "order", "hidden"],
-    lifecycle: ["build", "beforeRun", "build.command", "build.args", "build.cwd", "build.timeoutMs"]
+    lifecycle: ["hooks"]
   });
-  var BUILD_HELP = "构建:启动前先跑一次这条命令,失败则不启动。命令必填,参数一行一个,目录与超时可不填。准备命令不能是交互式的（标准输入接空）。未分配伪终端，输出可能被缓冲。";
-  var BEFORE_RUN_HELP = "前置命令:逐条在启动前执行,任一失败则不启动。准备命令不能是交互式的（标准输入接空）。未分配伪终端，输出可能被缓冲。";
+  var HOOKS_HELP = "启动前按顺序执行，任一步骤失败则不启动。准备命令不能是交互式的（标准输入接空）。未分配伪终端，输出可能被缓冲。";
   var ENV_EDITOR_LABEL = "环境变量";
   var ENV_EDITOR_HELP = "只覆盖本配置的变量，其他变量继承自运行环境。";
   var envToLines = (env) => env === null || env === void 0 ? [] : Object.keys(env).sort().map((key) => ({ key, value: String(env[key]) }));
-  var linesToEnv = (lines) => {
+  var linesToEnv = (lines2) => {
     const out = {};
-    for (const line of lines ?? []) {
+    for (const line of lines2 ?? []) {
       const key = typeof line?.key === "string" ? line.key.trim() : "";
       if (key === "") continue;
       out[key] = typeof line?.value === "string" ? line.value : "";
@@ -180,14 +172,12 @@
       },
       group: draft.group === "" || draft.group === void 0 ? null : draft.group,
       hidden: draft.hidden === true,
-      build: Array.isArray(draft.build?.args) ? { ...draft.build, args: [...draft.build.args] } : draft.build ?? null,
-      beforeRun: Array.isArray(draft.beforeRun) ? draft.beforeRun : [],
       ...sdkFields
     };
     if (sdkFields.sdkId === void 0) {
       payload.targetId = draft.targetId === "" || draft.targetId === void 0 ? null : draft.targetId;
     }
-    if (Array.isArray(draft.hooks)) payload.hooks = draft.hooks.map((item) => ({ ...item }));
+    if (Array.isArray(draft.hooks)) payload.hooks = structuredClone(draft.hooks);
     return payload;
   }
   function draftOf(config) {
@@ -204,18 +194,16 @@
       group: config?.group ?? "",
       order: config?.order ?? null,
       hidden: config?.hidden === true,
-      build: config?.build ?? null,
-      beforeRun: Array.isArray(config?.beforeRun) ? [...config.beforeRun] : [],
-      ...Array.isArray(config?.hooks) ? { hooks: config.hooks.map((item) => ({ ...item })) } : {},
+      ...Array.isArray(config?.hooks) ? { hooks: structuredClone(config.hooks) } : {},
       ...sdkId === null ? {} : { sdkId },
       ...sdkProfileId === null ? {} : { sdkProfileId, sdkValues: sdkValuesOf(config?.sdkValues) }
     };
   }
-  var linesToArgs = (lines) => (lines ?? []).map((line) => typeof line === "string" ? line : "").filter((line) => line !== "");
+  var linesToArgs = (lines2) => (lines2 ?? []).map((line) => typeof line === "string" ? line : "").filter((line) => line !== "");
   function applyEdit(draft, patch) {
     const next = { ...draft, ...patch };
     if (patch.hooks !== void 0) {
-      next.hooks = Array.isArray(patch.hooks) ? patch.hooks.map((item) => ({ ...item })) : [];
+      next.hooks = structuredClone(patch.hooks);
     }
     if (patch.sdkId === null) next.sdkId = null;
     else if (patch.sdkId === "" || next.sdkId === "") delete next.sdkId;
@@ -313,13 +301,10 @@
     return { steps: [2, 3], read: true, workspace, notice, unreachable: false };
   }
   var NO_SELECTION_TEXT = "未选中";
-  function confirmOverwriteText({ diff, restoredCount, protectedLabels, syntaxError }) {
-    const parts = [overwriteNotice({ restoredCount, syntaxError })];
+  function confirmOverwriteText({ diff, canOverwrite: canOverwrite2 }) {
+    const parts = [canOverwrite2 ? "覆盖将写入当前草稿和待保存的排序，可能替换这些字段上的外部改动，包括 Agent 的保存。其他用户任务会保留。" : "未写入草稿。请先保留草稿内容，再重新加载。"];
     const files = diff?.files ?? [];
     if (files.length > 0) parts.push(`涉及的文件：${files.join("、")}`);
-    if ((protectedLabels ?? []).length > 0) {
-      parts.push(`以下任务名已被用户任务占用，不会被替换：${protectedLabels.join("、")}`);
-    }
     return parts.join("\n");
   }
   function saveFailureOf(result) {
@@ -327,7 +312,7 @@
       return { kind: "field", parameter: result.parameter ?? null, reason: result.reason ?? null, locked: false };
     }
     if (result?.code === "config/conflict" || result?.code === "config/externally-modified") {
-      return { kind: "conflict", locked: false };
+      return { kind: "conflict", locked: false, ...result.diff ? { diff: result.diff } : {} };
     }
     if (result?.code === "config/not-found") {
       return { kind: "not-found", locked: false, actions: ["save-as"], text: "保存失败：配置已被删除" };
@@ -366,7 +351,705 @@
     if (state.tasksFileMissing !== true) return null;
     return { kind: "tasks-file-missing", text: REBUILD_CONFIRM_TEXT, actions: ["rebuild", "cancel"] };
   }
+  function afterDuplicate(state, { config, base, revision }) {
+    return {
+      ...state,
+      configs: [...state.configs, config],
+      drafts: new Map(state.drafts).set(config.configId, draftOf(config)),
+      base,
+      revision,
+      saveError: null
+    };
+  }
   var FORBIDDEN_ACTIONS = Object.freeze(["run", "restart", "open-log", "delete"]);
+
+  // src/client-docker-servers.js
+  var selectionOptions = (candidates, current) => {
+    const list2 = [];
+    for (const value of [...candidates, current]) {
+      const text3 = typeof value === "string" ? value.trim() : "";
+      if (text3 !== "" && list2.includes(text3) === false) list2.push(text3);
+    }
+    return list2;
+  };
+  var DOCKER_TARGET_TYPE = "docker";
+  var WINDOWS_ENGINES = Object.freeze([
+    { serverId: "wslc", type: "wslc", label: "WSLC" },
+    { serverId: "local", type: "docker-local", label: "Docker Desktop" },
+    { serverId: "docker-wsl", type: "docker-wsl", label: "WSL Docker" }
+  ]);
+  var SSH_AUTH_PASSWORD = "password";
+  var SSH_AUTH_KEY = "key";
+  var SSH_AUTH_AGENT = "agent";
+  var SSH_AUTH_MODES = Object.freeze([SSH_AUTH_KEY, SSH_AUTH_PASSWORD, SSH_AUTH_AGENT]);
+  var SSH_AUTH_LABELS = Object.freeze({
+    [SSH_AUTH_PASSWORD]: "密码",
+    [SSH_AUTH_KEY]: "密钥",
+    [SSH_AUTH_AGENT]: "ssh-agent"
+  });
+  var SSH_PORT_DEFAULT = 22;
+  var SSH_PORT_MIN = 1;
+  var SSH_PORT_MAX = 65535;
+  var FINGERPRINT_IDENTITY_KEYS = Object.freeze(["sshHost", "port", "username"]);
+  var TEST_INVALIDATING_KEYS = Object.freeze(["auth", "sshHost", "port", "username", "password", "identityFile", "certificateFile"]);
+  var SSH_AUTH_HINTS = Object.freeze({
+    [SSH_AUTH_PASSWORD]: "密码由 DSH 宿主凭据服务保管；首次连接先核对主机指纹；保存后留空可复用。",
+    [SSH_AUTH_KEY]: "私钥和证书须位于 DSH 所在主机。加密私钥请先用 ssh-agent 解锁。",
+    [SSH_AUTH_AGENT]: "凭据来自 DSH 所在主机的 ssh-agent，主机由系统 OpenSSH 按已知主机校验。"
+  });
+  function sshAuthOf(server) {
+    const auth = server?.auth;
+    return SSH_AUTH_MODES.includes(auth) ? auth : SSH_AUTH_KEY;
+  }
+  function usesHostConfig(draft) {
+    return sshAuthOf(draft) === SSH_AUTH_KEY && ["username", "port", "identityFile", "certificateFile"].every((field) => String(draft?.[field] ?? "").trim() === "");
+  }
+  function sshPortPayloadOf(text3) {
+    const raw = String(text3 ?? "").trim();
+    if (raw === "") return SSH_PORT_DEFAULT;
+    const port = Number(raw);
+    if (Number.isInteger(port) === false || port < SSH_PORT_MIN || port > SSH_PORT_MAX) return null;
+    return port;
+  }
+  function dockerServersOf(reply) {
+    if (reply?.ok !== true || Array.isArray(reply.servers) === false) return [];
+    return reply.servers.filter((item) => item !== null && typeof item === "object" && typeof item.serverId === "string" && item.serverId.trim() !== "");
+  }
+  function dockerServerOptions(servers, current) {
+    const candidates = (Array.isArray(servers) ? servers : []).filter((item) => item !== null && typeof item === "object" && typeof item.serverId === "string").map((item) => item.serverId);
+    return selectionOptions(candidates, current);
+  }
+  function serverDetails(server) {
+    const name = String(server.name ?? "").trim() || server.serverId;
+    const host = server.transport === "ssh" ? String(server.sshHost ?? "").trim() : "";
+    const address = server.username ? `${String(server.username).trim()}@${host}:${Number(server.port) || SSH_PORT_DEFAULT}` : host;
+    return { name, detail: host ? `SSH ${address}` : "" };
+  }
+  function dockerServerLabelOf(server) {
+    if (server === null || typeof server !== "object") return "";
+    const { name, detail } = serverDetails(server);
+    return detail ? `${name} · ${detail}` : name;
+  }
+  function dockerServerDraftOf(server) {
+    const row = server !== null && typeof server === "object" ? server : {};
+    return {
+      name: typeof row.name === "string" ? row.name : "",
+      auth: sshAuthOf(row),
+      sshHost: typeof row.sshHost === "string" ? row.sshHost : "",
+      port: typeof row.port === "number" ? String(row.port) : "",
+      username: typeof row.username === "string" ? row.username : "",
+      password: "",
+      passwordConfigured: row.passwordConfigured === true,
+      identityFile: typeof row.identityFile === "string" ? row.identityFile : "",
+      certificateFile: typeof row.certificateFile === "string" ? row.certificateFile : "",
+      hostFingerprint: typeof row.hostFingerprint === "string" ? row.hostFingerprint : ""
+    };
+  }
+  function dockerServerPayloadOf(draft) {
+    const name = String(draft?.name ?? "").trim();
+    const sshHost = String(draft?.sshHost ?? "").trim();
+    const auth = sshAuthOf(draft);
+    if (usesHostConfig(draft)) return { name, transport: "ssh", sshHost };
+    const server = { name, transport: "ssh", sshHost, auth, username: String(draft?.username ?? "").trim(), port: sshPortPayloadOf(draft?.port) ?? SSH_PORT_DEFAULT };
+    if (auth === SSH_AUTH_PASSWORD) {
+      const password = draft?.password;
+      if (typeof password === "string" && password !== "") server.password = password;
+      const fingerprint = String(draft?.hostFingerprint ?? "").trim();
+      if (fingerprint !== "") server.hostFingerprint = fingerprint;
+      return server;
+    }
+    if (auth !== SSH_AUTH_KEY) return server;
+    const identityFile = String(draft?.identityFile ?? "").trim();
+    if (identityFile !== "") server.identityFile = identityFile;
+    const certificateFile = String(draft?.certificateFile ?? "").trim();
+    if (certificateFile !== "") server.certificateFile = certificateFile;
+    return server;
+  }
+  function dockerServerValidationOf(draft, { requireTrustedFingerprint = true } = {}) {
+    const name = String(draft?.name ?? "").trim();
+    if (name === "") return { ok: false, field: "name", text: "请先填写服务器名称" };
+    const auth = sshAuthOf(draft);
+    const sshHost = String(draft?.sshHost ?? "").trim();
+    if (sshHost === "") return { ok: false, field: "sshHost", text: "请先填写主机名或 IP" };
+    if (usesHostConfig(draft)) return { ok: true };
+    if (sshPortPayloadOf(draft?.port) === null) return { ok: false, field: "port", text: `端口必须是 ${SSH_PORT_MIN} 到 ${SSH_PORT_MAX} 的整数` };
+    if (String(draft?.username ?? "").trim() === "") return { ok: false, field: "username", text: "请先填写用户名" };
+    if (auth === SSH_AUTH_PASSWORD) {
+      const password = draft?.password;
+      if ((typeof password !== "string" || password === "") && draft?.passwordConfigured !== true) return { ok: false, field: "password", text: "请先填写密码" };
+      if (requireTrustedFingerprint === true && String(draft?.hostFingerprint ?? "").trim() === "") return { ok: false, field: "hostFingerprint", text: "请先测试连接并信任主机指纹" };
+      return { ok: true };
+    }
+    if (auth === SSH_AUTH_KEY && String(draft.certificateFile ?? "").trim() && !String(draft.identityFile ?? "").trim()) return { ok: false, field: "identityFile", text: "使用证书时请填写配套的私钥路径" };
+    return { ok: true };
+  }
+  var SSH_FAILURE_TEXT = Object.freeze({
+    "host-key-changed": "主机指纹与已信任的不一致，连接已被拒绝。若确认服务器重装过，请删除该服务器后重新添加并核对新指纹",
+    "ssh-auth-failed": "SSH 认证失败，请检查用户名、密码或密钥",
+    "ssh-unreachable": "无法连到主机，请检查地址、端口与网络",
+    "docker-missing": "远程主机上没有可用的 Docker，请先安装并启动 Docker",
+    "credentials-unavailable": "宿主凭据服务不可用或没有已保存的密码，请重新填写密码后再测试",
+    "invalid-password": "密码不合法",
+    "host-key-unknown": "系统 OpenSSH 尚未信任该主机，请先在 DSH 所在主机手动 ssh 登录一次并确认指纹",
+    "identity-file-unreadable": "私钥文件不可读，请确认它是 DSH 所在主机上的有效路径且当前用户有读取权限",
+    "certificate-file-unreadable": "证书文件不可读，请确认它是 DSH 所在主机上的有效路径且当前用户有读取权限",
+    "ssh-agent-unavailable": "ssh-agent 不可用，请先在 DSH 所在主机启动 ssh-agent 并用 ssh-add 加入密钥",
+    "ssh-execution-unavailable": "SSH 已连接，请检查远端项目目录和权限。直连运行需要 Linux、Python 3.8 以上和可写的 /tmp",
+    "invalid-ssh-host": "主机地址不合法",
+    "invalid-port": "端口不合法",
+    "invalid-username": "用户名不合法",
+    "invalid-identity-file": "私钥路径不合法",
+    "invalid-certificate-file": "证书路径不合法",
+    "server-not-found": "所选 Docker 服务器不存在，请重新选择",
+    "server-in-use": "Docker 服务器仍被目标引用或有任务正在使用，请先解除引用并停止相关任务"
+  });
+  function dockerServerFailureText(reply) {
+    const field = reply?.field;
+    if (field === "name") return "服务器名称不合法";
+    if (field === "sshHost") return "主机名或 IP 不合法";
+    if (field === "username") return "用户名不合法";
+    if (field === "identityFile") return "请填写有效的私钥路径";
+    if (field === "certificateFile") return "请填写有效的证书路径";
+    const reason = typeof reply?.reason === "string" ? reply.reason.trim() : "";
+    return SSH_FAILURE_TEXT[reason] ?? "Docker 服务器操作失败，请重试";
+  }
+  function dockerTargetPayloadOf(draft) {
+    const payload = { type: DOCKER_TARGET_TYPE };
+    for (const key of ["name", "serverId", "image", "ports", "volumes"]) {
+      const value = draft?.[key];
+      if (Array.isArray(value)) {
+        if (value.length > 0) payload[key] = value;
+        continue;
+      }
+      if (typeof value !== "string") continue;
+      const text3 = value.trim();
+      if (text3 !== "") payload[key] = text3;
+    }
+    return payload;
+  }
+  function environmentRow(h, { name, detail, icon, editorId, expanded, current = expanded, ...button }) {
+    return h(
+      "button",
+      {
+        ...button,
+        type: "button",
+        className: "rd-server-row",
+        "aria-current": current ? "true" : void 0,
+        "aria-expanded": expanded,
+        "aria-controls": editorId
+      },
+      icon,
+      h("span", { className: "rd-server-name" }, name),
+      detail && h("span", { className: "rd-settings-tag" }, detail)
+    );
+  }
+  function confirmEnvironmentRemoval(h, { prefix, kind, name, cancel, confirm }) {
+    const dismiss = (event) => {
+      const editor = event.currentTarget.closest(".rd-settings-editor");
+      cancel();
+      globalThis.queueMicrotask(() => editor?.querySelector(`[data-settings="${prefix}-remove"]`)?.focus());
+    };
+    return h(
+      "div",
+      {
+        key: "confirm",
+        className: "rd-server-actions rd-server-confirm",
+        role: "alertdialog",
+        "aria-label": `删除${kind} ${name}`,
+        onKeyDown: (event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            dismiss(event);
+          }
+        }
+      },
+      h("span", null, `确认删除${kind}「${name}」？`),
+      h("button", { type: "button", className: "rd-button", autoFocus: true, "data-settings": `${prefix}-cancel-remove`, onClick: dismiss }, "取消"),
+      h("button", { type: "button", className: "rd-button", "data-settings": `${prefix}-confirm-remove`, onClick: confirm }, "确认删除")
+    );
+  }
+  function createDockerServers({ h, hooks, request, toolIcon }) {
+    const { useState, useCallback, useRef } = hooks;
+    const field = (key, label, value, onChange, options = {}) => h("label", { key, className: "rd-field", title: options.title ?? "" }, [
+      h("span", { key: "label", className: "rd-field-label" }, label),
+      h("input", {
+        key: "input",
+        className: "rd-input",
+        value,
+        type: options.inputType,
+        inputMode: options.inputMode,
+        placeholder: options.placeholder ?? "",
+        disabled: options.disabled ?? false,
+        "data-settings": options.dataSettings,
+        onChange: (event) => onChange(event.target.value)
+      })
+    ]);
+    const ownServersOf = (reply) => Array.isArray(reply?.servers) ? dockerServersOf(reply) : null;
+    return function DockerServersManager({ servers: initialServers = [], selectedId = "", direct = false, onClose, onChanged, onSaved }) {
+      const initial = Array.isArray(initialServers) ? initialServers : [];
+      const visible = (items) => direct ? items.filter((item) => item.transport === "ssh") : items;
+      const choices = visible(initial);
+      const [servers, setServers] = useState(initial);
+      const [selected, setSelected] = useState(
+        choices.some((item) => item.serverId === selectedId) ? selectedId : choices[0]?.serverId ?? ""
+      );
+      const [draft, setDraft] = useState(() => dockerServerDraftOf(initial.find((item) => item.serverId === selected)));
+      const [editorOpen, setEditorOpen] = useState(false);
+      const [focusTick, setFocusTick] = useState(0);
+      const editorRef = useRef(null);
+      const openerRef = useRef(null);
+      const [testState, setTestState] = useState(null);
+      const [confirmRemove, setConfirmRemove] = useState(false);
+      const [busy, setBusy] = useState(false);
+      const [error, setError] = useState(null);
+      hooks.useEffect(() => {
+        setServers(initial);
+      }, [initialServers]);
+      hooks.useEffect(() => {
+        if (editorOpen) {
+          const editor = editorRef.current;
+          if (editor === null) return;
+          const first = editor.querySelector("input:not([disabled]), select:not([disabled]), textarea:not([disabled])");
+          const title = editor.querySelector(".rd-settings-editor__title");
+          (first ?? title ?? editor).focus();
+          return;
+        }
+        const opener = openerRef.current;
+        openerRef.current = null;
+        if (opener?.isConnected) opener.focus();
+      }, [editorOpen, focusTick]);
+      const [asEnvironment, setAsEnvironment] = useState(() => direct === true && initial.find((item) => item.serverId === selected)?.asEnvironment === true);
+      const builtin = direct === false && selected === "local";
+      const locked = builtin || selected !== "";
+      const reset = (serverId) => {
+        const found = servers.find((item) => item.serverId === serverId);
+        setConfirmRemove(false);
+        setSelected(serverId);
+        setDraft(dockerServerDraftOf(found));
+        setAsEnvironment(direct === true && found?.asEnvironment === true);
+        setTestState(null);
+        setError(null);
+      };
+      const pick = (serverId, opener = globalThis.document?.activeElement ?? null) => {
+        openerRef.current = opener;
+        reset(serverId);
+        setFocusTick((previous) => previous + 1);
+        setEditorOpen(true);
+        if (!direct) onChanged?.(servers, serverId);
+      };
+      const openNew = (opener = globalThis.document?.activeElement ?? null) => {
+        openerRef.current = opener;
+        reset("");
+        setFocusTick((previous) => previous + 1);
+        setEditorOpen(true);
+      };
+      const closeEditor = () => {
+        setConfirmRemove(false);
+        setTestState(null);
+        setError(null);
+        if (direct) reset(selected !== "" ? selected : visible(servers)[0]?.serverId ?? "");
+        setEditorOpen(false);
+      };
+      const submit = useCallback(async (run) => {
+        setBusy(true);
+        try {
+          await run();
+        } catch {
+          setError("操作失败，请检查网络或 DSH 服务后重试");
+        } finally {
+          setBusy(false);
+        }
+      }, []);
+      const edit = useCallback((patch) => {
+        setConfirmRemove(false);
+        setDraft((previous) => {
+          const identityChanged = FINGERPRINT_IDENTITY_KEYS.some((key) => patch[key] !== void 0 && patch[key] !== previous[key]);
+          const next = { ...previous, ...patch };
+          if (identityChanged) next.hostFingerprint = "";
+          return next;
+        });
+        if (TEST_INVALIDATING_KEYS.some((key) => patch[key] !== void 0)) setTestState(null);
+        setError(null);
+      }, []);
+      const switchAuth = useCallback((value) => {
+        edit({ auth: value, password: "", identityFile: "", certificateFile: "", hostFingerprint: "" });
+      }, [edit]);
+      const testConnection = useCallback(() => submit(async () => {
+        const valid = dockerServerValidationOf(draft, { requireTrustedFingerprint: false });
+        if (valid.ok !== true) {
+          setError(valid.text);
+          return;
+        }
+        const reply = await request("/docker-servers/test", {
+          method: "POST",
+          body: JSON.stringify(direct === true ? { server: dockerServerPayloadOf(draft), direct: true } : { server: dockerServerPayloadOf(draft) })
+        });
+        if (reply?.ok === true) {
+          setTestState({ stage: "ok", version: direct === true ? "" : String(reply.version ?? "") });
+          return;
+        }
+        if (reply?.reason === "host-key-changed") setDraft((previous) => ({ ...previous, hostFingerprint: "" }));
+        setTestState(reply?.reason === "host-key-untrusted" ? { stage: "untrusted", fingerprint: String(reply.hostFingerprint ?? "") } : { stage: "failed", text: dockerServerFailureText(reply) });
+      }), [request, draft, direct, submit]);
+      const trustFingerprint = useCallback(() => {
+        const fingerprint = testState?.stage === "untrusted" ? testState.fingerprint : "";
+        if (fingerprint === "") return;
+        setDraft((previous) => ({ ...previous, hostFingerprint: fingerprint }));
+        setTestState({ stage: "trusted", fingerprint });
+      }, [testState]);
+      const save = useCallback(() => submit(async () => {
+        const valid = dockerServerValidationOf(draft);
+        if (valid.ok !== true) {
+          setError(valid.text);
+          return;
+        }
+        const server = dockerServerPayloadOf(draft);
+        const saved = await request("/docker-servers", { method: "POST", body: JSON.stringify(direct === true ? { server, asEnvironment } : { server }) });
+        if (saved?.ok !== true) {
+          setError(dockerServerFailureText(saved));
+          return;
+        }
+        const list2 = ownServersOf(saved);
+        if (list2 === null) {
+          setError("服务器列表未返回，请重新打开管理器加载");
+          return;
+        }
+        setServers(list2);
+        const savedId = typeof saved.serverId === "string" && saved.serverId !== "" ? saved.serverId : selected || list2[0]?.serverId || "";
+        const found = list2.find((item) => item.serverId === savedId);
+        setSelected(savedId);
+        if (found === void 0) {
+          setDraft(dockerServerDraftOf({
+            ...server,
+            password: "",
+            passwordConfigured: draft.passwordConfigured === true || server.password !== void 0,
+            hostFingerprint: ""
+          }));
+          setTestState(null);
+        } else {
+          setDraft(dockerServerDraftOf(found));
+          setError(null);
+        }
+        onChanged?.(list2, savedId);
+        onSaved?.(savedId);
+      }), [request, draft, selected, submit, onChanged, onSaved, asEnvironment, direct]);
+      const remove = useCallback(() => submit(async () => {
+        if (selected === "") return;
+        const reply = await request(`/docker-servers?serverId=${encodeURIComponent(selected)}`, { method: "DELETE" });
+        if (reply?.ok !== true) {
+          setError(dockerServerFailureText(reply));
+          return;
+        }
+        const list2 = ownServersOf(reply);
+        if (list2 === null) {
+          setError("服务器列表未返回，请重新打开管理器加载");
+          return;
+        }
+        setServers(list2);
+        setSelected("");
+        setAsEnvironment(false);
+        setDraft(dockerServerDraftOf(null));
+        setTestState(null);
+        setError(null);
+        openerRef.current = null;
+        setEditorOpen(false);
+        onChanged?.(list2, "");
+      }), [request, selected, submit, onChanged]);
+      const listed = visible(servers);
+      const rows = listed.length === 0 ? h("div", { key: "empty", className: "rd-empty", "data-settings": "docker-servers-empty" }, direct ? "还没有 SSH 连接" : "还没有 Docker 服务器") : h(
+        "ul",
+        { key: "rows", className: "rd-settings-list rd-server-list", "data-settings": "docker-servers-list" },
+        listed.map((item) => h(
+          "li",
+          { key: item.serverId, "data-docker-server-id": item.serverId },
+          environmentRow(h, {
+            ...serverDetails(item),
+            icon: toolIcon?.("console"),
+            disabled: busy,
+            "data-settings": `docker-server-${item.serverId}`,
+            expanded: editorOpen && selected === item.serverId,
+            editorId: "rd-docker-server-editor",
+            onClick: (event) => pick(item.serverId, event.currentTarget)
+          })
+        ))
+      );
+      const systemHost = locked && !builtin && usesHostConfig(draft);
+      const savedName = listed.find((item) => item.serverId === selected)?.name;
+      const authSelect = builtin ? null : h("label", { key: "auth", className: "rd-field" }, [
+        h("span", { key: "label", className: "rd-field-label" }, "认证方式"),
+        h("select", {
+          key: "select",
+          className: "rd-input",
+          value: draft.auth,
+          disabled: locked || busy,
+          "data-settings": "docker-server-auth",
+          onChange: (event) => switchAuth(event.target.value)
+        }, SSH_AUTH_MODES.map((mode) => h("option", { key: mode, value: mode }, SSH_AUTH_LABELS[mode])))
+      ]);
+      const connectFields = builtin ? [] : [
+        field("sshHost", "主机名或 IP", draft.sshHost, (value) => edit({ sshHost: value }), {
+          placeholder: "如 build.example.com",
+          disabled: locked || busy,
+          dataSettings: "docker-server-ssh-host"
+        })
+      ];
+      if (!builtin && !systemHost) {
+        connectFields.push(
+          field("port", "端口", draft.port, (value) => edit({ port: value }), { placeholder: usesHostConfig(draft) ? "使用 SSH 配置" : `默认 ${SSH_PORT_DEFAULT}`, inputMode: "numeric", disabled: locked || busy, dataSettings: "docker-server-port" }),
+          field("username", "用户名", draft.username, (value) => edit({ username: value }), { placeholder: usesHostConfig(draft) ? "留空使用 SSH 配置" : "登录用户名", disabled: locked || busy, dataSettings: "docker-server-username" })
+        );
+      }
+      if (draft.auth === SSH_AUTH_PASSWORD) {
+        connectFields.push(field("password", "密码", draft.password, (value) => edit({ password: value }), {
+          inputType: "password",
+          placeholder: draft.passwordConfigured ? "留空复用已保存的密码" : "",
+          disabled: busy,
+          dataSettings: "docker-server-password"
+        }));
+      }
+      if (!builtin && !systemHost && draft.auth === SSH_AUTH_KEY) {
+        connectFields.push(
+          field("identityFile", "私钥路径（可选）", draft.identityFile, (value) => edit({ identityFile: value }), { placeholder: "留空使用默认密钥", disabled: busy, dataSettings: "docker-server-identity-file" }),
+          field("certificateFile", "证书路径（可选）", draft.certificateFile, (value) => edit({ certificateFile: value }), { placeholder: "如 ~/.ssh/id_ed25519-cert.pub", disabled: busy, dataSettings: "docker-server-certificate-file" })
+        );
+      }
+      const testStatus = testState === null ? null : testState.stage === "ok" ? h("div", { key: "test-ok", className: "rd-settings-hint", "data-settings": "docker-server-test-ok" }, direct === true ? "SSH 已连接" : `连接成功 · Docker ${testState.version}`) : testState.stage === "untrusted" ? h("div", { key: "test-untrusted", className: "rd-warn", role: "alert", "data-settings": "docker-server-untrusted" }, [
+        h("div", { key: "text" }, "首次连接，请核对主机指纹与服务器端一致后再信任："),
+        h("div", { key: "fingerprint", className: "rd-settings-tag", "data-settings": "docker-server-fingerprint" }, testState.fingerprint),
+        h("button", { key: "trust", type: "button", className: "rd-button", disabled: busy, "data-settings": "docker-server-trust", onClick: trustFingerprint }, "信任指纹")
+      ]) : testState.stage === "trusted" ? h("div", { key: "test-trusted", className: "rd-settings-hint", "data-settings": "docker-server-trusted" }, `已信任指纹 ${testState.fingerprint}，请再次「测试连接」确认后保存`) : h("div", { key: "test-failed", className: "rd-warn", role: "alert", "data-settings": "docker-server-test-error" }, testState.text);
+      const editorTitle = builtin ? "本机连接" : selected !== "" ? "编辑连接" : "新建连接";
+      return h("div", { className: "rd-settings-management", "data-settings": "docker-servers" }, [
+        h("section", { key: "list", className: "rd-settings-column rd-settings-card" }, [
+          h("div", { key: "head", className: "rd-settings-section-head" }, [
+            h("div", { key: "heading", className: "rd-settings-heading" }, [
+              h("h3", { key: "title", tabIndex: -1, className: "rd-settings-title" }, direct === true ? "SSH 连接" : "Docker 服务器"),
+              h("span", { key: "count", className: "rd-settings-count" }, `${listed.length} 项`)
+            ]),
+            h("div", { key: "actions", className: "rd-settings-toolbar" }, [
+              direct === false ? h("button", {
+                key: "close-manager",
+                type: "button",
+                className: "rd-button",
+                disabled: busy,
+                "data-settings": "docker-manager-close",
+                onClick: () => onClose?.()
+              }, "关闭") : null,
+              h("button", {
+                key: "new",
+                type: "button",
+                className: editorOpen ? "rd-button" : "rd-button rd-button-primary",
+                disabled: busy,
+                "data-settings": "docker-server-new",
+                "aria-expanded": editorOpen && selected === "",
+                "aria-controls": "rd-docker-server-editor",
+                onClick: (event) => openNew(event.currentTarget)
+              }, toolIcon?.("add") ?? "+", direct === true ? "新增连接" : "新增服务器")
+            ])
+          ]),
+          rows
+        ]),
+        h("section", {
+          key: "form",
+          id: "rd-docker-server-editor",
+          ref: editorRef,
+          tabIndex: -1,
+          className: "rd-settings-column rd-settings-editor",
+          "data-settings": "docker-server-editor",
+          "aria-label": editorTitle,
+          hidden: editorOpen === false
+        }, [
+          h("div", { key: "head", className: "rd-settings-editor__head" }, [
+            h("h3", { key: "title", tabIndex: -1, className: "rd-settings-editor__title" }, editorTitle),
+            h("button", {
+              key: "close",
+              type: "button",
+              className: "rd-icon-button",
+              title: "关闭连接编辑",
+              "aria-label": "关闭连接编辑",
+              disabled: busy,
+              "data-settings": "docker-server-editor-close",
+              "aria-controls": "rd-docker-server-editor",
+              onClick: closeEditor
+            }, toolIcon?.("close") ?? "关闭")
+          ]),
+          h("div", { key: "fields", className: "rd-server-fields", "data-auth": draft.auth }, [
+            field("name", "名称", draft.name, (value) => edit({ name: value }), { placeholder: "如 研发引擎", disabled: builtin || busy, dataSettings: "docker-server-name" }),
+            authSelect,
+            ...connectFields
+          ]),
+          h("div", { key: "note", className: "rd-settings-hint" }, builtin ? "本机连接由系统提供，不能编辑或删除。" : systemHost ? "使用系统 SSH 配置和默认密钥。" : SSH_AUTH_HINTS[draft.auth]),
+          // 连接即运行环境:勾选后可在任务/配置里直接选它,不勾只能作为 Docker 环境的承载连接
+          direct === true ? h("label", { key: "as-environment", className: "rd-switch rd-server-switch", title: "开启后可在任务中直接选择该连接，关闭时只能用于 Docker 环境" }, [
+            h("input", {
+              key: "check",
+              type: "checkbox",
+              role: "switch",
+              checked: asEnvironment,
+              disabled: busy,
+              "data-settings": "docker-server-as-environment",
+              onChange: (event) => {
+                setConfirmRemove(false);
+                setAsEnvironment(event.target.checked);
+              }
+            }),
+            h("span", { key: "track", className: "rd-switch__track" }, h("span", { className: "rd-switch__thumb" })),
+            h("span", { key: "text", className: "rd-switch__label" }, "作为运行目标")
+          ]) : null,
+          testStatus,
+          error === null ? null : h("div", { key: "error", className: "rd-warn", role: "alert", "data-settings": "docker-server-error" }, error),
+          confirmRemove ? confirmEnvironmentRemoval(h, {
+            prefix: "docker-server",
+            kind: "连接",
+            name: savedName,
+            cancel: () => setConfirmRemove(false),
+            confirm: () => {
+              setConfirmRemove(false);
+              void remove();
+            }
+          }) : h("div", { key: "actions", className: "rd-server-actions" }, [
+            h("button", { key: "remove", type: "button", className: "rd-button rd-delete", hidden: !savedName || builtin, disabled: busy || builtin || !savedName, "data-settings": "docker-server-remove", onClick: () => setConfirmRemove(true) }, toolIcon?.("trash"), "删除"),
+            h("button", { key: "test", type: "button", className: "rd-button", disabled: busy || builtin, "data-settings": "docker-server-test", onClick: () => void testConnection() }, "测试连接"),
+            h("button", { key: "cancel", type: "button", className: "rd-button", disabled: busy, "data-settings": "docker-server-close", onClick: closeEditor }, "取消"),
+            h("button", { key: "save", type: "button", className: "rd-button rd-button-primary", disabled: busy || builtin, "data-settings": "docker-server-save", onClick: () => void save() }, "保存")
+          ])
+        ])
+      ]);
+    };
+  }
+
+  // src/lib/order.mjs
+  var ORDER_STEP = 1e3;
+  var SAFE_MIN = Number.MIN_SAFE_INTEGER;
+  var SAFE_MAX = Number.MAX_SAFE_INTEGER;
+  var isSafeInt = (value) => Number.isInteger(value) && value >= SAFE_MIN && value <= SAFE_MAX;
+  function buildUnits({ configs, groups }) {
+    const byGroup = /* @__PURE__ */ new Map();
+    for (const group of groups) byGroup.set(group.name, []);
+    const ungrouped = [];
+    for (const config of configs) {
+      const name = config.group ?? null;
+      if (name === null) ungrouped.push(config);
+      else if (byGroup.has(name)) byGroup.get(name).push(config);
+      else ungrouped.push(config);
+    }
+    const units = [];
+    for (const config of ungrouped) {
+      units.push({ kind: "config", key: config.order, config, group: null });
+    }
+    for (const [name, members] of byGroup) {
+      const group = groups.find((g) => g.name === name);
+      const key = members.length > 0 ? Math.min(...members.map((m) => m.order)) : group.lastOrder;
+      units.push({ kind: "group", key, name, members, group });
+    }
+    return sortUnits(units);
+  }
+  function sortUnits(units) {
+    return [...units].sort((a, b) => {
+      const aEmpty = a.kind === "group" && a.members.length === 0 && a.group.lastOrder === null;
+      const bEmpty = b.kind === "group" && b.members.length === 0 && b.group.lastOrder === null;
+      if (aEmpty !== bEmpty) return aEmpty ? -1 : 1;
+      if (aEmpty && bEmpty) {
+        const ca = a.group.createdSeq ?? 0;
+        const cb = b.group.createdSeq ?? 0;
+        if (ca !== cb) return ca - cb;
+        return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+      }
+      if (a.key !== b.key) return a.key < b.key ? -1 : 1;
+      if (a.kind !== b.kind) return a.kind === "config" ? -1 : 1;
+      if (a.kind === "config") return a.config.configId < b.config.configId ? -1 : 1;
+      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+    });
+  }
+  function unitsAreSpaced(units) {
+    let prev = null;
+    for (const unit of units) {
+      if (prev !== null) {
+        if (!isSafeInt(unit.key)) return false;
+        if (unit.key - prev <= 1) return false;
+      } else if (!isSafeInt(unit.key)) return false;
+      prev = unit.key;
+    }
+    return true;
+  }
+  function renumberAll(units) {
+    const configOrder = /* @__PURE__ */ new Map();
+    const groupOrder = /* @__PURE__ */ new Map();
+    let index = 0;
+    for (const unit of units) {
+      const key = index * ORDER_STEP;
+      if (unit.kind === "config") configOrder.set(unit.config.configId, key);
+      else if (unit.members.length === 0) groupOrder.set(unit.name, key);
+      index += 1;
+    }
+    return { configOrder, groupOrder };
+  }
+  function spreadInRange(lo, hi, count) {
+    const span = hi - lo;
+    if (count <= 0) return [];
+    if (!isSafeInt(lo) || !isSafeInt(hi) || span <= count) return null;
+    if (span < count * 2) return null;
+    const step = Math.floor(span / (count + 1));
+    if (step < 1) return null;
+    const out = [];
+    for (let i = 1; i <= count; i += 1) out.push(lo + step * i);
+    return out;
+  }
+  function midpointKey(a, b) {
+    if (!isSafeInt(a) || !isSafeInt(b)) return null;
+    if (b - a <= 1) return null;
+    return Math.floor((a + b) / 2);
+  }
+  function spreadInsideGroup({ units, groupName, memberCount }) {
+    const index = units.findIndex((u) => u.kind === "group" && u.name === groupName);
+    if (index < 0) return { ok: false, reason: "group-not-found" };
+    const unit = units[index];
+    const prev = index > 0 ? units[index - 1].key : null;
+    const next = index + 1 < units.length ? units[index + 1].key : null;
+    const center = unit.members.length === 0 ? unit.group.lastOrder ?? 0 : unit.key;
+    const lo = prev !== null ? prev : center - ORDER_STEP * (memberCount + 1);
+    const hi = next !== null ? next : center + ORDER_STEP * (memberCount + 1);
+    const orders = spreadInRange(lo, hi, memberCount);
+    if (orders === null) return { ok: false, reason: "range-too-tight" };
+    return { ok: true, orders, index };
+  }
+  function shiftGroup({ unit, newKey }) {
+    const oldKey = unit.key;
+    const delta = newKey - oldKey;
+    return unit.members.map((member) => ({ configId: member.configId, order: member.order + delta }));
+  }
+  function keyAtSeriesEnd({ units, atStart }) {
+    if (units.length === 0) return 0;
+    const edge = atStart ? units[0].key : units[units.length - 1].key;
+    const next = atStart ? edge - ORDER_STEP : edge + ORDER_STEP;
+    return isSafeInt(next) ? next : null;
+  }
+  function applyOrderBatch({ configs, groups }, { orders, groupOrders = [] }) {
+    const wanted = new Map(orders.map((item) => [item.configId, item]));
+    const moved = /* @__PURE__ */ new Set();
+    const nextConfigs = configs.map((item) => {
+      const patch = wanted.get(item.configId);
+      if (!patch) return item;
+      const next = { ...item, order: patch.order };
+      if (patch.group !== void 0 && patch.group !== (item.group ?? null)) {
+        moved.add(item.group);
+        moved.add(patch.group);
+        if (patch.group === null) delete next.group;
+        else next.group = patch.group;
+      }
+      return next;
+    });
+    const positions = new Map(groupOrders.map((item) => [item.name, item.lastOrder]));
+    const nextGroups = groups.map((group) => {
+      if (positions.has(group.name)) return { ...group, lastOrder: positions.get(group.name) };
+      if (!moved.has(group.name)) return group;
+      const current = nextConfigs.filter((item) => item.group === group.name);
+      const members = current.length ? current : configs.filter((item) => item.group === group.name);
+      return { ...group, lastOrder: Math.min(...members.map((item) => item.order)) };
+    });
+    return { configs: nextConfigs, groups: nextGroups };
+  }
 
   // src/client-editor.js
   var PACKAGE_NAME = "@mzzsfy/dsh-run-dashboard";
@@ -507,7 +1190,16 @@
 .rd-editor__row .rd-editor__row-label { height: 100%; }
 .rd-editor__row--hidden .rd-editor__row-label { color: var(--rd-text-2); font-style: italic; }
 .rd-editor__hidden { display: flex; color: var(--rd-text-2); }
-.rd-editor__drag-handle { color: var(--rd-text-3); width: 12px; flex: 0 0 12px; height: 16px; cursor: grab; opacity: .55; background: radial-gradient(circle, currentColor 1px, transparent 1.5px) 0 0 / 6px 6px; }
+.rd-editor__drag-handle { display: grid; align-items: center; flex: 0 0 12px; height: 16px; color: var(--rd-text-3); cursor: grab; }
+.rd-editor__drag-handle::before {
+  content: '';
+  height: 2px;
+  border-radius: 999px;
+  background: currentColor;
+  box-shadow: 0 -4px currentColor, 0 4px currentColor;
+}
+.rd-editor__row:hover .rd-editor__drag-handle { color: var(--rd-text-2); }
+.rd-editor__drag-handle:active { cursor: grabbing; }
 .rd-editor__row-label { border: 0; background: none; padding: 0; font: inherit; color: inherit; text-align: left; min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .rd-editor__detail-head { display: flex; align-items: center; gap: 4px; padding: 0 16px 0 20px; height: 52px; position: sticky; top: 0; z-index: 2; background: var(--rd-bg-panel); border-bottom: 1px solid var(--rd-line); }
 .rd-editor__detail-title { font-weight: 600; font-size: 16px; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -526,6 +1218,9 @@
 .rd-editor__shade { position: absolute; inset: 0; z-index: 4; display: grid; place-items: center; background: color-mix(in srgb, var(--rd-text) 20%, transparent); padding: 16px; }
 .rd-editor__delete { display: grid; gap: 12px; width: min(360px, 100%); max-height: 100%; overflow: auto; min-width: 0; padding: 20px; background: var(--rd-bg-panel); border: 1px solid var(--rd-line); border-radius: var(--dsw-radius-md); box-shadow: var(--rd-shadow-overlay); overflow-wrap: anywhere; }
 .rd-editor__delete strong { font-size: 15px; }
+.rd-editor__delete.rd-editor__leave { width: min(420px, 100%); }
+.rd-editor__leave .rd-editor__discard { color: var(--rd-err); border-color: transparent; }
+.rd-editor__leave .rd-editor__discard:hover:enabled { background: var(--dsw-alias-interactive-bg-hover-danger); }
 .rd-editor__delete #rd-delete-note { color: var(--rd-text-2); }
 .rd-editor__delete .rd-button { min-height: 32px; padding-inline: 14px; }
 .rd-editor__delete [data-role=editor-delete-confirm] { color: var(--rd-err); border-color: currentColor; }
@@ -647,10 +1342,10 @@
   async function openConfigEditor({ entry, configId, request }) {
     const payload = await request("/editor");
     if (payload?.ok !== true) {
-      return { ok: false, code: payload?.code ?? "internal", reason: payload?.reason ?? null };
+      return { ok: false, code: payload?.code ?? "internal", reason: payload?.reason ?? null, message: payload?.message };
     }
     const state = openedState(payload, { mode: entry === "manage" ? "edit" : "create" });
-    const withSettings = { ...state, settingsCorrupted: payload.settingsCorrupted === true };
+    const withSettings = { ...state, hostPlatform: payload.hostPlatform, settingsCorrupted: payload.settingsCorrupted === true };
     if (entry === "manage") {
       withSettings.selectedId = state.drafts.has(configId) ? configId : state.drafts.keys().next().value ?? null;
     }
@@ -667,21 +1362,22 @@
     if (draft === null) return { ok: false, failure: { kind: "field", parameter: "label", reason: "empty", locked: false } };
     const mode = action === SAVE_ACTION.SAVE_AS ? "save-as" : action === SAVE_ACTION.CREATE ? "create" : "update";
     const configuration = payloadOfDraft(draft);
+    if (mode === "save-as") delete configuration.configId;
+    const stored = state.configs?.find((item) => item.configId === draft.configId);
+    const orders = mode === "save-as" ? void 0 : state.orders?.map((item) => item.configId === draft.configId && draft.order != null ? { ...item, order: draft.order } : item);
+    if (draft.order != null && (mode === "save-as" || draft.order !== stored?.order && !orders?.some((item) => item.configId === draft.configId))) configuration.order = draft.order;
     if (mode === "update") {
-      const stored = state.configs?.find((item) => item.configId === draft.configId);
       if (stored?.sdkProfileId && !draft.sdkProfileId) configuration.sdkProfileId = null;
-      if (draft.sdkId === null || draft.sdkId === "" || stored?.sdkId && configuration.sdkId === void 0) {
-        configuration.sdkId = "";
-      }
+      if (draft.sdkId === null || stored?.sdkId && configuration.sdkId === void 0) configuration.sdkId = null;
     }
     const result = await request("/editor/save", {
       method: "POST",
       body: JSON.stringify({
         mode,
         configuration,
-        orders: state.orders,
+        orders,
         base: state.base,
-        missingConfigId: draft.configId,
+        missingConfigId: mode === "save-as" ? draft.configId : void 0,
         overwrite
       })
     });
@@ -696,12 +1392,27 @@
     };
   }
   async function submitOverwrite({ state, request }) {
-    return submitSave({ state, request, action: SAVE_ACTION.UPDATE, overwrite: true });
+    const review = state.banner?.review;
+    if (!canOverwrite(state)) {
+      return { ok: false, failure: { kind: "internal", text: "覆盖确认已失效，请重新加载。" } };
+    }
+    return submitSave({ state: { ...state, base: review.base }, request, action: review.action, overwrite: true });
   }
   async function submitDuplicate({ state, request, configId }) {
-    const result = await request("/editor/duplicate", { method: "POST", body: JSON.stringify({ configId }) });
-    if (result?.ok !== true) return { ok: false, result };
-    return { ok: true, result, config: result.config, revision: result.revision };
+    let result;
+    try {
+      result = await request("/editor/duplicate", { method: "POST", body: JSON.stringify({ configId, base: state.base }) });
+    } catch {
+      result = null;
+    }
+    if (result?.ok === true && result.config?.configId && isEditorBase(result.base)) return { ok: true, result };
+    const inconsistent = result?.inconsistent || result?.restoreFailed || result?.keptExternal;
+    if (result?.ok === false && !inconsistent) {
+      const text3 = ["config/conflict", "config/externally-modified"].includes(result.code) ? "配置已在其他地方修改，未复制。请先保留草稿内容，再重新打开编辑器。" : "复制失败，请重新打开编辑器后再试。";
+      return { ok: false, result, failure: { kind: "duplicate", text: text3 } };
+    }
+    const reason = inconsistent ? "复制未完成，任务和配置可能不一致" : result?.ok === true ? "配置已复制，但无法确认最新内容" : "无法确认复制结果";
+    return { ok: false, readOnly: true, failure: { kind: "duplicate", text: `${reason}。请先复制草稿内容，再重新打开编辑器核对。` } };
   }
   async function submitRebuild({ request }) {
     return request("/tasks/rebuild", { method: "POST", body: JSON.stringify({ confirm: true }) });
@@ -713,12 +1424,7 @@
     "options.cwd": "留空用工作区根",
     "options.env": "一行一个 KEY=VALUE",
     group: "留空为未分组",
-    order: "留空排在列表末尾",
-    "build.command": "如 npm run build",
-    "build.args": "用空格分隔，含空格的参数用双引号括起",
-    "build.cwd": "留空跟随运行目录",
-    "build.timeoutMs": "正整数毫秒，留空用默认值",
-    beforeRun: "一行一条前置命令"
+    order: "留空排在列表末尾"
   });
   var TARGET_PLACEHOLDER = Object.freeze({
     PICK: "本机 · 系统环境",
@@ -733,8 +1439,10 @@
   };
   function targetSuggestionsOf(state) {
     const targets = state?.settingsCorrupted === true ? [] : state?.targets ?? [];
-    return targets.filter((target) => typeof target?.targetId === "string" && target.targetId !== "").map((target) => {
-      const kind = { local: "本机", "wsl-bare": "WSL", ssh: "SSH 主机", wslc: "WSLC", "docker-local": "Docker", "docker-remote": "远程 Docker" }[target.type] ?? "其他环境";
+    const windowsHost = state?.hostPlatform === "win32";
+    return targets.filter((target) => typeof target?.targetId === "string" && target.targetId !== "").filter((target) => windowsHost || !["wslc", "docker-wsl"].includes(target.type)).map((target) => {
+      const engine = windowsHost ? WINDOWS_ENGINES.find((item) => item.type === target.type) : null;
+      const kind = engine?.label ?? { local: "本机", "wsl-bare": "WSL", ssh: "SSH 主机", "docker-local": "Docker", "docker-remote": "远程 Docker" }[target.type] ?? "其他环境";
       const sdk = state.sdks?.find((item) => item.sdkId === target.sdkId);
       const generated = `${target.type}-${target.targetId.slice(0, 6)}`;
       const name = target.name !== target.targetId && target.name !== generated ? target.name : "";
@@ -744,12 +1452,6 @@
         label: [...new Set(parts)].join(" · ")
       };
     });
-  }
-  function systemTargetSuggestionsOf(state) {
-    return targetSuggestionsOf(state).map((item) => ({
-      ...item,
-      label: `系统命令（${item.label}）`
-    }));
   }
   function placeholderOf(field, state = null) {
     if (field !== "targetId") return FIELD_PLACEHOLDER[field] ?? null;
@@ -784,9 +1486,7 @@
         empty: selected === null,
         emptyText: NO_SELECTION_TEXT,
         sections: selected === null ? [] : sectionsWithTargetWiring(fieldSectionsOf(selected), state),
-        envEditor: { label: ENV_EDITOR_LABEL, help: ENV_EDITOR_HELP },
-        buildHelp: BUILD_HELP,
-        beforeRunHelp: BEFORE_RUN_HELP
+        envEditor: { label: ENV_EDITOR_LABEL, help: ENV_EDITOR_HELP }
       },
       banner: state.banner ?? null,
       fieldError: fieldErrorOf(state.saveError),
@@ -833,12 +1533,9 @@
       },
       {
         kind: "lifecycle",
-        title: "生命周期",
-        help: `${BUILD_HELP} ${BEFORE_RUN_HELP}`,
-        fields: [
-          { key: "build", label: "build", kind: "text", value: config.build?.command ?? "", placeholder: placeholderOf("build.command") },
-          { key: "beforeRun", label: "beforeRun", kind: "lines", value: linesToArgs(config.beforeRun), placeholder: placeholderOf("beforeRun") }
-        ]
+        title: "启动前步骤",
+        help: HOOKS_HELP,
+        fields: [{ key: "hooks", label: "启动前步骤", kind: "hooks", value: config.hooks ?? [] }]
       }
     ];
   }
@@ -853,10 +1550,60 @@
       openLog: null
     };
   }
+  function originalDraft(state) {
+    const draft = draftOf(state.configs.find((item) => item.configId === state.selectedId));
+    draft.order = state.orders?.find((item) => item.configId === state.selectedId)?.order ?? draft.order;
+    return draft;
+  }
+  var draftText = (draft) => JSON.stringify({
+    ...draft,
+    targetId: draft.targetId || "",
+    sdkId: draft.sdkId ?? null,
+    envLines: draft.envLines.filter((row) => row.key || row.value)
+  });
+  function updatedDrafts(state) {
+    const selected = state.drafts.get(state.selectedId);
+    const draftDirty = !!selected && draftText(selected) !== draftText(originalDraft(state));
+    return { ...state, importSuccess: 0, draftDirty, dirty: draftDirty || Boolean(state.orders?.length) };
+  }
   function editDraft(state, configId, patch) {
-    const draft = state.drafts.get(configId);
+    const draft = state.selectedId === configId ? state.drafts.get(configId) : void 0;
     if (draft === void 0) return state;
-    return { ...state, drafts: new Map(state.drafts).set(configId, applyEdit(draft, patch)), dirty: true };
+    return updatedDrafts({ ...state, drafts: new Map(state.drafts).set(configId, applyEdit(draft, patch)) });
+  }
+  function orderDrafts(state, ids) {
+    const drafts = /* @__PURE__ */ new Map();
+    const orders = [];
+    for (const id of ids) {
+      const draft = state.drafts.get(id);
+      if (draft.configId == null) drafts.set(id, draft);
+      else {
+        const order = (orders.length + 1) * ORDER_STEP;
+        orders.push({ configId: id, order });
+        drafts.set(id, { ...draft, order });
+      }
+    }
+    return updatedDrafts({ ...state, drafts, orders });
+  }
+  function switchDraft(state, selectedId) {
+    const drafts = new Map(state.drafts);
+    if (state.selectedId === NEW_DRAFT_KEY) drafts.delete(NEW_DRAFT_KEY);
+    else if (state.selectedId != null) drafts.set(state.selectedId, originalDraft(state));
+    const creating = selectedId === NEW_DRAFT_KEY;
+    if (creating) drafts.set(selectedId, newDraft());
+    if (!drafts.has(selectedId)) return state;
+    return {
+      ...state,
+      drafts,
+      selectedId,
+      mode: creating ? "create" : "edit",
+      draftDirty: false,
+      dirty: Boolean(state.orders?.length),
+      importSuccess: 0,
+      saveError: state.readOnly ? state.saveError : null,
+      conflict: resetConflicts(),
+      banner: null
+    };
   }
   function reorderDraft(configs, configId, toIndex) {
     const list2 = [...configs];
@@ -866,45 +1613,25 @@
     list2.splice(toIndex, 0, moved);
     return list2.map((item, index) => ({ ...item, order: index }));
   }
-  var conflictActionsOf = (conflict) => reloadOnly(conflict) ? ["reload"] : ["reload", "overwrite"];
+  function canOverwrite(state) {
+    const review = state.banner?.review;
+    return isEditorBase(review?.base) && review.selectedId === state.selectedId && !reloadOnly(state.conflict);
+  }
   function bannerOf(state) {
     const saveError = state?.saveError;
     if (saveError === null || saveError === void 0) return null;
     if (saveError.kind === "conflict") {
-      const actions = conflictActionsOf(state?.conflict);
-      const fromBanner = state?.banner;
-      if (fromBanner !== null && fromBanner !== void 0 && fromBanner.kind === "conflict") {
-        const detail = confirmOverwriteText({
-          diff: fromBanner.diff ?? saveError.diff,
-          restoredCount: fromBanner.restoredCount ?? saveError.restoredCount,
-          protectedLabels: fromBanner.protectedLabels ?? saveError.protectedLabels,
-          syntaxError: fromBanner.syntaxError ?? saveError.syntaxError
-        });
-        const selectedHint = fromBanner.highlightSelected === true ? SELECTED_CONFLICT_HINT : null;
-        const parts = [fromBanner.text ?? "配置文件已被外部修改", detail];
-        if (selectedHint !== null) parts.push(selectedHint);
-        return {
-          kind: "conflict",
-          text: parts.join(String.fromCharCode(10)),
-          actions
-        };
-      }
-      return {
-        kind: "conflict",
-        text: `配置文件已被外部修改
-${confirmOverwriteText({
-          diff: saveError.diff,
-          restoredCount: saveError.restoredCount,
-          protectedLabels: saveError.protectedLabels,
-          syntaxError: saveError.syntaxError
-        })}`,
-        actions
-      };
+      const allowed = canOverwrite(state);
+      const diff = state.banner?.diff ?? saveError.diff;
+      const parts = ["配置文件已被外部修改", confirmOverwriteText({ diff, canOverwrite: allowed })];
+      if (state.banner?.highlightSelected) parts.push(SELECTED_CONFLICT_HINT);
+      return { kind: "conflict", text: parts.join("\n"), actions: allowed ? ["reload", "overwrite"] : ["reload"] };
     }
     if (saveError.kind === "not-found") {
       return { kind: "not-found", text: saveError.text ?? "保存失败：配置已被删除", actions: ["save-as"] };
     }
     if (saveError.kind === "corrupted") return { kind: "corrupted", text: saveError.text ?? "保存失败", actions: [] };
+    if (saveError.kind === "duplicate") return { kind: "duplicate", text: saveError.text, actions: [] };
     if (saveError.kind === "internal") {
       return { kind: "internal", text: saveError.text ?? "保存失败", actions: [] };
     }
@@ -925,18 +1652,28 @@ ${confirmOverwriteText({
     const gone = failure?.kind === "field" && failure.parameter === "label";
     return { ...state, saveError: failure ?? null, conflict: gone ? resetConflicts() : state.conflict, banner: null };
   }
-  async function recheckBeforeOverwrite({ state, request }) {
+  function applyOverwriteConflict(state, failure) {
+    const previous = state.banner?.diff;
+    const merged = previous !== void 0 && failure?.diff === void 0 ? { ...failure, diff: previous } : failure;
+    return { ...applySaveFailure(state, merged), conflict: registerConflict(state.conflict) };
+  }
+  async function reviewConflictForOverwrite({ state, request, action, nextId = null }) {
     const result = await request("/editor/recheck", { method: "POST", body: JSON.stringify({ base: state.base }) });
     if (result?.ok !== true) return { ok: false, code: result?.code ?? "internal", reason: result?.reason ?? null };
-    const changed = result.changed === true;
+    if (!isEditorBase(result)) return { ok: false, code: "internal", reason: "未取得完整的配置和任务快照，未覆盖。请重新加载后再试。" };
+    const base = { ledger: result.ledger, tasks: result.tasks };
+    if (Array.isArray(result.managedTaskLabels)) base.managedTaskLabels = result.managedTaskLabels;
     return {
       ok: true,
       state: {
         ...state,
-        saveError: null,
-        // 磁盘那一刻确实变了才算一轮;没变不虚记
-        conflict: changed ? { rounds: (state.conflict?.rounds ?? 0) + 1 } : state.conflict,
-        base: { ledger: result.ledger, tasks: result.tasks }
+        conflict: registerConflict(state.conflict),
+        banner: {
+          kind: "conflict",
+          review: { action, base, selectedId: state.selectedId, nextId },
+          diff: result.diff,
+          highlightSelected: Array.isArray(result.diff?.configs) && result.diff.configs.includes(state.selectedId)
+        }
       }
     };
   }
@@ -1021,7 +1758,7 @@ ${confirmOverwriteText({
         onChange: (event) => onPick(event.currentTarget.value)
       }, children);
     }
-    function FieldControl({ field, value, disabled, onChange }) {
+    function FieldControl({ field, value, disabled, textProps, onChange }) {
       if (field.type === "switch") {
         return h(SwitchControl, {
           fieldId: field.id,
@@ -1044,7 +1781,7 @@ ${confirmOverwriteText({
           key: "control",
           className: "rd-editor__input",
           value,
-          disabled,
+          ...textProps,
           spellCheck: false,
           placeholder: field.placeholder ?? void 0,
           "data-field": field.id,
@@ -1057,7 +1794,7 @@ ${confirmOverwriteText({
         className: "rd-editor__input",
         type: "text",
         value: textOf(value),
-        disabled,
+        ...textProps,
         spellCheck: false,
         placeholder: field.placeholder ?? void 0,
         "data-field": field.id,
@@ -1065,13 +1802,13 @@ ${confirmOverwriteText({
         onChange: (event) => onChange(event.currentTarget.value)
       });
     }
-    function FieldRow({ field, value, disabled, onChange }) {
+    function FieldRow({ field, value, disabled, textProps, onChange }) {
       if (field.type === "switch") {
         return h(FieldControl, { field, value, disabled, onChange });
       }
       return h("label", { className: "rd-editor__field" }, [
         h("span", { key: "label", className: "rd-editor__field-label" }, field.name),
-        h(FieldControl, { key: "control", field, value, disabled, onChange })
+        h(FieldControl, { key: "control", field, value, disabled, textProps, onChange })
       ]);
     }
     function ArgsInput({ value, onChange, ...props }) {
@@ -1082,7 +1819,7 @@ ${confirmOverwriteText({
         onChange: (event) => onChange(parseArguments(event.currentTarget.value))
       });
     }
-    return function SdkFields({ profile, values, onChange, disabled }) {
+    return function SdkFields({ profile, values, onChange, disabled, textProps = { disabled } }) {
       const fields = Array.isArray(profile?.fields) ? profile.fields : [];
       const current = values && typeof values === "object" && !Array.isArray(values) ? values : {};
       const [visible, setVisible] = useState({});
@@ -1102,6 +1839,7 @@ ${confirmOverwriteText({
           field,
           value: current[field.id],
           disabled,
+          textProps,
           onChange: (value) => onChange({ ...current, [field.id]: value })
         }));
       }
@@ -1124,6 +1862,271 @@ ${confirmOverwriteText({
     };
   }
 
+  // src/client-project-plan.js
+  var MODES = { auto: "自动", direct: "项目文件直接运行" };
+  var GO_MODES = { auto: MODES.auto, local: "在本机构建" };
+  var STRATEGIES = { local: "在本机构建后交付", direct: MODES.direct, shared: "共享项目目录" };
+  var POLICIES = { auto: "自动", always: "每次启动", manual: "手动", off: "禁用" };
+  var POLICY_HELP = {
+    auto: "监听文件、命令、环境变化或依赖缺失时重新初始化。",
+    always: "每次启动前执行初始化命令。",
+    manual: "仅在请求重新初始化后的下一次启动执行。",
+    off: "启动时不执行初始化命令。"
+  };
+  var PROGRESS = { read: "读取中…", preview: "预览中…", confirm: "确认中…", reinit: "正在安排初始化…", disable: "正在关闭…" };
+  var lines = (text3) => text3.split(/\r?\n/).filter((line) => line.trim());
+  var initFields = (init) => ({ ...init, watch: init.watch.join("\n") });
+  function formatMappingBytes(bytes) {
+    if (bytes < 1024) return `${bytes} 字节`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+    return `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
+  }
+  function formOf(plan, modes, remote) {
+    return {
+      // 自动识别的根不是用户授权遍历的显式根。
+      mode: Object.hasOwn(modes, plan?.mode) ? plan.mode : "auto",
+      root: plan?.inputRoot ?? "",
+      extras: remote && plan ? plan.extras.join("\n") : "",
+      exclude: remote && plan ? plan.exclude.join("\n") : "",
+      initOverride: !plan?.stale && plan?.initOverride === true,
+      init: plan && !plan.stale ? initFields(plan.init) : null
+    };
+  }
+  function validResponse(action, plan, remote) {
+    if (plan === null) return action === "read" || action === "disable";
+    const text3 = (value) => typeof value === "string" && value.trim() !== "";
+    if (!text3(plan?.revision) || !text3(plan.destination) || typeof plan.root !== "string") return false;
+    if (!Object.hasOwn(STRATEGIES, plan.strategy) || !Object.hasOwn(POLICIES, plan.init?.policy)) return false;
+    if (!Array.isArray(plan.paths) || !plan.paths.every(text3) || !Number.isFinite(plan.bytes) || typeof plan.init.command !== "string") return false;
+    if (plan.stale) return action === "read";
+    if (!remote) return plan.strategy === "shared";
+    return plan.strategy === "local" ? text3(plan.artifact) : plan.strategy === "direct" && plan.paths.length > 0;
+  }
+  function inputOf({ mode, root, extras, exclude, init, initOverride }) {
+    const input = { mode, root, extras: lines(extras), exclude: lines(exclude) };
+    if (initOverride) input.init = { ...init, watch: lines(init.watch) };
+    return input;
+  }
+  function resultNode(h, plan, pending) {
+    const shared = plan.strategy === "shared";
+    const local = plan.strategy === "local";
+    return h(
+      "div",
+      { className: "rd-editor__field", "data-role": "project-plan-result" },
+      h("strong", null, `${pending ? "预览" : "当前方案"}：${STRATEGIES[plan.strategy]}`),
+      h("span", null, `项目根：${plan.root || "."}`),
+      h("span", null, `目标：${plan.destination}`),
+      h("span", null, `初始化：${POLICIES[plan.init.policy]}`),
+      plan.init.policy !== "off" ? h("code", { className: "rd-editor__scan-command" }, plan.init.command) : null,
+      shared ? h("span", { className: "rd-editor__field-help" }, "目标可见共享目录内的全部内容，不按文件清单隔离。") : h(
+        "div",
+        { className: "rd-editor__field" },
+        local ? h("span", null, `产物：${plan.artifact}（尚未生成，启动时在本机生成）`) : null,
+        h(
+          "span",
+          { className: "rd-editor__field-help" },
+          `${pending ? "确认后，" : ""}启动时仅上传${local ? "产物和下列资源" : "以下文件"}到独立副本。新增文件需重新确认。`
+        ),
+        h("span", null, `${local ? "外置资源：" : ""}${plan.paths.length} 个文件，共 ${formatMappingBytes(plan.bytes)}`),
+        plan.paths.length ? h(
+          "ul",
+          { className: "rd-editor__scan-command", style: { maxHeight: "12em", overflow: "auto", margin: 0 } },
+          plan.paths.map((path) => h("li", { key: path }, path))
+        ) : null
+      )
+    );
+  }
+  function createProjectPlan(h, hooks) {
+    return function ProjectPlan({ config, target, blocked, onChange }) {
+      const { configId, sdkProfileId, command, args } = config;
+      const remote = target?.type === "ssh" || target?.type === "docker-remote";
+      const go = sdkProfileId ? sdkProfileId === "go" : command === "go" && args[0] === "run" && args[1] === ".";
+      const modes = remote && go ? GO_MODES : MODES;
+      const [open, setOpen] = hooks.useState(false);
+      const [plan, setPlan] = hooks.useState(null);
+      const [form, setForm] = hooks.useState(null);
+      const [preview, setPreview] = hooks.useState(null);
+      const [busy, setBusy] = hooks.useState(null);
+      const [error, setError] = hooks.useState(null);
+      const [editing, setEditing] = hooks.useState(false);
+      const pending = hooks.useRef(null);
+      async function request(action2, input) {
+        if (blocked || pending.current) return;
+        if (input?.init?.watch.some((path) => path.startsWith("/") || path.includes("\\") || path.includes(":") || path.split("/").includes(".."))) {
+          setError({ text: "监听文件必须相对项目根，不能使用绝对路径或上级目录。" });
+          return;
+        }
+        const body = { action: action2, configId, targetId: target?.targetId ?? null, ...input };
+        pending.current = body;
+        setError(null);
+        setBusy(action2);
+        setPreview(null);
+        if (action2 === "read") {
+          setForm(null);
+          setPlan(null);
+        }
+        try {
+          const result2 = await onChange(body);
+          if (pending.current !== body) return;
+          if (result2?.ok === false) {
+            setError({ text: result2.detail || result2.message || "操作失败，请重试。", corrupt: result2.reason === "project-corrupt" });
+            return;
+          }
+          if (result2?.ok !== true || !validResponse(action2, result2.plan, remote)) throw new Error("方案响应不完整");
+          const next = formOf(result2.plan, modes, remote);
+          if (action2 === "preview") {
+            setForm({ ...form, init: next.init, initOverride: next.initOverride });
+            setPreview({ plan: result2.plan, input });
+            setEditing(true);
+          } else {
+            setPlan(result2.plan);
+            setForm(next);
+            setEditing(false);
+          }
+        } catch {
+          if (pending.current !== body) return;
+          if (action2 === "preview") setError({ text: "无法获取完整方案，请重新预览。" });
+          else {
+            setPlan(null);
+            setForm(null);
+            setError({ text: action2 === "read" ? "无法读取方案，请重试。" : "操作结果未知，请重新读取方案后核对。" });
+          }
+        } finally {
+          if (pending.current === body) {
+            pending.current = null;
+            setBusy(null);
+          }
+        }
+      }
+      function edit(patch) {
+        setForm({ ...form, ...patch });
+        setPreview(null);
+        setEditing(true);
+        setError(null);
+      }
+      function field(name, label, options, multiline = false) {
+        const isInit = Object.hasOwn(form.init ?? {}, name);
+        const props = {
+          className: `rd-editor__${options ? "select" : multiline ? "textarea" : "input"}`,
+          "data-role": `project-plan-${name}`,
+          value: isInit ? form.init[name] : form[name],
+          disabled: !!busy,
+          onChange: (event) => {
+            const value = event.currentTarget.value;
+            if (isInit) edit({ init: { ...form.init, [name]: value }, initOverride: true });
+            else edit({ [name]: value, init: form.initOverride ? form.init : null });
+          }
+        };
+        return h(
+          "label",
+          { className: "rd-editor__field" },
+          h("span", { className: "rd-editor__field-label" }, label),
+          options ? h("select", props, Object.entries(options).map(([value, text3]) => h("option", { key: value, value }, text3))) : h(multiline ? "textarea" : "input", { ...props, spellCheck: false })
+        );
+      }
+      const action = (name, label, run) => h("button", {
+        type: "button",
+        className: "rd-button",
+        "data-role": `project-plan-${name}`,
+        disabled: !!busy,
+        onClick: run ?? (() => void request(name))
+      }, label);
+      const status = plan?.stale ? "需重新确认" : editing ? "修改尚未生效" : plan ? "已启用" : "";
+      const current = plan && !plan.stale && !editing;
+      const result = preview?.plan ?? (current ? plan : null);
+      return h(
+        "details",
+        {
+          className: "rd-editor__section",
+          "data-section": "project-plan",
+          open,
+          onToggle: (event) => {
+            setOpen(event.currentTarget.open);
+            if (event.currentTarget.open) void request("read");
+            else if (["read", "preview"].includes(pending.current?.action)) {
+              pending.current = null;
+              setBusy(null);
+            }
+          }
+        },
+        h(
+          "summary",
+          { className: "rd-editor__section-title", "data-role": "project-plan-toggle" },
+          `运行文件与初始化${status ? ` · ${status}` : ""}`
+        ),
+        open && blocked ? h("span", { className: "rd-editor__field-help" }, blocked) : null,
+        open && form ? h(
+          "div",
+          { className: "rd-editor__field" },
+          h("span", { className: "rd-editor__field-help" }, remote ? "仅用于当前配置，优先于环境级手动上传。" : "仅用于当前配置，共享项目目录，不上传文件。"),
+          plan?.stale ? h("span", { role: "alert" }, "配置或文件范围已变化，需重新预览确认。") : null,
+          current && plan.force ? h("span", { role: "status" }, "下次启动将重新初始化。") : null,
+          field("mode", "运行方式", modes),
+          field("root", "项目根（相对工作区，留空自动识别）"),
+          remote ? field("extras", "补充文件（相对工作区，每行一个）", null, true) : null,
+          remote ? field("exclude", "项目内排除规则（每行一条）", null, true) : null,
+          plan?.stale && plan.initOverride && !form.init ? h(
+            "div",
+            { className: "rd-editor__field" },
+            h("span", { className: "rd-editor__field-help" }, `原自定义设置（${POLICIES[plan.init.policy]}）未沿用，默认重新获取建议。`),
+            h("code", { className: "rd-editor__scan-command" }, plan.init.command),
+            h("div", { className: "rd-field-row" }, action(
+              "reuse-init",
+              "沿用原初始化设置",
+              () => edit({ init: initFields(plan.init), initOverride: true })
+            ))
+          ) : null,
+          form.init ? h(
+            "div",
+            { className: "rd-editor__field" },
+            h(
+              "div",
+              { className: "rd-editor__env-head" },
+              h("span", { className: "rd-editor__field-help" }, form.initOverride ? "自定义初始化" : "模板建议"),
+              form.initOverride ? action("reset-init", "恢复初始化建议", () => edit({ init: null, initOverride: false })) : null
+            ),
+            field("policy", "初始化策略", POLICIES),
+            h("span", { className: "rd-editor__field-help" }, POLICY_HELP[form.init.policy]),
+            field("command", "初始化命令（在项目根执行）", null, true),
+            field("watch", "监听文件（相对项目根，每行一个）", null, true)
+          ) : h("span", { className: "rd-editor__field-help" }, "预览后可调整初始化建议。预览不会上传文件或执行命令。"),
+          plan && !editing && target?.projectMapping?.paths?.length ? h(
+            "span",
+            { className: "rd-editor__field-help" },
+            "关闭后，当前配置将改用环境级手动上传清单。"
+          ) : null,
+          h(
+            "div",
+            { className: "rd-field-row" },
+            action("preview", "预览方案", () => void request("preview", inputOf(form))),
+            current && !plan.force && plan.init.policy !== "off" ? action("reinit", "下次启动重新初始化") : null,
+            plan && !editing ? action("disable", "关闭本配置方案") : null,
+            plan && editing ? action("cancel", "取消修改", () => {
+              setForm(formOf(plan, modes, remote));
+              setEditing(false);
+              setPreview(null);
+              setError(null);
+            }) : null
+          ),
+          result ? resultNode(h, result, !!preview) : null,
+          preview ? h("div", { className: "rd-field-row" }, action(
+            "confirm",
+            "确认启用",
+            () => void request("confirm", { ...preview.input, revision: preview.plan.revision })
+          )) : null
+        ) : null,
+        open && busy ? h("span", { role: "status", className: "rd-editor__field-help" }, PROGRESS[busy]) : null,
+        open && error ? h(
+          "div",
+          { role: "alert", className: "rd-field-row", "data-role": "project-plan-error" },
+          error.text,
+          !form ? action("retry", "重新读取", () => void request("read")) : null,
+          !form && error.corrupt ? action("disable", "关闭损坏的配置方案") : null
+        ) : null
+      );
+    };
+  }
+
   // src/model/builtin-sdk-profiles.js
   var deepFreeze = (value) => {
     if (value !== null && typeof value === "object") {
@@ -1132,7 +2135,34 @@ ${confirmOverwriteText({
     }
     return value;
   };
+  var syncDirectories = ["node_modules", "__pycache__", "venv"];
+  var syncKeySuffixes = [".pem", ".key", ".p12", ".pfx", ".ppk"];
+  var syncKeys = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk"];
+  var excludedSyncSource = (part) => part.startsWith(".") && part !== "." || syncDirectories.includes(part) || syncKeys.includes(part) || syncKeySuffixes.some((suffix) => part.endsWith(suffix));
   var TOOLCHAINS = [
+    {
+      schemaVersion: 1,
+      id: "rsync",
+      name: "同步文件到远程服务器（rsync）",
+      version: { executable: "rsync", args: ["--version"] },
+      run: { executable: "rsync", sync: "rsync", args: [
+        "-rtci",
+        "--protect-args",
+        "--exclude=.*",
+        ...syncDirectories.map((name) => `--exclude=${name}/`),
+        ...syncKeySuffixes.map((suffix) => `--exclude=*${suffix}`),
+        ...syncKeys.map((name) => `--exclude=${name}`),
+        { spread: "exclude" },
+        "--",
+        { field: "source" },
+        { field: "destination" }
+      ] },
+      fields: [
+        { id: "source", name: "本机源文件或目录", type: "path", requiredFor: ["run"], placeholder: "./api/（末尾加 / 只同步目录内容）" },
+        { id: "destination", name: "远端目录（系统 SSH）", type: "text", requiredFor: ["run"], placeholder: "user@build-box:/srv/api/" },
+        { id: "exclude", name: "额外排除规则", type: "args", optional: true, placeholder: '*.log dist/ "local data/"' }
+      ]
+    },
     {
       schemaVersion: 1,
       id: "java",
@@ -1207,6 +2237,11 @@ ${confirmOverwriteText({
       schemaVersion: 1,
       id: "node",
       name: "Node.js",
+      project: {
+        markers: ["package.json"],
+        exclude: ["node_modules", "coverage", "dist", "build"],
+        init: { command: "npm install", watch: ["package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock"] }
+      },
       version: { executable: "node", args: ["--version"] },
       run: { executable: "node", args: [{ spread: "interpreterArgs" }, { field: "entry" }, { spread: "programArgs" }] },
       fields: [
@@ -1265,6 +2300,14 @@ ${confirmOverwriteText({
       schemaVersion: 1,
       id: "python",
       name: "Python",
+      project: {
+        markers: ["pyproject.toml", "requirements.txt", "setup.py", "setup.cfg", "Pipfile"],
+        exclude: ["__pycache__", "venv", "virtualenv", "site-packages", "*.egg-info", "*.pyc", "*.pyo", "dist", "build"],
+        init: {
+          command: "python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt",
+          watch: ["requirements.txt", "pyproject.toml", "setup.py", "setup.cfg"]
+        }
+      },
       version: { executable: "python", args: ["--version"] },
       run: { executable: "python", args: [{ spread: "interpreterArgs" }, { field: "entry" }, { spread: "programArgs" }] },
       fields: [
@@ -1277,6 +2320,7 @@ ${confirmOverwriteText({
       schemaVersion: 1,
       id: "go",
       name: "Go",
+      project: { markers: ["go.mod"], exclude: ["vendor"], artifact: "output" },
       version: { executable: "go", args: ["version"] },
       build: { executable: "go", args: ["build", { spread: "buildArgs" }, "-o", { field: "output" }, { field: "source" }] },
       run: { executable: { field: "output" }, args: [{ spread: "programArgs" }] },
@@ -1680,6 +2724,30 @@ ${confirmOverwriteText({
     if (executableError) return executableError;
     return checkArgItems(command.args ?? [], byId, `${stage}.args`);
   }
+  var MAX_PROJECT_RULES = 32;
+  var MAX_PROJECT_TEXT = 4096;
+  var validPath = (value) => typeof value === "string" && value.length <= MAX_PROJECT_TEXT && !/[\x00-\x1f\x7f<>:"|\\]/.test(value) && value.split("/").every((part) => part && part.trim() === part && part !== "." && part !== "..");
+  var validList = (items, accept) => Array.isArray(items) && items.length <= MAX_PROJECT_RULES && items.every(accept);
+  var validFile = (value) => validPath(value) && !/[*?]/.test(value) && !value.split("/").some((part) => part.startsWith("."));
+  var validProjectPatterns = (items) => validList(items, validPath);
+  function checkProject(project, byId) {
+    if (project === void 0) return null;
+    if (!isObject(project)) return fail("project", "项目声明必须是对象");
+    if (!validList(project.markers, (item) => validFile(item) && !item.includes("/"))) return fail("project.markers", "项目标记必须是文件名数组");
+    for (const name of ["exclude", "include"]) {
+      if (name === "include" && project.include === void 0) continue;
+      if (!validProjectPatterns(project[name])) return fail(`project.${name}`, "请使用相对项目根的路径或通配符数组");
+    }
+    const { artifact, init } = project;
+    if (artifact !== void 0 && byId.get(artifact)?.type !== "path") return fail("project.artifact", "产物必须引用路径字段");
+    if (init === void 0) return null;
+    if (!isObject(init)) return fail("project.init", "初始化建议必须是对象");
+    if (typeof init.command !== "string" || !init.command.trim() || init.command.includes("\0") || init.command.length > MAX_PROJECT_TEXT) {
+      return fail("project.init.command", "请填写有效的初始化命令");
+    }
+    if (!validList(init.watch, validFile)) return fail("project.init.watch", "监听文件必须是相对项目根的路径数组");
+    return null;
+  }
   function checkFields(profile) {
     if (profile.fields === void 0 || profile.fields === null) return null;
     if (Array.isArray(profile.fields) === false) return fail("fields", "字段列表必须是数组");
@@ -1725,6 +2793,8 @@ ${confirmOverwriteText({
     const fieldsError = checkFields(profile);
     if (fieldsError) return fieldsError;
     const byId = fieldsById(profile);
+    const projectError = checkProject(profile.project, byId);
+    if (projectError) return projectError;
     for (const stage of STAGES) {
       const commandError = checkCommand(profile, stage, byId);
       if (commandError) return commandError;
@@ -1759,6 +2829,33 @@ ${confirmOverwriteText({
     }
     return fail(field.id, "参数数组字段只能展开引用");
   }
+  var isSyncProfile = (profile) => profile?.run?.sync === "rsync";
+  var syncTargetError = (profile, target) => isSyncProfile(profile) && target && target.type !== "local" ? "同步配置的「运行于」请选择本机，服务器填在远端目录中。" : null;
+  function syncArgument(id, value, args) {
+    if (id === "exclude") {
+      if (!Array.isArray(value) || value.some((pattern) => typeof pattern !== "string" || !pattern.trim() || /[\x00-\x1f\x7f]|^[+-] |^!$|\$\{/.test(pattern))) {
+        return fail(id, "请填写排除模式，如 *.log，不支持变量、清空或反选规则");
+      }
+      for (const pattern of value) args.push(`--exclude=${pattern}`);
+      return null;
+    }
+    if (typeof value !== "string") return fail(id, "路径必须是字符串");
+    if (id === "source") {
+      if (!value.trim() || /[\x00-\x1f\x7f:\\]|^\/|\$\{/.test(value) || value.split("/").includes("..")) {
+        return fail(id, "请使用相对运行目录的本机路径，如 ./api/，用 / 分隔");
+      }
+      if (value.split("/").some(excludedSyncSource)) return fail(id, "源路径包含默认排除的隐藏项、依赖目录或密钥名");
+    } else {
+      const match = /^(?:[\w.][\w.-]*@)?(?:\w[\w.-]*|\[[\da-f:]+\]):(\/[^\x00-\x1f\x7f\\]+)$/i.exec(value);
+      const parts = match?.[1].split("/") ?? [];
+      if (/^[a-z]:/i.test(value) || value.includes("${") || !parts.some((part) => part.trim() && part !== ".") || parts.includes("..")) {
+        return fail(id, "请填写 SSH 主机和远端非根目录，如 user@build-box:/srv/api/");
+      }
+      if (!value.endsWith("/")) value += "/";
+    }
+    args.push(value);
+    return null;
+  }
   function resolveSdkCommand(profile, stage, values) {
     if (STAGES.includes(stage) === false) return fail("stage", `未知阶段 ${String(stage)}`);
     const validation = validateSdkProfile(profile);
@@ -1790,10 +2887,167 @@ ${confirmOverwriteText({
         if ((field.requiredFor ?? []).includes(stage)) return fail(id, "缺少必填字段值");
         continue;
       }
-      const itemError = resolveArgItem({ field, spread, value, args });
+      const itemError = isSyncProfile(profile) && stage === "run" && ["source", "destination", "exclude"].includes(id) ? syncArgument(id, value, args) : resolveArgItem({ field, spread, value, args });
       if (itemError) return itemError;
     }
     return { ok: true, command: commandName, args };
+  }
+
+  // src/model/drag-motion.js
+  var DRAG_THRESHOLD_PX = 4;
+  function dragTravelOf({ last, current, distance = 0 }) {
+    return distance + Math.hypot((current?.x ?? 0) - (last?.x ?? 0), (current?.y ?? 0) - (last?.y ?? 0));
+  }
+  function dragEnteredOf({ distance = 0, dragging = false, threshold = DRAG_THRESHOLD_PX }) {
+    return dragging === true || distance > threshold;
+  }
+
+  // src/client-draft-sort.js
+  var SCROLL_EDGE = 40;
+  var SCROLL_STEP = 8;
+  function scrollParent(node, view) {
+    for (let el = node.parentElement; el; el = el.parentElement) {
+      if (el.scrollHeight > el.clientHeight && /auto|scroll/.test(view.getComputedStyle(el).overflowY)) return el;
+    }
+    return node.ownerDocument.scrollingElement;
+  }
+  function beginDrag(event, session, commit) {
+    const grip = event.currentTarget;
+    const source = grip.parentElement;
+    const list2 = source.parentElement;
+    const doc = grip.ownerDocument;
+    const view = doc.defaultView;
+    const { pointerId } = event;
+    const rows = [...list2.querySelectorAll(":scope > .rd-sort-item")];
+    const from = rows.indexOf(source);
+    const scroll = scrollParent(list2, view);
+    const style = scroll && view.getComputedStyle(scroll);
+    const insetTop = parseFloat(style?.scrollPaddingTop) || 0;
+    const insetBottom = parseFloat(style?.scrollPaddingBottom) || 0;
+    const controller = new view.AbortController();
+    const { signal } = controller;
+    let marker = null;
+    let frame = null;
+    let dragging = false;
+    let last = { x: event.clientX, y: event.clientY };
+    let distance = 0;
+    function locate(x, y) {
+      const row = doc.elementFromPoint(x, y)?.closest(".rd-sort-item");
+      const index = rows.indexOf(row);
+      if (index < 0) return null;
+      const rect = row.getBoundingClientRect();
+      const after = y >= (rect.top + rect.bottom) / 2;
+      const insert = index + (after ? 1 : 0);
+      const to = insert > from ? insert - 1 : insert;
+      return to === from ? null : { row, to, line: after ? "rd-row--drop-after" : "rd-row--drop-before" };
+    }
+    function markTarget() {
+      const target = locate(last.x, last.y);
+      if (marker?.row === target?.row && marker?.line === target?.line) return;
+      marker?.row.classList.remove(marker.line);
+      marker = target;
+      marker?.row.classList.add(marker.line);
+    }
+    function preview() {
+      if (frame !== null) view.cancelAnimationFrame(frame);
+      frame = null;
+      markTarget();
+      if (!scroll) return;
+      const { x, y } = last;
+      const rect = scroll.getBoundingClientRect();
+      const top = Math.max(0, rect.top);
+      const bottom = Math.min(view.innerHeight, rect.bottom);
+      if (x < rect.left || x > rect.right || y < top || y > bottom) return;
+      const step = y < top + insetTop + SCROLL_EDGE ? -SCROLL_STEP : y > bottom - insetBottom - SCROLL_EDGE ? SCROLL_STEP : 0;
+      if (step) frame = view.requestAnimationFrame(() => {
+        frame = null;
+        scroll.scrollTop += step;
+        markTarget();
+      });
+    }
+    function cancel() {
+      session.cancel = null;
+      controller.abort();
+      if (frame !== null) view.cancelAnimationFrame(frame);
+      marker?.row.classList.remove(marker.line);
+      source.classList.remove("rd-row--dragging");
+      if (grip.hasPointerCapture?.(pointerId)) grip.releasePointerCapture(pointerId);
+    }
+    function end(e) {
+      if (e.pointerId !== pointerId) return;
+      const target = e.type === "pointerup" && dragging && grip.isConnected ? locate(e.clientX, e.clientY) : null;
+      cancel();
+      if (target) commit(grip, from, target.to);
+    }
+    grip.setPointerCapture?.(pointerId);
+    grip.addEventListener("lostpointercapture", end, { signal });
+    view.addEventListener("pointermove", (e) => {
+      if (e.pointerId !== pointerId) return;
+      const current = { x: e.clientX, y: e.clientY };
+      distance = dragTravelOf({ last, current, distance });
+      last = current;
+      dragging = dragEnteredOf({ distance, dragging });
+      if (!dragging) return;
+      source.classList.add("rd-row--dragging");
+      preview();
+    }, { signal });
+    doc.addEventListener("scroll", (e) => {
+      if (dragging && e.target.contains(list2)) preview();
+    }, { capture: true, signal });
+    view.addEventListener("pointerup", end, { signal });
+    view.addEventListener("pointercancel", end, { signal });
+    view.addEventListener("blur", cancel, { signal });
+    view.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      cancel();
+    }, { capture: true, signal });
+    session.cancel = cancel;
+  }
+  function useDraftSort({ h, hooks, draft, items, disabled, onSort }) {
+    const [session] = hooks.useState(() => ({ cancel: null, focus: null }));
+    hooks.useEffect(() => {
+      if (session.focus) {
+        const { list: list2, to, keyboard } = session.focus;
+        session.focus = null;
+        const grip = list2.querySelectorAll(".rd-sort-grip")[to];
+        grip?.focus({ preventScroll: true });
+        if (keyboard) grip?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      }
+      return () => session.cancel?.();
+    }, [draft, disabled, session]);
+    function commit(grip, from, to, keyboard = false) {
+      if (grip === grip.ownerDocument.activeElement) {
+        session.focus = { list: grip.parentElement.parentElement, to, keyboard };
+      }
+      const next = items.slice();
+      const [moved] = next.splice(from, 1);
+      next.splice(to, 0, moved);
+      onSort(next, from, to);
+    }
+    return (index, label) => disabled || items.length < 2 ? null : h("button", {
+      key: "grip",
+      type: "button",
+      className: "rd-sort-grip",
+      "aria-label": `拖动排序：${label}，第 ${index + 1} 项，共 ${items.length} 项`,
+      "aria-keyshortcuts": "ArrowUp ArrowDown",
+      title: "拖动排序，或聚焦后按上下方向键移动",
+      onPointerDown: (event) => {
+        if (event.button !== 0 || event.isPrimary === false) return;
+        session.cancel?.();
+        beginDrag(event, session, commit);
+      },
+      onKeyDown: (event) => {
+        if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+        event.preventDefault();
+        event.stopPropagation();
+        const to = index + (event.key === "ArrowUp" ? -1 : 1);
+        if (to < 0 || to >= items.length) return;
+        session.cancel?.();
+        commit(event.currentTarget, index, to, true);
+      }
+    });
   }
 
   // src/client-run-hooks.js
@@ -1816,8 +3070,10 @@ ${confirmOverwriteText({
 .rd-hooks__kind-option{text-align:left;padding:6px 10px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:inherit;cursor:pointer}
 .rd-hooks__kind-option:hover:enabled{background:var(--dsw-alias-interactive-bg-hover)}
 .rd-hooks__kind-option:disabled{opacity:0.5;cursor:not-allowed}
-.rd-hooks__list{display:flex;flex-direction:column;gap:2px}
-.rd-hooks__row{display:flex;align-items:center;gap:8px;min-height:32px;padding:4px 8px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:inherit;cursor:pointer;text-align:left}
+.rd-hooks__list{display:flex;flex-direction:column}
+.rd-hooks__list>.rd-sort-item{display:flex;align-items:center;min-width:0}
+.rd-hooks__list>.rd-sort-item:not(:last-child){padding-bottom:2px}
+.rd-hooks__row{display:flex;flex:1;min-width:0;align-items:center;gap:8px;min-height:32px;padding:4px 8px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:inherit;cursor:pointer;text-align:left}
 .rd-hooks__row:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .rd-hooks__row--selected{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent)}
 .rd-hooks__order{min-width:16px;color:var(--dsw-alias-label-tertiary)}
@@ -1853,16 +3109,7 @@ ${confirmOverwriteText({
     return false;
   }
   function hooksOfDraft(draft) {
-    if (Array.isArray(draft?.hooks)) return draft.hooks.filter(isHook);
-    const list2 = [];
-    if (draft?.build) list2.push({ kind: "build" });
-    const beforeRun = draft?.beforeRun;
-    if (Array.isArray(beforeRun)) {
-      for (const command of beforeRun) {
-        if (typeof command === "string") list2.push({ kind: "script", command });
-      }
-    }
-    return list2;
+    return Array.isArray(draft?.hooks) ? draft.hooks.filter(isHook) : [];
   }
   function hasBuild(list2) {
     return list2.some((item) => item.kind === "build");
@@ -1871,11 +3118,6 @@ ${confirmOverwriteText({
     const found = (configs ?? []).find((item) => item.configId === configId);
     return found?.label?.trim() || found?.name?.trim() || "";
   }
-  function buildReason({ list: list2, profile, buildEditor }) {
-    if (hasBuild(list2)) return "已包含构建步骤";
-    if (!profile?.build && !buildEditor) return "当前 SDK 没有构建能力";
-    return void 0;
-  }
   function createRunHooks({ h, hooks, toolIcon }) {
     const styleNode = () => h("style", {
       key: "style",
@@ -1883,7 +3125,7 @@ ${confirmOverwriteText({
       dangerouslySetInnerHTML: { __html: STYLE }
     });
     const icon = (name, fallback) => toolIcon?.(name) ?? fallback;
-    function ArgumentsField({ field: fieldName, label: fieldLabel, value, disabled, serialize }) {
+    function ArgumentsField({ field: fieldName, label: fieldLabel, value, textProps, serialize }) {
       const [editing, setEditing] = hooks.useState(null);
       const formatted = formatArguments(value);
       const text3 = editing !== null && editing.formatted === formatted ? editing.text : formatted;
@@ -1896,7 +3138,7 @@ ${confirmOverwriteText({
           className: "rd-hooks__input",
           "data-hook-field": fieldName,
           value: text3,
-          disabled,
+          ...textProps,
           spellCheck: false,
           placeholder: "空格分隔，双引号分组",
           onChange: (event) => {
@@ -1908,7 +3150,7 @@ ${confirmOverwriteText({
         })
       );
     }
-    return function RunHooks({ draft, configs, profile, onEdit, disabled, buildEditor }) {
+    return function RunHooks({ draft, configs, profile, onEdit, disabled, textProps = { disabled } }) {
       const list2 = hooksOfDraft(draft);
       const [selected, setSelected] = hooks.useState(null);
       const [editing, setEditing] = hooks.useState(null);
@@ -1917,13 +3159,13 @@ ${confirmOverwriteText({
       const editIndex = editing !== null && editing < list2.length ? editing : null;
       const emit = (next) => onEdit?.({ hooks: next });
       const selfId = draft?.configId;
-      const buildDisabledReason = buildReason({ list: list2, profile, buildEditor });
+      const buildDisabledReason = hasBuild(list2) ? "已包含构建步骤" : void 0;
       const add = (kind) => {
         setKindMenu(false);
         let item2;
         if (kind === "build") {
           if (buildDisabledReason !== void 0) return;
-          item2 = { kind: "build" };
+          item2 = profile?.build ? { kind: "build" } : { kind: "build", command: "" };
         } else if (kind === "reference") {
           item2 = { kind: "reference", configId: "" };
         } else {
@@ -1942,15 +3184,19 @@ ${confirmOverwriteText({
         setEditing((prev) => prev === null ? null : prev === index ? null : prev > index ? prev - 1 : prev);
         emit(list2.filter((_, i) => i !== index));
       };
-      const move = (index, delta) => {
-        const target = index + delta;
-        if (target < 0 || target >= list2.length) return;
-        const next = [...list2];
-        [next[index], next[target]] = [next[target], next[index]];
-        setSelected(target);
-        setEditing((prev) => prev === null ? null : prev === index ? target : prev === target ? index : prev);
+      const reorder = (next, from, to) => {
+        const follow = (index) => {
+          if (index === null) return null;
+          if (index === from) return to;
+          if (from < index && index <= to) return index - 1;
+          if (to <= index && index < from) return index + 1;
+          return index;
+        };
+        setSelected(follow);
+        setEditing(follow);
         emit(next);
       };
+      const grip = useDraftSort({ h, hooks, draft, items: list2, disabled, onSort: reorder });
       const optionDisabled = {
         build: buildDisabledReason !== void 0,
         reference: false,
@@ -1995,40 +3241,87 @@ ${confirmOverwriteText({
         return command.trim() === "" ? "执行脚本" : command;
       };
       const rowLabel = (item2) => {
-        if (item2.kind === "build") return "构建";
+        if (item2.kind === "build") return Object.hasOwn(item2, "command") ? item2.command || "请填写构建命令" : "SDK 模板";
         if (item2.kind === "script") return scriptLabel(item2);
         if (item2.configId === "") return "引用另一运行配置";
         const missingName = configName(configs, item2.configId);
         return missingName || `配置已缺失（${item2.configId}）`;
       };
       const rows = list2.length === 0 ? [h("div", { key: "empty", className: "rd-hooks__empty" }, "启动前没有要运行的任务")] : list2.map((item2, index) => h(
-        "button",
-        {
-          key: `row-${index}`,
-          type: "button",
-          role: "listitem",
-          className: index === selectedIndex ? "rd-hooks__row rd-hooks__row--selected" : "rd-hooks__row",
-          "data-hook-row": index,
-          "data-hook-kind": item2.kind,
-          "aria-pressed": index === selectedIndex ? "true" : "false",
-          onClick: () => {
-            setSelected(index);
-            if (!Array.isArray(draft?.hooks)) setEditing(index);
-          }
-        },
-        h("span", { key: "order", className: "rd-hooks__order" }, String(index + 1)),
-        h("span", { key: "kind", className: "rd-hooks__row-kind" }, KIND_LABEL[item2.kind]),
-        h("span", { key: "label", className: "rd-hooks__row-label" }, rowLabel(item2))
+        "div",
+        { key: `row-${index}`, role: "listitem", className: "rd-sort-item" },
+        grip(index, rowLabel(item2)),
+        h(
+          "button",
+          {
+            type: "button",
+            className: index === selectedIndex ? "rd-hooks__row rd-hooks__row--selected" : "rd-hooks__row",
+            "data-hook-row": index,
+            "data-hook-kind": item2.kind,
+            "aria-pressed": index === selectedIndex ? "true" : "false",
+            onClick: () => {
+              setSelected(index);
+              if (textProps.readOnly) setEditing(index);
+            }
+          },
+          h("span", { key: "order", className: "rd-hooks__order" }, String(index + 1)),
+          h("span", { key: "kind", className: "rd-hooks__row-kind" }, KIND_LABEL[item2.kind]),
+          h("span", { key: "label", className: "rd-hooks__row-label" }, rowLabel(item2))
+        )
       ));
       let editor = null;
       const item = editIndex === null ? null : list2[editIndex];
       if (item?.kind === "build") {
-        const legacyBuild = draft?.build;
+        const custom = Object.hasOwn(item, "command");
+        const update = (field, value) => {
+          const next = { ...item };
+          if (value === "" && field !== "command") delete next[field];
+          else next[field] = value;
+          replace(editIndex, next);
+        };
+        const input = (field, label, placeholder, type = "text") => h(
+          "label",
+          { key: field, className: "rd-hooks__field" },
+          h("span", { className: "rd-hooks__field-label" }, label),
+          h("input", {
+            ...textProps,
+            className: "rd-hooks__input",
+            type,
+            placeholder,
+            "data-hook-field": field,
+            value: item[field] ?? "",
+            ...type === "number" && { min: 1, step: 1 },
+            onChange: (event) => {
+              const value = event.currentTarget.value;
+              update(field, value && type === "number" ? Number(value) : value);
+            }
+          })
+        );
         editor = h(
           "div",
           { key: "edi:b", className: "rd-hooks__editor", "data-hook-editor": "build" },
-          h("div", { key: "label", className: "rd-hooks__editor-title" }, "构建"),
-          buildEditor === void 0 || buildEditor === null ? h("span", { key: "note", className: "rd-hooks__note" }, legacyBuild ? "构建设置沿用已有配置" : "构建设置沿用当前 SDK 的编译命令") : buildEditor
+          profile?.build || !custom ? h(
+            "div",
+            { key: "mode", className: "rd-hooks__form", role: "radiogroup", "aria-label": "构建方式" },
+            [["template", "SDK 模板"], ["custom", "自定义命令"]].map(([value, text3]) => h(
+              "label",
+              { key: value, className: "rd-hooks__form-option" },
+              h("input", {
+                type: "radio",
+                name: "rd-hooks-build-form",
+                value,
+                "data-hook-field": "buildForm",
+                checked: custom === (value === "custom"),
+                disabled: disabled || value === "template" && !profile?.build,
+                onChange: () => replace(editIndex, value === "custom" ? { kind: "build", command: "" } : { kind: "build" })
+              }),
+              text3
+            ))
+          ) : null,
+          custom ? input("command", "构建命令", "如 npm") : h("span", { className: "rd-hooks__note" }, profile?.build ? "使用当前 SDK 的编译命令" : "当前模板不支持构建，请改用自定义命令或删除此步骤。"),
+          custom && h(ArgumentsField, { field: "args", label: "构建参数", value: item.args ?? [], textProps, serialize: (args) => update("args", args.length ? args : "") }),
+          custom && input("cwd", "构建目录", "留空跟随运行目录"),
+          custom && input("timeoutMs", "构建超时（毫秒）", "正整数毫秒，留空用默认值", "number")
         );
       } else if (item?.kind === "reference") {
         editor = h(
@@ -2096,7 +3389,7 @@ ${confirmOverwriteText({
                 className: "rd-hooks__input",
                 "data-hook-field": "file",
                 value: file,
-                disabled,
+                ...textProps,
                 spellCheck: false,
                 placeholder: "脚本文件路径",
                 onChange: (event) => filePatch({ file: event.currentTarget.value })
@@ -2111,15 +3404,15 @@ ${confirmOverwriteText({
                 className: "rd-hooks__input",
                 "data-hook-field": "interpreter",
                 value: interpreter,
-                disabled,
+                ...textProps,
                 spellCheck: false,
                 placeholder: "必填:解释器路径",
                 onChange: (event) => filePatch({ interpreter: event.currentTarget.value })
               }),
               interpreter.trim() === "" ? h("span", { className: "rd-hooks__field-error", "data-hook-error": "interpreter" }, "解释器路径必填") : null
             ),
-            h(ArgumentsField, { key: "interpreterArgs", field: "interpreterArgs", label: "解释器参数", value: interpreterArgs, disabled, serialize: (next) => filePatch({ interpreterArgs: next }) }),
-            h(ArgumentsField, { key: "args", field: "args", label: "脚本参数", value: args, disabled, serialize: (next) => filePatch({ args: next }) })
+            h(ArgumentsField, { key: "interpreterArgs", field: "interpreterArgs", label: "解释器参数", value: interpreterArgs, textProps, serialize: (next) => filePatch({ interpreterArgs: next }) }),
+            h(ArgumentsField, { key: "args", field: "args", label: "脚本参数", value: args, textProps, serialize: (next) => filePatch({ args: next }) })
           ] : h(
             "label",
             { key: "label", className: "rd-hooks__field" },
@@ -2129,7 +3422,7 @@ ${confirmOverwriteText({
               rows: 3,
               "data-hook-field": "command",
               value: textOf4(item.command),
-              disabled,
+              ...textProps,
               spellCheck: false,
               placeholder: "在当前运行目标中执行的脚本",
               onChange: (event) => replace(editIndex, { ...scriptTextOf(item), command: event.currentTarget.value })
@@ -2174,29 +3467,7 @@ ${confirmOverwriteText({
           onClick: () => {
             if (selectedIndex !== null) remove(selectedIndex);
           }
-        }, "删除"),
-        h("button", {
-          key: "up",
-          type: "button",
-          className: "rd-button rd-hooks__up",
-          "data-hook-action": "up",
-          "aria-label": "上移",
-          disabled: disabled || selectedIndex === null || selectedIndex === 0,
-          onClick: () => {
-            if (selectedIndex !== null) move(selectedIndex, -1);
-          }
-        }, "上移"),
-        h("button", {
-          key: "down",
-          type: "button",
-          className: "rd-button rd-hooks__down",
-          "data-hook-action": "down",
-          "aria-label": "下移",
-          disabled: disabled || selectedIndex === null || selectedIndex === list2.length - 1,
-          onClick: () => {
-            if (selectedIndex !== null) move(selectedIndex, 1);
-          }
-        }, "下移")
+        }, "删除")
       ]);
       const parts = [toolbar, h("div", { key: "list", className: "rd-hooks__list", role: "list" }, rows)];
       if (editor !== null) parts.push(editor);
@@ -2223,10 +3494,16 @@ ${confirmOverwriteText({
     "failed-build",
     "failed-exit"
   ]);
+  var UNKNOWN_EXIT_CODE = -1;
+  var exitCodeOf = (value) => Number.isInteger(value) ? value : UNKNOWN_EXIT_CODE;
   var ALL_STATES = Object.freeze([...NON_TERMINAL_STATES, ...TERMINAL_STATES]);
   var STATE_SET = new Set(ALL_STATES);
   var isKnownState = (state) => STATE_SET.has(state);
   var TERMINAL_SET = new Set(TERMINAL_STATES);
+  var isTerminal = (state) => TERMINAL_SET.has(state);
+  var NORMAL_STOP_STATES = Object.freeze(["exited", "stopped"]);
+  var NORMAL_STOP_SET = new Set(NORMAL_STOP_STATES);
+  var isNormalStop = (state) => NORMAL_STOP_SET.has(state);
   var isConfirmedTerminal = (state) => TERMINAL_SET.has(state);
   var UNCONFIRMED_STATES = Object.freeze(["stop-unconfirmed-live", "stop-unconfirmed-cleanup"]);
   var UNCONFIRMED_SET = new Set(UNCONFIRMED_STATES);
@@ -2287,6 +3564,12 @@ ${confirmOverwriteText({
     EXITED_CARRIER_DIRTY: "exited-carrier-dirty",
     FAILED: "probe-failed"
   });
+  function countsAsRunning(state) {
+    return state === "running";
+  }
+  function countsAsPendingConfirmation(state) {
+    return UNCONFIRMED_SET.has(state);
+  }
 
   // src/model/list-search.js
   var IDLE_STATE = "idle";
@@ -2328,13 +3611,6 @@ ${confirmOverwriteText({
       config.sdkProfileId,
       config.targetId
     ]);
-    for (const step of [config.build, ...Array.isArray(config.beforeRun) ? config.beforeRun : []]) {
-      if (step === null || typeof step !== "object") {
-        appendValue(parts, step);
-        continue;
-      }
-      appendValue(parts, [step.command, step.args, step.cwd]);
-    }
     if (Array.isArray(config.hooks)) {
       for (const hook of config.hooks) {
         if (hook === null || typeof hook !== "object") continue;
@@ -2342,6 +3618,7 @@ ${confirmOverwriteText({
           hook.kind,
           hook.configId,
           hook.command,
+          hook.cwd,
           hook.file,
           hook.interpreter,
           hook.interpreterArgs,
@@ -2354,6 +3631,7 @@ ${confirmOverwriteText({
   function recordSearchTextOf(record) {
     if (record === null || typeof record !== "object") return "";
     const parts = [];
+    const exit = isTerminal(record.state) === true ? `退出码 ${exitCodeOf(record.exitCode)}` : Number.isInteger(record.exitCode) ? `退出码 ${record.exitCode}` : null;
     appendValue(parts, [
       record.runId,
       record.configId,
@@ -2362,7 +3640,7 @@ ${confirmOverwriteText({
       record.workspace,
       record.failureStage,
       record.failureDetail,
-      Number.isInteger(record.exitCode) ? `退出码 ${record.exitCode}` : null
+      exit
     ]);
     parts.push(stateSearchTextOf(record.state));
     return normalizedText(parts);
@@ -3383,19 +4661,8 @@ ${confirmOverwriteText({
     targetId: "运行环境",
     group: "分组",
     order: "顺序",
-    hidden: "隐藏",
-    "build.command": "构建命令",
-    "build.args": "构建参数",
-    "build.cwd": "构建目录",
-    "build.timeoutMs": "构建超时(毫秒)",
-    beforeRun: "运行前执行"
+    hidden: "隐藏"
   });
-  var HELP_OF_FIELD = Object.freeze({
-    build: BUILD_HELP,
-    beforeRun: BEFORE_RUN_HELP
-  });
-  var MULTILINE = /* @__PURE__ */ new Set(["beforeRun"]);
-  var BUILD_FIELDS = Object.freeze(["build.command", "build.args", "build.cwd", "build.timeoutMs"]);
   var keptLines = (text3) => {
     const raw = String(text3);
     return raw === "" ? [] : raw.split("\n");
@@ -3403,24 +4670,12 @@ ${confirmOverwriteText({
   function textValueOf(draft, key) {
     if (key === "args") return formatArguments(draft.args ?? []);
     if (key === "options.env") return (draft.envLines ?? []).map(({ key: key2, value }) => key2 === "" && value === "" ? "" : value === void 0 ? key2 : `${key2}=${value}`).join("\n");
-    if (key === "beforeRun") return (draft.beforeRun ?? []).join("\n");
-    if (key === "build.command") return draft.build?.command ?? "";
-    if (key === "build.args") return formatArguments(draft.build?.args ?? []);
-    if (key === "build.cwd") return draft.build?.cwd ?? "";
-    if (key === "build.timeoutMs") return draft.build?.timeoutMs === void 0 || draft.build?.timeoutMs === null ? "" : String(draft.build.timeoutMs);
     if (key === "options.cwd") return draft.cwd ?? "";
     if (key === "order") return draft.order === null || draft.order === void 0 ? "" : String(draft.order);
     return String(draft[key] ?? "");
   }
-  function buildPatchOf(draft, sub, value) {
-    const next = { ...draft.build ?? {} };
-    if (value === "") delete next[sub];
-    else next[sub] = value;
-    return { build: Object.keys(next).length === 0 ? null : next };
-  }
-  function patchOf(field, input, draft) {
+  function patchOf(field, input) {
     if (field === "args") return { args: parseArguments(input) };
-    if (field === "beforeRun") return { beforeRun: keptLines(input) };
     if (field === "options.env") return { envLines: keptLines(input).map((line) => {
       const at = line.indexOf("=");
       return at < 0 ? { key: line } : { key: line.slice(0, at), value: line.slice(at + 1) };
@@ -3431,13 +4686,6 @@ ${confirmOverwriteText({
       return { order: value === "" ? null : Number(value) };
     }
     if (field === "options.cwd") return { cwd: String(input) };
-    if (field === "build.command") return buildPatchOf(draft, "command", String(input));
-    if (field === "build.args") return buildPatchOf(draft, "args", input === "" ? "" : parseArguments(input));
-    if (field === "build.cwd") return buildPatchOf(draft, "cwd", String(input));
-    if (field === "build.timeoutMs") {
-      const value = String(input).trim();
-      return buildPatchOf(draft, "timeoutMs", value === "" ? "" : Number(value));
-    }
     return { [field]: String(input) };
   }
   function sdkInstanceEnvironmentOf(instance, state) {
@@ -3451,7 +4699,7 @@ ${confirmOverwriteText({
     return `${instance?.name ?? instance?.sdkId ?? ""}${suffix ? `（${suffix}）` : ""}`;
   }
   function createEnvironmentField(h, hooks) {
-    return function EnvironmentField({ draft, disabled, onEdit, fieldError }) {
+    return function EnvironmentField({ draft, disabled, textProps, onEdit, fieldError }) {
       const [bulk, setBulk] = hooks.useState(false);
       const rows = draft.envLines ?? [];
       const blank = { key: "", value: "" };
@@ -3489,10 +4737,10 @@ ${confirmOverwriteText({
           "data-field": "options.env",
           "aria-label": "批量编辑环境变量",
           value: textValueOf(draft, "options.env"),
-          disabled,
+          ...textProps,
           spellCheck: false,
           placeholder: placeholderOf("options.env"),
-          onChange: (event) => onEdit(patchOf("options.env", event.currentTarget.value, draft))
+          onChange: (event) => onEdit(patchOf("options.env", event.currentTarget.value))
         }) : h(
           "div",
           { className: "rd-editor__env-rows" },
@@ -3505,7 +4753,7 @@ ${confirmOverwriteText({
               "aria-label": `变量名 ${index + 1}`,
               placeholder: "变量名",
               value: row.key,
-              disabled,
+              ...textProps,
               spellCheck: false,
               autoComplete: "off",
               onChange: (event) => update(index, { key: event.currentTarget.value })
@@ -3517,7 +4765,7 @@ ${confirmOverwriteText({
               "aria-label": `变量值 ${index + 1}`,
               placeholder: "值",
               value: row.value ?? "",
-              disabled,
+              ...textProps,
               spellCheck: false,
               autoComplete: "off",
               onChange: (event) => update(index, { value: event.currentTarget.value })
@@ -3570,19 +4818,14 @@ ${confirmOverwriteText({
     if (paths.length === 0) return { ok: false, detail: "请至少填写一个相对文件路径，每行一个。" };
     return { ok: true, paths };
   }
-  function formatMappingBytes(bytes) {
-    if (bytes < 1024) return `${bytes} 字节`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-    return `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
-  }
   function createProjectMappingPanel(h, hooks) {
-    return function ProjectMappingPanel({ target, cwd = "", onChange, onRefreshCatalog }) {
+    return function ProjectMappingPanel({ target, cwd = "", stepCwds, onChange, onRefreshCatalog }) {
       const useState = hooks.useState;
       const { targetId, type, projectMapping } = target;
       const paths = projectMapping?.paths ?? [];
       const enabled = paths.length > 0;
       const place = type === "ssh" ? "主机" : "容器";
-      const baseText = `默认使用${place}内已有文件${cwd ? `：${cwd}` : ""}。本地修改不会自动上传。`;
+      const baseText = `没有配置方案时，默认使用${place}内已有文件${cwd ? `：${cwd}` : ""}。本地修改不会自动上传。`;
       const [open, setOpen] = useState(false);
       const [editing, setEditing] = useState(false);
       const [draft, setDraft] = useState("");
@@ -3596,7 +4839,7 @@ ${confirmOverwriteText({
         setBusy(action);
         setError(null);
         try {
-          const result = await onChange({ targetId, cwd, action, ...fields });
+          const result = await onChange({ targetId, cwd, action, ...action !== "disable" && stepCwds.length && { stepCwds }, ...fields });
           if (!result || result.ok !== true) {
             setError(result?.detail?.trim() || "操作没有成功，请重试。");
             return;
@@ -3632,14 +4875,15 @@ ${confirmOverwriteText({
         "data-role": "remote-source",
         "data-section": "project-mapping",
         role: "group",
-        "aria-label": "项目文件上传",
+        "aria-label": "环境级手动上传",
         open,
         onToggle: (event) => setOpen(event.currentTarget.open)
       }, [
         h(
           "summary",
           { key: "summary", className: "rd-editor__section-title", "data-role": "project-mapping-toggle", "aria-expanded": open },
-          enabled ? `项目文件 · 已启用 ${paths.length} 个文件` : projectMapping?.invalid ? "项目文件 · 请重新确认" : `项目文件 · 使用${place}已有文件`
+          "环境级手动上传 · ",
+          enabled ? `已启用 ${paths.length} 个文件` : projectMapping?.invalid ? "请重新确认" : `使用${place}已有文件`
         ),
         h(
           "span",
@@ -3650,7 +4894,7 @@ ${confirmOverwriteText({
           h(
             "span",
             { key: "effect", className: "rd-editor__field-help" },
-            "每次启动仅上传一次到新副本，不覆盖已有项目；影响当前工作区使用该环境的全部配置并立即生效，不随草稿撤销。准备和运行在远端完成。"
+            "配置方案优先。手动清单仅用于本工作区内使用该环境且没有单独方案的配置。每次启动仅上传一次到新副本，不覆盖已有项目。清单修改立即生效，不随草稿撤销。"
           ),
           h("label", { key: "label", className: "rd-editor__field-label", htmlFor: "rd-project-mapping-paths" }, "项目文件（相对路径，每行一个）"),
           h("textarea", {
@@ -3707,8 +4951,8 @@ ${confirmOverwriteText({
     };
   }
   function createFieldNode(h, ArgumentsInput) {
-    return function Field({ draft, field, disabled, onEdit, fieldError, placeholder = null, suggestions = [] }) {
-      const onChange = (event) => onEdit(patchOf(field, event.currentTarget.value, draft));
+    return function Field({ draft, field, disabled, textProps, onEdit, fieldError, placeholder = null, suggestions = [] }) {
+      const onChange = (event) => onEdit(patchOf(field, event.currentTarget.value));
       const label = FIELD_LABELS[field];
       if (field === "hidden") {
         return h("label", { className: "rd-editor__field rd-switch" }, [
@@ -3728,24 +4972,22 @@ ${confirmOverwriteText({
       if (field === "sdkId") {
         return null;
       }
-      const numeric = field === "order" || field === "build.timeoutMs";
-      const control = field === "targetId" ? targetControlOf(h, { field, value, disabled, onChange, placeholder, suggestions }) : MULTILINE.has(field) ? h("textarea", { key: "control", className: "rd-editor__textarea", rows: 3, value, disabled, "data-field": field, onChange, placeholder: placeholder ?? void 0 }) : h(field === "args" || field === "build.args" ? ArgumentsInput : "input", {
+      const numeric = field === "order";
+      const control = field === "targetId" ? targetControlOf(h, { field, value, disabled, onChange, placeholder, suggestions }) : h(field === "args" ? ArgumentsInput : "input", {
         key: "control",
         className: "rd-editor__input",
         type: numeric ? "number" : "text",
         value,
-        disabled,
+        ...textProps,
         placeholder: placeholder ?? void 0,
         "data-field": field,
         onChange
       });
-      const help = HELP_OF_FIELD[field];
       const children = [
         h("span", { key: "field-label", className: "rd-editor__field-label" }, label),
         control
       ];
-      if (help !== void 0) children.push(h("span", { key: "help", className: "rd-editor__field-help" }, help));
-      const invalid = fieldError !== null && fieldError.parameter === (field.startsWith("build.") ? "build" : field);
+      const invalid = fieldError !== null && fieldError.parameter === field;
       if (invalid) children.push(h("span", { key: "error", className: "rd-editor__field-error" }, fieldError.text));
       return h("label", {
         className: invalid ? "rd-editor__field rd-editor__field--invalid" : "rd-editor__field"
@@ -3805,7 +5047,8 @@ ${confirmOverwriteText({
     const SdkFields = createSdkFields({ h, hooks, ArgumentsInput });
     const EnvironmentField = createEnvironmentField(h, hooks);
     const ProjectMappingPanel = createProjectMappingPanel(h, hooks);
-    const RunHooks = createRunHooks({ h, hooks: { useState: hooks.useState }, toolIcon: hooks.toolIcon });
+    const ProjectPlan = createProjectPlan(h, hooks);
+    const RunHooks = createRunHooks({ h, hooks, toolIcon: hooks.toolIcon });
     return function EditorView({ state, busy, onEdit, onSelect, onReorder, onSave, onCancel, onDuplicate, onCreate, onDelete, onClose, onReload, onOverwrite, onReselect, onProjectMapping, onRefreshCatalog, scan, onScanOpen, onScanRescan, onScanClose, onScanToggle, onScanToggleAll, onScanGroupToggle, onScanFilter, onScanImport }) {
       const useState = hooks.useState;
       if (typeof useState !== "function") throw new Error("EditorView 需要注入 useState");
@@ -3822,6 +5065,7 @@ ${confirmOverwriteText({
       const [changeType, setChangeType] = useState(null);
       const [envHint, setEnvHint] = useState(null);
       const [deletion, setDeletion] = useState(null);
+      const [leave, setLeave] = useState(null);
       const [configFilter, setConfigFilter] = useState("");
       const [scanGroupOptions, setScanGroupOptions] = useState({ ...DEFAULT_SCAN_GROUP_OPTIONS });
       const [scanCollapsed, setScanCollapsed] = useState([]);
@@ -3837,6 +5081,11 @@ ${confirmOverwriteText({
       }, [scanOpen]);
       const dialog = hooks.useRef?.(null);
       useEffect?.(() => {
+        if (state.saveError?.kind !== "duplicate") return;
+        const pane = dialog?.current?.querySelector(".rd-editor__right");
+        if (pane) pane.scrollTop = 0;
+      }, [state.saveError]);
+      useEffect?.(() => {
         setChangeType(null);
         setEnvHint(null);
       }, [selectedId]);
@@ -3848,6 +5097,7 @@ ${confirmOverwriteText({
         target2?.focus();
       };
       const restoreListFocus = hooks.useRef?.(false);
+      const leaveTrigger = hooks.useRef?.(null);
       const dismissDelete = () => {
         if (restoreListFocus) restoreListFocus.current = true;
         setDeletion(null);
@@ -3864,6 +5114,16 @@ ${confirmOverwriteText({
       }, []);
       useEffect?.(() => {
         const root = dialog?.current;
+        if (leave) {
+          root?.querySelector('[data-role="editor-leave-cancel"]')?.focus();
+          return;
+        }
+        if (leaveTrigger?.current && !busy) {
+          const trigger = leaveTrigger.current;
+          leaveTrigger.current = null;
+          if (trigger.isConnected) trigger.focus();
+          else focusSelected();
+        }
         if (!deletion && restoreListFocus?.current) {
           restoreListFocus.current = false;
           focusSelected();
@@ -3871,7 +5131,10 @@ ${confirmOverwriteText({
         if (menuOpen) root?.querySelector(".rd-editor__more-menu button:enabled")?.focus({ preventScroll: true });
         if (deletion) root?.querySelector('[data-role="editor-delete-cancel"]')?.focus();
         if (closeConfirm || reloadConfirm) root?.querySelector(".rd-editor-close-cancel, .rd-editor-reload-cancel")?.focus();
-      }, [menuOpen, closeConfirm, reloadConfirm, deletion]);
+      }, [menuOpen, closeConfirm, reloadConfirm, deletion, leave, busy]);
+      useEffect?.(() => {
+        if (selectedId === NEW_DRAFT_KEY) dialog?.current?.querySelector('[data-field="command"]')?.focus();
+      }, [selectedId]);
       useEffect?.(() => {
         if (!scanOpen) return void 0;
         const panel = dialog?.current?.querySelector(".rd-editor__scan");
@@ -3891,7 +5154,7 @@ ${confirmOverwriteText({
         if (!doc?.addEventListener) return void 0;
         const onKey = (event) => {
           if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
-          const root = scanOpen ? dialog?.current?.querySelector(".rd-editor__scan") : deletion ? dialog?.current?.querySelector(".rd-editor__delete") : dialog?.current;
+          const root = scanOpen ? dialog?.current?.querySelector(".rd-editor__scan") : deletion || leave ? dialog?.current?.querySelector('[role="alertdialog"]') : dialog?.current;
           if (event.key === "Tab" && root) {
             const tabbable = [...root.querySelectorAll("button:enabled, input:enabled, select:enabled, textarea:enabled, summary")].filter((node) => node.getClientRects().length && !node.closest("[hidden]"));
             const first = tabbable[0] ?? root;
@@ -3903,6 +5166,12 @@ ${confirmOverwriteText({
             return;
           }
           if (event.key !== "Escape") return;
+          if (leave) {
+            event.preventDefault();
+            event.stopPropagation();
+            setLeave(null);
+            return;
+          }
           if (event.target?.getAttribute?.("data-role") === "editor-config-filter") {
             event.preventDefault();
             event.stopPropagation();
@@ -3948,9 +5217,12 @@ ${confirmOverwriteText({
         };
         doc.addEventListener("keydown", onKey, true);
         return () => doc.removeEventListener("keydown", onKey, true);
-      }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, changeType, selectedId, configFilter, scanOpen, scanBusy, onScanClose, onScanFilter]);
+      }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, leave, changeType, selectedId, configFilter, scanOpen, scanBusy, onScanClose, onScanFilter]);
       const draft = selectedId === null ? void 0 : state.drafts.get(selectedId);
       const disabled = busy === true || state.readOnly === true;
+      const recovering = state.readOnly && state.saveError?.kind === "duplicate";
+      const textProps = recovering ? { readOnly: true } : { disabled };
+      const readOnlyHint = recovering ? "请重新打开编辑器核对复制结果" : ".vscode 目录不可写";
       const rows = [...state.drafts.entries()].map(([id, value]) => {
         const row = rowOf(value);
         return { id, row: { ...row, label: row.label?.trim() || value.command?.trim() || (value.configId == null ? "新建配置" : "未命名配置") } };
@@ -3988,26 +5260,18 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         }
         const instance = sdks.find((item) => item.sdkId === sdkId);
         if (instance === void 0) return;
-        const matched = profiles.find((item) => item.id === (instance.type || "generic"));
-        if (matched && draft?.sdkProfileId !== matched.id) {
-          const run = resolveSdkCommand(matched, "run", {});
-          applyEditTo({ sdkId, targetId: instance.targetId ?? null, sdkProfileId: matched.id, sdkValues: {}, command: run.ok ? run.command : "", args: run.ok ? run.args : [] });
-          return;
-        }
         applyEditTo({ sdkId, targetId: instance.targetId ?? null });
       };
       const target = state.targets?.find((item) => item.targetId === (sdkInstance ? sdkInstance.targetId : draft?.targetId));
-      const lifecycleProfile = profile && profile.build ? profile : null;
       const fieldError = fieldErrorOf(state.saveError);
       const sectionNodes = SECTION_TITLES.map(([section, title]) => {
         const folded = section === "list" || section === "lifecycle";
         const children = folded ? [h("summary", { key: `section-title-${section}`, className: "rd-editor__section-title" }, title)] : [];
-        const fields = section === "task" ? ["label", "sdkId", "command", "args", "options.cwd", "options.env"] : section === "lifecycle" ? ["build"] : FIELDS_OF_SECTION[section];
+        const fields = section === "task" ? ["label", "sdkId", "command", "args", "options.cwd", "options.env"] : FIELDS_OF_SECTION[section];
         for (const field of fields) {
           if (field === "sdkId") {
-            const sdkKnown = draft?.sdkId ? sdks.some((item) => item.sdkId === draft.sdkId) : false;
-            const systemTargets = systemTargetSuggestionsOf(state);
-            const targetLabels = new Map(targetSuggestionsOf(state).map((item) => [item.value, item.label]));
+            const systemTargets = targetSuggestionsOf(state);
+            const sdkKnown = sdkInstance && (!sdkInstance.targetId || systemTargets.some((item) => item.value === sdkInstance.targetId));
             if (profiles.length || draft?.sdkProfileId) {
               children.push(h(
                 "label",
@@ -4067,8 +5331,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
                   h("option", { key: "local-default", value: "" }, "本机默认环境"),
                   ...sdks.filter((item) => !item.targetId).map((item) => h("option", { key: item.sdkId, value: item.sdkId }, sdkEnvironmentLabel(item, state)))
                 ]),
-                ...systemTargets.map((item) => h("optgroup", { key: `env:${item.value}`, label: targetLabels.get(item.value) ?? item.label }, [
-                  h("option", { key: `__system:${item.value}`, value: `__system:${item.value}` }, "使用该环境默认工具链"),
+                ...systemTargets.map((item) => h("optgroup", { key: `env:${item.value}`, label: item.label }, [
+                  h("option", { key: `__system:${item.value}`, value: `__system:${item.value}` }, `${item.label} · 默认工具链`),
                   ...sdks.filter((sdk) => sdk.targetId === item.value).map((sdk) => h("option", { key: sdk.sdkId, value: sdk.sdkId }, sdkEnvironmentLabel(sdk, state)))
                 ])),
                 draft?.sdkId && !sdkKnown ? h("option", { key: "__stale", disabled: true, value: draft.sdkId }, `实例不可用：${draft.sdkId}（保留待修复）`) : null,
@@ -4076,8 +5340,20 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
               ),
               envHint !== null && envHint.selectedId === selectedId ? h("span", { key: "env-hint", className: "rd-editor__field-help", "data-role": "manage-environments-hint", role: "status" }, ENV_MANAGE_HINT) : null
             ));
+            if (draft && typeof onProjectMapping === "function") {
+              const unavailable = state.settingsCorrupted || (draft.sdkId ? !sdkKnown : draft.targetId && !target);
+              const blocked = !draft.configId || state.dirty || state.draftDirty ? "请先保存当前运行配置。" : unavailable ? "请重新选择可用的运行环境和 SDK。" : disabled ? "当前配置不可编辑。" : null;
+              children.push(h(ProjectPlan, {
+                key: JSON.stringify([state.workspace?.id, selectedId, target?.targetId, state.revision, blocked]),
+                config: draft,
+                target,
+                blocked,
+                onChange: onProjectMapping
+              }));
+            }
             if (target?.type === "ssh" || target?.type === "docker-remote") {
-              children.push(h(ProjectMappingPanel, { key: `project:${selectedId}:${target.targetId}`, target, cwd: draft?.cwd ?? "", onChange: onProjectMapping, onRefreshCatalog }));
+              const stepCwds = (draft?.hooks ?? []).map((step) => step.cwd).filter(Boolean);
+              children.push(h(ProjectMappingPanel, { key: `project:${selectedId}:${target.targetId}`, target, cwd: draft?.cwd ?? "", stepCwds, onChange: onProjectMapping, onRefreshCatalog }));
             }
             if (draft?.sdkId && !sdkKnown) {
               children.push(h(
@@ -4094,11 +5370,20 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             }
             if (profile) {
               const resolved = resolveSdkCommand(profile, "run", draft.sdkValues);
+              if (isSyncProfile(profile)) {
+                const error = syncTargetError(profile, target);
+                children.push(h(
+                  "span",
+                  { key: "sync-help", className: error ? "rd-editor__field-error" : "rd-editor__field-help" },
+                  error ?? "在本机使用系统 SSH 同步，不读取看板密码。保存后可在远程配置的「启动前」引用。请核对源目录和排除项，不自动应用 Git 忽略规则。"
+                ));
+              }
               children.push(h(SdkFields, {
                 key: `sdk:${selectedId}:${profile.id}`,
                 profile,
                 values: draft.sdkValues,
                 disabled,
+                textProps,
                 onChange: (values) => updateTemplate(profile, values)
               }));
               if (!resolved.ok) children.push(h(
@@ -4111,24 +5396,12 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           if (draft?.sdkProfileId && (field === "command" || field === "args")) continue;
           if (field === "sdkId") continue;
           if (field === "options.env") {
-            children.push(h(EnvironmentField, { key: `env:${selectedId}`, draft: draft ?? {}, disabled, fieldError, onEdit: applyEditTo }));
+            children.push(h(EnvironmentField, { key: `env:${selectedId}`, draft: draft ?? {}, disabled, textProps, fieldError, onEdit: applyEditTo }));
             continue;
           }
-          if (field === "build") {
-            const buildEditor = draft?.build || !profile ? h(
-              "div",
-              { key: "manual-build", className: "rd-editor__legacy-build" },
-              h("span", { key: "help", className: "rd-editor__field-help" }, BUILD_HELP),
-              ...BUILD_FIELDS.map((sub) => h(Field, {
-                key: `field-${section}:${sub}`,
-                draft: draft ?? {},
-                field: sub,
-                disabled,
-                fieldError,
-                placeholder: placeholderOf(sub),
-                onEdit: applyEditTo
-              }))
-            ) : null;
+          if (field === "hooks") {
+            children.push(h("span", { key: "hooks-help", className: "rd-editor__field-help" }, HOOKS_HELP));
+            if (fieldError?.parameter === "hooks") children.push(h("span", { key: "hooks-error", className: "rd-editor__field-error", role: "alert" }, fieldError.text));
             children.push(h(RunHooks, {
               key: `hooks:${selectedId}`,
               draft: draft ?? {},
@@ -4138,9 +5411,9 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
                 name: item.label,
                 targetId: item.targetId
               })),
-              profile: lifecycleProfile,
+              profile,
               disabled,
-              buildEditor,
+              textProps,
               onEdit: applyEditTo
             }));
             continue;
@@ -4150,22 +5423,39 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             draft: draft ?? {},
             field,
             disabled,
+            textProps,
             fieldError,
             placeholder: field === "options.cwd" && target && target.type !== "local" ? `${target.name ?? target.type} 内的目录，如 /app` : placeholderOf(field),
             suggestions: [],
             onEdit: applyEditTo
           }));
         }
-        const invalid = fieldError != null && children.some((child) => child?.props?.field === fieldError.parameter || BUILD_FIELDS.includes(child?.props?.field) && fieldError.parameter === "build");
+        const invalid = fieldError != null && fields.includes(fieldError.parameter);
         return h(folded ? "details" : "div", { key: `section-${section}`, className: "rd-editor__section", "data-section": section, ...folded && invalid && { open: true } }, children);
       });
       const icon = (name) => hooks.toolIcon?.(name);
       const persisted = draft?.configId != null;
       const selectedLabel = rows.find((item) => item.id === selectedId)?.row.label ?? "";
-      const create = () => {
-        onCreate?.();
-        dialog?.current?.querySelector('[data-field="command"]')?.focus();
+      const saveAction = state.mode === "create" ? SAVE_ACTION.CREATE : SAVE_ACTION.UPDATE;
+      const switchTo = (id) => {
+        if (id === NEW_DRAFT_KEY) onCreate?.();
+        else onSelect(id);
       };
+      const requestSwitch = (id, trigger) => {
+        if (busy || leave) return false;
+        if (id === selectedId && id !== NEW_DRAFT_KEY) return true;
+        setCloseConfirm(false);
+        setReloadConfirm(false);
+        if (state.draftDirty) {
+          setMenuOpen(null);
+          if (leaveTrigger) leaveTrigger.current = trigger ?? dialog?.current?.querySelector('[data-editor-action="new"]');
+          setLeave({ id, label: id === NEW_DRAFT_KEY ? "新建配置" : rows.find((item) => item.id === id)?.row.label });
+          return false;
+        }
+        switchTo(id);
+        return true;
+      };
+      const create = () => requestSwitch(NEW_DRAFT_KEY);
       const remove = () => setDeletion({ id: selectedId, name: state.configs?.find((item) => item.configId === selectedId)?.label || selectedLabel, persisted });
       const copy = () => onDuplicate(selectedId);
       const scanReason = scanDisabledReason({ dirty: state.dirty === true, readOnly: state.readOnly === true, busy: busy === true, scanBusy });
@@ -4224,9 +5514,10 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             className: "rd-editor__switch",
             value: selectedId ?? "",
             "aria-label": "切换配置",
+            disabled: busy,
             onChange: (event) => {
               setConfigFilter("");
-              onSelect(event.currentTarget.value);
+              requestSwitch(event.currentTarget.value, event.currentTarget);
             }
           }, rows.map(({ id, row }) => h("option", { key: id, value: id }, row.label || "未命名配置"))) : null,
           h("span", { key: "title", className: "rd-editor__title", title: state.workspace?.path ?? "" }, "运行配置"),
@@ -4235,7 +5526,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             className: "rd-icon-button",
             type: "button",
             "data-editor-action": action.id,
-            title: action.id === "scan" ? action.hint ?? action.label : state.readOnly ? ".vscode 目录不可写" : action.label,
+            title: action.hint ?? (state.readOnly ? readOnlyHint : action.label),
             "aria-label": action.label,
             disabled: disabled || action.blocked,
             onClick: action.run
@@ -4325,7 +5616,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             onContextMenu: (event) => {
               event.preventDefault();
               if (disabled) return;
-              if (selectedId !== id) onSelect(id);
+              if (selectedId !== id && !requestSwitch(id, event.currentTarget.querySelector("button"))) return;
               setMenuOpen("list");
             },
             onDragStart: (event) => {
@@ -4354,12 +5645,20 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             className: "rd-editor__row-label",
             "aria-pressed": id === selectedId ? "true" : "false",
             title: row.hidden ? `${row.label}（已隐藏）` : row.label,
-            onClick: () => onSelect(id)
+            disabled: busy,
+            onClick: (event) => {
+              if (selectedId !== id) requestSwitch(id, event.currentTarget);
+            }
           }, row.label),
           row.hidden ? h("span", { className: "rd-editor__hidden", title: "已隐藏" }, icon("hidden")) : null
         ));
       }
       const rightChildren = [];
+      if (state.cleanupNotice) rightChildren.push(h("div", {
+        key: "cleanup",
+        className: "rd-editor__banner",
+        role: "alert"
+      }, state.cleanupNotice));
       if (banner !== null) {
         rightChildren.push(bannerNodeOf(h, {
           banner,
@@ -4413,7 +5712,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             onClick: () => state.dirty === true ? setCloseConfirm(true) : onClose?.()
           }, icon("close") ?? "×"),
           menu("detail", [
-            { id: "save", label: "保存", glyph: "save", run: () => onSave(state.mode === "create" ? SAVE_ACTION.CREATE : SAVE_ACTION.UPDATE) },
+            { id: "save", label: "保存", glyph: "save", run: () => onSave(saveAction) },
             ...persisted ? [listActions[2]] : []
           ])
         ]));
@@ -4425,7 +5724,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           type: "button",
           className: "rd-button rd-button-primary rd-editor-save",
           disabled: disabled || draft === void 0,
-          onClick: () => onSave(state.mode === "create" ? SAVE_ACTION.CREATE : SAVE_ACTION.UPDATE)
+          onClick: () => onSave(saveAction)
         }, busy === true ? "保存中" : "保存"),
         h("button", {
           key: "cancel",
@@ -4490,8 +5789,46 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         onSelectGroup: onScanGroupToggle
       }) : null;
       return h("div", { key: "dialog", ref: dialog, tabIndex: -1, className: "rd-editor", role: "dialog", "aria-modal": true, "aria-label": "配置编辑器" }, [
-        h("div", { key: "left", inert: deletion || scanNode ? true : void 0, className: "rd-editor__left" }, leftChildren),
-        h("div", { key: "right", inert: deletion || scanNode ? true : void 0, className: "rd-editor__right" }, rightChildren),
+        h("div", { key: "left", inert: deletion || leave || scanNode ? true : void 0, className: "rd-editor__left" }, leftChildren),
+        h("div", { key: "right", inert: deletion || leave || scanNode ? true : void 0, className: "rd-editor__right" }, rightChildren),
+        leave ? h(
+          "div",
+          { key: "leave", className: "rd-editor__shade" },
+          h(
+            "div",
+            { className: "rd-editor__delete rd-editor__leave", role: "alertdialog", "aria-modal": true, "aria-labelledby": "rd-leave-title", "aria-describedby": "rd-leave-note" },
+            h("strong", { id: "rd-leave-title" }, `「${selectedLabel}」有未保存的改动`),
+            h("div", { id: "rd-leave-note" }, `切换到「${leave.label}」前，是否保存当前配置？`),
+            h(
+              "div",
+              { className: "rd-confirm__actions" },
+              h("button", {
+                type: "button",
+                className: "rd-button rd-button-primary",
+                disabled,
+                onClick: () => {
+                  setLeave(null);
+                  onSave(saveAction, leave.id);
+                }
+              }, "保存并切换"),
+              h("button", {
+                type: "button",
+                className: "rd-button rd-editor__discard",
+                disabled: busy,
+                onClick: () => {
+                  setLeave(null);
+                  switchTo(leave.id);
+                }
+              }, "放弃并切换"),
+              h("button", {
+                type: "button",
+                className: "rd-button",
+                "data-role": "editor-leave-cancel",
+                onClick: () => setLeave(null)
+              }, "取消")
+            )
+          )
+        ) : null,
         deletion ? h(
           "div",
           { key: "delete", className: "rd-editor__shade" },
@@ -4499,7 +5836,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             "div",
             { className: "rd-editor__delete", role: "alertdialog", "aria-modal": true, "aria-labelledby": "rd-delete-title", "aria-describedby": "rd-delete-note" },
             h("strong", { id: "rd-delete-title" }, `${deletion.persisted ? "删除配置" : "丢弃草稿"}「${deletion.name}」？`),
-            h("div", { id: "rd-delete-note" }, deletion.persisted ? "确认后立即删除配置和关联任务，不会停止正在运行的实例。此操作无法撤销。" : "尚未保存的内容将丢失，不会删除已有配置。"),
+            h("div", { id: "rd-delete-note" }, deletion.persisted ? "确认后立即删除配置、关联任务和已结束的运行记录；仍活动的任务会保留，不会停止正在运行的实例。此操作无法撤销。" : "尚未保存的内容将丢失，不会删除已有配置。"),
             deletion.error ? h("div", { role: "alert", className: "rd-editor__field-error" }, deletion.error) : null,
             h(
               "div",
@@ -4531,8 +5868,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     const line = String(text3 ?? "").replace(/\r$/u, "");
     return NODE_DEP0190_WARNING.test(line) === true || NODE_TRACE_HINT.test(line) === true;
   }
-  function visibleLogLinesOf(lines) {
-    return (lines ?? []).filter((line) => isLogNoiseText(line?.text) === false);
+  function visibleLogLinesOf(lines2) {
+    return (lines2 ?? []).filter((line) => isLogNoiseText(line?.text) === false);
   }
 
   // src/search-match.mjs
@@ -4695,13 +6032,13 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   });
   var INITIAL_QUERY = Object.freeze({ pattern: "", ...DEFAULT_OPTIONS });
   var NO_HIT = Object.freeze({ index: 0, total: 0, hit: null });
-  function computeHits({ lines = [], pattern = "", options = DEFAULT_OPTIONS, clearedView = false, anchor = null }) {
+  function computeHits({ lines: lines2 = [], pattern = "", options = DEFAULT_OPTIONS, clearedView = false, anchor = null }) {
     const compiled = clearedView === true || pattern.trim() === "" ? null : compilePattern({ pattern, ...optionsOf(options) });
     if (compiled === null || compiled.ok === false) return { hits: [], byLine: /* @__PURE__ */ new Map(), rawByLine: /* @__PURE__ */ new Map(), total: 0, index: 0, hit: null };
     const hits = [];
     const byLine = /* @__PURE__ */ new Map();
     const rawByLine = /* @__PURE__ */ new Map();
-    for (const row of lines ?? []) {
+    for (const row of lines2 ?? []) {
       const raw = String(row?.text ?? "");
       const { text: text3, toRaw } = stripAnsiWithMap(raw);
       if (text3 === "") continue;
@@ -4818,8 +6155,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
        * 第 7 项按内容坐标取值:原命中仍在就保持不动,不在了先取之后最近的一处,再没有才取之前最近的一处。
        * 重算本身不滚动视口。
        */
-      recount({ lines = [], clearedView = false } = {}) {
-        view = { lines, clearedView: clearedView === true };
+      recount({ lines: lines2 = [], clearedView = false } = {}) {
+        view = { lines: lines2, clearedView: clearedView === true };
         return settle();
       },
       // 把第 7 项设到某一处(1 起);0 表示「有命中但没有当前命中」
@@ -5664,13 +7001,15 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         const fields = draft.fields.map((field, at) => at === index ? { ...field, ...patch } : field);
         editDraft2({ fields });
       };
-      const moveField = (index, delta) => {
-        const target = index + delta;
-        if (target < 0 || target >= draft.fields.length) return;
-        const fields = [...draft.fields];
-        [fields[index], fields[target]] = [fields[target], fields[index]];
-        editDraft2({ fields });
-      };
+      const builtin = profiles.some((item) => item.id === selectedId && item.builtin);
+      const grip = useDraftSort({
+        h,
+        hooks,
+        draft,
+        items: draft?.fields ?? [],
+        disabled: builtin || busy,
+        onSort: (fields) => editDraft2({ fields })
+      });
       const fieldRow = (field, index) => {
         const required = field.requiredFor ?? [];
         const detail = [];
@@ -5701,12 +7040,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         if (field.type === "switch") {
           detail.push(textField(field.args ?? "", (value) => updateField(index, { args: value }), "开关参数片段", `${field.key}-args`, `sdk-field-${index}-args`, "开启时输出的参数"));
         }
-        const tools = h("div", { key: "tools", className: "rd-field-row" }, [
-          h("button", { key: "remove-field", type: "button", className: "rd-button", "data-settings": `sdk-field-${index}-remove`, onClick: () => editDraft2({ fields: draft.fields.filter((_, at) => at !== index) }) }, "删除字段"),
-          h("button", { key: "up", type: "button", className: "rd-button", disabled: index === 0, "data-settings": `sdk-field-${index}-up`, onClick: () => moveField(index, -1) }, "上移"),
-          h("button", { key: "down", type: "button", className: "rd-button", disabled: index === draft.fields.length - 1, "data-settings": `sdk-field-${index}-down`, onClick: () => moveField(index, 1) }, "下移")
-        ]);
-        return h("div", { key: field.key, className: "rd-sdk-field", "data-sdk-field-key": field.key }, [
+        return h("div", { key: field.key, className: "rd-sdk-field rd-sort-item", "data-sdk-field-key": field.key }, [
+          grip(index, field.name || field.id || "未命名字段"),
           h("div", { key: "row", className: "rd-field-row" }, [
             textField(field.id, (value) => updateField(index, { id: value }), "字段名", `${field.key}-id`, `sdk-field-${index}-id`, "稳定 ID"),
             textField(field.name, (value) => updateField(index, { name: value }), "显示名称", `${field.key}-name`, `sdk-field-${index}-name`),
@@ -5714,10 +7049,9 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             switchField(field.optional === true, (value) => updateField(index, { optional: value }), "可选", `${field.key}-optional`, `sdk-field-${index}-optional`)
           ]),
           ...detail,
-          tools
+          h("button", { key: "remove-field", type: "button", className: "rd-button", "data-settings": `sdk-field-${index}-remove`, onClick: () => editDraft2({ fields: draft.fields.filter((_, at) => at !== index) }) }, "删除字段")
         ]);
       };
-      const builtin = profiles.some((item) => item.id === selectedId && item.builtin);
       const listRows = profiles.length === 0 ? h("div", { key: "empty", className: "rd-empty", "data-settings": "sdk-profiles-empty" }, loaded ? "还没有 SDK 类型定义" : "加载中…") : h("ul", { key: "rows", className: "rd-settings-list", "data-settings": "sdk-profiles-list" }, profiles.map((profile) => h("li", { key: profile.id, className: "rd-settings-item", "data-profile-id": profile.id, "aria-current": profile.id === selectedId ? "true" : void 0 }, [
         h("button", {
           key: "pick",
@@ -5816,537 +7150,6 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     return `${base}-${index}`;
   };
 
-  // src/client-docker-servers.js
-  var selectionOptions = (candidates, current) => {
-    const list2 = [];
-    for (const value of [...candidates, current]) {
-      const text3 = typeof value === "string" ? value.trim() : "";
-      if (text3 !== "" && list2.includes(text3) === false) list2.push(text3);
-    }
-    return list2;
-  };
-  var DOCKER_TARGET_TYPE = "docker";
-  var SSH_AUTH_PASSWORD = "password";
-  var SSH_AUTH_KEY = "key";
-  var SSH_AUTH_AGENT = "agent";
-  var SSH_AUTH_MODES = Object.freeze([SSH_AUTH_KEY, SSH_AUTH_PASSWORD, SSH_AUTH_AGENT]);
-  var SSH_AUTH_LABELS = Object.freeze({
-    [SSH_AUTH_PASSWORD]: "密码",
-    [SSH_AUTH_KEY]: "密钥",
-    [SSH_AUTH_AGENT]: "ssh-agent"
-  });
-  var SSH_PORT_DEFAULT = 22;
-  var SSH_PORT_MIN = 1;
-  var SSH_PORT_MAX = 65535;
-  var FINGERPRINT_IDENTITY_KEYS = Object.freeze(["sshHost", "port", "username"]);
-  var TEST_INVALIDATING_KEYS = Object.freeze(["auth", "sshHost", "port", "username", "password", "identityFile", "certificateFile"]);
-  var SSH_AUTH_HINTS = Object.freeze({
-    [SSH_AUTH_PASSWORD]: "密码由 DSH 宿主凭据服务保管；首次连接先核对主机指纹；保存后留空可复用。",
-    [SSH_AUTH_KEY]: "私钥和证书须位于 DSH 所在主机。加密私钥请先用 ssh-agent 解锁。",
-    [SSH_AUTH_AGENT]: "凭据来自 DSH 所在主机的 ssh-agent，主机由系统 OpenSSH 按已知主机校验。"
-  });
-  function sshAuthOf(server) {
-    const auth = server?.auth;
-    return SSH_AUTH_MODES.includes(auth) ? auth : SSH_AUTH_KEY;
-  }
-  function usesHostConfig(draft) {
-    return sshAuthOf(draft) === SSH_AUTH_KEY && ["username", "port", "identityFile", "certificateFile"].every((field) => String(draft?.[field] ?? "").trim() === "");
-  }
-  function sshPortPayloadOf(text3) {
-    const raw = String(text3 ?? "").trim();
-    if (raw === "") return SSH_PORT_DEFAULT;
-    const port = Number(raw);
-    if (Number.isInteger(port) === false || port < SSH_PORT_MIN || port > SSH_PORT_MAX) return null;
-    return port;
-  }
-  function dockerServersOf(reply) {
-    if (reply?.ok !== true || Array.isArray(reply.servers) === false) return [];
-    return reply.servers.filter((item) => item !== null && typeof item === "object" && typeof item.serverId === "string" && item.serverId.trim() !== "");
-  }
-  function dockerServerOptions(servers, current) {
-    const candidates = (Array.isArray(servers) ? servers : []).filter((item) => item !== null && typeof item === "object" && typeof item.serverId === "string").map((item) => item.serverId);
-    return selectionOptions(candidates, current);
-  }
-  function serverDetails(server) {
-    const name = String(server.name ?? "").trim() || server.serverId;
-    const host = server.transport === "ssh" ? String(server.sshHost ?? "").trim() : "";
-    const address = server.username ? `${String(server.username).trim()}@${host}:${Number(server.port) || SSH_PORT_DEFAULT}` : host;
-    return { name, detail: host ? `SSH ${address}` : "" };
-  }
-  function dockerServerLabelOf(server) {
-    if (server === null || typeof server !== "object") return "";
-    const { name, detail } = serverDetails(server);
-    return detail ? `${name} · ${detail}` : name;
-  }
-  function dockerServerDraftOf(server) {
-    const row = server !== null && typeof server === "object" ? server : {};
-    return {
-      name: typeof row.name === "string" ? row.name : "",
-      auth: sshAuthOf(row),
-      sshHost: typeof row.sshHost === "string" ? row.sshHost : "",
-      port: typeof row.port === "number" ? String(row.port) : "",
-      username: typeof row.username === "string" ? row.username : "",
-      password: "",
-      passwordConfigured: row.passwordConfigured === true,
-      identityFile: typeof row.identityFile === "string" ? row.identityFile : "",
-      certificateFile: typeof row.certificateFile === "string" ? row.certificateFile : "",
-      hostFingerprint: typeof row.hostFingerprint === "string" ? row.hostFingerprint : ""
-    };
-  }
-  function dockerServerPayloadOf(draft) {
-    const name = String(draft?.name ?? "").trim();
-    const sshHost = String(draft?.sshHost ?? "").trim();
-    const auth = sshAuthOf(draft);
-    if (usesHostConfig(draft)) return { name, transport: "ssh", sshHost };
-    const server = { name, transport: "ssh", sshHost, auth, username: String(draft?.username ?? "").trim(), port: sshPortPayloadOf(draft?.port) ?? SSH_PORT_DEFAULT };
-    if (auth === SSH_AUTH_PASSWORD) {
-      const password = draft?.password;
-      if (typeof password === "string" && password !== "") server.password = password;
-      const fingerprint = String(draft?.hostFingerprint ?? "").trim();
-      if (fingerprint !== "") server.hostFingerprint = fingerprint;
-      return server;
-    }
-    if (auth !== SSH_AUTH_KEY) return server;
-    const identityFile = String(draft?.identityFile ?? "").trim();
-    if (identityFile !== "") server.identityFile = identityFile;
-    const certificateFile = String(draft?.certificateFile ?? "").trim();
-    if (certificateFile !== "") server.certificateFile = certificateFile;
-    return server;
-  }
-  function dockerServerValidationOf(draft, { requireTrustedFingerprint = true } = {}) {
-    const name = String(draft?.name ?? "").trim();
-    if (name === "") return { ok: false, field: "name", text: "请先填写服务器名称" };
-    const auth = sshAuthOf(draft);
-    const sshHost = String(draft?.sshHost ?? "").trim();
-    if (sshHost === "") return { ok: false, field: "sshHost", text: "请先填写主机名或 IP" };
-    if (usesHostConfig(draft)) return { ok: true };
-    if (sshPortPayloadOf(draft?.port) === null) return { ok: false, field: "port", text: `端口必须是 ${SSH_PORT_MIN} 到 ${SSH_PORT_MAX} 的整数` };
-    if (String(draft?.username ?? "").trim() === "") return { ok: false, field: "username", text: "请先填写用户名" };
-    if (auth === SSH_AUTH_PASSWORD) {
-      const password = draft?.password;
-      if ((typeof password !== "string" || password === "") && draft?.passwordConfigured !== true) return { ok: false, field: "password", text: "请先填写密码" };
-      if (requireTrustedFingerprint === true && String(draft?.hostFingerprint ?? "").trim() === "") return { ok: false, field: "hostFingerprint", text: "请先测试连接并信任主机指纹" };
-      return { ok: true };
-    }
-    if (auth === SSH_AUTH_KEY && String(draft.certificateFile ?? "").trim() && !String(draft.identityFile ?? "").trim()) return { ok: false, field: "identityFile", text: "使用证书时请填写配套的私钥路径" };
-    return { ok: true };
-  }
-  var SSH_FAILURE_TEXT = Object.freeze({
-    "host-key-changed": "主机指纹与已信任的不一致，连接已被拒绝。若确认服务器重装过，请删除该服务器后重新添加并核对新指纹",
-    "ssh-auth-failed": "SSH 认证失败，请检查用户名、密码或密钥",
-    "ssh-unreachable": "无法连到主机，请检查地址、端口与网络",
-    "docker-missing": "远程主机上没有可用的 Docker，请先安装并启动 Docker",
-    "credentials-unavailable": "宿主凭据服务不可用或没有已保存的密码，请重新填写密码后再测试",
-    "invalid-password": "密码不合法",
-    "host-key-unknown": "系统 OpenSSH 尚未信任该主机，请先在 DSH 所在主机手动 ssh 登录一次并确认指纹",
-    "identity-file-unreadable": "私钥文件不可读，请确认它是 DSH 所在主机上的有效路径且当前用户有读取权限",
-    "certificate-file-unreadable": "证书文件不可读，请确认它是 DSH 所在主机上的有效路径且当前用户有读取权限",
-    "ssh-agent-unavailable": "ssh-agent 不可用，请先在 DSH 所在主机启动 ssh-agent 并用 ssh-add 加入密钥",
-    "ssh-execution-unavailable": "SSH 已连接，请检查远端项目目录和权限。直连运行需要 Linux、Python 3.8 以上和可写的 /tmp",
-    "invalid-ssh-host": "主机地址不合法",
-    "invalid-port": "端口不合法",
-    "invalid-username": "用户名不合法",
-    "invalid-identity-file": "私钥路径不合法",
-    "invalid-certificate-file": "证书路径不合法",
-    "server-not-found": "所选 Docker 服务器不存在，请重新选择",
-    "server-in-use": "Docker 服务器仍被目标引用，暂不能删除"
-  });
-  function dockerServerFailureText(reply) {
-    const field = reply?.field;
-    if (field === "name") return "服务器名称不合法";
-    if (field === "sshHost") return "主机名或 IP 不合法";
-    if (field === "username") return "用户名不合法";
-    if (field === "identityFile") return "请填写有效的私钥路径";
-    if (field === "certificateFile") return "请填写有效的证书路径";
-    const reason = typeof reply?.reason === "string" ? reply.reason.trim() : "";
-    return SSH_FAILURE_TEXT[reason] ?? "Docker 服务器操作失败，请重试";
-  }
-  function dockerTargetPayloadOf(draft) {
-    const payload = { type: DOCKER_TARGET_TYPE };
-    for (const key of ["name", "serverId", "image", "ports", "volumes"]) {
-      const value = draft?.[key];
-      if (Array.isArray(value)) {
-        if (value.length > 0) payload[key] = value;
-        continue;
-      }
-      if (typeof value !== "string") continue;
-      const text3 = value.trim();
-      if (text3 !== "") payload[key] = text3;
-    }
-    return payload;
-  }
-  function createDockerServers({ h, hooks, request, toolIcon }) {
-    const { useState, useCallback, useRef } = hooks;
-    const field = (key, label, value, onChange, options = {}) => h("label", { key, className: "rd-field", title: options.title ?? "" }, [
-      h("span", { key: "label", className: "rd-field-label" }, label),
-      h("input", {
-        key: "input",
-        className: "rd-input",
-        value,
-        type: options.inputType,
-        inputMode: options.inputMode,
-        placeholder: options.placeholder ?? "",
-        disabled: options.disabled ?? false,
-        "data-settings": options.dataSettings,
-        onChange: (event) => onChange(event.target.value)
-      })
-    ]);
-    const ownServersOf = (reply) => Array.isArray(reply?.servers) ? dockerServersOf(reply) : null;
-    return function DockerServersManager({ servers: initialServers = [], selectedId = "", direct = false, onClose, onChanged, onSaved }) {
-      const initial = Array.isArray(initialServers) ? initialServers : [];
-      const visible = (items) => direct ? items.filter((item) => item.transport === "ssh") : items;
-      const choices = visible(initial);
-      const [servers, setServers] = useState(initial);
-      const [selected, setSelected] = useState(
-        choices.some((item) => item.serverId === selectedId) ? selectedId : choices[0]?.serverId ?? ""
-      );
-      const [draft, setDraft] = useState(() => dockerServerDraftOf(initial.find((item) => item.serverId === selected)));
-      const [editorOpen, setEditorOpen] = useState(false);
-      const [focusTick, setFocusTick] = useState(0);
-      const editorRef = useRef(null);
-      const openerRef = useRef(null);
-      const [testState, setTestState] = useState(null);
-      const [confirmRemove, setConfirmRemove] = useState(false);
-      const [busy, setBusy] = useState(false);
-      const [error, setError] = useState(null);
-      hooks.useEffect(() => {
-        setServers(initial);
-      }, [initialServers]);
-      hooks.useEffect(() => {
-        if (editorOpen) {
-          const editor = editorRef.current;
-          if (editor === null) return;
-          const first = editor.querySelector("input:not([disabled]), select:not([disabled]), textarea:not([disabled])");
-          const title = editor.querySelector(".rd-settings-editor__title");
-          (first ?? title ?? editor).focus();
-          return;
-        }
-        const opener = openerRef.current;
-        openerRef.current = null;
-        if (opener?.isConnected) opener.focus();
-      }, [editorOpen, focusTick]);
-      const [asEnvironment, setAsEnvironment] = useState(() => direct === true && initial.find((item) => item.serverId === selected)?.asEnvironment === true);
-      const builtin = direct === false && selected === "local";
-      const locked = builtin || selected !== "";
-      const reset = (serverId) => {
-        const found = servers.find((item) => item.serverId === serverId);
-        setConfirmRemove(false);
-        setSelected(serverId);
-        setDraft(dockerServerDraftOf(found));
-        setAsEnvironment(direct === true && found?.asEnvironment === true);
-        setTestState(null);
-        setError(null);
-      };
-      const pick = (serverId, opener = globalThis.document?.activeElement ?? null) => {
-        openerRef.current = opener;
-        reset(serverId);
-        setFocusTick((previous) => previous + 1);
-        setEditorOpen(true);
-        if (!direct) onChanged?.(servers, serverId);
-      };
-      const openNew = (opener = globalThis.document?.activeElement ?? null) => {
-        openerRef.current = opener;
-        reset("");
-        setFocusTick((previous) => previous + 1);
-        setEditorOpen(true);
-      };
-      const closeEditor = () => {
-        setConfirmRemove(false);
-        setTestState(null);
-        setError(null);
-        if (direct) reset(selected !== "" ? selected : visible(servers)[0]?.serverId ?? "");
-        setEditorOpen(false);
-      };
-      const submit = useCallback(async (run) => {
-        setBusy(true);
-        try {
-          await run();
-        } catch {
-          setError("操作失败，请检查网络或 DSH 服务后重试");
-        } finally {
-          setBusy(false);
-        }
-      }, []);
-      const edit = useCallback((patch) => {
-        setConfirmRemove(false);
-        setDraft((previous) => {
-          const identityChanged = FINGERPRINT_IDENTITY_KEYS.some((key) => patch[key] !== void 0 && patch[key] !== previous[key]);
-          const next = { ...previous, ...patch };
-          if (identityChanged) next.hostFingerprint = "";
-          return next;
-        });
-        if (TEST_INVALIDATING_KEYS.some((key) => patch[key] !== void 0)) setTestState(null);
-        setError(null);
-      }, []);
-      const switchAuth = useCallback((value) => {
-        edit({ auth: value, password: "", identityFile: "", certificateFile: "", hostFingerprint: "" });
-      }, [edit]);
-      const testConnection = useCallback(() => submit(async () => {
-        const valid = dockerServerValidationOf(draft, { requireTrustedFingerprint: false });
-        if (valid.ok !== true) {
-          setError(valid.text);
-          return;
-        }
-        const reply = await request("/docker-servers/test", {
-          method: "POST",
-          body: JSON.stringify(direct === true ? { server: dockerServerPayloadOf(draft), direct: true } : { server: dockerServerPayloadOf(draft) })
-        });
-        if (reply?.ok === true) {
-          setTestState({ stage: "ok", version: direct === true ? "" : String(reply.version ?? "") });
-          return;
-        }
-        if (reply?.reason === "host-key-changed") setDraft((previous) => ({ ...previous, hostFingerprint: "" }));
-        setTestState(reply?.reason === "host-key-untrusted" ? { stage: "untrusted", fingerprint: String(reply.hostFingerprint ?? "") } : { stage: "failed", text: dockerServerFailureText(reply) });
-      }), [request, draft, direct, submit]);
-      const trustFingerprint = useCallback(() => {
-        const fingerprint = testState?.stage === "untrusted" ? testState.fingerprint : "";
-        if (fingerprint === "") return;
-        setDraft((previous) => ({ ...previous, hostFingerprint: fingerprint }));
-        setTestState({ stage: "trusted", fingerprint });
-      }, [testState]);
-      const save = useCallback(() => submit(async () => {
-        const valid = dockerServerValidationOf(draft);
-        if (valid.ok !== true) {
-          setError(valid.text);
-          return;
-        }
-        const server = dockerServerPayloadOf(draft);
-        const saved = await request("/docker-servers", { method: "POST", body: JSON.stringify(direct === true ? { server, asEnvironment } : { server }) });
-        if (saved?.ok !== true) {
-          setError(dockerServerFailureText(saved));
-          return;
-        }
-        const list2 = ownServersOf(saved);
-        if (list2 === null) {
-          setError("服务器列表未返回，请重新打开管理器加载");
-          return;
-        }
-        setServers(list2);
-        const savedId = typeof saved.serverId === "string" && saved.serverId !== "" ? saved.serverId : selected || list2[0]?.serverId || "";
-        const found = list2.find((item) => item.serverId === savedId);
-        setSelected(savedId);
-        if (found === void 0) {
-          setDraft(dockerServerDraftOf({
-            ...server,
-            password: "",
-            passwordConfigured: draft.passwordConfigured === true || server.password !== void 0,
-            hostFingerprint: ""
-          }));
-          setTestState(null);
-        } else {
-          setDraft(dockerServerDraftOf(found));
-          setError(null);
-        }
-        onChanged?.(list2, savedId);
-        onSaved?.(savedId);
-      }), [request, draft, selected, submit, onChanged, onSaved, asEnvironment, direct]);
-      const remove = useCallback(() => submit(async () => {
-        if (selected === "") return;
-        const reply = await request(`/docker-servers?serverId=${encodeURIComponent(selected)}`, { method: "DELETE" });
-        if (reply?.ok !== true) {
-          setError(dockerServerFailureText(reply));
-          return;
-        }
-        const list2 = ownServersOf(reply);
-        if (list2 === null) {
-          setError("服务器列表未返回，请重新打开管理器加载");
-          return;
-        }
-        setServers(list2);
-        setSelected("");
-        setAsEnvironment(false);
-        setDraft(dockerServerDraftOf(null));
-        setTestState(null);
-        setError(null);
-        openerRef.current = null;
-        setEditorOpen(false);
-        onChanged?.(list2, "");
-      }), [request, selected, submit, onChanged]);
-      const listed = visible(servers);
-      const rows = listed.length === 0 ? h("div", { key: "empty", className: "rd-empty", "data-settings": "docker-servers-empty" }, direct ? "还没有 SSH 连接" : "还没有 Docker 服务器") : h(
-        "ul",
-        { key: "rows", className: "rd-settings-list rd-server-list", "data-settings": "docker-servers-list" },
-        listed.map((item) => {
-          const { name, detail } = serverDetails(item);
-          return h(
-            "li",
-            { key: item.serverId, "data-docker-server-id": item.serverId },
-            h(
-              "button",
-              {
-                type: "button",
-                className: "rd-server-row",
-                disabled: busy,
-                "data-settings": `docker-server-${item.serverId}`,
-                "aria-current": editorOpen && selected === item.serverId ? "true" : void 0,
-                "aria-expanded": editorOpen && selected === item.serverId ? "true" : "false",
-                "aria-controls": "rd-docker-server-editor",
-                onClick: (event) => pick(item.serverId, event.currentTarget)
-              },
-              toolIcon?.("console"),
-              h("span", { className: "rd-server-name" }, name),
-              detail && h("span", { className: "rd-settings-tag" }, detail)
-            )
-          );
-        })
-      );
-      const systemHost = locked && !builtin && usesHostConfig(draft);
-      const savedName = listed.find((item) => item.serverId === selected)?.name;
-      const authSelect = builtin ? null : h("label", { key: "auth", className: "rd-field" }, [
-        h("span", { key: "label", className: "rd-field-label" }, "认证方式"),
-        h("select", {
-          key: "select",
-          className: "rd-input",
-          value: draft.auth,
-          disabled: locked || busy,
-          "data-settings": "docker-server-auth",
-          onChange: (event) => switchAuth(event.target.value)
-        }, SSH_AUTH_MODES.map((mode) => h("option", { key: mode, value: mode }, SSH_AUTH_LABELS[mode])))
-      ]);
-      const connectFields = builtin ? [] : [
-        field("sshHost", "主机名或 IP", draft.sshHost, (value) => edit({ sshHost: value }), {
-          placeholder: "如 build.example.com",
-          disabled: locked || busy,
-          dataSettings: "docker-server-ssh-host"
-        })
-      ];
-      if (!builtin && !systemHost) {
-        connectFields.push(
-          field("port", "端口", draft.port, (value) => edit({ port: value }), { placeholder: usesHostConfig(draft) ? "使用 SSH 配置" : `默认 ${SSH_PORT_DEFAULT}`, inputMode: "numeric", disabled: locked || busy, dataSettings: "docker-server-port" }),
-          field("username", "用户名", draft.username, (value) => edit({ username: value }), { placeholder: usesHostConfig(draft) ? "留空使用 SSH 配置" : "登录用户名", disabled: locked || busy, dataSettings: "docker-server-username" })
-        );
-      }
-      if (draft.auth === SSH_AUTH_PASSWORD) {
-        connectFields.push(field("password", "密码", draft.password, (value) => edit({ password: value }), {
-          inputType: "password",
-          placeholder: draft.passwordConfigured ? "留空复用已保存的密码" : "",
-          disabled: busy,
-          dataSettings: "docker-server-password"
-        }));
-      }
-      if (!builtin && !systemHost && draft.auth === SSH_AUTH_KEY) {
-        connectFields.push(
-          field("identityFile", "私钥路径（可选）", draft.identityFile, (value) => edit({ identityFile: value }), { placeholder: "留空使用默认密钥", disabled: busy, dataSettings: "docker-server-identity-file" }),
-          field("certificateFile", "证书路径（可选）", draft.certificateFile, (value) => edit({ certificateFile: value }), { placeholder: "如 ~/.ssh/id_ed25519-cert.pub", disabled: busy, dataSettings: "docker-server-certificate-file" })
-        );
-      }
-      const testStatus = testState === null ? null : testState.stage === "ok" ? h("div", { key: "test-ok", className: "rd-settings-hint", "data-settings": "docker-server-test-ok" }, direct === true ? "SSH 已连接" : `连接成功 · Docker ${testState.version}`) : testState.stage === "untrusted" ? h("div", { key: "test-untrusted", className: "rd-warn", role: "alert", "data-settings": "docker-server-untrusted" }, [
-        h("div", { key: "text" }, "首次连接，请核对主机指纹与服务器端一致后再信任："),
-        h("div", { key: "fingerprint", className: "rd-settings-tag", "data-settings": "docker-server-fingerprint" }, testState.fingerprint),
-        h("button", { key: "trust", type: "button", className: "rd-button", disabled: busy, "data-settings": "docker-server-trust", onClick: trustFingerprint }, "信任指纹")
-      ]) : testState.stage === "trusted" ? h("div", { key: "test-trusted", className: "rd-settings-hint", "data-settings": "docker-server-trusted" }, `已信任指纹 ${testState.fingerprint}，请再次「测试连接」确认后保存`) : h("div", { key: "test-failed", className: "rd-warn", role: "alert", "data-settings": "docker-server-test-error" }, testState.text);
-      const editorTitle = builtin ? "本机连接" : selected !== "" ? "编辑连接" : "新建连接";
-      return h("div", { className: "rd-settings-management", "data-settings": "docker-servers" }, [
-        h("section", { key: "list", className: "rd-settings-column rd-settings-card" }, [
-          h("div", { key: "head", className: "rd-settings-section-head" }, [
-            h("div", { key: "heading", className: "rd-settings-heading" }, [
-              h("h3", { key: "title", tabIndex: -1, className: "rd-settings-title" }, direct === true ? "SSH 连接" : "Docker 服务器"),
-              h("span", { key: "count", className: "rd-settings-count" }, `${listed.length} 项`)
-            ]),
-            h("div", { key: "actions", className: "rd-settings-toolbar" }, [
-              direct === false ? h("button", {
-                key: "close-manager",
-                type: "button",
-                className: "rd-button",
-                disabled: busy,
-                "data-settings": "docker-manager-close",
-                onClick: () => onClose?.()
-              }, "关闭") : null,
-              h("button", {
-                key: "new",
-                type: "button",
-                className: editorOpen ? "rd-button" : "rd-button rd-button-primary",
-                disabled: busy,
-                "data-settings": "docker-server-new",
-                "aria-expanded": editorOpen ? "true" : "false",
-                "aria-controls": "rd-docker-server-editor",
-                onClick: (event) => openNew(event.currentTarget)
-              }, toolIcon?.("add") ?? "+", direct === true ? "新增连接" : "新增服务器")
-            ])
-          ]),
-          rows
-        ]),
-        h("section", {
-          key: "form",
-          id: "rd-docker-server-editor",
-          ref: editorRef,
-          tabIndex: -1,
-          className: "rd-settings-column rd-settings-editor",
-          "data-settings": "docker-server-editor",
-          "aria-label": editorTitle,
-          hidden: editorOpen === false
-        }, [
-          h("div", { key: "head", className: "rd-settings-editor__head" }, [
-            h("h3", { key: "title", tabIndex: -1, className: "rd-settings-editor__title" }, editorTitle),
-            h("button", {
-              key: "close",
-              type: "button",
-              className: "rd-icon-button",
-              title: "关闭连接编辑",
-              "aria-label": "关闭连接编辑",
-              disabled: busy,
-              "data-settings": "docker-server-editor-close",
-              "aria-controls": "rd-docker-server-editor",
-              onClick: closeEditor
-            }, toolIcon?.("close") ?? "关闭")
-          ]),
-          h("div", { key: "fields", className: "rd-server-fields", "data-auth": draft.auth }, [
-            field("name", "名称", draft.name, (value) => edit({ name: value }), { placeholder: "如 研发引擎", disabled: builtin || busy, dataSettings: "docker-server-name" }),
-            authSelect,
-            ...connectFields
-          ]),
-          h("div", { key: "note", className: "rd-settings-hint" }, builtin ? "本机连接由系统提供，不能编辑或删除。" : systemHost ? "使用系统 SSH 配置和默认密钥。" : SSH_AUTH_HINTS[draft.auth]),
-          // 连接即运行环境:勾选后可在任务/配置里直接选它,不勾只能作为 Docker 环境的承载连接
-          direct === true ? h("label", { key: "as-environment", className: "rd-switch rd-server-switch", title: "开启后可在任务中直接选择该连接，关闭时只能用于 Docker 环境" }, [
-            h("input", {
-              key: "check",
-              type: "checkbox",
-              role: "switch",
-              checked: asEnvironment,
-              disabled: busy,
-              "data-settings": "docker-server-as-environment",
-              onChange: (event) => {
-                setConfirmRemove(false);
-                setAsEnvironment(event.target.checked);
-              }
-            }),
-            h("span", { key: "track", className: "rd-switch__track" }, h("span", { className: "rd-switch__thumb" })),
-            h("span", { key: "text", className: "rd-switch__label" }, "作为运行目标")
-          ]) : null,
-          testStatus,
-          error === null ? null : h("div", { key: "error", className: "rd-warn", role: "alert", "data-settings": "docker-server-error" }, error),
-          confirmRemove ? h(
-            "div",
-            {
-              key: "confirm",
-              className: "rd-server-actions rd-server-confirm",
-              role: "alertdialog",
-              "aria-label": `删除连接 ${savedName}`,
-              onKeyDown: (event) => {
-                if (event.key === "Escape") {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  setConfirmRemove(false);
-                }
-              }
-            },
-            h("span", null, `确认删除连接「${savedName}」？`),
-            h("button", { type: "button", className: "rd-button", autoFocus: true, "data-settings": "docker-server-cancel-remove", onClick: () => setConfirmRemove(false) }, "取消"),
-            h("button", { type: "button", className: "rd-button", "data-settings": "docker-server-confirm-remove", onClick: () => {
-              setConfirmRemove(false);
-              void remove();
-            } }, "确认删除")
-          ) : h("div", { key: "actions", className: "rd-server-actions" }, [
-            h("button", { key: "remove", type: "button", className: "rd-button rd-delete", hidden: !savedName || builtin, disabled: busy || builtin || !savedName, "data-settings": "docker-server-remove", onClick: () => setConfirmRemove(true) }, toolIcon?.("trash"), "删除"),
-            h("button", { key: "test", type: "button", className: "rd-button", disabled: busy || builtin, "data-settings": "docker-server-test", onClick: () => void testConnection() }, "测试连接"),
-            h("button", { key: "cancel", type: "button", className: "rd-button", disabled: busy, "data-settings": "docker-server-close", onClick: closeEditor }, "取消"),
-            h("button", { key: "save", type: "button", className: "rd-button rd-button-primary", disabled: busy || builtin, "data-settings": "docker-server-save", onClick: () => void save() }, "保存")
-          ])
-        ])
-      ]);
-    };
-  }
-
   // src/client-settings-view.js
   var LOG_MEMORY_KEY = "logMemoryLimitMiB";
   var LOG_MEMORY_TITLE = "日志内存上限";
@@ -6384,6 +7187,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     wslc: ["image"],
     docker: ["serverId", "image"],
     "docker-local": ["image"],
+    "docker-wsl": ["distro", "image"],
     "docker-remote": ["sshHost", "image"]
   });
   var TARGET_FIELD_LABELS = Object.freeze({
@@ -6399,9 +7203,10 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     wslc: ["image"],
     docker: ["serverId", "image"],
     "docker-local": ["image"],
+    "docker-wsl": ["distro", "image"],
     "docker-remote": ["sshHost", "image"]
   });
-  var CONTAINER_TYPES = Object.freeze(["wslc", DOCKER_TARGET_TYPE, "docker-local", "docker-remote"]);
+  var CONTAINER_TYPES = Object.freeze(["wslc", DOCKER_TARGET_TYPE, "docker-local", "docker-wsl", "docker-remote"]);
   var isContainerType = (type) => CONTAINER_TYPES.includes(type);
   var TARGET_TYPE_LABELS = Object.freeze({
     local: "本机",
@@ -6410,6 +7215,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     wslc: "运行容器 · WSLC",
     docker: "运行容器",
     "docker-local": "运行容器 · 本机 Docker",
+    "docker-wsl": "运行容器 · WSL Docker",
     "docker-remote": "运行容器 · SSH"
   });
   var FIELD_PLACEHOLDERS = Object.freeze({
@@ -6428,24 +7234,25 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     wslc: ["image"],
     docker: ["serverId", "image"],
     "docker-local": ["image"],
+    "docker-wsl": ["distro", "image"],
     "docker-remote": ["sshHost", "image"]
   });
   var ENVIRONMENT_GROUPS = Object.freeze([
     // 远程服务器组直接展示 SSH 连接管理,不按目标类型过滤
     { id: "remote", title: "远程服务器", types: [] },
-    { id: "container", title: "容器", types: ["wslc", DOCKER_TARGET_TYPE, "docker-local", "docker-remote"] },
+    { id: "container", title: "容器", types: CONTAINER_TYPES },
     { id: "wsl", title: "WSL 发行版", types: ["wsl-bare"] }
   ]);
   var TARGET_DOCKER_SERVER_LABEL = Object.freeze({ wslc: "WSLC" });
   var trimmedText = (value) => typeof value === "string" ? value.trim() : "";
-  var windowsFilter = (data, windows) => (data?.targets ?? []).filter((item) => windows || !["wslc", "wsl-bare"].includes(item.type));
+  var windowsFilter = (data, windows) => (data?.targets ?? []).filter((item) => windows || !["wslc", "wsl-bare", "docker-wsl"].includes(item.type));
   function sdkTypeLabelOf(id, profiles = []) {
     const type = trimmedText(id);
     if (type === "" || type === GENERIC_SDK_TYPE) return GENERIC_SDK_TYPE_LABEL;
     const found = (Array.isArray(profiles) ? profiles : []).find((item) => typeof item?.id === "string" && item.id === type);
     return trimmedText(found?.name) || type;
   }
-  function targetFactsOf(target, dockerServers = []) {
+  function targetFactsOf(target, dockerServers, windowsHost) {
     const servers = Array.isArray(dockerServers) ? dockerServers : [];
     const type = trimmedText(target?.type);
     const server = target?.serverId ? servers.find((item) => typeof item?.serverId === "string" && item.serverId === target.serverId) : void 0;
@@ -6455,34 +7262,35 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       if (field === "sshHost" && server?.username) return `${server.username}@${server.sshHost}:${server.port}`;
       return trimmedText(target?.[field]);
     }).filter((text3) => text3 !== "");
-    const kind = TARGET_TYPE_LABELS[type] ?? "";
+    const kind = windowsHost && type === "docker-local" ? "运行容器 · Docker Desktop" : TARGET_TYPE_LABELS[type] ?? "";
     return { kind, details };
   }
-  function targetSummaryOf(target, dockerServers = []) {
-    const { kind, details } = targetFactsOf(target, dockerServers);
-    return [kind, ...details].filter((part) => part !== "").join(" · ");
-  }
-  function targetLabelOf(target, dockerServers = []) {
-    const summary = targetSummaryOf(target, dockerServers);
+  function targetDetails(target, dockerServers, windowsHost) {
+    const { kind, details } = targetFactsOf(target, dockerServers, windowsHost);
+    const summary = [kind, ...details].filter(Boolean).join(" · ");
     const raw = trimmedText(target?.name);
     const name = raw === `${target?.type}-${target?.targetId?.slice(0, 6)}` || raw === target?.targetId ? "" : raw;
-    return name === "" ? summary : summary === "" ? name : `${name} · ${summary}`;
+    return name ? { name, detail: summary } : { name: summary, detail: "" };
   }
-  function sdkEnvironmentLabelOf(targetId, targets = [], dockerServers = []) {
+  function targetLabelOf(target, dockerServers, windowsHost) {
+    const { name, detail } = targetDetails(target, dockerServers, windowsHost);
+    return detail ? `${name} · ${detail}` : name;
+  }
+  function sdkEnvironmentLabelOf(targetId, targets = [], dockerServers = [], windowsHost = false) {
     const id = trimmedText(typeof targetId === "number" ? String(targetId) : targetId);
     if (id === "") return { label: LOCAL_ENV_LABEL, state: "local" };
     const target = (Array.isArray(targets) ? targets : []).find((item) => item?.targetId === id);
     if (target === void 0) return { label: `${MISSING_ENV_LABEL}（原 ID：${id}）`, state: "missing", id };
-    return { label: targetLabelOf(target, dockerServers), state: "target", id };
+    return { label: targetLabelOf(target, dockerServers, windowsHost), state: "target", id };
   }
-  function sdkEnvironmentOptions({ targets = [], dockerServers = [], targetId = "" } = {}) {
+  function sdkEnvironmentOptions({ targets = [], dockerServers = [], targetId = "", windowsHost = false } = {}) {
     const list2 = Array.isArray(targets) ? targets : [];
     const current = trimmedText(targetId);
     const known = list2.some((item) => item?.targetId === current);
     const options = [{ value: "", label: LOCAL_ENV_LABEL }];
     for (const target of list2) {
       if (typeof target?.targetId !== "string" || target.targetId === "") continue;
-      const label = sdkEnvironmentLabelOf(target.targetId, list2, dockerServers);
+      const label = sdkEnvironmentLabelOf(target.targetId, list2, dockerServers, windowsHost);
       options.push({ value: target.targetId, label: label.label });
     }
     if (current !== "" && known === false) {
@@ -6495,13 +7303,24 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     return [envLabel, typeLabel, bin].filter((part) => part !== "").join(" · ");
   }
   var EMPTY_DRAFT = Object.freeze({ type: DOCKER_TARGET_TYPE, name: "", serverId: "", image: "", distro: "", sshHost: "" });
+  function remoteServerIdOf(base, servers) {
+    return servers.find((server) => server.transport === "ssh" && (base.serverId ? server.serverId === base.serverId : !server.auth && server.sshHost === base.sshHost))?.serverId ?? "";
+  }
+  function editTargetDraft(base, servers) {
+    const draft = { ...EMPTY_DRAFT, base, name: base.name ?? "", distro: base.distro ?? "", image: base.image ?? "" };
+    if (base.type === "wsl-bare") return { ...draft, type: base.type };
+    if (base.type === "docker-remote") return { ...draft, serverId: remoteServerIdOf(base, servers) };
+    const engine = WINDOWS_ENGINES.find((item) => item.type === base.type);
+    return { ...draft, serverId: engine?.serverId ?? base.serverId ?? "" };
+  }
   var requiredMissingText = (label) => `请先填写${label},或切换到不需要它的目标类型`;
+  var targetTypeOf = (draft) => draft.type === DOCKER_TARGET_TYPE && ["wslc", "docker-wsl"].includes(draft.serverId) ? draft.serverId : draft.type;
   function targetPayloadOf(draft) {
-    if (draft?.type === DOCKER_TARGET_TYPE && draft.serverId === "wslc") return targetPayloadOf({ ...draft, type: "wslc" });
-    if (draft?.type === DOCKER_TARGET_TYPE) return dockerTargetPayloadOf(draft);
-    const target = { type: draft.type };
+    const type = targetTypeOf(draft);
+    if (type === DOCKER_TARGET_TYPE) return dockerTargetPayloadOf(draft);
+    const target = { type };
     if (typeof draft.name === "string" && draft.name.trim() !== "") target.name = draft.name.trim();
-    for (const key of TARGET_FIELDS[draft.type] ?? []) {
+    for (const key of TARGET_FIELDS[type] ?? []) {
       const value = draft[key];
       if (typeof value !== "string") continue;
       const text3 = value.trim();
@@ -6510,7 +7329,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     return target;
   }
   function targetValidationOf(draft) {
-    for (const key of TARGET_REQUIRED[draft.type] ?? []) {
+    for (const key of TARGET_REQUIRED[targetTypeOf(draft)] ?? []) {
       const value = draft[key];
       if (typeof value !== "string" || value.trim() === "") {
         return { ok: false, field: key, text: requiredMissingText(TARGET_FIELD_LABELS[key] ?? key) };
@@ -6549,6 +7368,9 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     "reason/sdk-bin-missing": "请先填写 SDK 的 bin 目录",
     "reason/sdk-bin-invalid": "SDK 的 bin 目录不合法，请填写有效路径后重试",
     "reason/target-not-found": "所选运行环境不存在，请重新加载列表后重试",
+    "reason/target-conflict": "目标已删除或已变更，请重新加载后再编辑",
+    "reason/target-duplicate": "已存在相同的目标，请修改运行环境参数",
+    "reason/target-options-incompatible": "原目标有卷挂载或端口映射，请保留原引擎和连接，或新建目标",
     "reason/platform-unsupported": "当前主机不支持所选运行环境，请重新选择后重试",
     "reason/target-required": "运行目标参数不完整，请补齐后重试",
     "reason/workspace-busy": "工作区正在写入，请稍后重试",
@@ -6599,6 +7421,38 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     const supportedTypes = [.../* @__PURE__ */ new Set([...types, ...TARGET_TYPES])].filter((type) => !isContainerType(type) || type === DOCKER_TARGET_TYPE);
     const ProfilesSection = createSdkProfiles({ h, hooks, request, toolIcon });
     const DockerServers = createDockerServers({ h, hooks, request, toolIcon });
+    function EngineTest({ engine, distro }) {
+      const [result, setResult] = useState(null);
+      const pending = useRef(null);
+      useEffect(() => () => pending.current?.abort(), []);
+      const test = async () => {
+        const query = new URLSearchParams({ localOnly: "true", engine: engine.type });
+        if (engine.type === "docker-wsl") query.set("distro", distro);
+        const controller = new AbortController();
+        pending.current = controller;
+        setResult({ pending: true });
+        try {
+          const reply = await request(`/environments?${query}`, { signal: controller.signal });
+          if (controller.signal.aborted) return;
+          const check = reply?.ok === true ? reply.engine : null;
+          setResult(check?.available ? { ok: true, text: ["连接成功", check.version].filter(Boolean).join(" · ") } : { text: check?.reason || "连接失败，请重试" });
+        } catch {
+          if (!controller.signal.aborted) setResult({ text: "连接测试失败，请重试" });
+        }
+      };
+      return h(
+        "div",
+        { className: "rd-field-row" },
+        h("button", {
+          type: "button",
+          className: "rd-button",
+          "data-settings": "target-engine-test",
+          disabled: result?.pending || engine.type === "docker-wsl" && !distro,
+          onClick: test
+        }, result?.pending ? "测试中…" : "测试连接"),
+        result && !result.pending ? h("span", { className: "rd-settings-hint", role: result.ok ? "status" : "alert" }, result.text) : null
+      );
+    }
     return function SettingsSection() {
       const [activeTab, setActiveTab] = useState("sdks");
       const [environmentTab, setEnvironmentTab] = useState("remote");
@@ -6619,7 +7473,11 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const [loadFailed, setLoadFailed] = useState(false);
       const [busy, setBusy] = useState(false);
       const [targetDraft, setTargetDraft] = useState(EMPTY_DRAFT);
+      const localEngine = windowsHost && targetDraft.type === DOCKER_TARGET_TYPE ? WINDOWS_ENGINES.find((item) => item.serverId === targetDraft.serverId) : null;
+      const wslDocker = localEngine?.type === "docker-wsl";
+      const needsDistro = windowsHost && (targetDraft.type === "wsl-bare" || wslDocker);
       const [targetEditorOpen, setTargetEditorOpen] = useState(false);
+      const [pendingTargetDelete, setPendingTargetDelete] = useState(null);
       const [targetFocusTick, setTargetFocusTick] = useState(0);
       const [highlightedTargetId, setHighlightedTargetId] = useState(null);
       const [sdkDraft, setSdkDraft] = useState({ id: "", type: "generic", label: "", bin: "", targetId: "" });
@@ -6629,6 +7487,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const sdkOpenerRef = useRef(null);
       const targetEditorRef = useRef(null);
       const targetOpenerRef = useRef(null);
+      const targetRead = useRef(0);
       const [sdkBinTouched, setSdkBinTouched] = useState(false);
       const [targetFormError, setTargetFormError] = useState(null);
       const [sdkFormError, setSdkFormError] = useState(null);
@@ -6644,6 +7503,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       useEffect(() => {
         setTargetFormError(null);
         setHighlightedTargetId(null);
+        setPendingTargetDelete(null);
       }, [targetDraft]);
       useEffect(() => {
         setSdkFormError(null);
@@ -6705,7 +7565,11 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const takeServers = useCallback((reply) => {
         const list2 = dockerServersOf(reply);
         setDockerServers(list2);
-        setTargetDraft((previous) => previous.type === DOCKER_TARGET_TYPE && !previous.serverId && list2.some((item) => item.serverId === "local") ? { ...previous, serverId: "local" } : previous);
+        setTargetDraft((previous) => {
+          if (previous.type !== DOCKER_TARGET_TYPE || previous.serverId) return previous;
+          if (previous.base?.type === "docker-remote") return { ...previous, serverId: remoteServerIdOf(previous.base, list2) };
+          return !previous.base && list2.some((item) => item.serverId === "local") ? { ...previous, serverId: "local" } : previous;
+        });
         setDockerServersLoaded(true);
         setDockerServersError(null);
       }, []);
@@ -6744,6 +7608,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         }
         if (settingsData?.code === "store/corrupted") {
           ++serverRead.current;
+          ++targetRead.current;
           setDockerServersBusy(false);
           setDockerServersLoaded(true);
           setDockerServers([]);
@@ -6758,39 +7623,53 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         setError(`读取全局设置失败: ${settingsData?.code ?? "internal"}`);
         return false;
       };
+      const takeTargets = (data) => {
+        const windows = data.hostPlatform === "win32";
+        setWindowsHost(windows);
+        setTargets(windowsFilter(data, windows));
+      };
+      const readTargets = useCallback(async () => {
+        const ticket = ++targetRead.current;
+        const data = await request("/targets");
+        if (ticket === targetRead.current && Array.isArray(data?.targets)) takeTargets(data);
+      }, [request]);
       const reload = useCallback(async () => {
         try {
-          const [targetData, sdkData, settingsData] = await Promise.all([
-            request("/targets"),
+          const [, sdkData, settingsData] = await Promise.all([
+            readTargets(),
             request("/sdks"),
             request("/settings")
           ]);
-          const windows = targetData?.hostPlatform === "win32";
-          setWindowsHost(windows);
-          setTargets(windowsFilter(targetData, windows));
           setSdks(sdkData?.items ?? []);
           setSdkTest(null);
           if (takeSettings(settingsData)) setError(null);
-          setEnvironments(null);
         } catch (caught) {
           setLoadFailed(true);
           setError(String(caught?.message ?? caught));
         }
-      }, []);
+      }, [readTargets]);
       useEffect(() => {
         void reload();
       }, [reload]);
       useEffect(() => {
-        if (!windowsHost || targetDraft.type !== "wsl-bare" || environments) return;
+        if (!needsDistro) {
+          setEnvironments(null);
+          return;
+        }
+        if (environments) return;
         let current = true;
-        request("/environments?localOnly=true").then((data) => {
-          if (current) setEnvironments(data);
-        }, () => {
-        });
+        request("/environments?localOnly=true&section=wsl").then(
+          (data) => {
+            if (current) setEnvironments(data);
+          },
+          () => {
+            if (current) setEnvironments({ ok: false });
+          }
+        );
         return () => {
           current = false;
         };
-      }, [windowsHost, targetDraft.type, environments]);
+      }, [needsDistro, environments]);
       const reloadSettings = useCallback(async () => {
         try {
           const data = await request("/settings?recover=1");
@@ -6799,9 +7678,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             return;
           }
           if (!takeSettings(data)) return;
-          const windows = data.hostPlatform === "win32";
-          setWindowsHost(windows);
-          setTargets(windowsFilter(data, windows));
+          ++targetRead.current;
+          takeTargets(data);
           setSdks(data.items);
           takeServers(data);
           setSdkTest(null);
@@ -6821,12 +7699,18 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           setBusy(false);
         }
       }, []);
-      const removeTarget = useCallback((targetId) => submit(async () => {
-        if (corrupted !== null) return;
-        await request(`/targets?targetId=${encodeURIComponent(targetId)}`, { method: "DELETE" });
+      const removeTarget = () => submit(async () => {
+        const base = targetDraft.base;
+        if (!base || pendingTargetDelete !== base || corrupted !== null) return;
+        const opener = targetOpenerRef.current;
+        setPendingTargetDelete(null);
+        const reply = await request(`/targets?targetId=${encodeURIComponent(base.targetId)}`, { method: "DELETE", body: JSON.stringify({ base }) });
+        if (reply?.ok) setTargets((rows) => rows.filter((item) => item.targetId !== base.targetId));
+        if (opener === targetOpenerRef.current && (reply?.ok || reply?.reason === "target-conflict")) closeTargetEditor();
         await reload();
-      }), [submit, reload, corrupted]);
-      const saveTarget = useCallback(async () => {
+        if (!reply?.ok) setError(reply?.reason === "target-conflict" ? "目标已变更，未删除。请核对刷新后的列表。" : "删除运行环境失败，请重试");
+      });
+      const saveTarget = async () => {
         const valid = targetValidationOf(targetDraft);
         if (corrupted !== null) return;
         if (valid.ok !== true) {
@@ -6839,7 +7723,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           setTargetFormError("已存在相同的目标");
           return;
         }
-        const usesServer = targetDraft.type === DOCKER_TARGET_TYPE && !(windowsHost && targetDraft.serverId === "wslc");
+        const usesServer = targetDraft.type === DOCKER_TARGET_TYPE && !localEngine;
         if (usesServer && dockerServersLoaded === false) {
           if (dockerServersBusy === false) void loadDockerServers();
           setTargetFormError("正在读取连接列表，请稍后重试");
@@ -6850,24 +7734,32 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           return;
         }
         const candidate = targetPayloadOf(targetDraft);
+        const opener = targetOpenerRef.current;
         return submit(async () => {
-          const saved = await request("/targets", { method: "POST", body: JSON.stringify({ target: candidate }) });
-          if (saved?.ok === false) {
-            setTargetFormError(actionFailureText(saved));
+          const saved = await request("/targets", { method: "POST", body: JSON.stringify({ target: candidate, base: targetDraft.base }) });
+          if (saved?.ok !== true) {
+            if (opener === targetOpenerRef.current) setTargetFormError(actionFailureText(saved));
             return;
           }
-          const existing = targets.find((item) => item.targetId === saved?.targetIds?.[0]);
+          const savedId = saved.targetIds?.[0];
+          const existing = !targetDraft.base && targets.find((item) => item.targetId === savedId);
           if (existing) {
+            if (opener !== targetOpenerRef.current) return;
             setHighlightedTargetId(existing.targetId);
             setTargetFormError(`已存在相同的目标：${existing.name || existing.targetId}`);
             return;
           }
-          setTargetFormError(null);
-          setHighlightedTargetId(null);
-          setTargetDraft({ ...targetDraft, name: "", image: "" });
+          const updated = saved.targets?.find((item) => item.targetId === savedId);
+          if (updated) {
+            setTargets((rows) => rows.some((item) => item.targetId === savedId) ? rows.map((item) => item.targetId === savedId ? updated : item) : [...rows, updated]);
+            if (opener === targetOpenerRef.current) {
+              const draft = editTargetDraft(updated, dockerServers);
+              setTargetDraft((previous) => previous.serverId === targetDraft.serverId ? draft : { ...draft, serverId: previous.serverId });
+            }
+          }
           await reload();
         });
-      }, [submit, request, targetDraft, reload, targets, dockerServersLoaded, dockerServersBusy, dockerServers, loadDockerServers, windowsHost, corrupted]);
+      };
       useEffect(() => {
         if (highlightedTargetId === null) return;
         const row = globalThis.document?.querySelector?.('.rd-settings [data-target-id][aria-current="true"]');
@@ -6923,32 +7815,22 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         setSdkBinTouched(false);
         await reload();
       }), [submit, request, sdkDraft, sdkProfiles, sdks, targets, reload, corrupted]);
-      const removeSdk = useCallback((sdkId) => submit(async () => {
+      const removeSdk = useCallback((item) => submit(async () => {
         if (corrupted !== null) return;
-        const first = await request(`/sdks?sdkId=${encodeURIComponent(sdkId)}`, { method: "DELETE" });
+        const first = await request(`/sdks?sdkId=${encodeURIComponent(item.id)}`, { method: "DELETE" });
         if (first?.ok === false && first.reason === "sdk-in-use") {
-          setSdkFormError(null);
-          setPendingSdkDelete({ sdkId, references: first.references ?? [] });
+          setPendingSdkDelete({ item, references: first.references ?? [] });
           return;
         }
-        if (first?.ok !== true) {
-          setSdkFormError(actionFailureText(first));
-          return;
-        }
-        setPendingSdkDelete(null);
-        if (sdkDraft.id === sdkId) {
-          sdkOpenerRef.current = null;
-          setSdkEditorOpen(false);
-        }
-        await reload();
-      }), [submit, request, reload, corrupted, sdkDraft.id]);
+        setError(actionFailureText(first));
+      }), [submit, request, corrupted]);
       const forceRemoveSdk = useCallback(() => {
-        if (pendingSdkDelete === null) return;
-        const { sdkId } = pendingSdkDelete;
+        if (pendingSdkDelete === null || corrupted !== null || !sdks.includes(pendingSdkDelete.item)) return;
+        const sdkId = pendingSdkDelete.item.id;
         return submit(async () => {
           const result = await request(`/sdks?sdkId=${encodeURIComponent(sdkId)}&force=true`, { method: "DELETE" });
           if (result?.ok !== true) {
-            setSdkFormError(actionFailureText(result));
+            setPendingSdkDelete({ ...pendingSdkDelete, error: actionFailureText(result) });
             return;
           }
           setPendingSdkDelete(null);
@@ -6959,7 +7841,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           }
           await reload();
         });
-      }, [pendingSdkDelete, submit, request, reload, sdkDraft.id]);
+      }, [pendingSdkDelete, submit, request, reload, sdkDraft.id, sdks, corrupted]);
       const saveLogMemory = useCallback(() => submit(async () => {
         if (corrupted !== null) return;
         const parsed = logMemoryParse(logMemoryText, logMemory);
@@ -6985,10 +7867,10 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       }), [submit, request, reload, corrupted]);
       useEffect(() => {
         const distros = environments?.wsl?.distros ?? [];
-        if (distros.length === 0 || targetDraft.distro.trim() !== "") return;
+        if (targetDraft.base || targetDraft.type !== "wsl-bare" || distros.length === 0 || targetDraft.distro.trim() !== "") return;
         const first = distros.find((item) => typeof item === "string" && item.trim() !== "");
         if (first !== void 0) setTargetDraft((previous) => previous.distro.trim() === "" ? { ...previous, distro: first } : previous);
-      }, [environments, targetDraft.distro]);
+      }, [environments, targetDraft.type, targetDraft.distro, targetDraft.base]);
       const textField = (value, onChange, label, key, options = {}) => h("label", { key, className: "rd-field", title: options.title ?? "" }, [
         h("span", { key: "label", className: "rd-field-label" }, label),
         h("input", {
@@ -7003,12 +7885,14 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           onChange: (event) => onChange(event.target.value)
         })
       ]);
-      const selectField = ({ value, onChange, label, key, options, placeholder, dataSettings, title = "", optionName, optionEntries }) => h("label", { key, className: "rd-field", title }, [
+      const selectField = ({ value, onChange, label, key, options, placeholder, dataSettings, title = "", optionName, optionEntries, required, disabled }) => h("label", { key, className: "rd-field", title }, [
         h("span", { key: "label", className: "rd-field-label" }, label),
         h("select", {
           key: "select",
           className: "rd-input",
           value,
+          required,
+          disabled,
           "data-settings": dataSettings ?? void 0,
           onChange: (event) => onChange(event.target.value)
         }, [
@@ -7064,36 +7948,32 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           }, logMemoryStatus.text)
         )
       ]);
-      const targetRow = (item) => h("li", {
-        key: item.targetId,
-        className: "rd-settings-item",
-        "data-target-id": item.targetId,
-        "aria-current": highlightedTargetId === item.targetId ? "true" : void 0
-      }, [
-        h("span", { key: "name", className: "rd-settings-name" }, targetLabelOf(item, dockerServers)),
-        h("button", {
-          key: "remove",
-          type: "button",
-          className: "rd-button rd-icon-button rd-delete",
-          title: `删除目标 ${item.name}`,
-          "aria-label": `删除目标 ${item.name}`,
+      const targetRow = (item) => {
+        const expanded = targetEditorOpen && targetDraft.base?.targetId === item.targetId;
+        return h("li", { key: item.targetId }, environmentRow(h, {
+          ...targetDetails(item, dockerServers, windowsHost),
+          icon: toolIcon(item.type === "wsl-bare" ? "console" : "sdks"),
+          "data-target-id": item.targetId,
           disabled: busy || corrupted !== null,
-          onClick: () => void removeTarget(item.targetId)
-        }, toolIcon("trash"))
-      ]);
+          expanded,
+          current: expanded || highlightedTargetId === item.targetId,
+          editorId: "rd-target-editor",
+          onClick: (event) => openTargetEditor(event.currentTarget, item)
+        }));
+      };
       const visibleGroups = ENVIRONMENT_GROUPS.filter((group) => windowsHost || group.id !== "wsl");
       const activeGroup = visibleGroups.find((group) => group.id === environmentTab) ?? visibleGroups[0];
       const remoteMode = activeGroup.id === "remote";
       const groupTypeOptions = (group) => targetTypeOptions.filter((type) => group.types.includes(type));
-      const freshTargetDraft = () => {
-        const types2 = groupTypeOptions(activeGroup);
+      const freshTargetDraft = (group = activeGroup) => {
+        const types2 = groupTypeOptions(group);
         const type = types2.includes(targetDraft.type) ? targetDraft.type : types2[0] ?? DOCKER_TARGET_TYPE;
         const serverId = type === DOCKER_TARGET_TYPE && dockerServers.some((item) => item.serverId === "local") ? "local" : "";
         return { ...EMPTY_DRAFT, type, serverId };
       };
-      const openNewTarget = (opener = globalThis.document?.activeElement ?? null) => {
+      const openTargetEditor = (opener, base) => {
         targetOpenerRef.current = opener;
-        setTargetDraft(freshTargetDraft());
+        setTargetDraft(base ? editTargetDraft(base, dockerServers) : freshTargetDraft());
         setTargetFormError(null);
         setHighlightedTargetId(null);
         setTargetFocusTick((previous) => previous + 1);
@@ -7106,12 +7986,15 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         setTargetDraft(freshTargetDraft());
       };
       const switchGroup = (group) => {
+        if (group.id === activeGroup.id) return;
         setEnvironmentTab(group.id);
         const typesOfGroup = groupTypeOptions(group);
-        if (typesOfGroup.length > 0 && typesOfGroup.includes(targetDraft.type) === false) {
+        if (targetDraft.base) {
+          setTargetDraft(freshTargetDraft(group));
+        } else if (typesOfGroup.length > 0 && typesOfGroup.includes(targetDraft.type) === false) {
           const nextType = typesOfGroup[0];
           const serverId = nextType === "ssh" ? ["local", "wslc"].includes(targetDraft.serverId) ? "" : targetDraft.serverId : targetDraft.serverId === "" && nextType === DOCKER_TARGET_TYPE && dockerServers.some((item) => item.serverId === "local") ? "local" : targetDraft.serverId;
-          setTargetDraft({ ...targetDraft, type: nextType, serverId });
+          setTargetDraft({ ...targetDraft, type: nextType, serverId, distro: "" });
         }
         setHighlightedTargetId(null);
         setTargetFormError(null);
@@ -7133,9 +8016,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           setDockerServers(servers);
           setDockerServersLoaded(true);
           if (managerDirect === false) setTargetDraft((previous) => ({ ...previous, serverId: serverId ?? previous.serverId }));
-          request("/targets").then((data) => {
-            if (data?.ok === true) setTargets(windowsFilter(data, windowsHost));
-          }, () => {
+          void readTargets().catch(() => {
           });
         }
       });
@@ -7156,18 +8037,19 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           onKeyDown: (event) => navigate(event, index, visibleGroups, switchGroup)
         }, group.title))
       );
-      const targetRows = activeRows.length === 0 ? h("div", { key: "targets-empty", className: "rd-empty" }, `还没有${activeGroup.title}`) : h("ul", { key: "targets", className: "rd-settings-list" }, activeRows.map(targetRow));
+      const targetRows = activeRows.length === 0 ? h("div", { key: "targets-empty", className: "rd-empty" }, `还没有${activeGroup.title}`) : h("ul", { key: "targets", className: "rd-settings-list rd-server-list" }, activeRows.map(targetRow));
+      const targetFields = wslDocker ? ["serverId", ...TARGET_FIELDS["docker-wsl"]] : TARGET_FIELDS[targetDraft.type] ?? [];
       const newTargetForm = h("div", { key: "new-target", className: "rd-new-target" }, [
         h("div", { key: "row-1", className: "rd-field-row" }, [
           textField(targetDraft.name, (value) => {
             setTargetDraft({ ...targetDraft, name: value });
             setHighlightedTargetId(null);
-          }, "名称", "name", { placeholder: "可选", dataSettings: "target-name" })
+          }, "名称", "name", { placeholder: "可选", dataSettings: "target-name", disabled: busy })
         ]),
         h(
           "div",
           { key: "row-2", className: "rd-field-row" },
-          (TARGET_FIELDS[targetDraft.type] ?? []).map((key) => {
+          targetFields.map((key) => {
             const label = TARGET_FIELD_LABELS[key] ?? key;
             const placeholder = FIELD_PLACEHOLDERS[key] ?? "";
             const setValue = (value) => {
@@ -7177,19 +8059,21 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             if (key === "distro") {
               const candidates = environments?.wsl?.distros ?? [];
               const options = selectionOptions2(candidates, targetDraft.distro);
-              if (candidates.length === 0) return textField(targetDraft.distro, setValue, label, key, { placeholder: "没有可用发行版", dataSettings: "target-distro" });
+              if (!wslDocker && candidates.length === 0) return textField(targetDraft.distro, setValue, label, key, { placeholder: "没有可用发行版", dataSettings: "target-distro", disabled: busy });
               return selectField({
                 value: targetDraft.distro,
                 onChange: setValue,
-                label,
+                label: wslDocker ? `${label}（必选）` : label,
+                required: wslDocker,
+                disabled: busy,
                 key,
                 options,
-                placeholder,
+                placeholder: options.length ? placeholder : environments === null ? "读取中…" : "没有可用发行版",
                 dataSettings: "target-distro"
               });
             }
             if (key === "serverId") {
-              const options = dockerServerOptions(dockerServers, targetDraft.serverId).filter((id) => id !== "wslc");
+              const options = dockerServerOptions(dockerServers, targetDraft.serverId).filter((id) => !WINDOWS_ENGINES.some((engine) => engine.serverId === id && (windowsHost || id !== "local")));
               const labels = new Map(dockerServers.map((item) => [item.serverId, dockerServerLabelOf(item)]));
               return h("div", { key, className: "rd-field-row", "data-settings": "docker-server-row" }, [
                 h("label", { key: "field", className: "rd-field" }, [
@@ -7198,12 +8082,12 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
                     key: "select",
                     className: "rd-input",
                     value: targetDraft.serverId,
-                    disabled: dockerServersBusy === true,
+                    disabled: busy || !windowsHost && dockerServersBusy,
                     "data-settings": "target-serverId",
-                    onChange: (event) => setValue(event.target.value)
+                    onChange: (event) => setTargetDraft({ ...targetDraft, serverId: event.target.value, distro: "" })
                   }, [
-                    h("option", { key: "__empty", value: "" }, placeholder),
-                    windowsHost ? h("option", { key: "wslc", value: "wslc" }, "WSLC") : null,
+                    h("option", { key: "__empty", value: "" }, targetDraft.base?.type === "docker-remote" && !targetDraft.serverId && dockerServersLoaded && !dockerServersBusy && !dockerServersError ? "原连接不可用，请重选容器引擎" : placeholder),
+                    ...windowsHost ? WINDOWS_ENGINES.map(({ serverId, label: label2 }) => h("option", { key: serverId, value: serverId }, label2)) : [],
                     ...options.map((item) => h("option", { key: item, value: item }, labels.get(item) ?? item))
                   ])
                 ]),
@@ -7211,9 +8095,9 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
                   key: "manage",
                   type: "button",
                   className: "rd-button",
-                  disabled: dockerServersBusy || !dockerServersLoaded || dockerServersError !== null,
+                  disabled: busy || dockerServersBusy || !dockerServersLoaded || dockerServersError !== null,
                   "data-settings": "docker-servers-manage",
-                  hidden: targetDraft.serverId === "wslc",
+                  hidden: !!localEngine && localEngine.serverId !== "local",
                   onClick: (event) => {
                     dockerManagerOpenerRef.current = event.currentTarget;
                     setDockerManagerOpen(true);
@@ -7226,10 +8110,21 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
               setValue,
               label,
               key,
-              { placeholder, dataSettings: `target-${key}` }
+              { placeholder, dataSettings: `target-${key}`, disabled: busy }
             );
           })
         ),
+        wslDocker && environments && !environments.wsl?.distros?.length ? h(
+          "div",
+          { key: "distros-empty", className: "rd-field-row" },
+          h("span", { className: "rd-settings-hint", role: "alert" }, environments.wsl?.reason || "请检查 WSL 是否已安装发行版"),
+          h("button", { type: "button", className: "rd-button", onClick: () => setEnvironments(null) }, "重新读取发行版")
+        ) : null,
+        localEngine ? h(EngineTest, {
+          key: `${localEngine.type}:${targetDraft.distro}:${targetFocusTick}:${targetEditorOpen}`,
+          engine: localEngine,
+          distro: targetDraft.distro
+        }) : null,
         (() => {
           const duplicate = targetDuplicateOf(targets, targetDraft);
           if (duplicate === null) return null;
@@ -7240,7 +8135,21 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           );
         })(),
         targetFormError === null ? null : h("div", { key: "target-error", className: "rd-warn", role: "alert", "data-settings": "target-form-error" }, targetFormError),
-        h("div", { key: "row-3", className: "rd-field-row rd-settings-editor__actions" }, [
+        pendingTargetDelete && pendingTargetDelete === targetDraft.base ? confirmEnvironmentRemoval(h, {
+          prefix: "target",
+          kind: "运行环境",
+          name: targetLabelOf(pendingTargetDelete, dockerServers, windowsHost),
+          cancel: () => setPendingTargetDelete(null),
+          confirm: () => void removeTarget()
+        }) : h("div", { key: "actions", className: "rd-server-actions" }, [
+          targetDraft.base && h("button", {
+            key: "remove",
+            type: "button",
+            className: "rd-button rd-delete",
+            disabled: busy || corrupted !== null,
+            "data-settings": "target-remove",
+            onClick: () => setPendingTargetDelete(targetDraft.base)
+          }, toolIcon("trash"), "删除"),
           h("button", {
             key: "cancel",
             type: "button",
@@ -7258,7 +8167,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
               setHighlightedTargetId(null);
               void saveTarget();
             }
-          }, toolIcon("add"), "新建目标")
+          }, toolIcon(targetDraft.base ? "save" : "add"), targetDraft.base ? "保存目标" : "新建目标")
         ])
       ]);
       const openNewSdk = (opener = globalThis.document?.activeElement ?? null) => {
@@ -7293,7 +8202,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         }, [
           h("span", { key: "label", className: "rd-sdk-instance-name", title: item.id }, item.label || item.id),
           h("span", { key: "name", className: "rd-settings-name", title: item.bin }, sdkRowLabelOf({
-            envLabel: sdkEnvironmentLabelOf(item.targetId, targets, dockerServers).label,
+            envLabel: sdkEnvironmentLabelOf(item.targetId, targets, dockerServers, windowsHost).label,
             typeLabel: sdkTypeLabelOf(item.type, sdkProfiles ?? []),
             bin: item.bin
           })),
@@ -7333,8 +8242,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
               className: "rd-button rd-icon-button rd-delete",
               title: `删除 SDK ${item.label}`,
               "aria-label": `删除 SDK ${item.label}`,
-              disabled: busy,
-              onClick: () => void removeSdk(item.id)
+              disabled: busy || corrupted !== null,
+              onClick: () => void removeSdk(item)
             }, toolIcon("trash"))
           ])
         ]))
@@ -7359,7 +8268,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             onChange: (value) => setSdkDraft({ ...sdkDraft, targetId: value }),
             label: "所属运行环境",
             key: "sdk-targetId",
-            optionEntries: sdkEnvironmentOptions({ targets, dockerServers, targetId: sdkDraft.targetId }),
+            optionEntries: sdkEnvironmentOptions({ targets, dockerServers, targetId: sdkDraft.targetId, windowsHost }),
             placeholder: LOCAL_ENV_LABEL,
             dataSettings: "sdk-targetId"
           }),
@@ -7375,47 +8284,6 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           sdkDetect?.type === sdkDraft.type && sdkDetect.pending ? h("span", { key: "detect", className: "rd-settings-hint", role: "status", "data-settings": "sdk-detect" }, "正在探测本机 SDK…") : sdkDetect?.type === sdkDraft.type && sdkDetect.items.length > 0 ? h("span", { key: "detect", className: "rd-settings-hint", role: "status", "data-settings": "sdk-detect" }, `已探测到本机 ${sdkDetect.items.length} 个安装，可下拉选择或手动输入`) : sdkDetect?.type === sdkDraft.type && sdkDraft.type !== GENERIC_SDK_TYPE ? h("span", { key: "detect", className: "rd-settings-hint", role: "status", "data-settings": "sdk-detect" }, "没有探测到本机安装，可手动输入 bin 目录") : null
         ]),
         sdkFormError === null ? null : h("div", { key: "sdk-error", className: "rd-warn", role: "alert", "data-settings": "sdk-form-error" }, sdkFormError),
-        pendingSdkDelete === null ? null : h(
-          "div",
-          {
-            key: "sdk-confirm",
-            className: "rd-confirm",
-            role: "alertdialog",
-            "aria-label": "删除 SDK",
-            "data-settings": "sdk-delete-confirm",
-            onKeyDown: (event) => {
-              if (event.key !== "Escape" || busy || event.isComposing) return;
-              event.preventDefault();
-              event.stopPropagation();
-              setPendingSdkDelete(null);
-              setSdkFormError(null);
-            }
-          },
-          h("div", { className: "rd-confirm__text" }, `确认删除 SDK「${pendingSdkDelete.sdkId}」？`),
-          h("div", { className: "rd-confirm__note" }, "以下目标立即变为不可运行,不会自动改绑:"),
-          h("ul", { className: "rd-confirm__note" }, pendingSdkDelete.references.map((item) => h("li", { key: item.targetId }, item.name))),
-          h("div", { className: "rd-confirm__actions" }, [
-            h("button", {
-              key: "delete",
-              type: "button",
-              className: "rd-button rd-button-primary",
-              disabled: busy,
-              "data-settings": "sdk-delete-force",
-              onClick: () => void forceRemoveSdk()
-            }, "确认删除"),
-            h("button", {
-              key: "cancel",
-              autoFocus: true,
-              type: "button",
-              className: "rd-button",
-              disabled: busy,
-              onClick: () => {
-                setPendingSdkDelete(null);
-                setSdkFormError(null);
-              }
-            }, "取消")
-          ])
-        ),
         h("div", { key: "row-3", className: "rd-field-row rd-settings-editor__actions" }, [
           h("button", {
             key: "cancel",
@@ -7434,6 +8302,48 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           }, toolIcon("save"), "保存 SDK")
         ])
       ]);
+      const sdkDeletePrompt = pendingSdkDelete === null || !sdks.includes(pendingSdkDelete.item) ? null : h(
+        "div",
+        {
+          key: "sdk-confirm",
+          className: "rd-confirm",
+          role: "alertdialog",
+          "aria-label": "删除 SDK",
+          "data-settings": "sdk-delete-confirm",
+          onKeyDown: (event) => {
+            if (event.key !== "Escape" || busy || event.isComposing) return;
+            event.preventDefault();
+            event.stopPropagation();
+            setPendingSdkDelete(null);
+          }
+        },
+        h("div", { className: "rd-confirm__text" }, `确认删除 SDK「${pendingSdkDelete.item.label}」？`),
+        h("div", { className: "rd-confirm__note" }, "其他工作区（包括未打开的工作区）也可能引用此 SDK。删除后，相关配置将无法运行，不会自动改绑。"),
+        pendingSdkDelete.references.length === 0 ? null : h(
+          "ul",
+          { className: "rd-confirm__note", "aria-label": "已知引用" },
+          pendingSdkDelete.references.map((item) => h("li", { key: item.targetId }, item.name))
+        ),
+        pendingSdkDelete.error ? h("div", { className: "rd-warn", role: "alert" }, pendingSdkDelete.error) : null,
+        h("div", { className: "rd-confirm__actions" }, [
+          h("button", {
+            key: "delete",
+            type: "button",
+            className: "rd-button rd-button--danger",
+            disabled: busy,
+            "data-settings": "sdk-delete-force",
+            onClick: () => void forceRemoveSdk()
+          }, "确认删除"),
+          h("button", {
+            key: "cancel",
+            autoFocus: true,
+            type: "button",
+            className: "rd-button",
+            disabled: busy,
+            onClick: () => setPendingSdkDelete(null)
+          }, "取消")
+        ])
+      );
       const management = ({
         listTitle,
         listSettings,
@@ -7448,7 +8358,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         editor,
         editorRef,
         editorOpen,
-        onCloseEditor
+        onCloseEditor,
+        editing = false
       }) => h(
         "div",
         { className: "rd-settings-management" },
@@ -7464,7 +8375,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
               className: editorOpen ? "rd-button" : "rd-button rd-button-primary",
               disabled: busy || corrupted !== null,
               "data-settings": actionSettings,
-              "aria-expanded": editorOpen ? "true" : "false",
+              "aria-expanded": editorOpen && !editing ? "true" : "false",
               "aria-controls": editorId,
               onClick: (event) => onAction(event.currentTarget)
             }, toolIcon("add"), actionLabel)
@@ -7528,8 +8439,9 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             count: activeRows.length,
             actionLabel: "新建运行环境",
             actionSettings: "target-new",
-            onAction: openNewTarget,
-            editorTitle: `新建${activeGroup.title}`,
+            onAction: openTargetEditor,
+            editing: !!targetDraft.base,
+            editorTitle: `${targetDraft.base ? "编辑" : "新建"}${activeGroup.title}`,
             editorSettings: "target-editor",
             editorId: "rd-target-editor",
             editor: newTargetForm,
@@ -7547,7 +8459,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           corrupted === null ? management({
             listTitle: "已配置的 SDK",
             listSettings: "sdk-list",
-            rows: sdkRows,
+            rows: [sdkRows, sdkDeletePrompt],
             count: sdks.length,
             actionLabel: "新建 SDK",
             actionSettings: "sdk-new",
@@ -7573,6 +8485,14 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           )
         ] }
       ];
+      const switchTab = (id) => {
+        if (id !== activeTab) setPendingSdkDelete(null);
+        if (id !== activeTab && targetDraft.base) {
+          targetOpenerRef.current = null;
+          closeTargetEditor();
+        }
+        setActiveTab(id);
+      };
       const navigate = (event, index, items, activate) => {
         const count = items.length;
         const next = { ArrowRight: (index + 1) % count, ArrowLeft: (index + count - 1) % count, Home: 0, End: count - 1 }[event.key];
@@ -7597,8 +8517,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             "aria-controls": `rd-panel-${id}`,
             "aria-selected": id === activeTab,
             tabIndex: id === activeTab ? 0 : -1,
-            onClick: () => setActiveTab(id),
-            onKeyDown: (event) => navigate(event, index, tabs, (tab) => setActiveTab(tab.id))
+            onClick: () => switchTab(id),
+            onKeyDown: (event) => navigate(event, index, tabs, (tab) => switchTab(tab.id))
           }, toolIcon(id), label))
         ),
         error === null ? null : h("div", { className: "rd-warn", role: "alert" }, `错误: ${error}`),
@@ -7646,10 +8566,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   }
   var listText = Object.freeze({
     showHidden: "显示全部隐藏配置",
-    showStopped: "显示已停止",
-    stoppedGroups: (count) => `还有 ${count} 个工作区已全部停止`,
-    // 收纳条展开之后它自己变成「收起」
-    collapseZeroedGroups: "收起",
+    ephemeral: "临时",
+    clearDeletedUnavailable: "已删除配置的记录尚未确认结束，暂无可清理记录",
     expand: "展开",
     collapse: "收起",
     menu: Object.freeze({
@@ -7662,8 +8580,11 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       interruptPrepare: "中断准备",
       cancelRestart: "取消重启",
       clear: "彻底清空日志",
+      clearOnce: "清理日志",
+      clearDeleted: "清理已删除配置",
       abandon: "放弃确认",
       retryCleanup: "重试清理",
+      editConfig: "编辑配置",
       hide: "隐藏",
       removeEmptyGroup: "移除空分组",
       manageGroup: "移到分组",
@@ -7680,9 +8601,17 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     removeGroupConfirm: (name) => `移除空分组「${name}」？`,
     removeGroupUnavailable: "这个分组里还有配置，不能移除",
     clearConfirm: (label) => `彻底清空「${label}」的日志？`,
+    clearOnceConfirm: (label) => `清理「${label}」的日志？`,
+    clearOnceWarning: "临时任务和原始日志文件将同时删除，不可恢复。",
     // 第 3 节:清理同时删日志文件,二次确认要写明不可恢复;没通过过清空点的那一档多一句
     clearConfirmLogFile: "运行记录和原始日志文件将被删除，不可恢复。",
     clearConfirmPrevious: "该文件是上一轮运行留下的内容",
+    clearDeletedConfirm: (count) => `清理当前工作区中 ${count} 条已删除配置的运行记录？`,
+    clearDeletedTitle: (count) => `清理当前工作区中 ${count} 条已删除配置的记录和日志`,
+    clearDeletedRemaining: (count) => `另有 ${count} 条已删除配置的记录尚未确认结束，不会被清理。`,
+    clearDeletedBusy: "正在处理",
+    clearDeletedSwitched: "工作区已切换，请重新选择要清理的已删除配置",
+    clearDeletedStateChanged: "已删除配置的状态已变化，未执行清理，请重新选择要清理的记录",
     // 第 2 节:写盘失败时该次操作回滚,列表区显示「本次操作已撤销」和原因
     undo: (reason) => `本次操作已撤销：${reason}`
   });
@@ -7703,12 +8632,31 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     const reason = typeof result?.reason === "string" && result.reason !== "" ? result.reason : null;
     return reason ?? "配置文件写入失败";
   }
+  function cleanupFailureReason(result) {
+    let reason = null;
+    if (result?.code === "network") reason = "网络连接失败，请重新加载工作区确认结果";
+    else if (result?.code === "http") reason = `服务端返回 HTTP ${result.status}`;
+    else if (result?.code === "store/corrupted") reason = "运行记录文件损坏";
+    else if (result?.code === "config/corrupted") reason = "配置读取损坏";
+    else if (result?.code === "state/read-failed") reason = "工作区状态读取失败，请重新加载后再试";
+    else if (result?.reason === "log-remove-failed") reason = "原始日志文件删除失败";
+    else if (result?.reason === "write-failed") reason = "运行记录文件写入失败";
+    else if (result?.reason === "not-clearable") reason = "记录状态已变化，不能清理";
+    else if (typeof result?.reason === "string" && result.reason !== "") reason = result.reason;
+    else if (typeof result?.code === "string" && result.code !== "") reason = result.code;
+    return reason ?? "未知原因";
+  }
+  function clearDeletedFailureText({ cleared = 0, failed = 0, result = null }) {
+    const reason = cleanupFailureReason(result);
+    return cleared > 0 ? `已清理 ${cleared} 条已删除配置的记录，${failed} 条清理失败（${reason}）。` : `清理已删除配置失败：${failed} 条未清理（${reason}）。`;
+  }
   var BADGE_WORD = Object.freeze({ 准备中: "准备中", 运行中: "运行中", 已停止: "已停止" });
   var BADGE_CLASS_OF = Object.freeze({
     准备中: "rd-badge--preparing",
     运行中: "rd-badge--running",
     已停止: "rd-badge--stopped"
   });
+  var NORMAL_STOP_BADGE_CLASS = "rd-badge--normal-stop";
   function badgeClassOfRun(state) {
     let badge = null;
     try {
@@ -7716,9 +8664,11 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     } catch {
       return "";
     }
-    return BADGE_CLASS_OF[badge] ?? "";
+    const base = BADGE_CLASS_OF[badge] ?? "";
+    return base !== "" && isNormalStop(state) === true ? `${base} ${NORMAL_STOP_BADGE_CLASS}` : base;
   }
   function badgeTextOfRun(state) {
+    if (state === "stop-unconfirmed-live") return auxiliaryMarkOf(state);
     let badge = null;
     try {
       badge = badgeOf(state);
@@ -7737,23 +8687,6 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     "failed-exit": "异常退出"
   });
   var failureTitleOf = (state) => state !== void 0 && state !== null && hasFailureMark(state) ? FAILURE_TEXT[state] ?? "运行失败" : null;
-  function otherWorkspaceCounts(records) {
-    let running = 0;
-    let pending = 0;
-    for (const record of records ?? []) {
-      if (record?.state === "running") running += 1;
-      else if (record?.state === "stop-unconfirmed-live" || record?.state === "stop-unconfirmed-cleanup") pending += 1;
-    }
-    return { running, pending };
-  }
-  function otherWorkspaceTitle(name, counts) {
-    const running = counts?.running ?? 0;
-    const pending = counts?.pending ?? 0;
-    if (running > 0 && pending > 0) return `${name}，${running} 个运行中，${pending} 个待确认`;
-    if (running > 0) return `${name}，${running} 个运行中`;
-    if (pending > 0) return `${name}，${pending} 个待确认`;
-    return name;
-  }
   function pathSegments(path) {
     if (typeof path !== "string" || path.trim() === "") return [];
     return path.replace(/\\/g, "/").split("/").filter((segment) => segment !== "" && /^[A-Za-z]:$/.test(segment) === false);
@@ -7773,9 +8706,12 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       for (let take = 1; take <= depth; take += 1) {
         const suffixes = remainders.map((segments) => segments.slice(Math.max(0, segments.length - take)).join("/"));
         if (new Set(suffixes).size === remainders.length) {
-          items.forEach((item, index) => out.set(item.path, suffixes[index]));
+          items.forEach((item, index) => out.set(item.path, suffixes[index] || item.path));
           break;
         }
+      }
+      if (!out.has(items[0].path)) {
+        for (const item of items) out.set(item.path, item.path);
       }
     }
     return out;
@@ -7788,120 +8724,253 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   }
 
   // src/client-list/visibility.js
-  var BLOCKING_REASONS = Object.freeze(["config-corrupted", "migration-failed", "migration-collision"]);
-  var MIGRATION_REASONS = Object.freeze(["migration-failed", "migration-collision"]);
   var ANOMALY = Object.freeze({
     NONE: "none",
     STORE_CORRUPTED: "store-corrupted",
     CONFIG_CORRUPTED: "config-corrupted",
-    MIGRATION_FAILED: "migration-failed",
-    MIGRATION_COLLISION: "migration-collision",
     TARGET_UNREACHABLE: "target-unreachable",
     NOT_WRITABLE: "not-writable"
   });
   var NOT_WRITABLE_STATES = Object.freeze([
     ANOMALY.CONFIG_CORRUPTED,
-    ANOMALY.MIGRATION_FAILED,
-    ANOMALY.MIGRATION_COLLISION,
     ANOMALY.TARGET_UNREACHABLE,
     ANOMALY.NOT_WRITABLE
   ]);
-  var blocksConfigRows = (anomaly) => BLOCKING_REASONS.includes(anomaly);
-  var isMigrationAnomaly = (anomaly) => MIGRATION_REASONS.includes(anomaly);
+  var blocksConfigRows = (anomaly) => anomaly === ANOMALY.CONFIG_CORRUPTED;
   var isNotWritable = (anomaly) => NOT_WRITABLE_STATES.includes(anomaly);
-  function configRowVisibility({ record, config, showHidden = false, anomaly = ANOMALY.NONE, retained = null }) {
+  function configRowVisibility({ record, config, showHidden = false, retained = null }) {
     const hidden = config === null || config === void 0 ? retained?.hidden === true : config.hidden === true;
-    if (isMigrationAnomaly(anomaly)) return { show: true, reason: "migration", hidden, nameOfRecord: true };
     if (record === null || record === void 0) {
-      if (hidden === false) return { show: true, reason: "no-record", hidden, nameOfRecord: false };
-      return showHidden ? { show: true, reason: "no-record-shown-hidden", hidden, nameOfRecord: false } : { show: false, reason: "hidden", hidden, nameOfRecord: false };
+      if (hidden === false) return { show: true, reason: "no-record", hidden };
+      return showHidden ? { show: true, reason: "no-record-shown-hidden", hidden } : { show: false, reason: "hidden", hidden };
     }
-    if (isConfirmedTerminal(record.state) === false) return { show: true, reason: "active", hidden, nameOfRecord: false };
-    if (hidden === false) return { show: true, reason: "terminal", hidden, nameOfRecord: false };
-    return showHidden ? { show: true, reason: "terminal-shown-hidden", hidden, nameOfRecord: false } : { show: false, reason: "hidden-terminal", hidden, nameOfRecord: false };
+    if (isConfirmedTerminal(record.state) === false) return { show: true, reason: "active", hidden };
+    if (hidden === false) return { show: true, reason: "terminal", hidden };
+    return showHidden ? { show: true, reason: "terminal-shown-hidden", hidden } : { show: false, reason: "hidden-terminal", hidden };
   }
   function blocksRow({ record, anomaly }) {
     if (blocksConfigRows(anomaly) === false) return false;
-    if (isMigrationAnomaly(anomaly)) return false;
     if (record === null || record === void 0) return true;
     return isConfirmedTerminal(record.state) === true;
   }
-  function otherWorkspaceRowVisibility({ record, showStopped = false }) {
-    const state = record?.state;
-    if (state === "running" || state === "stop-unconfirmed-live" || state === "stop-unconfirmed-cleanup") {
-      return { show: true, reason: "always" };
+
+  // src/model/readout.js
+  var isObject3 = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+  var text = (value) => typeof value === "string" && value.trim() !== "" ? value.trim() : null;
+  var list = (value) => Array.isArray(value) ? value : [];
+  function storeCorruptedOf(body) {
+    if (isObject3(body) === false) return null;
+    if (body.ok !== false) return null;
+    if (body.code !== "store/corrupted") return null;
+    const store = text(body.store) ?? "runs";
+    if (store !== "runs") return null;
+    return text(body.path) ?? text(body.detail) ?? "";
+  }
+  function readRunsResponse(body, hint = {}) {
+    const storePath = storeCorruptedOf(body);
+    if (storePath !== null) {
+      return { ok: false, corrupted: true, storePath, reason: "store/corrupted", runs: null };
     }
-    return showStopped ? { show: true, reason: "shown-stopped" } : { show: false, reason: "stopped-hidden" };
-  }
-  var workspaceExpandedOf = ({ collapsed, temp = false }) => temp === true || collapsed !== true;
-  function otherWorkspaceHeaderVisible({ counts, showStopped = false, reverted = false, temp = false, seen = false }) {
-    if (temp === true) return true;
-    if (reverted === true) return true;
-    if (seen === true) return true;
-    if (showStopped === true) return true;
-    return (counts?.running ?? 0) + (counts?.pending ?? 0) > 0;
-  }
-  var ZEROED_KEEP = 3;
-  function splitZeroedGroups({ zeroOrder = [] }) {
-    const recent = [...zeroOrder].reverse();
+    if (isObject3(body) === false) return { ok: false, corrupted: false, reason: "shape", storePath: null, runs: null };
+    if (body.ok !== true) return { ok: false, corrupted: false, reason: text(body.reason) ?? text(body.code) ?? "unknown", storePath: null, runs: null };
+    const rows = body.runs ?? body.records;
+    if (Array.isArray(rows) === false) return { ok: false, corrupted: false, reason: "shape", storePath: null, runs: null };
+    const remote = new Set(Array.isArray(body.remoteLogRunIds) ? body.remoteLogRunIds : []);
     return {
-      keep: recent.slice(0, ZEROED_KEEP),
-      collapsed: recent.slice(ZEROED_KEEP),
-      hiddenCount: Math.max(0, recent.length - ZEROED_KEEP)
+      ok: true,
+      corrupted: false,
+      storePath: null,
+      workspaceId: text(hint.workspaceId),
+      runs: rows.filter((row) => isObject3(row) && text(row.runId) !== null).map((row) => remote.has(row.runId) ? { ...row, remoteLog: true } : row),
+      preparing: preparingOf(body.preparing)
+    };
+  }
+  function preparingOf(raw) {
+    if (isObject3(raw) === false) return null;
+    const runId = text(raw.runId);
+    const configId = text(raw.configId);
+    const phase = text(raw.phase);
+    if (runId === null || configId === null || phase === null) return null;
+    const elapsedMs = Number.isFinite(raw.elapsedMs) && raw.elapsedMs >= 0 ? raw.elapsedMs : 0;
+    return {
+      runId,
+      configId,
+      workspace: text(raw.workspace),
+      label: text(raw.label) ?? configId,
+      phase,
+      elapsedMs
+    };
+  }
+  function workspaceIdentityOf(raw) {
+    if (isObject3(raw) === false) return null;
+    const id = text(raw.workspaceId) ?? text(raw.id);
+    if (id === null) return null;
+    const path = text(raw.path) ?? text(raw.root) ?? text(raw.title);
+    if (path === null) return null;
+    return { id, path, title: text(raw.title) ?? path };
+  }
+  function readScanResponse(body, hint = {}) {
+    const storePath = storeCorruptedOf(body);
+    const empty = { workspace: null, identityMissing: true, configs: [], groups: [], runs: [], notes: [], unownedTasks: [] };
+    if (storePath !== null) return { ok: false, corrupted: true, storePath, reason: "store/corrupted", ...empty };
+    if (isObject3(body) === false) return { ok: false, corrupted: false, reason: "shape", ...empty };
+    if (body.ok !== true) {
+      const code = text(body.code);
+      const corrupted = code === "config/corrupted";
+      return {
+        ok: false,
+        corrupted,
+        reason: text(body.reason) ?? code ?? "unknown",
+        detail: text(body.detail) ?? null,
+        settingsCorrupted: body.settingsCorrupted === true,
+        // 恢复入口要打开两个文件/所在目录:路径由后端按工作区算好一起带出
+        paths: corrupted ? {
+          workspace: text(body.workspace) ?? null,
+          tasks: text(body.tasksPath) ?? null,
+          supplement: text(body.supplementPath) ?? null
+        } : null,
+        ...empty
+      };
+    }
+    const identity = identityFromScan(body, hint);
+    return {
+      ok: true,
+      corrupted: false,
+      reason: null,
+      workspace: identity,
+      identityMissing: identity === null,
+      configs: list(body.configs).filter((config) => isObject3(config) && text(config.configId) !== null),
+      groups: list(body.groups).filter((group) => isObject3(group) && text(group.name) !== null),
+      runs: list(body.runs).filter((row) => isObject3(row) && text(row.runId) !== null),
+      // 对账提示与未归属任务:详情区第 5 项用(面板 /scan 带出,Agent scan 不带)
+      notes: list(body.notes).filter((note) => isObject3(note)),
+      unownedTasks: list(body.unownedTasks).filter((item) => typeof item === "string"),
+      revision: body.revision ?? null,
+      // `.vscode` 可读不可写:置灰态(不是损坏);缺省按可写
+      writable: body.writable !== false,
+      settingsCorrupted: body.settingsCorrupted === true
+    };
+  }
+  function identityFromScan(body, hint) {
+    const raw = body.workspace;
+    if (isObject3(raw) === true) return workspaceIdentityOf(raw);
+    const path = text(raw);
+    const id = text(hint.workspaceId);
+    if (path === null || id === null) return null;
+    return { id, path, title: text(hint.title) ?? path };
+  }
+  function recordWorkspaceOf(record) {
+    if (isObject3(record) === false) return null;
+    return text(record.workspace);
+  }
+  var recordsInWorkspace = (runs, workspacePath) => workspacePath === null ? [] : (runs ?? []).filter((record) => recordWorkspaceOf(record) === workspacePath);
+  function applyRunFrame(runs, frame) {
+    if (isObject3(frame) === false) return runs;
+    const runId = text(frame.runId);
+    if (runId === null) return runs;
+    const runSeq = Number.isInteger(frame.runSeq) && frame.runSeq > 0 ? frame.runSeq : null;
+    if (runSeq === null) return runs;
+    if (frame.kind === "state") {
+      const record = { ...frame, runId, runSeq };
+      delete record.kind;
+      const index = runs.findIndex((row) => row.runId === runId);
+      if (index === -1) {
+        const remaining = record.workspace && record.configId ? runs.filter((row) => row.workspace !== record.workspace || row.configId !== record.configId) : runs;
+        return [...remaining, { ...record, logOriginUnknown: true }];
+      }
+      const next = [...runs];
+      if (Number.isInteger(runs[index].runSeq) && runs[index].runSeq > runSeq) return runs;
+      const prior = runs[index];
+      const changed = prior.runSeq !== runSeq || record.state !== void 0 && prior.state !== record.state;
+      const details = changed ? { failureStage: null, failureDetail: null, exitCode: null } : null;
+      next[index] = prior.runSeq === runSeq ? { ...prior, ...details, ...record } : { ...prior, ...details, ...record, remoteLog: false, logPath: null, logOriginUnknown: true };
+      return next;
+    }
+    if (frame.kind === "end") {
+      const index = runs.findIndex((row) => row.runId === runId);
+      if (index === -1) return runs;
+      if (Number.isInteger(runs[index].runSeq) && runs[index].runSeq !== runSeq) return runs;
+      const reason = text(frame.reason) ?? "";
+      const recordGone = reason === "cleared" || reason === "cancelled" || reason === "interrupted";
+      if (recordGone === false) return runs;
+      return runs.filter((row) => row.runId !== runId);
+    }
+    return runs;
+  }
+
+  // src/model/once.js
+  var isOnceRunId = (id) => typeof id === "string" && id.startsWith("ai-once:");
+  function onceRecord(config, workspace) {
+    const record = config?.onceRun;
+    return config?.ephemeral === true && isOnceRunId(config.configId) && record && record.workspace === workspace && record.runId === config.configId && record.configId === config.configId ? record : null;
+  }
+  function findOnce(state, id) {
+    return onceRecord(state.configs.find((config) => config.configId === id), state.loaded?.path);
+  }
+  function applyOnceFrame(state, frame) {
+    const record = findOnce(state, frame.runId);
+    if (!record || record.runSeq !== frame.runSeq || frame.workspace && frame.workspace !== record.workspace) return state;
+    if (frame.kind === "state" && frame.state === "running" && record.state !== "running") return state;
+    const [next] = applyRunFrame([record], frame);
+    if (next === record) return state;
+    if (next) return {
+      ...state,
+      configs: state.configs.map((item) => item.onceRun === record ? { ...item, onceRun: next } : item)
+    };
+    const configs = state.configs.filter((item) => item.onceRun !== record);
+    const groups = configs.some((item) => item.ephemeral) ? state.groups : state.groups.filter((group) => !group.ephemeral);
+    return { ...state, configs, groups };
+  }
+  function replaceOnce(state, snapshot) {
+    const configs = state.configs.filter((item) => !item.ephemeral);
+    const groups = state.groups.filter((group) => !group.ephemeral);
+    const tasks = snapshot.configs.filter((item) => onceRecord(item, state.loaded.path));
+    const names = new Set(groups.map((group) => group.name));
+    const extra = snapshot.groups.filter((group) => group.ephemeral && !names.has(group.name) && tasks.some((item) => item.group === group.name));
+    return { ...state, configs: configs.concat(tasks), groups: groups.concat(extra) };
+  }
+  function createOnceReads() {
+    const pending = /* @__PURE__ */ new Set();
+    let sequence = 0;
+    let applied = 0;
+    return {
+      begin(workspaceId) {
+        const read = { workspaceId, seq: ++sequence, frames: /* @__PURE__ */ new Map() };
+        pending.add(read);
+        return read;
+      },
+      cancel(read) {
+        pending.delete(read);
+      },
+      note(frame) {
+        for (const read of pending) read.frames.set(frame.runId, frame);
+      },
+      merge(read, current, next, snapshot) {
+        pending.delete(read);
+        if (!next.loaded || next.loaded.id !== read.workspaceId) return next;
+        if (read.seq < applied && current.loaded?.id === next.loaded.id && current.loaded.path === next.loaded.path) {
+          return current === next ? current : replaceOnce(next, current);
+        }
+        if (snapshot?.workspace !== next.loaded.path || !Array.isArray(snapshot.configs) || !Array.isArray(snapshot.groups)) return next;
+        applied = read.seq;
+        let result = replaceOnce(next, snapshot);
+        for (const frame of read.frames.values()) result = applyOnceFrame(result, frame);
+        return result;
+      }
     };
   }
 
   // src/client-list/state.js
   function createListState() {
     return {
-      // 「显示全部隐藏配置」:只管当前工作区,刷新后关闭
+      // 「显示全部隐藏配置」:只管当前已加载工作区,切到另一工作区时关闭
       showHidden: false,
-      // 其他工作区的「显示已停止」,按工作区路径各自独立
-      showStopped: /* @__PURE__ */ new Map(),
-      // 其他工作区分组头的「已收起」标记,按工作区路径记;初值是没有标记(展开)
-      collapsed: /* @__PURE__ */ new Map(),
+      // 进程内一次性任务分组的本地折叠;不写入账本
+      ephemeralCollapsed: /* @__PURE__ */ new Set(),
       // 已加载工作区的用户分组折叠:只兜住「列表里出现的其他工作区」的分组,
       // 当前工作区的分组折叠走账本持久化(writeGroupCollapsed),这里只是视图态
-      wsCollapsed: /* @__PURE__ */ new Map(),
-      // 归零分组头的出现顺序:路径数组,队首是最早归零的那个
-      zeroOrder: [],
-      // 出现过分组头的其他工作区:出现过之后归零不消失,页面会话结束才清
-      seen: /* @__PURE__ */ new Set(),
-      // 本页面会话里当过已加载工作区的工作区路径
-      wasLoaded: /* @__PURE__ */ new Set(),
-      // 「显示已停止」的分组头展开条(「还有 N 个工作区已全部停止」)是否展开
-      zeroedBarOpen: false
+      wsCollapsed: /* @__PURE__ */ new Map()
     };
-  }
-  function noteLoaded(list2, path) {
-    if (typeof path !== "string" || path === "") return list2;
-    if (list2.wasLoaded.has(path) === true && list2.collapsed.has(path) === false) return list2;
-    const wasLoaded = new Set(list2.wasLoaded);
-    wasLoaded.add(path);
-    const collapsed = new Map(list2.collapsed);
-    collapsed.delete(path);
-    const zeroOrder = list2.zeroOrder.filter((item) => item !== path);
-    const showStopped = new Map(list2.showStopped);
-    showStopped.delete(path);
-    return { ...list2, wasLoaded, collapsed, zeroOrder, showStopped };
-  }
-  function refreshZeroOrder(list2, { zeroed, present }) {
-    const zeroSet = new Set([...zeroed].filter((path) => present.has(path)));
-    const kept = list2.zeroOrder.filter((path) => zeroSet.has(path));
-    const added = [...zeroSet].filter((path) => kept.includes(path) === false);
-    return { ...list2, zeroOrder: [...kept, ...added] };
-  }
-  function noteSeen(seen, path) {
-    if (seen.has(path)) return seen;
-    const next = new Set(seen);
-    next.add(path);
-    return next;
-  }
-  function toggledMap(map, key) {
-    const next = new Map(map);
-    if (next.has(key)) next.delete(key);
-    else next.set(key, true);
-    return next;
   }
   var NOTICE_KEEP = 5;
   function packNotices(list2, { expanded = /* @__PURE__ */ new Map() } = {}) {
@@ -7922,12 +8991,6 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     if (runId !== null && runId !== void 0) {
       const still = records.find((record2) => record2.runId === runId);
       if (still !== void 0) return { workspacePath, runId, configId: recordConfigOf(still) };
-      const sameConfig = configId === null || configId === void 0 ? null : records.find((record2) => record2.configId === configId) ?? null;
-      if (configId !== null && configId !== void 0 && configIds.has(configId)) {
-        return { workspacePath, runId: null, configId };
-      }
-      if (sameConfig !== null) return { workspacePath, runId: sameConfig.runId, configId: recordConfigOf(sameConfig) };
-      return null;
     }
     if (configId === null || configId === void 0) return null;
     const record = records.find((item) => item.configId === configId) ?? null;
@@ -7951,6 +9014,10 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     const recordOfConfig = /* @__PURE__ */ new Map();
     const orphanRecords = [];
     const groups = /* @__PURE__ */ new Map();
+    const otherCounts = { running: 0, pending: 0 };
+    const selectedRunId = selected?.runId ?? null;
+    const selectedConfigId = selected?.configId ?? null;
+    const selectedHit = (runId) => selectedRunId !== null && selectedRunId === runId;
     const seenRunIds = /* @__PURE__ */ new Set();
     let missingCount = 0;
     for (const record of runs ?? []) {
@@ -7978,15 +9045,18 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         recordOfConfig.set(configId, record);
         continue;
       }
-      if (groups.has(owner) === false) groups.set(owner, []);
-      groups.get(owner).push(record);
+      const running = countsAsRunning(record.state);
+      const pending = countsAsPendingConfirmation(record.state);
+      const temp = !running && !pending;
+      if (temp && (selected?.workspacePath !== owner || !selectedHit(runId))) continue;
+      if (running) otherCounts.running += 1;
+      if (pending) otherCounts.pending += 1;
+      if (!groups.has(owner)) groups.set(owner, { path: owner, records: [] });
+      groups.get(owner).records.push({ record, temp });
     }
-    const selectedRunId = selected?.runId ?? null;
-    const selectedConfigId = selected?.configId ?? null;
-    const selectedHit = (runId) => selectedRunId !== null && selectedRunId === runId;
     const configRows = (configs ?? []).map((config) => {
-      const record = recordOfConfig.get(config.configId) ?? null;
-      const plan = configRowVisibility({ record, config, showHidden: list2?.showHidden === true, anomaly });
+      const record = config.ephemeral === true ? onceRecord(config, workspacePath) : recordOfConfig.get(config.configId) ?? null;
+      const plan = configRowVisibility({ record, config, showHidden: list2?.showHidden === true });
       const blocked = blocksRow({ record, anomaly });
       const visible = plan.show === true && blocked === false;
       const here = workspacePath !== null && selected?.workspacePath === workspacePath;
@@ -7996,49 +9066,37 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         kind: "config",
         config,
         record,
-        // 行上的显示名:配置显示名,缺省退回配置名或 configId;迁移失败时退回 configId
-        label: plan.nameOfRecord === true ? String(config.configId) : config.label ?? config.name ?? String(config.configId),
+        label: config.label ?? config.name ?? String(config.configId),
         recordId: record?.runId ?? idleRowOf(config).runId,
         visible: visible === true || temp === true,
         temp,
-        // 迁移失败时显示名退回 configId
-        nameOfRecord: plan.nameOfRecord === true,
         inGroup: typeof config.group === "string" && config.group.trim() !== "" ? config.group.trim() : null,
         collapsedAt: null
       };
     });
-    const orphans = orphanRecords.map((record) => ({ record, visible: true, nameOfRecord: false, temp: false }));
-    const others = [...groups.entries()].map(([path, records]) => {
-      const elsewhere = workspacePath === null || selected?.workspacePath !== workspacePath;
-      const rows = records.map((record) => {
-        const plan = otherWorkspaceRowVisibility({ record, showStopped: list2?.showStopped?.get(path) === true });
-        const temp = plan.show === false && elsewhere === true && selectedHit(record.runId) === true;
-        return { record, visible: plan.show === true || temp === true, temp };
-      });
-      return {
-        path,
-        records: rows,
-        // 两个数只数普通行:临时显示的行不计入
-        counts: otherWorkspaceCounts(rows.filter((row) => row.temp === false).map((row) => row.record)),
-        hasTemp: rows.some((row) => row.temp === true)
-      };
-    });
-    return { configRows, orphans, others, missingCount };
+    const orphans = orphanRecords.map((record) => ({ record, visible: true, temp: false }));
+    return { configRows, orphans, others: [...groups.values()], otherCounts, missingCount };
+  }
+  function orphanCleanupOf(orphans = []) {
+    const clearableRunIds = [];
+    let blocked = 0;
+    for (const orphan of orphans) {
+      const record = orphan?.record;
+      if (isConfirmedTerminal(record?.state) === true && typeof record?.runId === "string") clearableRunIds.push(record.runId);
+      else blocked += 1;
+    }
+    return { clearableRunIds, blocked, total: clearableRunIds.length + blocked };
   }
 
   // src/client-list/menu.js
   var REASON_TITLE = Object.freeze({
     [ANOMALY.STORE_CORRUPTED]: "运行记录文件损坏",
     [ANOMALY.CONFIG_CORRUPTED]: "配置文件损坏",
-    [ANOMALY.MIGRATION_FAILED]: "配置尚未迁移完成",
-    [ANOMALY.MIGRATION_COLLISION]: "配置尚未迁移完成",
     [ANOMALY.NOT_WRITABLE]: ".vscode 目录不可写",
     [ANOMALY.TARGET_UNREACHABLE]: "工作区目录不可访问"
   });
   function anomalyOf({ storeCorrupted = false, loadFailure = null, targetUnreachable = false, notWritable = false } = {}) {
     if (storeCorrupted === true) return ANOMALY.STORE_CORRUPTED;
-    if (loadFailure === "migration-failed") return ANOMALY.MIGRATION_FAILED;
-    if (loadFailure === "migration-collision") return ANOMALY.MIGRATION_COLLISION;
     const fileFailure = loadFailure !== null && loadFailure !== void 0 && (targetUnreachable !== true || String(loadFailure).startsWith("workspace/") === false);
     if (fileFailure === true) return ANOMALY.CONFIG_CORRUPTED;
     if (targetUnreachable === true) return ANOMALY.TARGET_UNREACHABLE;
@@ -8098,12 +9156,17 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       }
     ];
   }
-  function rowMenuOf({ kind, state, hidden = false, anomaly = ANOMALY.NONE, belongsOther = false, temp = false, cancelRestart = false }) {
+  function rowMenuOf({ kind, state, hidden = false, anomaly = ANOMALY.NONE, belongsOther = false, temp = false, cancelRestart = false, ephemeral = false, clearing = false }) {
     const gray = grayReasonsOf({ anomaly, belongsOther });
     const owned = state !== "idle";
     const terminal = TERMINAL.has(state) === true;
     const items = [];
     const push = (id, text3, enabled, title = null, level = "record", confirm = null, group = "start") => items.push({ id, text: text3, enabled, title: enabled === true ? null : title, level, confirm, group });
+    if (ephemeral) {
+      if (terminal) push("clear", listText.menu.clearOnce, !clearing, listText.clearDeletedBusy, "record", "clear", "run");
+      push("copyConfigId", listText.menu.copyConfigId, true, null, "record", null, "ids");
+      return items;
+    }
     for (const entry of buttonTableOf({ state, gray, cancelRestart })) {
       push(entry.id, entry.text, entry.enabled, entry.title, "record", null, "run");
     }
@@ -8113,6 +9176,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     const configLevel = temp === false && kind !== "orphan" && kind !== "other";
     if (configLevel === true) {
       const plan = gray.plan;
+      push("editConfig", listText.menu.editConfig, gray.editConfig === null, gray.editConfig, "config", null, "config");
       push("manageGroup", listText.menu.manageGroup, plan === null, plan, "config", null, "config");
       if (hidden === false) push("hide", listText.menu.hide, plan === null, plan, "config", null, "config");
     }
@@ -8160,31 +9224,18 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         h("span", { className: "rd-switch__label" }, listText.showHidden)
       );
     }
-    function ShowStoppedToggle({ checked, onChange }) {
-      return h(
-        "label",
-        { className: "rd-switch rd-group__switch" },
-        h("input", {
-          type: "checkbox",
-          "data-role": "show-stopped",
-          "aria-label": listText.showStopped,
-          checked: checked === true,
-          onClick: stop,
-          onChange: (event) => onChange(event.target.checked === true)
-        }),
-        h("span", { className: "rd-switch__track" }, h("span", { className: "rd-switch__thumb" })),
-        h("span", { className: "rd-switch__label" }, listText.showStopped)
-      );
-    }
     const idOfRow = (row) => row.record?.runId ?? row.config?.configId ?? null;
     function Row({ row, onSelect, onAction, onMenu, onRowPointerDown, suppressClick }) {
+      const [hovered, setHovered] = React.useState(false);
       const record = row.record;
       const state = record?.state ?? "idle";
       const classes = ["rd-row"];
       if (row.selected === true) classes.push("rd-row--selected");
       if (row.temp === true) classes.push("rd-row--temp");
       if (row.hidden === true) classes.push("rd-row--hidden");
+      if (row.grouped === true) classes.push("rd-row--grouped");
       const title = row.title ?? row.label;
+      const label = h("span", { className: "rd-row__label", title: row.labelTitle ?? title }, row.label);
       return h(
         "div",
         {
@@ -8198,6 +9249,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           "aria-selected": row.selected === true,
           tabIndex: 0,
           title,
+          onMouseEnter: () => setHovered(true),
+          onMouseLeave: () => setHovered(false),
           onPointerDown: onRowPointerDown === null || onRowPointerDown === void 0 ? void 0 : (event) => onRowPointerDown(row, event),
           onClick: (event) => {
             if (suppressClick?.(event) === true) {
@@ -8221,14 +9274,19 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           }
         },
         record ? h("span", { className: "rd-badge " + row.badgeClass, title: row.badgeText, "aria-label": row.badgeText }, h("span", { className: "rd-dot" }), h("span", { className: "rd-badge__text" }, row.badgeText)) : h("span", { className: "rd-badge rd-badge--idle", "aria-hidden": "true" }, h("span", { className: "rd-dot" })),
-        h("span", { className: "rd-row__label", title: row.labelTitle ?? title }, row.label),
+        row.kind === "other" ? h(
+          "span",
+          { className: "rd-row__origin" },
+          label,
+          h("span", { className: "rd-row__workspace", title: record.workspace }, row.workspaceName)
+        ) : label,
         row.kind === "orphan" && !row.inGroup && record?.group ? h("span", { className: "rd-row__aux", title: `原分组：${record.group}` }, record.group) : null,
         row.aux === null || row.aux === void 0 ? null : h("span", { className: "rd-row__aux" }, row.aux),
         row.failureTitle === null || row.failureTitle === void 0 ? null : h("span", { className: "rd-row__failed", title: row.failureTitle }, "!"),
         row.queued === true ? h("span", { className: "rd-muted" }, `排队 ${record?.queuePosition ?? ""}`) : null,
         row.logWriteFailed === true ? h("span", { className: "rd-warn", title: `已丢弃 ${record?.droppedBytes ?? 0} 字节` }, "日志写失败") : null,
         h("span", { className: "rd-row__spacer", "aria-hidden": "true" }),
-        row.selected ? h(RowActions, { row, onAction }) : null,
+        row.selected || hovered ? h(RowActions, { row, onAction }) : null,
         h("button", {
           type: "button",
           className: "rd-icon rd-row__more",
@@ -8266,6 +9324,13 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           },
           row.logOpen?.label ?? (row.logOpen?.copyOnly ? "复制远程日志路径" : row.logOpen?.armed ? "再次点击打开日志" : row.logOpen?.pending ? "正在打开" : "打开原始日志文件")
         ),
+        row.config?.ephemeral && row.record?.logPath && !row.logOpen?.failureTitle ? h("button", {
+          type: "button",
+          className: "rd-menu__item",
+          role: "menuitem",
+          "data-role": "copy-log-path",
+          onClick: () => onLogCopy(row)
+        }, "复制原始日志文件路径") : null,
         row.logOpen?.failureTitle === null || row.logOpen?.failureTitle === void 0 ? null : h(
           "div",
           {
@@ -8327,31 +9392,46 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         })
       );
     }
-    function OtherHeader({ group, collapsed, onToggle, onShowStopped, onMenu }) {
-      return h(
-        "div",
+    function OtherTasks({ groups, counts, workspaces, rowNodeOf }) {
+      const [expanded, setExpanded] = React.useState(false);
+      const header = h(
+        "button",
         {
+          type: "button",
           className: "rd-group rd-group--other",
           "data-role": "other-header",
-          "data-workspace": group.path,
-          role: "button",
-          tabIndex: 0,
-          "aria-expanded": collapsed !== true,
-          title: collapsed === true ? "展开分组" : "收起分组",
-          onClick: () => onToggle(group),
-          onKeyDown: (event) => {
-            if (event.key !== "Enter" && event.key !== " ") return;
-            event.preventDefault();
-            onToggle(group);
-          },
-          onContextMenu: (event) => {
-            event.preventDefault();
-            onMenu(group, event);
-          }
+          "aria-expanded": expanded,
+          title: `${expanded ? "收起" : "展开"}其他工作区，${counts.running} 个运行中`,
+          onClick: () => setExpanded((open) => !open)
         },
-        h("span", { className: "rd-group__caret", "aria-hidden": "true" }, collapsed === true ? "▸" : "▾"),
-        h("span", { className: "rd-group__title", title: group.title }, group.title),
-        h(ShowStoppedToggle, { checked: group.showStopped === true, onChange: (value) => onShowStopped(value) })
+        h("span", { className: "rd-group__caret", "aria-hidden": "true" }, expanded ? "▾" : "▸"),
+        h("span", { className: "rd-group__title" }, `其他工作区(${counts.running})`),
+        counts.pending > 0 ? h("span", { className: "rd-warn" }, `${counts.pending} 个待确认`) : null
+      );
+      if (!expanded) return header;
+      const byPath = new Map(workspaces.map((item) => [item.path, item]));
+      const named = groups.map((group) => ({
+        ...group,
+        name: otherWorkspaceNameOf(byPath.get(group.path) ?? group)
+      })).sort((a, b) => a.name.localeCompare(b.name, "zh-Hans-CN") || a.path.localeCompare(b.path));
+      const suffixes = otherWorkspaceSuffixes(named);
+      const rows = named.flatMap(({ path, name, records }) => {
+        const suffix = suffixes.get(path);
+        const workspaceName = suffix ? `${name}（${suffix}）` : name;
+        return records.map(({ record, temp }) => rowNodeOf({
+          kind: "other",
+          record,
+          temp,
+          workspaceName,
+          grouped: true,
+          label: record.configLabel ?? record.configId
+        }));
+      });
+      return h(
+        React.Fragment,
+        null,
+        header,
+        h("div", { className: "rd-list rd-list--other", role: "listbox", "aria-label": "其他工作区" }, rows)
       );
     }
     const focusItemsOf = (root) => [...root?.querySelectorAll?.(".rd-menu__item:not(:disabled)") ?? []];
@@ -8375,7 +9455,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       if (rect.left >= width + menuInset) return "left";
       return "inline";
     }
-    function Menu({ menu, onPick, onClose, logRow, onLogFile, onLogCopy }) {
+    function Menu({ menu, onPick, onClose, logRow, onLogFile, onLogCopy, editBusy = false }) {
       const rootRef = useRef(null);
       const subRef = useRef(null);
       const mainHeight = useRef(0);
@@ -8483,13 +9563,13 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             role: item.name ? "menuitemradio" : "menuitem",
             "aria-checked": item.name ? !item.enabled : void 0,
             "aria-label": item.id === "back" ? "返回主菜单" : void 0,
-            "aria-haspopup": item.id === "manageGroup" ? "menu" : item.id === "moveToNewGroup" ? "dialog" : void 0,
+            "aria-haspopup": item.id === "manageGroup" ? "menu" : item.id === "moveToNewGroup" || item.id === "editConfig" ? "dialog" : void 0,
             "aria-expanded": item.id === "manageGroup" ? inGroups : void 0,
             "data-group-side": item.id === "manageGroup" && inGroups ? groupMenu.side : void 0,
             className: "rd-menu__item",
             "data-menu-item": item.id,
             "data-group": item.group,
-            disabled: item.enabled !== true,
+            disabled: item.enabled !== true || item.id === "editConfig" && editBusy,
             title: item.name ?? item.title ?? void 0,
             onMouseEnter: main ? () => {
               if (item.id === "manageGroup" && item.enabled) showChoices(true);
@@ -8578,11 +9658,11 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         )
       );
     }
-    return { ShowHiddenToggle, ShowStoppedToggle, Row, OtherHeader, Menu, Confirm };
+    return { ShowHiddenToggle, Row, OtherTasks, Menu, Confirm };
   }
 
   // src/client-list/detail.js
-  var VSCODE_RUN_DIFF_TEXT = "在 VS Code 里直接运行这条任务只执行 command、args、options，在宿主本地运行，不经过执行目标，也不执行 beforeRun 与 build；VS Code 会替换 ${workspaceFolder} 这类任务变量，看板不替换、命令原样交给目标内的外壳。";
+  var VSCODE_RUN_DIFF_TEXT = "在 VS Code 里直接运行这条任务只执行 command、args、options，在宿主本地运行，不经过执行目标，也不执行看板的启动前步骤；VS Code 会替换 ${workspaceFolder} 这类任务变量，看板不替换、命令原样交给目标内的外壳。";
   var RUNNABLE_REASON_TEXT = Object.freeze({
     "settings-corrupted": "全局设置文件损坏",
     "command-missing": "启动命令为空",
@@ -8601,12 +9681,12 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     "command-changed": (note) => note.cleared === true ? "命令已在 VS Code 中被清空" : "命令已在 VS Code 中被修改"
   });
   var PREPARE_STEP_TEXT = Object.freeze({
-    building: "正在执行准备步骤（build 或 beforeRun）",
-    starting: "正在拉起主命令"
+    building: "正在执行准备步骤",
+    starting: "正在准备运行环境或启动主命令"
   });
   var HOLDER_PHASE_TEXT = Object.freeze({
     build: "build",
-    beforeRun: "beforeRun",
+    beforeRun: "启动前步骤",
     starting: "主命令拉起"
   });
   var phaseTextOf = (phase) => HOLDER_PHASE_TEXT[phase] ?? phase;
@@ -8634,10 +9714,10 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     preparing = null,
     settingsPath = null
   } = {}) {
-    const lines = [];
+    const lines2 = [];
     const push = (key, text3) => {
       if (typeof text3 !== "string" || text3 === "") return;
-      lines.push({ key, text: text3 });
+      lines2.push({ key, text: text3 });
     };
     const state = record?.state ?? null;
     const configId = config?.configId ?? record?.configId ?? null;
@@ -8649,9 +9729,11 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     if (record !== null && hasFailureMark(state) === true) {
       const stage = record.failureStage ?? null;
       const detail = record.failureDetail ?? null;
-      const exit = Number.isInteger(record.exitCode) ? `退出码 ${record.exitCode}` : detail !== null && detail.includes("退出码不可得") ? null : "退出码不可得";
-      const parts = [stage === null ? null : `失败阶段：${stage}`, detail, exit].filter((part) => part !== null);
+      const parts = [stage === null ? null : `失败阶段：${stage}`, detail].filter((part) => part !== null);
       push("failure", parts.join("；"));
+    }
+    if (record !== null && isTerminal(state) === true) {
+      push("exit-code", `退出码 ${exitCodeOf(record.exitCode)}`);
     }
     if (record !== null && typeof record.history === "string" && record.history !== "") {
       push("history", record.history);
@@ -8696,7 +9778,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       }
       push("log-path", parts.join("；"));
     }
-    return { lines };
+    return { lines: lines2 };
   }
 
   // src/client-list/end-notice.js
@@ -8705,9 +9787,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   var END_NOTICE_LESS_TEXT = "收起";
   var END_NOTICE_BLOCKED_ANOMALIES = Object.freeze([
     ANOMALY.STORE_CORRUPTED,
-    ANOMALY.CONFIG_CORRUPTED,
-    ANOMALY.MIGRATION_FAILED,
-    ANOMALY.MIGRATION_COLLISION
+    ANOMALY.CONFIG_CORRUPTED
   ]);
   var RESULT_LABEL = Object.freeze({
     exited: "已正常结束",
@@ -8728,8 +9808,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     if (before === null) return null;
     if (before.workspace !== loadedPath) return null;
     if (isConfirmedTerminal(before.state) === true) return null;
-    const wasVisible = configRowVisibility({ record: before, config, showHidden, anomaly }).show;
-    const nowVisible = configRowVisibility({ record: after, config, showHidden, anomaly }).show;
+    const wasVisible = configRowVisibility({ record: before, config, showHidden }).show;
+    const nowVisible = configRowVisibility({ record: after, config, showHidden }).show;
     if (wasVisible !== true || nowVisible !== false) return null;
     const label = config?.label ?? after.configLabel ?? after.configId ?? after.runId;
     return {
@@ -8819,7 +9899,6 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   var READ_FAILURE_TITLE = "读取工作区失败";
   var TARGET_UNREACHABLE_TITLE = "工作区目录不可访问";
   var TARGET_UNREACHABLE_HINT = "目录恢复可访问后，执行重新加载工作区即可恢复";
-  var MIGRATION_HINT = "修复旧配置文件后执行重新加载工作区将自动重试迁移";
   var REASON_TEXT = Object.freeze({
     "syntax-error": "文件语法错误",
     "shape-invalid": "结构不合法",
@@ -8829,9 +9908,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     "txn-regressed": "事务序号倒退",
     "duplicate-entry": "数组里有重复元素",
     "tasks-file-missing": "任务文件缺失",
-    "storage-path-invalid": ".vscode 位置不能当目录来读",
-    "migration-failed": "旧配置迁移失败",
-    "migration-collision": "迁移产物撞名"
+    "storage-path-invalid": ".vscode 位置不能当目录来读"
   });
   var FILE_ACTIONS = Object.freeze([
     Object.freeze({ id: "retry", label: "重新解析并重试" }),
@@ -8842,11 +9919,6 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     Object.freeze({ id: "retry", label: "重新解析并重试" }),
     Object.freeze({ id: "rebuild-tasks", label: "重建任务文件" }),
     Object.freeze({ id: "open-dir", label: "打开所在目录" })
-  ]);
-  var MIGRATION_ACTIONS = Object.freeze([
-    Object.freeze({ id: "retry", label: "重新执行迁移" }),
-    Object.freeze({ id: "open-files", label: "打开两个文件" }),
-    Object.freeze({ id: "list-detail", label: "列出解析错误" })
   ]);
   function readFailureOf({ anomaly = ANOMALY.NONE, loadFailure = null, detail = null } = {}) {
     if (anomaly === ANOMALY.TARGET_UNREACHABLE) {
@@ -8859,23 +9931,11 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         detail: null
       };
     }
-    if (anomaly !== ANOMALY.CONFIG_CORRUPTED && anomaly !== ANOMALY.MIGRATION_FAILED && anomaly !== ANOMALY.MIGRATION_COLLISION) {
-      return null;
-    }
+    if (anomaly !== ANOMALY.CONFIG_CORRUPTED) return null;
     const reason = typeof loadFailure === "string" ? loadFailure : null;
     const reasonText = reason === null ? null : REASON_TEXT[reason] ?? null;
     const text3 = typeof detail === "string" && detail !== "" ? detail : null;
-    if (anomaly === ANOMALY.MIGRATION_FAILED || anomaly === ANOMALY.MIGRATION_COLLISION) {
-      return {
-        kind: "migration",
-        title: READ_FAILURE_TITLE,
-        reasonText,
-        hint: MIGRATION_HINT,
-        actions: MIGRATION_ACTIONS,
-        detail: text3
-      };
-    }
-    const actions = anomaly === ANOMALY.CONFIG_CORRUPTED && reason === "tasks-file-missing" ? TASKS_MISSING_ACTIONS : FILE_ACTIONS;
+    const actions = reason === "tasks-file-missing" ? TASKS_MISSING_ACTIONS : FILE_ACTIONS;
     return {
       kind: "config-corrupted",
       title: READ_FAILURE_TITLE,
@@ -8886,147 +9946,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     };
   }
 
-  // src/lib/order.mjs
-  var ORDER_STEP = 1e3;
-  var SAFE_MIN = Number.MIN_SAFE_INTEGER;
-  var SAFE_MAX = Number.MAX_SAFE_INTEGER;
-  var isSafeInt = (value) => Number.isInteger(value) && value >= SAFE_MIN && value <= SAFE_MAX;
-  function buildUnits({ configs, groups }) {
-    const byGroup = /* @__PURE__ */ new Map();
-    for (const group of groups) byGroup.set(group.name, []);
-    const ungrouped = [];
-    for (const config of configs) {
-      const name = config.group ?? null;
-      if (name === null) ungrouped.push(config);
-      else if (byGroup.has(name)) byGroup.get(name).push(config);
-      else ungrouped.push(config);
-    }
-    const units = [];
-    for (const config of ungrouped) {
-      units.push({ kind: "config", key: config.order, config, group: null });
-    }
-    for (const [name, members] of byGroup) {
-      const group = groups.find((g) => g.name === name);
-      const key = members.length > 0 ? Math.min(...members.map((m) => m.order)) : group.lastOrder;
-      units.push({ kind: "group", key, name, members, group });
-    }
-    return sortUnits(units);
-  }
-  function sortUnits(units) {
-    return [...units].sort((a, b) => {
-      const aEmpty = a.kind === "group" && a.members.length === 0 && a.group.lastOrder === null;
-      const bEmpty = b.kind === "group" && b.members.length === 0 && b.group.lastOrder === null;
-      if (aEmpty !== bEmpty) return aEmpty ? -1 : 1;
-      if (aEmpty && bEmpty) {
-        const ca = a.group.createdSeq ?? 0;
-        const cb = b.group.createdSeq ?? 0;
-        if (ca !== cb) return ca - cb;
-        return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
-      }
-      if (a.key !== b.key) return a.key < b.key ? -1 : 1;
-      if (a.kind !== b.kind) return a.kind === "config" ? -1 : 1;
-      if (a.kind === "config") return a.config.configId < b.config.configId ? -1 : 1;
-      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
-    });
-  }
-  function unitsAreSpaced(units) {
-    let prev = null;
-    for (const unit of units) {
-      if (prev !== null) {
-        if (!isSafeInt(unit.key)) return false;
-        if (unit.key - prev <= 1) return false;
-      } else if (!isSafeInt(unit.key)) return false;
-      prev = unit.key;
-    }
-    return true;
-  }
-  function renumberAll(units) {
-    const configOrder = /* @__PURE__ */ new Map();
-    const groupOrder = /* @__PURE__ */ new Map();
-    let index = 0;
-    for (const unit of units) {
-      const key = index * ORDER_STEP;
-      if (unit.kind === "config") configOrder.set(unit.config.configId, key);
-      else if (unit.members.length === 0) groupOrder.set(unit.name, key);
-      index += 1;
-    }
-    return { configOrder, groupOrder };
-  }
-  function spreadInRange(lo, hi, count) {
-    const span = hi - lo;
-    if (count <= 0) return [];
-    if (!isSafeInt(lo) || !isSafeInt(hi) || span <= count) return null;
-    if (span < count * 2) return null;
-    const step = Math.floor(span / (count + 1));
-    if (step < 1) return null;
-    const out = [];
-    for (let i = 1; i <= count; i += 1) out.push(lo + step * i);
-    return out;
-  }
-  function midpointKey(a, b) {
-    if (!isSafeInt(a) || !isSafeInt(b)) return null;
-    if (b - a <= 1) return null;
-    return Math.floor((a + b) / 2);
-  }
-  function spreadInsideGroup({ units, groupName, memberCount }) {
-    const index = units.findIndex((u) => u.kind === "group" && u.name === groupName);
-    if (index < 0) return { ok: false, reason: "group-not-found" };
-    const unit = units[index];
-    const prev = index > 0 ? units[index - 1].key : null;
-    const next = index + 1 < units.length ? units[index + 1].key : null;
-    const center = unit.members.length === 0 ? unit.group.lastOrder ?? 0 : unit.key;
-    const lo = prev !== null ? prev : center - ORDER_STEP * (memberCount + 1);
-    const hi = next !== null ? next : center + ORDER_STEP * (memberCount + 1);
-    const orders = spreadInRange(lo, hi, memberCount);
-    if (orders === null) return { ok: false, reason: "range-too-tight" };
-    return { ok: true, orders, index };
-  }
-  function shiftGroup({ unit, newKey }) {
-    const oldKey = unit.key;
-    const delta = newKey - oldKey;
-    return unit.members.map((member) => ({ configId: member.configId, order: member.order + delta }));
-  }
-  function keyAtSeriesEnd({ units, atStart }) {
-    if (units.length === 0) return 0;
-    const edge = atStart ? units[0].key : units[units.length - 1].key;
-    const next = atStart ? edge - ORDER_STEP : edge + ORDER_STEP;
-    return isSafeInt(next) ? next : null;
-  }
-  function applyOrderBatch({ configs, groups }, { orders, groupOrders = [] }) {
-    const wanted = new Map(orders.map((item) => [item.configId, item]));
-    const moved = /* @__PURE__ */ new Set();
-    const nextConfigs = configs.map((item) => {
-      const patch = wanted.get(item.configId);
-      if (!patch) return item;
-      const next = { ...item, order: patch.order };
-      if (patch.group !== void 0 && patch.group !== (item.group ?? null)) {
-        moved.add(item.group);
-        moved.add(patch.group);
-        if (patch.group === null) delete next.group;
-        else next.group = patch.group;
-      }
-      return next;
-    });
-    const positions = new Map(groupOrders.map((item) => [item.name, item.lastOrder]));
-    const nextGroups = groups.map((group) => {
-      if (positions.has(group.name)) return { ...group, lastOrder: positions.get(group.name) };
-      if (!moved.has(group.name)) return group;
-      const current = nextConfigs.filter((item) => item.group === group.name);
-      const members = current.length ? current : configs.filter((item) => item.group === group.name);
-      return { ...group, lastOrder: Math.min(...members.map((item) => item.order)) };
-    });
-    return { configs: nextConfigs, groups: nextGroups };
-  }
-
   // src/client-list/drop.js
-  var DRAG_THRESHOLD_PX = 4;
-  function dragTravelOf({ last, current, distance = 0 }) {
-    return distance + Math.hypot((current?.x ?? 0) - (last?.x ?? 0), (current?.y ?? 0) - (last?.y ?? 0));
-  }
-  function dragEnteredOf({ distance = 0, dragging = false, threshold = DRAG_THRESHOLD_PX }) {
-    if (dragging === true) return true;
-    return distance > threshold;
-  }
   function draggableOf({ kind, record = null, temp = false, orphan = false, other = false } = {}) {
     if (temp === true) return { draggable: false, reason: "temp" };
     if (orphan === true || kind === "orphan") return { draggable: false, reason: "orphan" };
@@ -9316,7 +10236,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   }
 
   // src/model/list.js
-  var text = (value) => typeof value === "string" && value.trim() !== "" ? value.trim() : null;
+  var text2 = (value) => typeof value === "string" && value.trim() !== "" ? value.trim() : null;
   var integer = (value) => Number.isInteger(value) ? value : null;
   function compareKey(a, b) {
     if (a === b) return 0;
@@ -9330,14 +10250,14 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   function reduceSequence({ configs, groups }) {
     const members = /* @__PURE__ */ new Map();
     for (const config of configs) {
-      const name = text(config.group);
+      const name = text2(config.group);
       if (name === null) continue;
       if (members.has(name) === false) members.set(name, []);
       members.get(name).push(config);
     }
     const units = [];
     for (const config of configs) {
-      if (text(config.group) !== null) continue;
+      if (text2(config.group) !== null) continue;
       units.push({
         kind: "config",
         key: integer(config.order),
@@ -9347,7 +10267,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       });
     }
     for (const group of groups) {
-      const name = text(group.name);
+      const name = text2(group.name);
       if (name === null) continue;
       const own = members.get(name) ?? [];
       const orders = own.map((config) => integer(config.order)).filter((order) => order !== null);
@@ -9357,7 +10277,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         // 有成员时取成员最小 order;没有成员才用 lastOrder;从未有过成员是 null
         key: memberKey ?? integer(group.lastOrder),
         group: name,
-        title: text(group.title) ?? name,
+        title: text2(group.title) ?? name,
         meta: group,
         // 组内顺序:按 order,键相同按 configId 字典序
         members: [...own].sort((a, b) => compareKey(integer(a.order), integer(b.order)) || compareText(a.configId, b.configId))
@@ -9471,148 +10391,6 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     return { cancel: () => end() };
   }
 
-  // src/model/readout.js
-  var isObject3 = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-  var text2 = (value) => typeof value === "string" && value.trim() !== "" ? value.trim() : null;
-  var list = (value) => Array.isArray(value) ? value : [];
-  function storeCorruptedOf(body) {
-    if (isObject3(body) === false) return null;
-    if (body.ok !== false) return null;
-    if (body.code !== "store/corrupted") return null;
-    const store = text2(body.store) ?? "runs";
-    if (store !== "runs") return null;
-    return text2(body.path) ?? text2(body.detail) ?? "";
-  }
-  function readRunsResponse(body, hint = {}) {
-    const storePath = storeCorruptedOf(body);
-    if (storePath !== null) {
-      return { ok: false, corrupted: true, storePath, reason: "store/corrupted", runs: null };
-    }
-    if (isObject3(body) === false) return { ok: false, corrupted: false, reason: "shape", storePath: null, runs: null };
-    if (body.ok !== true) return { ok: false, corrupted: false, reason: text2(body.reason) ?? text2(body.code) ?? "unknown", storePath: null, runs: null };
-    const rows = body.runs ?? body.records;
-    if (Array.isArray(rows) === false) return { ok: false, corrupted: false, reason: "shape", storePath: null, runs: null };
-    const remote = new Set(Array.isArray(body.remoteLogRunIds) ? body.remoteLogRunIds : []);
-    return {
-      ok: true,
-      corrupted: false,
-      storePath: null,
-      workspaceId: text2(hint.workspaceId),
-      runs: rows.filter((row) => isObject3(row) && text2(row.runId) !== null).map((row) => remote.has(row.runId) ? { ...row, remoteLog: true } : row),
-      preparing: preparingOf(body.preparing)
-    };
-  }
-  function preparingOf(raw) {
-    if (isObject3(raw) === false) return null;
-    const runId = text2(raw.runId);
-    const configId = text2(raw.configId);
-    const phase = text2(raw.phase);
-    if (runId === null || configId === null || phase === null) return null;
-    const elapsedMs = Number.isFinite(raw.elapsedMs) && raw.elapsedMs >= 0 ? raw.elapsedMs : 0;
-    return {
-      runId,
-      configId,
-      workspace: text2(raw.workspace),
-      label: text2(raw.label) ?? configId,
-      phase,
-      elapsedMs
-    };
-  }
-  function workspaceIdentityOf(raw) {
-    if (isObject3(raw) === false) return null;
-    const id = text2(raw.workspaceId) ?? text2(raw.id);
-    if (id === null) return null;
-    const path = text2(raw.path) ?? text2(raw.root) ?? text2(raw.title);
-    if (path === null) return null;
-    return { id, path, title: text2(raw.title) ?? path };
-  }
-  function readScanResponse(body, hint = {}) {
-    const storePath = storeCorruptedOf(body);
-    const empty = { workspace: null, identityMissing: true, configs: [], groups: [], runs: [], notes: [], unownedTasks: [] };
-    if (storePath !== null) return { ok: false, corrupted: true, storePath, reason: "store/corrupted", ...empty };
-    if (isObject3(body) === false) return { ok: false, corrupted: false, reason: "shape", ...empty };
-    if (body.ok !== true) {
-      const code = text2(body.code);
-      const corrupted = code === "config/corrupted";
-      return {
-        ok: false,
-        corrupted,
-        reason: text2(body.reason) ?? code ?? "unknown",
-        detail: text2(body.detail) ?? null,
-        settingsCorrupted: body.settingsCorrupted === true,
-        // 恢复入口要打开两个文件/所在目录:路径由后端按工作区算好一起带出
-        paths: corrupted ? {
-          workspace: text2(body.workspace) ?? null,
-          tasks: text2(body.tasksPath) ?? null,
-          supplement: text2(body.supplementPath) ?? null,
-          legacy: text2(body.legacyPath) ?? null
-        } : null,
-        ...empty
-      };
-    }
-    const identity = identityFromScan(body, hint);
-    return {
-      ok: true,
-      corrupted: false,
-      reason: null,
-      workspace: identity,
-      identityMissing: identity === null,
-      configs: list(body.configs).filter((config) => isObject3(config) && text2(config.configId) !== null),
-      groups: list(body.groups).filter((group) => isObject3(group) && text2(group.name) !== null),
-      runs: list(body.runs).filter((row) => isObject3(row) && text2(row.runId) !== null),
-      // 对账提示与未归属任务:详情区第 5 项用(面板 /scan 带出,Agent scan 不带)
-      notes: list(body.notes).filter((note) => isObject3(note)),
-      unownedTasks: list(body.unownedTasks).filter((item) => typeof item === "string"),
-      revision: body.revision ?? null,
-      // `.vscode` 可读不可写:置灰态(不是损坏);缺省按可写
-      writable: body.writable !== false,
-      settingsCorrupted: body.settingsCorrupted === true
-    };
-  }
-  function identityFromScan(body, hint) {
-    const raw = body.workspace;
-    if (isObject3(raw) === true) return workspaceIdentityOf(raw);
-    const path = text2(raw);
-    const id = text2(hint.workspaceId);
-    if (path === null || id === null) return null;
-    return { id, path, title: text2(hint.title) ?? path };
-  }
-  function recordWorkspaceOf(record) {
-    if (isObject3(record) === false) return null;
-    return text2(record.workspace);
-  }
-  var recordsInWorkspace = (runs, workspacePath) => workspacePath === null ? [] : (runs ?? []).filter((record) => recordWorkspaceOf(record) === workspacePath);
-  function applyRunFrame(runs, frame) {
-    if (isObject3(frame) === false) return runs;
-    const runId = text2(frame.runId);
-    if (runId === null) return runs;
-    const runSeq = Number.isInteger(frame.runSeq) && frame.runSeq > 0 ? frame.runSeq : null;
-    if (runSeq === null) return runs;
-    if (frame.kind === "state") {
-      const record = { ...frame, runId, runSeq };
-      delete record.kind;
-      const index = runs.findIndex((row) => row.runId === runId);
-      if (index === -1) return [...runs, { ...record, logOriginUnknown: true }];
-      const next = [...runs];
-      if (Number.isInteger(runs[index].runSeq) && runs[index].runSeq > runSeq) return runs;
-      const prior = runs[index];
-      const changed = prior.runSeq !== runSeq || record.state !== void 0 && prior.state !== record.state;
-      const details = changed ? { failureStage: null, failureDetail: null, exitCode: null } : null;
-      next[index] = prior.runSeq === runSeq ? { ...prior, ...details, ...record } : { ...prior, ...details, ...record, remoteLog: false, logPath: null, logOriginUnknown: true };
-      return next;
-    }
-    if (frame.kind === "end") {
-      const index = runs.findIndex((row) => row.runId === runId);
-      if (index === -1) return runs;
-      if (Number.isInteger(runs[index].runSeq) && runs[index].runSeq !== runSeq) return runs;
-      const reason = text2(frame.reason) ?? "";
-      const recordGone = reason === "cleared" || reason === "cancelled" || reason === "interrupted";
-      if (recordGone === false) return runs;
-      return runs.filter((row) => row.runId !== runId);
-    }
-    return runs;
-  }
-
   // src/model/session.js
   var READ_PHASE = Object.freeze({
     IDLE: "idle",
@@ -9642,7 +10420,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       loadFailure: null,
       // 读取失败的原因详情(出错位置与原因,由读取失败提示上的「列出出错的位置和原因」用)
       loadDetail: null,
-      // 读取失败时恢复入口要打开的文件路径 { workspace, tasks, supplement, legacy } | null
+      // 读取失败时恢复入口要打开的文件路径 { workspace, tasks, supplement } | null
       loadPaths: null,
       // 读取失败、已加载工作区仍是旧的那个:列表原样保留
       staleError: null,
@@ -9712,6 +10490,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       next.notice = null;
       return next;
     }
+    next.target = target ?? null;
     next.staleError = scan.reason ?? "config/corrupted";
     if (scan.corrupted === true) {
       next.loadState = "config-corrupted";
@@ -9726,7 +10505,6 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       next.loadPaths = null;
     }
     if (next.loaded === null) {
-      next.target = target ?? null;
       next.configs = [];
       next.groups = [];
     }
@@ -9746,12 +10524,16 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     return "宿主当前会话已切换，重新加载工作区后生效";
   }
 
+  // src/shared/run-events.js
+  var AI_RUN_NOTIFY_TYPE = "ai-task-run";
+
   // src/client.js
   window.__ModuleLoader__.load({
     id: "@mzzsfy/dsh-run-dashboard",
     factory(require2) {
       const React = require2("react");
       const ReactDOMClient = require2("react-dom/client");
+      const commonTools = require2("@mzzsfy/dsh-common-tools/client");
       const { useState, useEffect, useRef, useCallback, useMemo, useReducer } = React;
       const h = (type, props, ...children) => React.createElement(type, props ?? null, ...children);
       const toolPaths = {
@@ -9814,6 +10596,10 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const PANEL_MIN_HEIGHT = BODY_MIN_HEIGHT + PANEL_BAR_HEIGHT + 2 * PANEL_BORDER;
       const DRAG_THRESHOLD = 3;
       const DRAG_CLICK_MS = 250;
+      const BALL_SHAKE_MS = 600;
+      const BALL_SHAKE_FRAMES = [0, -4, 4, -4, 4, -2, 2, 0].map((x) => ({
+        transform: x === 0 ? "none" : `translateX(${x}px) rotate(${x}deg)`
+      }));
       const MARK_VIEW = 16;
       const MARK_INNER = `<g fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round">
       <rect x="1.5" y="2.75" width="13" height="10.5" rx="2.5"/>
@@ -9841,6 +10627,9 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const LOG_RECOVER_PAGE_LINES = 200;
       const LOG_RECOVER_MAX_PAGES = 64;
       const LOG_RECOVER_MAX_FAILURES = 3;
+      const SELECTED_RETRY_MIN_MS = 1e3;
+      const ONCE_REFRESH_MIN_MS = 1e3;
+      const SELECTED_RETRY_MAX_MS = 30 * SELECTED_RETRY_MIN_MS;
       const LINE_SCAN_CHUNK = 64 * 1024;
       const STATE_LABEL = {
         queued: "排队中",
@@ -9858,16 +10647,6 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         "failed-build": "编译失败",
         "failed-exit": "异常退出"
       };
-      const STOPPING_STATES = /* @__PURE__ */ new Set(["stopping", "stop-unconfirmed-live"]);
-      const STOPPABLE2 = /* @__PURE__ */ new Set([
-        "queued",
-        "building",
-        "starting",
-        "running",
-        "stopping",
-        "restarting",
-        "stop-unconfirmed-live"
-      ]);
       const RD_TOKENS = (root) => `
 ${root} {
   --rd-bg-panel: var(--dsw-alias-bg-layer-1);
@@ -10295,6 +11074,8 @@ ${SCAN_KIND_TONE_RULES}
   cursor: pointer;
   min-width: 0;
 }
+/* 分组展开后的子行:缩进并用浅底表明从属关系 */
+.rd-row--grouped { background: var(--rd-bg-subtle); }
 .rd-row__label {
   font-weight: 400;
   color: var(--rd-text);
@@ -10335,11 +11116,13 @@ ${SCAN_KIND_TONE_RULES}
   color: var(--rd-text-2);
   white-space: nowrap;
 }
-/* 运行状态使用通行交通色，不跟随主题的通用状态槽位。 */
+/* 运行状态使用通行交通色：绿=活动，灰=正常停止，红=异常或未确认，不跟随主题的通用状态槽位。 */
 .rd-dot { display: block; width: 8px; height: 8px; flex: none; border-radius: 50%; background: #d74444; }
-.rd-badge--preparing .rd-dot { background: #228b55; border-radius: 0; }
+.rd-badge--preparing .rd-dot, .rd-row[data-state="stopping"] .rd-dot { background: #228b55; border-radius: 0; }
 .rd-badge--running .rd-dot { background: #228b55; }
+.rd-row[data-state="stop-unconfirmed-live"] .rd-dot { background: var(--rd-warn); border-radius: 0; }
 .rd-badge--stopped .rd-dot { background: #d74444; }
+.rd-badge--normal-stop .rd-dot { background: #8a8f98; }
 .rd-badge--idle .rd-dot { width: 10px; height: 10px; background: transparent; border: 1.5px solid var(--rd-text-3); }
 .rd-muted { color: var(--rd-text-2); font-size: 12px; }
 .rd-warn { color: var(--rd-warn); font-size: 12px; }
@@ -10388,8 +11171,11 @@ ${SCAN_KIND_TONE_RULES}
 .rd-group:hover { background: var(--rd-bg-hover); }
 .rd-group__title { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rd-group[aria-busy="true"] { opacity: 0.6; cursor: progress; }
-.rd-group--other { cursor: default; }
-.rd-group--zeroed { cursor: pointer; color: var(--rd-text-3); }
+.rd-group--other { flex: none; border: 0; background: transparent; text-align: start; font-family: inherit; }
+.rd-group--other:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: -2px; }
+.rd-row__origin { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.rd-row__origin .rd-row__label { flex: none; line-height: 18px; }
+.rd-row__workspace { font-size: 11px; line-height: 16px; color: var(--rd-text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rd-group__caret { width: 12px; flex: 0 0 auto; font-size: 11px; color: var(--rd-text-3); text-align: center; }
 .rd-group__count { font-size: 11px; color: var(--rd-text-3); font-variant-numeric: tabular-nums; }
 .rd-row .rd-row__more { order: 4; margin-left: auto; flex: 0 0 28px; height: 28px; padding: 0; background: transparent; border: none; border-radius: var(--dsw-radius-sm); color: var(--rd-text-2); font: 600 16px/1 system-ui; cursor: pointer; }
@@ -10399,6 +11185,8 @@ ${SCAN_KIND_TONE_RULES}
 .rd-row .rd-detail__actions { order: 3; min-width: 32px; overflow-x: auto; flex-wrap: nowrap; scrollbar-width: thin; margin-inline-start: auto; }
 .rd-row .rd-detail__actions > .rd-button__wrap { flex-shrink: 0; }
 .rd-list .rd-row { gap: 4px; padding-inline: 6px 2px; height: 34px; font-size: 13px; }
+.rd-list--other .rd-row { height: 40px; }
+.rd-list-pane .rd-row--grouped { padding-left: 24px; }
 .rd-row--selected .rd-row__label { font-weight: 600; }
 .rd-row .rd-detail__actions .rd-icon-button:enabled { color: var(--rd-ok); }
 .rd-row .rd-detail__actions [data-action=stop]:enabled { color: var(--rd-err); }
@@ -10805,7 +11593,8 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-menu__item[aria-checked="true"] { opacity: 1; color: var(--rd-accent); background: var(--rd-bg-selected); }
 .rd-menu__item[aria-checked="true"]::after { content: ''; width: 5px; height: 10px; margin-inline-start: auto; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); flex: none; }
 .rd-menu__name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.rd-menu__item[data-menu-item="clear"]:is(:hover,:focus-visible):enabled { color: var(--rd-err); background: var(--dsw-alias-interactive-bg-hover-danger); }
+.rd-menu__item[data-menu-item="clear"]:is(:hover,:focus-visible):enabled,
+.rd-menu__item[data-menu-item="clearDeleted"]:is(:hover,:focus-visible):enabled { color: var(--rd-err); background: var(--dsw-alias-interactive-bg-hover-danger); }
 /* 菜单的键盘焦点项:与悬停同一底色,由方向键移动 */
 .rd-menu__item:focus-visible { background: var(--rd-bg-hover); outline: none; }
 /* 分组之间的分隔线:项按操作组排开 */
@@ -10842,6 +11631,19 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-list-pane:has(.rd-row--drop-forbidden, .rd-group--drop-forbidden),
 .rd-list-pane:has(.rd-row--drop-forbidden, .rd-group--drop-forbidden) * { cursor: not-allowed; }
 .rd-row--dragging { opacity: 0.6; }
+.rd-sort-grip {
+  flex: none; display: grid; place-items: center; width: 28px; height: 28px; padding: 0;
+  border: 0; border-radius: var(--dsw-radius-sm); color: var(--rd-text-2); background: transparent;
+  touch-action: none; user-select: none; cursor: grab;
+}
+.rd-sort-grip::before {
+  content: ''; width: 12px; height: 2px; border-radius: 999px;
+  background: currentColor; box-shadow: 0 -4px currentColor, 0 4px currentColor;
+}
+.rd-sort-grip:hover { color: var(--rd-text); background: var(--rd-bg-hover); }
+.rd-sort-grip:active { cursor: grabbing; }
+.rd-sort-grip:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
+@media (pointer: coarse) { .rd-sort-grip { width: 44px; height: 44px; } }
 .rd-group--drop-inside { outline: 2px dashed var(--rd-accent); outline-offset: -2px; border-radius: var(--dsw-radius-sm); }
 /* 分隔条:1px hairline 居中在 8px 命中区里,hover/拖时转 accent 提示可拖 */
 .rd-splitter {
@@ -10864,6 +11666,7 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-panel[data-layout="columns"] .rd-workspace { padding: 0 6px 0 12px; min-height: 28px; border-color: var(--rd-line); }
 .rd-panel[data-layout="columns"] .rd-listbar { padding-inline: 12px; }
 .rd-panel[data-layout="columns"] .rd-list { padding-inline: 8px; }
+.rd-panel[data-layout="columns"] .rd-group--other { margin-inline: 8px; }
 .rd-splitter[aria-orientation="vertical"] { width: 8px; height: auto; cursor: col-resize; background-size: 1px 100%; }
 .rd-splitter[aria-orientation="vertical"]::after { width: 3px; height: 32px; }
 .rd-splitter:focus-visible::after { outline: 2px solid var(--rd-accent); outline-offset: 2px; }
@@ -10953,6 +11756,11 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-settings summary { cursor: pointer; font-weight: 500; }
 .rd-settings summary + .rd-field { margin-top: 8px; }
 .rd-sdk-profiles fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.rd-sdk-field { position: relative; display: flex; flex-direction: column; gap: 8px; padding-block: 12px; border-top: 1px solid var(--rd-line); }
+.rd-sdk-field > .rd-button { align-self: flex-start; }
+.rd-sdk-field:has(> .rd-sort-grip) { padding-inline-start: 36px; }
+.rd-sdk-field > .rd-sort-grip { position: absolute; inset-inline-start: 0; top: 12px; }
+@media (pointer: coarse) { .rd-sdk-field:has(> .rd-sort-grip) { padding-inline-start: 52px; } }
 .rd-settings-hint { overflow-wrap: anywhere; }
 .rd-settings .rd-field-row { align-items: end; }
 @media (pointer: coarse), (max-width: 570px) {
@@ -10960,7 +11768,6 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
   .rd-menu { max-height: min(72dvh, 520px); }
 }
 .rd-settings-column .rd-field-row:empty { display: none; }
-.rd-settings-column .rd-new-target > .rd-field-row:last-child { justify-content: flex-end; }
 .rd-settings-title { font-weight: 600; font-size: 14px; margin: 0; color: var(--rd-text); }
 .rd-settings-hint { color: var(--rd-text-2); font-size: 13px; line-height: 1.5; }
 .rd-settings-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0; border-top: 1px solid var(--rd-line-soft); }
@@ -11366,7 +12173,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       };
       const fetchJson = async (path, init, workspaceId = null) => {
         const response = await fetch(`${API_PREFIX}${path}`, { ...init, headers: requestHeaders(init, workspaceId) });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        if (!response.ok) {
+          const error = new Error(`HTTP ${response.status}`);
+          error.status = response.status;
+          throw error;
+        }
         return response.json();
       };
       const fetchScanJson = async (path, init, workspaceId = null, onProgress = null) => {
@@ -11429,9 +12240,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           reader.releaseLock();
         }
       };
-      function frameStreamUrl({ runId = null, runSeq = null, atByte = null }) {
+      function frameStreamUrl({ runId = null, runSeq = null, atByte = null, workspaceId = null }) {
         const params = new URLSearchParams({ clientId: PANEL_ID_VALUE });
         if (typeof runId === "string" && runId !== "") params.set("runId", runId);
+        if (workspaceId !== null) params.set("workspaceId", workspaceId);
         if (typeof runSeq === "number") params.set("seq", String(runSeq));
         if (typeof atByte === "number") params.set("at", String(atByte));
         return `${API_PREFIX}/events?${params.toString()}`;
@@ -11509,25 +12321,31 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const utf8BytesOf = (text3) => new TextEncoder().encode(String(text3 ?? "")).length;
       function rowsOfPage(page) {
         const source = page?.lines ?? [];
-        const rows = source.map((line) => ({
-          line: line.line,
-          text: stripTrailingCr(line.text),
-          byteStart: line.byteStart,
-          ended: String(line.text).endsWith("\n"),
-          // 日志行自带 stream('stderr' 上错误色);旧响应不带 stream 时保持普通色
-          stream: line.stream === "stderr" ? "stderr" : line.stream === "stdout" ? "stdout" : null
-        }));
-        for (const cut of Array.isArray(page?.truncated) ? page.truncated : []) {
-          if (cut === null || typeof cut !== "object") continue;
-          const row = rows.find((item) => item.byteStart === cut.byteOffset) ?? null;
-          if (row !== null) row.truncated = cut;
-        }
-        return rows;
+        const cuts = Array.isArray(page?.truncated) ? page.truncated : [];
+        return source.map((line, index) => {
+          const byteEnd = source[index + 1]?.byteStart ?? page.nextByte;
+          const truncated = cuts.find((cut) => cut?.byteOffset === line.byteStart);
+          return {
+            line: line.line,
+            // 切口的 CR 仍是行内正文，不能当作 CRLF 去掉。
+            text: truncated ? line.text : stripTrailingCr(line.text),
+            ...truncated && { truncated },
+            byteStart: line.byteStart,
+            byteEnd,
+            ended: index + 1 < source.length || String(line.text).endsWith("\n") || byteEnd > line.byteStart + utf8BytesOf(line.text),
+            stream: line.stream === "stderr" ? "stderr" : line.stream === "stdout" ? "stdout" : null
+          };
+        });
       }
       function joinByLine(previous, next) {
         const byLine = /* @__PURE__ */ new Map();
-        for (const row of previous ?? []) byLine.set(row.line, row);
-        for (const row of next ?? []) byLine.set(row.line, row);
+        const add = (row) => {
+          const prefix = byLine.get(row.line);
+          const contiguous = prefix?.ended === false && typeof prefix.byteEnd === "number" && prefix.byteEnd === row.byteStart;
+          byLine.set(row.line, contiguous ? { ...row, byteStart: prefix.byteStart, text: prefix.text + row.text } : row);
+        };
+        previous?.forEach(add);
+        next?.forEach(add);
         return [...byLine.values()].sort((left, right) => left.line - right.line);
       }
       const betweenLines = (rows, lower, upper) => (rows ?? []).filter((row) => row.line > lower && (upper === null || row.line < upper));
@@ -11542,18 +12360,18 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         staged: [],
         failures: 0
       });
-      function anchorOf(lines, runSeq) {
-        const last = (lines ?? [])[(lines ?? []).length - 1];
+      function anchorOf(lines2, runSeq) {
+        const last = (lines2 ?? [])[(lines2 ?? []).length - 1];
         if (last === void 0) return null;
         return {
           runSeq,
           line: last.line,
           lineStart: last.byteStart,
-          endByte: tailPositionOf(lines)
+          endByte: tailPositionOf(lines2)
         };
       }
-      function recoveryOnDisconnect(state, lines, runSeq) {
-        return { ...state, progress: RECOVER.retry, anchor: anchorOf(lines, runSeq) };
+      function recoveryOnDisconnect(state, lines2, runSeq) {
+        return { ...state, progress: RECOVER.retry, anchor: anchorOf(lines2, runSeq) };
       }
       function retryOutcomeOf({ page, anchor, progress }) {
         if (page?.ok === false) {
@@ -11571,8 +12389,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (anchorRow !== null && anchorRow.byteStart !== anchor.lineStart) return { step: "truncated", runSeq: pageSeq };
         const firstRow = rows[0] ?? null;
         if (firstRow === null) return { step: "same-generation", truncated: false };
-        if (firstRow.line <= anchor.line + 1) return { step: "same-generation", truncated: false };
-        return { step: "catchup", untilLine: firstRow.line };
+        if (firstRow.line > anchor.line + 1 || firstRow.byteStart > anchor.endByte) return { step: "catchup", untilLine: firstRow.line };
+        return { step: "same-generation", truncated: false };
       }
       function catchupReachesPage(rows, untilLine) {
         if (untilLine === null) return true;
@@ -11656,8 +12474,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       function tailGapOf(bars) {
         return (bars ?? []).find((bar) => bar.where === "tail") ?? null;
       }
-      function holeBarsOf(holes, lines) {
-        const rows = lines ?? [];
+      function holeBarsOf(holes, lines2) {
+        const rows = lines2 ?? [];
         const bars = [];
         for (const hole of holes ?? []) {
           let afterLine = null;
@@ -11674,13 +12492,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }
         return bars;
       }
-      function gapBarsOf({ lines, upGap, catchupGap, capGap, holes }) {
+      function gapBarsOf({ lines: lines2, upGap, catchupGap, capGap, holes }) {
         let bars = [];
-        const tailLine = (lines ?? []).length === 0 ? null : lines[lines.length - 1].line;
+        const tailLine = (lines2 ?? []).length === 0 ? null : lines2[lines2.length - 1].line;
         if (upGap === true) bars = upsertGap(bars, gapBar({}, "up"));
         if (catchupGap != null) bars = upsertGap(bars, gapBar(catchupGap, "catchup"));
         if (capGap === true) bars = upsertGap(bars, gapBar({}, "cap", tailLine));
-        for (const bar of holeBarsOf(holes, lines)) {
+        for (const bar of holeBarsOf(holes, lines2)) {
           const previous = bars.find((item) => isRelative(item, bar));
           if (previous === void 0) {
             bars = upsertGap(bars, bar);
@@ -11735,54 +12553,38 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (index < 0) return { hit: false, holes: [...holes ?? []] };
         return { hit: true, holes: holes.filter((_, at) => at !== index) };
       }
-      function codeUnitSafeCut(text3, cutChars) {
-        const chars = [...String(text3 ?? "")];
-        if (cutChars <= 0) return chars.join("");
-        const kept = chars.slice(Math.max(0, cutChars));
-        return kept.join("");
+      function codeUnitSafeCut(text3, cutBytes) {
+        const value = String(text3 ?? "");
+        if (!(cutBytes > 0)) return value;
+        const bytes = new TextEncoder().encode(value);
+        if (cutBytes >= bytes.length) return "";
+        while (cutBytes > 0 && (bytes[cutBytes] & 192) === 128) cutBytes--;
+        return new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes.subarray(cutBytes));
       }
-      function tailPositionOf(lines) {
-        const rows = lines ?? [];
+      function tailPositionOf(lines2) {
+        const rows = lines2 ?? [];
         const last = rows[rows.length - 1];
         if (last === void 0) return 0;
+        if (typeof last.byteEnd === "number") return last.byteEnd;
         const end = last.byteStart + utf8BytesOf(last.text);
         return last.ended === false ? end : end + 1;
       }
-      function appendLogText(lines, text3, startByte = null, fromCursor = false) {
-        const merged = (lines ?? []).map((row) => ({ ...row }));
+      function appendLogText(lines2, text3, startByte = null) {
+        const merged = [...lines2 ?? []];
         const parts = String(text3 ?? "").split("\n");
-        const lastAtEntry = merged[merged.length - 1];
-        let freshAtEnd = false;
-        if (fromCursor === false && lastAtEntry !== void 0 && lastAtEntry.ended === true) {
-          const nextLine = lastAtEntry.line + 1;
-          merged.push({
-            line: nextLine,
-            text: "",
-            byteStart: lastAtEntry.byteStart + utf8BytesOf(lastAtEntry.text) + 1,
-            ended: false
-          });
-          freshAtEnd = true;
-        }
-        if (merged.length === 0) {
-          merged.push({ line: 1, text: "", byteStart: typeof startByte === "number" ? startByte : 0, ended: false });
-        }
-        if (fromCursor) {
-          merged[merged.length - 1] = { ...merged[merged.length - 1], ended: true };
-          merged.push({ line: merged[merged.length - 1].line + 1, text: "", byteStart: startByte ?? tailPositionOf(merged), ended: false });
-        } else if (freshAtEnd === true && parts.length > 0 && parts[0] === "") {
-          parts.shift();
-        }
+        const previousEnd = tailPositionOf(merged);
+        let position = startByte ?? previousEnd;
+        let line = merged.at(-1)?.line ?? 0;
         for (let index = 0; index < parts.length; index += 1) {
           const part = parts[index];
-          const tail = merged[merged.length - 1];
-          merged[merged.length - 1] = { ...tail, text: `${tail.text}${part}` };
-          if (index < parts.length - 1) {
-            merged[merged.length - 1] = { ...merged[merged.length - 1], ended: true };
-            merged.push({ line: tail.line + 1, text: "", byteStart: tailPositionOf(merged), ended: false });
-          }
+          const ended = index < parts.length - 1;
+          if (!ended && !part) break;
+          const tail = index === 0 && position === previousEnd && merged.at(-1)?.ended === false ? merged.pop() : { line: ++line, text: "", byteStart: position };
+          position += utf8BytesOf(part) + Number(ended);
+          const value = tail.text + part;
+          if (value !== "") merged.push({ ...tail, text: ended ? stripTrailingCr(value) : value, byteEnd: position, ended });
         }
-        const kept = merged.filter((row) => row.text !== "");
-        return kept.length > LOG_MAX_LINES ? kept.slice(-LOG_MAX_LINES) : kept;
+        return merged.length > LOG_MAX_LINES ? merged.slice(-LOG_MAX_LINES) : merged;
       }
       const stripTrailingCr = (text3) => {
         if (typeof text3 !== "string") return "";
@@ -11971,6 +12773,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const EditorView = createEditorView(h, { useState, useEffect, useRef, toolIcon });
       const LogView = ({
         runId,
+        workspaceId,
         generation = null,
         record,
         searchState,
@@ -11984,7 +12787,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         onActionsChange = null,
         onOpenMenu = null
       }) => {
-        const [lines, setLines] = useState([]);
+        const [lines2, setLines] = useState([]);
         const [error, setError] = useState(null);
         const [follow, setFollow] = useState(true);
         const terminalSeq = useRef(null);
@@ -12016,7 +12819,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const [capGap, setCapGap] = useState(false);
         const flowRef = useRef(null);
         const pendingFrames = useRef([]);
-        const openingRef = useRef(0);
+        const openingRef = useRef(null);
         const goneRef = useRef(false);
         const aliveRef = useRef(true);
         const searchRef = useRef(searchState);
@@ -12066,21 +12869,34 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const fromCursor = frame.startByte <= before;
           const end = typeof frame.endByte === "number" ? frame.endByte : before + utf8BytesOf(text3);
           cursor.current = floor !== null && end > floor ? floor : end;
-          setLines((previous) => appendLogText(previous, text3, fromCursor ? before : frame.startByte, previous.length > 0));
+          setLines((previous) => appendLogText(previous, text3, fromCursor ? before : frame.startByte));
+        }, []);
+        const cancelOpening = useCallback(() => {
+          if (!openingRef.current) return;
+          openingRef.current.abort();
+          openingRef.current = null;
+          setInFlight((count) => count - 1);
         }, []);
         const reload = useCallback(async () => {
           if (noRecord === true) return;
           if (pageSession.replayPending === true) return;
-          openingRef.current += 1;
+          cancelOpening();
+          const opening = new AbortController();
+          openingRef.current = opening;
           setInFlight((count) => count + 1);
           let result;
           try {
-            result = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`);
+            result = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`, { signal: opening.signal }, workspaceId);
+          } catch (error2) {
+            if (opening.signal.aborted) return;
+            throw error2;
           } finally {
-            openingRef.current = Math.max(0, openingRef.current - 1);
-            setInFlight((count) => count - 1);
+            if (openingRef.current === opening) {
+              openingRef.current = null;
+              setInFlight((count) => count - 1);
+            }
           }
-          if (!aliveRef.current || seqOrderOf(result.runSeq, seqRef.current) === "stale") return;
+          if (opening.signal.aborted || !aliveRef.current || seqOrderOf(result.runSeq, seqRef.current) === "stale") return;
           if (result.ok === false) {
             if (RECOVER_GONE.includes(result.code)) {
               goneRef.current = true;
@@ -12125,10 +12941,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           pendingFrames.current = [];
           for (const frame of pending) {
             if (frame.runSeq !== seqRef.current) continue;
-            if (typeof frame.startByte === "number" && frame.startByte < cursor.current) continue;
             takeOutput(frame);
           }
-        }, [runId, noRecord, clearGaps, takeOutput]);
+        }, [runId, workspaceId, noRecord, clearGaps, takeOutput, cancelOpening]);
         const loadEarlier = useCallback(async () => {
           if (upInFlight.current || atStartRef.current) return;
           const first = linesRef.current[0];
@@ -12138,7 +12953,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           try {
             const want = stepRef.current;
             const result = await fetchJson(
-              `/runs/${encodeURIComponent(runId)}/log?beforeLine=${first.line}&limitLines=${want}${seqQuery(runSeqRef.current)}`
+              `/runs/${encodeURIComponent(runId)}/log?beforeLine=${first.line}&limitLines=${want}${seqQuery(runSeqRef.current)}`,
+              null,
+              workspaceId
             );
             if (!aliveRef.current || seqOrderOf(result.runSeq, seqRef.current) === "stale") return;
             if (result.ok === false) {
@@ -12166,17 +12983,19 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             upInFlight.current = false;
             setInFlight((count) => Math.max(0, count - 1));
           }
-        }, [runId]);
+        }, [runId, workspaceId]);
         useEffect(() => {
-          linesRef.current = lines;
-        }, [lines]);
+          linesRef.current = lines2;
+        }, [lines2]);
         const catchupPage = useCallback(
           async (fromByte) => {
             return fetchJson(
-              `/runs/${encodeURIComponent(runId)}/log?afterByte=${fromByte}&limitLines=${LOG_RECOVER_PAGE_LINES}${seqQuery(runSeqRef.current)}`
+              `/runs/${encodeURIComponent(runId)}/log?afterByte=${fromByte}&limitLines=${LOG_RECOVER_PAGE_LINES}${seqQuery(runSeqRef.current)}`,
+              null,
+              workspaceId
             );
           },
-          [runId]
+          [runId, workspaceId]
         );
         const runRecovery = useCallback(
           async (token, triggeredBy, fromConnection) => {
@@ -12188,16 +13007,17 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             };
             const failed = (code) => {
               if (!current()) return;
-              if (code === "log/unreadable" && recoveryRef.current.progress === RECOVER.retry) flushStaged();
+              if (recoveryRef.current.progress === RECOVER.retry) flushStaged();
               setError(code ?? "log/unreadable");
               recoveryRef.current = recoveryAfterFailure(recoveryRef.current, triggeredBy);
             };
             try {
               recoveryRef.current = recoveryOnDisconnect(recoveryRef.current, linesRef.current, seqRef.current);
-              const { anchor } = recoveryRef.current;
+              const anchor = recoveryRef.current.anchor ?? (loaded ? { runSeq: seqRef.current, line: 0, lineStart: 0, endByte: 0 } : null);
+              const partial = linesRef.current.at(-1)?.ended === false;
               let page;
               try {
-                page = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`);
+                page = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`, null, workspaceId);
               } catch (caught) {
                 failed(String(caught?.message ?? caught));
                 return;
@@ -12239,7 +13059,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               if (outcome.step === "catchup") {
                 recoveryRef.current = { ...recoveryRef.current, progress: RECOVER.catchup, untilLine: outcome.untilLine };
                 const inserted = [];
-                let from = anchor.endByte;
+                let from = partial ? anchor.lineStart : anchor.endByte;
                 let pages = 0;
                 let hole = false;
                 let joined = false;
@@ -12271,36 +13091,26 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                     untilLine: outcome.untilLine,
                     pageFirstByte: caught.firstLineByte
                   });
-                  if (picked.continuation !== null) {
-                    const tail2 = picked.continuation;
-                    setLines(
-                      (previous) => previous.map(
-                        (row) => row.line === anchor.line ? { ...row, text: `${row.text}${tail2.text}`, ended: true } : row
-                      )
-                    );
-                    linesRef.current = linesRef.current.map(
-                      (row) => row.line === anchor.line ? { ...row, text: `${row.text}${tail2.text}`, ended: true } : row
-                    );
-                  }
+                  if (picked.continuation !== null) inserted.push(picked.continuation);
                   inserted.push(...picked.rows);
                   const stop2 = catchupEndOf({ reached: joined, hole, pages });
                   if (stop2.done) {
                     if (stop2.reason === "hole") setCatchupGap({ afterLine: anchor.line, beforeLine: outcome.untilLine });
                     if (stop2.reason === "cap") setCapGap(true);
-                    const covered = new Set(inserted.map((row) => row.line));
-                    rows = rows.filter((row) => !covered.has(row.line));
-                    rows = joinByLine(inserted, rows);
                     break;
                   }
                   const advanced = typeof caught.nextByte === "number" ? caught.nextByte : from;
                   if (advanced <= from) break;
                   from = advanced;
                 }
+                rows = joinByLine(inserted, rows);
               }
-              const shown = joinByLine(linesRef.current, rows);
+              const shown = end < cursor.current ? linesRef.current : joinByLine(linesRef.current, rows);
               linesRef.current = shown;
               setLines(shown);
-              cursor.current = end;
+              cursor.current = Math.max(cursor.current, end);
+              openedClearedRef.current = page.cleared === true || openedClearedRef.current;
+              setLoaded(true);
               if (stopped()) readFloor.current = Math.max(readFloor.current, end);
               flushStaged();
               recoveryRef.current = { ...recoveryState(), failures: fromConnection ? 0 : recoveryRef.current.failures };
@@ -12309,7 +13119,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               if (flowRef.current === token) flowRef.current = null;
             }
           },
-          [runId, catchupPage, reload, takeOutput]
+          [runId, workspaceId, catchupPage, reload, takeOutput, loaded]
         );
         const [viewBottom, setViewBottom] = useState(true);
         const [clearedView, setClearedView] = useState(false);
@@ -12328,7 +13138,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           prepended.current = prependAnchor.current !== null;
           restoreLogAnchor(boxRef.current, prependAnchor.current);
           prependAnchor.current = null;
-        }, [lines, headGap]);
+        }, [lines2, headGap]);
         const openedCleared = openedClearedRef.current === true;
         const openedState2 = openedStateRef.current;
         const displayState = {
@@ -12348,7 +13158,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const logActionsVisible = logActionsVisibleOf(displayMode);
         const clearDisplay = clearDisplayOf(displayMode, clearedView);
         const showsContent = displaysContent({ clearedView, mode: displayMode });
-        const visibleLines = useMemo(() => visibleLogLinesOf(lines), [lines]);
+        const visibleLines = useMemo(() => visibleLogLinesOf(lines2), [lines2]);
         const visibleLineSet = useMemo(() => new Set(visibleLines), [visibleLines]);
         const showTransient = useCallback((id, text3) => {
           toastQueueRef.current = [pushTransient(toastQueueRef.current[toastQueueRef.current.length - 1], id, text3)];
@@ -12460,7 +13270,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const plan = followOutput({ follow: followRef.current, clearedView: clearedRef.current }, view);
           if (plan.pinBottom && box !== null) box.scrollTop = box.scrollHeight;
           setNewOutput(plan.notice);
-        }, [lines, tailText]);
+        }, [lines2, tailText]);
         useEffect(() => {
           if (firstFrameRef.current !== true || loaded !== true) return;
           firstFrameRef.current = false;
@@ -12469,7 +13279,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (box === null) return;
           box.scrollTop = box.scrollHeight;
           setViewBottom(true);
-        }, [lines, loaded]);
+        }, [lines2, loaded]);
         const onToggleClear = useCallback(() => {
           const wasCleared = clearedRef.current;
           const change = nextClearedView(wasCleared, wasCleared ? "restore" : "clear");
@@ -12549,7 +13359,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               return;
             }
             if (kind !== "output" || stopped()) return;
-            if (openingRef.current > 0) {
+            if (openingRef.current !== null) {
               pendingFrames.current.push(frame);
               return;
             }
@@ -12566,7 +13376,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             const trigger = recoverTriggerOf({
               cursor: cursor.current,
               startByte: frame.startByte,
-              opening: openingRef.current > 0,
+              opening: openingRef.current !== null,
               progress: recoveryRef.current.progress,
               flow: flowRef.current !== null,
               failures: recoveryRef.current.failures
@@ -12591,49 +13401,61 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         handleFrameRef.current = handleFrame;
         scheduleRecoveryRef.current = (triggeredBy, fromConnection = false) => {
           if (flowRef.current !== null) return;
+          if (fromConnection && openingRef.current) {
+            cancelOpening();
+            for (const frame of pendingFrames.current) stageOrDeliver(frame);
+            pendingFrames.current = [];
+          }
           const token = /* @__PURE__ */ Symbol();
           flowRef.current = token;
           void Promise.resolve().then(() => runRecovery(token, triggeredBy, fromConnection));
         };
         const seqForStream = typeof runSeq === "number" ? runSeq : null;
         const gate = pageSession.replayGate;
-        const [dropped, setDropped] = useState(0);
         useEffect(() => {
-          if (pageSession.replayPending === true) return void 0;
-          if (noRecord === true) return void 0;
-          let opened = false;
-          let closed = false;
+          if (pageSession.replayPending || noRecord) return void 0;
+          let disposed = false;
+          let timer = null;
+          let delay = SELECTED_RETRY_MIN_MS;
+          let close = null;
           const drop = () => {
-            if (closed) return;
-            closed = true;
-            close();
+            disposed = true;
+            if (timer !== null) clearTimeout(timer);
+            close?.();
+          };
+          const connect = (reconnecting) => {
+            timer = null;
+            if (disposed || pageSession.replayPending || gate !== pageSession.replayGate || goneRef.current) return;
+            const url = frameStreamUrl({ runId, runSeq: seqForStream, atByte: cursor.current, workspaceId });
+            const current = () => !disposed && close === disconnect;
+            const disconnect = openFrameStream(url, {
+              frame: (frame) => {
+                if (!current()) return;
+                if (frame?.kind === "output") delay = SELECTED_RETRY_MIN_MS;
+                handleFrameRef.current(frame);
+              },
+              open: () => {
+                if (current() && reconnecting) scheduleRecoveryRef.current("connection", true);
+              },
+              error: () => {
+                if (!current()) return;
+                close = null;
+                disconnect();
+                if (pageSession.replayPending || goneRef.current) return;
+                flowRef.current = null;
+                timer = setTimeout(() => connect(true), delay);
+                delay = Math.min(SELECTED_RETRY_MAX_MS, delay * 2);
+              }
+            });
+            close = disconnect;
           };
           pageSession.dropSelected = drop;
-          const url = frameStreamUrl({ runId, runSeq: seqForStream, atByte: cursor.current });
-          const close = openFrameStream(url, {
-            frame: (frame) => {
-              if (!closed) handleFrameRef.current(frame);
-            },
-            open: () => {
-              if (opened) scheduleRecoveryRef.current("connection", true);
-              opened = true;
-            },
-            error: () => {
-              if (closed) return;
-              closed = true;
-              close();
-              if (recoveryRef.current.progress === RECOVER.idle) {
-                recoveryRef.current = recoveryOnDisconnect(recoveryRef.current, linesRef.current, seqRef.current);
-              }
-              if (pageSession.replayPending === true) setDropped((value) => value + 1);
-            }
-          });
+          connect(false);
           return () => {
-            closed = true;
-            close();
+            drop();
             if (pageSession.dropSelected === drop) pageSession.dropSelected = null;
           };
-        }, [runId, noRecord, seqForStream, gate, dropped]);
+        }, [runId, noRecord, seqForStream, gate, workspaceId]);
         useEffect(() => {
           aliveRef.current = true;
           goneRef.current = false;
@@ -12658,6 +13480,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           }
           return () => {
             aliveRef.current = false;
+            openingRef.current?.abort();
           };
         }, [runId, noRecord, reload, clearGaps]);
         const lastGate = useRef(pageSession.replayPending ? null : gate);
@@ -12713,7 +13536,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           );
         } else if (display.missing === "zeroLines" && visibleLines.length === 0) body = h("div", { className: "rd-empty" }, "0 行");
         else if (display.missing === "noOutput" && visibleLines.length === 0) body = h("div", { className: "rd-empty" }, LOG_DISPLAY.noOutput);
-        const bars = useMemo(() => gapBarsOf({ lines, upGap: headGap, catchupGap, capGap, holes }), [lines, headGap, catchupGap, capGap, holes]);
+        const bars = useMemo(() => gapBarsOf({ lines: lines2, upGap: headGap, catchupGap, capGap, holes }), [lines2, headGap, catchupGap, capGap, holes]);
         const barRow = (bar) => h("div", { key: bar.key, className: "rd-log-gap" }, bar.text);
         const textRowOf = (line) => {
           const spans = hitsOfLine(searchRef.current, line.line);
@@ -12730,7 +13553,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         };
         const rowsWithGaps = [];
         if (showsContent) {
-          lines.forEach((line, index) => {
+          lines2.forEach((line, index) => {
             for (const bar of gapBarsBeforeLine(bars, line, index)) rowsWithGaps.push(barRow(bar));
             if (visibleLineSet.has(line) === false) return;
             const errorRow = line.stream === "stderr";
@@ -12833,6 +13656,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           notices: [],
           // 深搜模态框:开合与冻结参数在面板层持有,遮罩盖住整个面板(需求 L709)
           deepOpen: false,
+          deepGeneration: null,
           deepFrozen: null,
           // 四类提示各自的收纳条展开状态(按类 key);属于页面会话,重新读取保留
           noticeExpanded: /* @__PURE__ */ new Map(),
@@ -12844,6 +13668,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           // 右键菜单、删除/清理的二次确认:同一时刻最多一个
           menu: null,
           confirm: null,
+          clearingOnce: /* @__PURE__ */ new Set(),
+          onceReads: createOnceReads(),
           // 首次读取成功前不把连上当作重连
           runsReady: false,
           // 重放进行中:到达的状态帧只记残留,重放完成后再按序并入
@@ -12853,8 +13679,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           replayGate: {},
           // 重放序号:晚到的旧重放结果按它丢弃
           replayToken: 0,
-          // 列表区的页面会话级状态:两个开关、其他工作区分组头的折叠标记、归零顺序与资格
-          // (见 createListState)。当前工作区的用户分组折叠另走账本持久化
+          // 当前工作区的用户分组折叠另走账本持久化
           list: createListState(),
           // 当前工作区的配置列表搜索词;切换已加载工作区时清空
           listQuery: "",
@@ -12867,6 +13692,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           editorState: null,
           editorHost: null,
           editorBusy: false,
+          editorOpening: null,
           editorScan: null,
           // 原始日志入口状态:倒计时起点 + 失败原因,只属于当前选中的记录(键是 runId)
           logOpen: openLogInitial(),
@@ -12894,14 +13720,21 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (workspace === null) return { target: null, hint: { workspaceId: null } };
         return { target: { ...workspace, workspaceId: workspace.id }, hint: { workspaceId: workspace.id, title: workspace.title } };
       }
-      const { ShowHiddenToggle, OtherHeader, Row, Menu, Confirm } = createListView({ React });
+      const { ShowHiddenToggle, OtherTasks, Row, Menu, Confirm } = createListView({ React });
       const Panel = ({ barProps, dragTitle, closePanel, width, height }) => {
         const [version, bump] = useReducer((value) => value + 1, 0);
         const [logActions, setLogActions] = useState(null);
         const logActionsRef = useRef(null);
         const [busy, setBusy] = useState(false);
+        const pendingStops = useMemo(() => /* @__PURE__ */ new Map(), []);
+        const forceStopOf = (record) => record?.state === "stopping" || record?.state === "stop-unconfirmed-live";
+        const stopPending = (record) => {
+          const pending = pendingStops.get(record?.runId);
+          return !!pending && (pending.force || !forceStopOf(record));
+        };
         const state = pageSession.state;
-        const openLogRun = pageSession.openLogRunId === null ? null : state.runs.find((run) => run.runId === pageSession.openLogRunId) ?? null;
+        const openLogRun = pageSession.openLogRunId === null ? null : isOnceRunId(pageSession.openLogRunId) ? findOnce(state, pageSession.openLogRunId) : state.runs.find((run) => run.runId === pageSession.openLogRunId) ?? null;
+        const logWorkspaceId = isOnceRunId(openLogRun?.runId) ? state.loaded.id : null;
         const openLogGeneration = pageSession.openLogRunId === null ? null : `${pageSession.openLogRunId}:${openLogRun?.runSeq ?? "idle"}`;
         const invokeLogAction = useCallback((id) => {
           const actions = logActionsRef.current;
@@ -12929,10 +13762,103 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           bump();
         }, [bump, openLogGeneration]);
         useEffect(() => () => pageSession.rowDrag?.cancel(), []);
-        const readFramesRef = useRef(null);
+        const pendingRunReads = useMemo(() => /* @__PURE__ */ new Set(), []);
+        function beginRunRead() {
+          const frames = [];
+          pendingRunReads.add(frames);
+          return frames;
+        }
+        function noteRunFrame(frame) {
+          for (const frames of pendingRunReads) frames.push(frame);
+        }
+        const { onceReads } = pageSession;
+        const onceRefresh = useMemo(() => ({ pending: null, timer: null, earliest: 0, missing: /* @__PURE__ */ new Set(), reconcile: false }), []);
+        function cancelOnceRefresh() {
+          onceRefresh.pending?.abort();
+          onceRefresh.pending = null;
+          clearTimeout(onceRefresh.timer);
+          onceRefresh.timer = null;
+          onceRefresh.earliest = 0;
+          onceRefresh.reconcile = false;
+          onceRefresh.missing.clear();
+        }
+        useEffect(() => {
+          onceRefresh.active = true;
+          return () => {
+            onceRefresh.active = false;
+            cancelOnceRefresh();
+          };
+        }, []);
+        function mergeOnce(read, next, body, scan) {
+          const snapshot = body?.ok && body.once?.workspace === next.loaded?.path ? body.once : scan?.ok ? scan : null;
+          pageSession.state = onceReads.merge(read, pageSession.state, next, snapshot);
+          const loaded = pageSession.state.loaded;
+          if (read.workspaceId !== loaded?.id) return;
+          for (const frame of read.frames.values()) {
+            if (frame.kind === "state" && frame.workspace === loaded.path && !findOnce(pageSession.state, frame.runId)) {
+              onceRefresh.missing.add(frame.runId);
+            }
+          }
+          refreshMissingOnce();
+        }
+        async function refreshMissingOnce() {
+          const refresh = onceRefresh;
+          const { loaded } = pageSession.state;
+          if (!refresh.active || !loaded || refresh.pending || refresh.timer !== null) return;
+          for (const id of refresh.missing) if (findOnce(pageSession.state, id)) refresh.missing.delete(id);
+          if (!refresh.reconcile && !refresh.missing.size) return;
+          const wait = refresh.earliest - Date.now();
+          if (wait > 0) {
+            refresh.timer = setTimeout(() => {
+              refresh.timer = null;
+              void refreshMissingOnce();
+            }, wait);
+            return;
+          }
+          refresh.missing.clear();
+          refresh.reconcile = false;
+          const request = new AbortController();
+          refresh.pending = request;
+          refresh.earliest = Date.now() + ONCE_REFRESH_MIN_MS;
+          const read = onceReads.begin(loaded.id);
+          try {
+            const body = await fetchJson("/scan?once=1", { signal: request.signal }, loaded.id).catch(() => null);
+            if (request.signal.aborted || !sameLoaded(loaded) || !body?.ok) return;
+            mergeOnce(read, pageSession.state, null, body);
+            if (isOnceRunId(pageSession.selectedRunId)) correctSelection();
+            bump();
+          } finally {
+            onceReads.cancel(read);
+            if (refresh.pending === request) {
+              refresh.pending = null;
+              void refreshMissingOnce();
+            }
+          }
+        }
+        function receiveOnce(frame) {
+          if (frame.runSeq !== 1 || frame.kind !== "state" && frame.kind !== "end") return;
+          onceReads.note(frame);
+          const { loaded } = pageSession.state;
+          if (frame.kind === "end") onceRefresh.missing.delete(frame.runId);
+          if (frame.kind === "state" && (!loaded || frame.workspace !== loaded.path)) return;
+          if (frame.kind === "state" && !findOnce(pageSession.state, frame.runId)) {
+            onceRefresh.missing.add(frame.runId);
+            void refreshMissingOnce();
+            return;
+          }
+          const next = applyOnceFrame(pageSession.state, frame);
+          if (next === pageSession.state) return;
+          pageSession.state = next;
+          if (frame.kind === "end") {
+            pageSession.notices = pageSession.notices.filter((item) => item.configId !== frame.runId);
+            if (pageSession.selectedRunId === frame.runId) correctSelection();
+          }
+          bump();
+        }
         const reportGeneration = useCallback((runSeq, kind, frame) => {
           const id = pageSession.openLogRunId;
           if (id === null || frame.runId !== id || !Number.isInteger(runSeq)) return;
+          if (isOnceRunId(id)) return receiveOnce(frame);
           const before = pageSession.state.runs;
           const current = before.find((run) => run.runId === id);
           if (!current || current.runSeq > runSeq) return;
@@ -12940,7 +13866,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const update = switched && kind !== "state" ? { kind: "state", runId: id, runSeq } : frame;
           const next = applyRunFrame(before, update);
           if (next === before) return;
-          readFramesRef.current?.push(update);
+          noteRunFrame(update);
           pageSession.state = { ...pageSession.state, runs: next };
           if (switched) {
             pageSession.dropSelected?.();
@@ -12950,14 +13876,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }, []);
         const reload = useCallback(async (boundWorkspace = null, { clearFeedback = true, probe = false, rejectToken = pageSession.rejectToken } = {}) => {
           pageSession.rowDrag?.cancel();
+          pageSession.menu = null;
           if (pageSession.editorScan !== null && pageSession.editorScan !== void 0) {
             pageSession.editorScan = null;
             renderEditorOverlayRef.current();
           }
           const generation = pageGeneration;
           const token = ++pageSession.readToken;
-          const readFrames = [];
-          readFramesRef.current = readFrames;
+          const readFrames = beginRunRead();
+          let onceRead;
           const current = () => generation === pageGeneration && token === pageSession.readToken;
           setBusy(true);
           try {
@@ -12965,57 +13892,68 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             const probed = boundWorkspace === null ? probeTarget : { target: boundWorkspace, hint: { workspaceId: boundWorkspace.workspaceId ?? boundWorkspace.id, title: boundWorkspace.title } };
             if (generation !== pageGeneration) return;
             const hinted = boundWorkspace ?? probed.target ?? (probeTarget.target === null ? pageSession.hostWorkspace : null);
-            const target = hinted === null ? null : { id: hinted.workspaceId, path: hinted.path, title: hinted.title };
-            pageSession.hostWorkspace = target === null ? null : { ...target, workspaceId: target.id, staleRefresh: pageSession.hostWorkspace?.staleRefresh === true };
+            const target = hinted === null ? null : { id: hinted.workspaceId ?? hinted.id, path: hinted.path, title: hinted.title };
+            if (boundWorkspace === null) pageSession.hostWorkspace = target === null ? null : { ...target, workspaceId: target.id, staleRefresh: pageSession.hostWorkspace?.staleRefresh === true };
             const plan2 = planTargetRead({ target, loaded: pageSession.state.loaded });
             if (plan2.action !== "read") {
-              const globalRuns = pageSession.state.loaded === null ? readRunsResponse(await fetchJson("/runs").catch(() => ({ ok: false, code: "network" })), probed.hint) : null;
+              const body = pageSession.state.loaded === null ? await fetchJson("/runs").catch(() => ({ ok: false, code: "network" })) : null;
               if (current()) {
-                pageSession.state = applyReadResult(pageSession.state, { target: probed.target, scan: null, runs: null });
+                if (channelUnavailable(body)) return;
+                const globalRuns = readRunsResponse(body, probed.hint);
+                pageSession.state = applyReadResult(pageSession.state, { target: probed.target, scan: null, runs: globalRuns });
                 if (globalRuns?.ok) {
-                  pageSession.state = { ...pageSession.state, runs: globalRuns.runs, runsLoaded: true, preparing: globalRuns.preparing ?? null };
+                  pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) };
                   pageSession.runsReady = true;
+                  correctSelection();
                 }
                 bump();
               }
               return;
             }
             const readId = probed.hint.workspaceId ?? target?.id ?? null;
+            onceRead = onceReads.begin(readId);
+            onceRefresh.loading = onceRead;
             const scanBody = await fetchJson(probe === true ? "/scan?probe=1" : "/scan", null, readId).catch((error) => ({ ok: false, code: "network", reason: String(error?.message ?? error) }));
-            if (current() === false) return;
+            if (current() === false || channelUnavailable(scanBody)) return;
             const [runsBody, settingsBody] = await Promise.all([
               fetchJson("/runs", null, readId).catch((error) => ({ ok: false, code: "network", reason: String(error?.message ?? error) })),
               fetchJson("/settings").catch((error) => ({ ok: false, code: "network", reason: String(error?.message ?? error) }))
             ]);
-            if (current() === false) return;
+            if (current() === false || channelUnavailable(runsBody) || channelUnavailable(settingsBody)) return;
             const settingsCorrupted = settingsBody?.code === "store/corrupted" && settingsBody.store === "settings";
             const settingsPath = settingsCorrupted && typeof settingsBody.path === "string" && settingsBody.path !== "" ? settingsBody.path : null;
             const readSettings = settingsBody?.ok === true || settingsCorrupted;
-            pageSession.state = applyReadResult(pageSession.state, {
+            const next = applyReadResult(pageSession.state, {
               target,
               scan: { ...readScanResponse(scanBody, { workspaceId: readId, title: target?.title ?? null }), ...readSettings ? { settingsCorrupted, settingsPath } : {} },
               runs: readRunsResponse(runsBody, { workspaceId: readId, title: target?.title ?? null })
             });
+            if (pageSession.state.loaded?.id !== next.loaded?.id || pageSession.state.loaded?.path !== next.loaded?.path) cancelOnceRefresh();
+            if (onceRead.reconcile && next.loaded?.id === readId) onceRefresh.reconcile = true;
+            mergeOnce(onceRead, next, runsBody, scanBody);
             if (pageSession.state.loadFailure === null && pageSession.state.targetUnreachable === false) pageSession.displayRows = /* @__PURE__ */ new Map();
             pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) };
-            if (pageSession.state.loadState === "ok" && !pageSession.state.targetUnreachable) correctSelection();
+            if (isOnceRunId(pageSession.selectedRunId) || pageSession.state.loadState === "ok" && !pageSession.state.targetUnreachable) correctSelection();
             pageSession.endNotices = pruneEndNotices(pageSession.endNotices, {
               runs: pageSession.state.runs,
               loadedPath: pageSession.state.loaded?.path ?? null
             });
-            if (clearFeedback === true) pageSession.notices = [];
+            if (clearFeedback === true) pageSession.notices = boundWorkspace ? pageSession.notices.filter((item) => item.kind === "clearDeleted") : [];
             else pageSession.notices = pageSession.notices.filter((item) => item.kind === "reject" && item.rejectId !== rejectToken);
             if (clearFeedback === true || pageSession.rejectToken === rejectToken) pageSession.rejected = null;
             pageSession.runsReady = true;
             pageSession.logOpen = openLogClearFailure(openLogReset(pageSession.logOpen));
             bump();
           } finally {
-            if (readFramesRef.current === readFrames) readFramesRef.current = null;
+            if (onceRefresh.loading === onceRead) onceRefresh.loading = null;
+            onceReads.cancel(onceRead);
+            pendingRunReads.delete(readFrames);
             if (current()) setBusy(false);
           }
         }, []);
         useEffect(() => {
           let connected = false;
+          let disconnected = false;
           let live = true;
           const noteEndNotice = (frame, before, next) => {
             const state2 = pageSession.state;
@@ -13044,7 +13982,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             frame: (frame) => {
               if (live === false) return;
               if (acceptsOnGlobal(frame) === false) return;
-              readFramesRef.current?.push(frame);
+              if (isOnceRunId(frame.runId)) return receiveOnce(frame);
+              noteRunFrame(frame);
               if (pageSession.replayPending === true) {
                 pageSession.replayResidue.push(frame);
                 return;
@@ -13079,6 +14018,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             error: () => {
               if (live === false) return;
               connected = false;
+              disconnected = true;
               pageSession.replayPending = pageSession.runsReady === true;
               pageSession.replayToken += 1;
               pageSession.cancelSelectedRecovery?.();
@@ -13088,13 +14028,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             open: () => {
               if (live === false) return;
               const reconnecting = connected === false && pageSession.runsReady === true;
+              const loading = onceRefresh.loading;
+              if (disconnected && loading && (!reconnecting || loading.workspaceId !== pageSession.state.loaded?.id)) {
+                loading.reconcile = true;
+              }
+              disconnected = false;
               connected = true;
               if (reconnecting === false) return;
-              const token = ++pageSession.replayToken;
-              void replayRuns(token).then(() => {
-                if (live === false) return;
-                if (pageSession.replayPending === true && pageSession.replayToken === 0) pageSession.replayPending = false;
-              });
+              void replayRuns(++pageSession.replayToken);
             }
           });
           return () => {
@@ -13108,22 +14049,24 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         };
         const replayRuns = useCallback(async (token) => {
           const loaded = pageSession.state.loaded;
-          if (loaded === null) return;
           const generation = pageGeneration;
           const current = () => generation === pageGeneration && token === pageSession.replayToken;
           if (current() === false) return;
+          pageSession.replayResidue = [];
           pageSession.replayPending = true;
+          const onceRead = loaded && onceReads.begin(loaded.id);
           let body;
           try {
-            body = await fetchJson("/runs", null, loaded.id);
+            body = await fetchJson("/runs", null, loaded?.id);
           } catch (error) {
             body = { ok: false, code: "network", reason: String(error?.message ?? error) };
           }
-          if (current() === false) return;
-          const read = readRunsResponse(body, { workspaceId: loaded.id, title: loaded.title });
+          if (current() === false) return onceReads.cancel(onceRead);
+          const read = readRunsResponse(body, { workspaceId: loaded?.id, title: loaded?.title });
           pageSession.replayPending = false;
           pageSession.replayGate = {};
           const residue = pageSession.replayResidue.splice(0);
+          if (onceRead) mergeOnce(onceRead, pageSession.state, body);
           if (read.ok === true) {
             const older = new Map(pageSession.state.runs.map((run) => [run.runId, run]));
             pageSession.state = { ...pageSession.state, runs: read.runs.map((record) => {
@@ -13160,6 +14103,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             offWorkspace?.();
           };
         }, []);
+        function channelUnavailable(body) {
+          if (body?.ok !== false || body.reason !== "subprocess-unavailable") return false;
+          pageSession.state = { ...pageSession.state, notice: body.message, staleError: body.reason };
+          bump();
+          return true;
+        }
         const reloadRef = useRef(reload);
         reloadRef.current = reload;
         const moreRef = useRef(null);
@@ -13186,8 +14135,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           pageSession.endShown = /* @__PURE__ */ new Set();
           pageSession.endExpanded = false;
         }, []);
-        const refreshHint = hostSwitchNotice({ state, hostWorkspace: pageSession.hostWorkspace }) !== null || pageSession.hostWorkspace?.staleRefresh === true;
+        const hostSwitched = hostSwitchNotice({ state, hostWorkspace: pageSession.hostWorkspace }) !== null;
+        const refreshHint = hostSwitched || pageSession.hostWorkspace?.staleRefresh === true;
         const collapsedOf = (unit) => {
+          if (unit.meta?.ephemeral === true) return pageSession.list.ephemeralCollapsed.has(unit.group);
           const workspace = unit.meta?.workspace ?? null;
           if (workspace !== null && workspace !== state.loaded?.path) {
             return pageSession.list.wsCollapsed.get(workspace)?.has(unit.group) === true;
@@ -13197,6 +14148,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const toggleGroup = async (unit) => {
           const workspace = unit.meta?.workspace ?? state.loaded?.path ?? null;
           const next = collapsedOf(unit) === false;
+          if (unit.meta?.ephemeral === true) {
+            const ephemeralCollapsed = new Set(pageSession.list.ephemeralCollapsed);
+            if (next) ephemeralCollapsed.add(unit.group);
+            else ephemeralCollapsed.delete(unit.group);
+            pageSession.list = { ...pageSession.list, ephemeralCollapsed };
+            bump();
+            return;
+          }
           if (workspace !== state.loaded?.path) {
             const set = new Set(pageSession.list.wsCollapsed.get(workspace) ?? []);
             if (next) set.add(unit.group);
@@ -13435,6 +14394,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         };
         const renderEditorOverlayRef = useRef(() => {
         });
+        const switchEditorDraft = (id) => {
+          const now = pageSession.editorState;
+          if (!now || pageSession.editorBusy || now.readOnly && id === NEW_DRAFT_KEY) return;
+          pageSession.editorState = switchDraft(now, id);
+          renderEditorOverlayRef.current();
+        };
         renderEditorOverlayRef.current = () => {
           const host = pageSession.editorHost;
           const current = pageSession.editorState;
@@ -13478,43 +14443,22 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               pageSession.editorState = { ...latest, targets: payload.targets ?? [], sdks: payload.sdks ?? [], sdkProfiles: payload.sdkProfiles ?? [], settingsCorrupted: false };
               renderEditorOverlayRef.current();
             },
-            onCreate: () => {
-              const now = pageSession.editorState;
-              if (!now || now.readOnly || pageSession.editorBusy) return;
-              const drafts = new Map(now.drafts);
-              if (!drafts.has(NEW_DRAFT_KEY)) drafts.set(NEW_DRAFT_KEY, newDraft());
-              pageSession.editorState = { ...now, drafts, selectedId: NEW_DRAFT_KEY, mode: "create", saveError: null, importSuccess: 0 };
-              renderEditorOverlayRef.current();
-            },
+            onCreate: () => switchEditorDraft(NEW_DRAFT_KEY),
             onDelete: deleteEditorConfig,
             onEdit: (configId, patch) => {
               const now = pageSession.editorState;
-              const draft = now?.drafts.get(configId);
-              if (draft === void 0 || now.selectedId !== configId) return;
-              const drafts = new Map(now.drafts);
-              drafts.set(configId, applyEdit(draft, patch));
-              pageSession.editorState = { ...now, drafts, dirty: true, edited: new Set(now.edited).add(configId), importSuccess: 0 };
-              pageSession.editorRenderQueued = false;
+              if (!now || pageSession.editorBusy || now.readOnly) return;
+              pageSession.editorState = editDraft(now, configId, patch);
               renderEditorOverlayRef.current();
             },
-            onSelect: (configId) => {
-              const now = pageSession.editorState;
-              if (now === null || pageSession.editorBusy) return;
-              const selected = now.drafts.get(configId);
-              if (!selected) return;
-              pageSession.editorState = { ...now, selectedId: configId, mode: selected.configId == null ? "create" : "edit" };
-              pageSession.editorRenderQueued = false;
-              renderEditorOverlayRef.current();
-            },
-            onSave: (action) => void submitEditorSave(action),
+            onSelect: switchEditorDraft,
+            onSave: (action, nextId) => void submitEditorSave(action, nextId),
             onReorder: (source, target, after) => {
               const now = pageSession.editorState;
               if (source === target || now?.drafts.get(source)?.configId == null || now.drafts.get(target)?.configId == null) return;
               const ids = [...now.drafts.keys()].filter((id) => id !== source);
               ids.splice(ids.indexOf(target) + Number(after), 0, source);
-              const drafts = new Map(ids.map((id) => [id, now.drafts.get(id)]));
-              const orders = [...drafts.values()].filter((row) => row.configId != null).map(({ configId }, index) => ({ configId, order: (index + 1) * 1e3 }));
-              pageSession.editorState = { ...now, drafts, orders, dirty: true };
+              pageSession.editorState = orderDrafts(now, ids);
               pageSession.editorRenderQueued = false;
               renderEditorOverlayRef.current();
             },
@@ -13530,7 +14474,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               scheduleOverlayRender();
             },
             onDuplicate: (configId) => void duplicateConfig(configId),
-            onOverwrite: () => void submitEditorOverwrite(),
+            onOverwrite: () => void submitEditorSave(null, current.banner?.review?.nextId, true),
             onReload: () => {
               const now = pageSession.editorState;
               if (now === null) return;
@@ -13560,7 +14504,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         };
         const closeEditorRef = useRef(() => {
         });
-        const closeEditorAfterWrite = async (bound, generation) => {
+        const closeEditorAfterWrite = async (bound, generation, selection) => {
           if (generation !== pageGeneration) return;
           const plan2 = closedEditorPlan({
             workspace: bound,
@@ -13570,72 +14514,72 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           });
           if (plan2.read !== true) return;
           await reloadRef.current(plan2.workspace);
-          if (generation !== pageGeneration) return;
+          if (generation !== pageGeneration || !sameLoaded(bound)) return;
+          if (selection?.configId && pageSession.state.configs.some((config) => config.configId === selection.configId)) {
+            pageSession.selectedWorkspacePath = bound.path;
+            pageSession.selectedConfigId = selection.configId;
+            pageSession.selectedRunId = null;
+            correctSelection();
+          }
           bump();
         };
-        const submitEditorSave = async (action) => {
-          const current = pageSession.editorState;
+        const submitEditorSave = async (action, nextId = null, overwrite = false) => {
+          let current = pageSession.editorState;
           const bound = current?.boundWorkspace ?? null;
-          if (current === null || bound === null || current.readOnly === true) return;
+          if (current === null || bound === null || current.readOnly || pageSession.editorBusy) return;
           const generation = pageGeneration;
+          const request = (path, init) => fetchJson(path, init, bound.id);
           pageSession.editorBusy = true;
           renderEditorOverlayRef.current();
           try {
-            const result = await submitSave({
-              state: current,
-              action,
-              request: (path, init) => fetchJson(path, init, bound.id)
-            });
+            const result = overwrite ? await submitOverwrite({ state: current, request }) : await submitSave({ state: current, action, request });
             if (generation !== pageGeneration) return;
             if (result.ok !== true) {
-              pageSession.editorState = applySaveFailure(current, result.failure ?? result.result ?? null);
+              const failure = result.failure ?? result.result ?? null;
+              if (failure?.kind === "conflict" && overwrite) {
+                pageSession.editorState = applyOverwriteConflict(current, failure);
+                return;
+              }
+              const failed = applySaveFailure(current, failure);
+              if (failure?.kind === "conflict") {
+                const reviewed = await reviewConflictForOverwrite({ state: failed, request, action, nextId });
+                if (generation !== pageGeneration) return;
+                if (!reviewed.ok) {
+                  pageSession.editorState = applySaveFailure(failed, {
+                    kind: "internal",
+                    text: reviewed.reason ?? "保存失败，请重新加载后再试。"
+                  });
+                  return;
+                }
+                pageSession.editorState = reviewed.state;
+                return;
+              }
+              pageSession.editorState = failed;
+              return;
+            }
+            if (nextId !== null) {
+              const opened = await openConfigEditor({
+                entry: nextId === NEW_DRAFT_KEY ? "toolbar" : "manage",
+                configId: nextId,
+                request
+              }).catch(() => null);
+              if (generation !== pageGeneration) return;
+              if (!opened?.ok || !isEditorBase(opened.state.base) || opened.state.selectedId !== nextId) {
+                pageSession.editorState = applySaveFailure({ ...current, readOnly: true, dirty: false, draftDirty: false }, {
+                  kind: "internal",
+                  text: "当前配置已保存，但无法切换。请关闭并重新打开编辑器。"
+                });
+                return;
+              }
+              pageSession.editorState = { ...opened.state, boundWorkspace: bound, cleanupNotice: current.cleanupNotice };
               return;
             }
             pageSession.editorState = null;
             pageSession.editorScan = null;
-            pageSession.dropSelected?.();
-            await closeEditorAfterWrite(bound, generation);
-          } finally {
-            if (generation === pageGeneration) {
-              pageSession.editorBusy = false;
-              renderEditorOverlayRef.current();
-            }
-          }
-        };
-        const submitEditorOverwrite = async () => {
-          const current = pageSession.editorState;
-          const bound = current?.boundWorkspace ?? null;
-          if (current === null || bound === null) return;
-          const generation = pageGeneration;
-          pageSession.editorBusy = true;
-          renderEditorOverlayRef.current();
-          try {
-            const checked = await recheckBeforeOverwrite({
-              state: current,
-              request: (path, init) => fetchJson(path, init, bound.id)
-            });
-            if (generation !== pageGeneration) return;
-            if (checked.ok !== true) {
-              pageSession.editorState = applySaveFailure(current, {
-                kind: "internal",
-                text: checked.reason ?? "保存失败",
-                locked: false
-              });
-              return;
-            }
-            const result = await submitOverwrite({
-              state: checked.state,
-              request: (path, init) => fetchJson(path, init, bound.id)
-            });
-            if (generation !== pageGeneration) return;
-            if (result.ok !== true) {
-              pageSession.editorState = applySaveFailure(checked.state, result.failure ?? result.result ?? null);
-              return;
-            }
-            pageSession.editorState = null;
-            pageSession.editorScan = null;
-            pageSession.dropSelected?.();
-            await closeEditorAfterWrite(bound, generation);
+            await closeEditorAfterWrite(bound, generation, result.selection);
+          } catch {
+            if (generation !== pageGeneration || !pageSession.editorState) return;
+            pageSession.editorState = applySaveFailure(current, { kind: "internal", text: "保存失败，请检查连接后重试。" });
           } finally {
             if (generation === pageGeneration) {
               pageSession.editorBusy = false;
@@ -13645,6 +14589,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         };
         const deleteEditorConfig = async (id) => {
           const current = pageSession.editorState;
+          const host = pageSession.editorHost;
           const bound = current?.boundWorkspace;
           const draft = current?.drafts.get(id);
           if (!bound || !draft || current.selectedId !== id || current.readOnly || pageSession.editorBusy) return "当前配置不能删除";
@@ -13663,27 +14608,34 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 return `删除失败：${result?.detail || result?.reason || result?.code || "请重试"}`;
               }
             }
-            if (pageSession.editorState !== current) return null;
-            const drafts = new Map(current.drafts);
+            const latest = pageSession.editorState;
+            if (pageSession.editorHost !== host || latest?.boundWorkspace !== bound || latest.selectedId !== id) return null;
+            const drafts = new Map(latest.drafts);
             const index = [...drafts.keys()].indexOf(id);
             drafts.delete(id);
             if (drafts.size === 0) drafts.set(NEW_DRAFT_KEY, newDraft());
             const selectedId = [...drafts.keys()][Math.min(index, drafts.size - 1)];
-            const edited = new Set(current.edited);
-            edited.delete(id);
-            const orders = current.orders?.filter((item) => item.configId !== id);
+            const orders = latest.orders?.filter((item) => item.configId !== id);
+            let cleanupNotice = latest.cleanupNotice;
+            if (result?.cleanupFailures?.length) {
+              const failures = result.cleanupFailures.map((item) => `${item.runId}（${cleanupFailureReason(item)}）`).join("、");
+              cleanupNotice = `配置已删除，以下运行记录未清理：${failures}。关闭编辑器后，可在看板「更多」中选择「清理已删除配置」重试。`;
+              pushNotice(cleanupNotice, { kind: "clearDeleted" });
+            }
             pageSession.editorState = {
-              ...current,
+              ...latest,
               drafts,
               selectedId,
-              edited,
               orders,
-              dirty: edited.size > 0 || Boolean(orders?.length),
+              draftDirty: false,
+              dirty: Boolean(orders?.length),
+              cleanupNotice,
               mode: drafts.get(selectedId).configId == null ? "create" : "edit",
-              configs: current.configs.filter((item) => item.configId !== id),
+              configs: latest.configs.filter((item) => item.configId !== id),
               saveError: null,
-              revision: result?.revision ?? current.revision,
-              base: result?.base ?? current.base
+              banner: null,
+              revision: result?.revision ?? latest.revision,
+              base: result?.base ?? latest.base
             };
             return null;
           } catch (error) {
@@ -13698,7 +14650,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const duplicateConfig = async (configId) => {
           const current = pageSession.editorState;
           const bound = current?.boundWorkspace ?? null;
-          if (current === null || bound === null) return;
+          if (!bound || current.readOnly || pageSession.editorBusy) return;
           const generation = pageGeneration;
           pageSession.editorBusy = true;
           renderEditorOverlayRef.current();
@@ -13710,21 +14662,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             });
             if (generation !== pageGeneration) return;
             if (result.ok !== true) {
-              pageSession.editorState = { ...current, saveError: result.result ?? null };
+              pageSession.editorState = applySaveFailure(result.readOnly ? { ...current, readOnly: true } : current, result.failure);
               return;
             }
-            const drafts = new Map(current.drafts);
-            if (result.config !== void 0 && result.config !== null) {
-              drafts.set(result.config.configId, draftOf(result.config));
-            }
-            pageSession.editorState = {
-              ...current,
-              drafts,
-              configs: result.config ? [...current.configs, result.config] : current.configs,
-              base: result.result?.base ?? current.base,
-              revision: result.revision ?? current.revision,
-              saveError: null
-            };
+            pageSession.editorState = afterDuplicate(current, result.result);
           } finally {
             if (generation === pageGeneration) {
               pageSession.editorBusy = false;
@@ -13734,20 +14675,28 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         };
         const openEditor = useCallback(async (entry, configId) => {
           const loaded = pageSession.state.loaded;
-          if (loaded === null) return;
+          if (loaded === null || pageSession.editorBusy || pageSession.editorState) return;
           const generation = pageGeneration;
+          const opening = new AbortController();
+          pageSession.editorOpening = opening;
           pageSession.editorScan = null;
           pageSession.editorBusy = true;
           bump();
           try {
             const opened = await openConfigEditor({
-              entry,
+              entry: entry === "row" ? "manage" : entry,
               configId,
-              request: (path, init) => fetchJson(path, init, loaded.id)
+              request: (path) => fetchJson(path, { signal: opening.signal }, loaded.id).catch(() => ({ ok: false, code: "editor/open-failed" }))
             });
-            if (generation !== pageGeneration) return;
+            if (generation !== pageGeneration || opening.signal.aborted || !sameLoaded(loaded)) return;
             if (opened.ok !== true) {
+              if (channelUnavailable(opened)) return;
+              pushNotice("无法读取运行配置，请重新加载工作区后重试。");
               pageSession.state = { ...pageSession.state, staleError: opened.reason ?? opened.code ?? "editor/open-failed" };
+              return;
+            }
+            if (entry === "row" && opened.state.selectedId !== configId) {
+              pushNotice("配置已不存在，请重新加载工作区。");
               return;
             }
             const doc = globalThis.document;
@@ -13756,7 +14705,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             pageSession.editorHost = host;
             pageSession.editorState = { ...opened.state, boundWorkspace: loaded };
           } finally {
-            if (generation === pageGeneration) {
+            if (generation === pageGeneration && pageSession.editorOpening === opening) {
+              pageSession.editorOpening = null;
               pageSession.editorBusy = false;
               renderEditorOverlayRef.current();
               bump();
@@ -13799,22 +14749,49 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             { kind: "reject", configId: configId ?? null, rejectId: pageSession.rejectToken }
           );
         };
-        const sameLoaded = (before) => pageSession.state.loaded?.id === before.id && pageSession.state.loaded?.path === before.path;
+        const sameLoaded = (before) => before === null ? pageSession.state.loaded === null : pageSession.state.loaded?.id === before.id && pageSession.state.loaded?.path === before.path;
+        const deleteRun = (runId, workspaceId) => fetchJson(`/runs/${encodeURIComponent(runId)}`, {
+          method: "DELETE",
+          body: JSON.stringify({ confirm: true })
+        }, workspaceId);
+        const clearOnce = async ({ runId, workspace }) => {
+          const record = findOnce(pageSession.state, runId);
+          const pending = pageSession.clearingOnce;
+          if (!sameLoaded(workspace) || !CONFIRMED_TERMINAL.has(record?.state) || pending.has(runId)) return bump();
+          pending.add(runId);
+          bump();
+          const result = await deleteRun(runId, workspace.id).catch((error) => error.status ? { code: "http", status: error.status } : { code: "network" });
+          pending.delete(runId);
+          if (pending !== pageSession.clearingOnce || !sameLoaded(workspace)) return;
+          if (result?.ok === true) {
+            receiveOnce({ kind: "end", reason: "cleared", runId, runSeq: record.runSeq });
+          } else if (findOnce(pageSession.state, runId)) {
+            pageSession.notices = pageSession.notices.filter((item) => item.configId !== runId);
+            pushNotice(`清理日志失败：${cleanupFailureReason(result)}，请重试。`, { configId: runId });
+            bump();
+          }
+        };
         const fetchBoth = async (before) => Promise.all([
-          fetchJson("/runs", null, before.id).catch((error) => ({ ok: false, reason: String(error?.message ?? error) })),
-          fetchJson("/scan", null, before.id).catch((error) => ({ ok: false, reason: String(error?.message ?? error) }))
+          fetchJson("/runs", null, before?.id).catch((error) => ({ ok: false, reason: String(error?.message ?? error) })),
+          before && fetchJson("/scan", null, before.id).catch((error) => ({ ok: false, reason: String(error?.message ?? error) }))
         ]);
         const settleRows = async (before, { reread = false, rejectToken = pageSession.rejectToken } = {}) => {
+          const generation = pageGeneration;
+          const onceRead = before && onceReads.begin(before.id);
+          const readFrames = beginRunRead();
           const [runsBody, scanBody] = await fetchBoth(before);
-          if (sameLoaded(before) === false) return;
-          const runs = readRunsResponse(runsBody, { workspaceId: before.id, title: before.title });
-          const scan = readScanResponse(scanBody, { workspaceId: before.id, title: before.title });
+          pendingRunReads.delete(readFrames);
+          if (generation !== pageGeneration || !sameLoaded(before)) return onceReads.cancel(onceRead);
+          const hint = { workspaceId: before?.id, title: before?.title };
+          const runs = readRunsResponse(runsBody, hint);
+          const scan = before && readScanResponse(scanBody, hint);
           const next = { ...pageSession.state };
           if (runs.ok === true) {
-            next.runs = runs.runs.map((record) => {
+            const snapshot = runs.runs.map((record) => {
               const live = pageSession.state.runs.find((run) => run.runId === record.runId);
               return Number.isInteger(live?.runSeq) && live.runSeq > (record.runSeq ?? 0) ? live : record;
             });
+            next.runs = readFrames.reduce(applyRunFrame, snapshot);
             next.preparing = runs.preparing ?? null;
             next.runsLoaded = true;
             next.storeCorrupted = false;
@@ -13823,7 +14800,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             next.storeCorrupted = true;
             next.storePath = runs.storePath;
           }
-          if (scan.ok === true && scan.workspace !== null) {
+          if (scan?.ok === true && scan.workspace !== null) {
             next.configs = scan.configs;
             next.groups = scan.groups;
             next.revision = scan.revision ?? null;
@@ -13831,12 +14808,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             next.unownedTasks = scan.unownedTasks ?? [];
             next.targetUnreachable = false;
             next.notWritable = scan.writable === false;
-          } else if (scan.corrupted === true) {
+          } else if (scan?.corrupted === true) {
             next.targetUnreachable = false;
-          } else if (scan.ok === false && scan.workspace === null) {
+          } else if (scan?.ok === false && scan.workspace === null) {
             next.targetUnreachable = true;
           }
-          pageSession.state = next;
+          if (onceRead) mergeOnce(onceRead, next, runsBody, scanBody);
+          else pageSession.state = next;
           if (reread === true) {
             pageSession.notices = pageSession.notices.filter((item) => item.kind === "reject" && item.rejectId !== rejectToken);
             if (pageSession.rejectToken === rejectToken) pageSession.rejected = null;
@@ -13855,11 +14833,20 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const rejectToken = pageSession.rejectToken;
           if (before === null && !["stop", "abandon", "clear"].includes(action)) return { ok: false, code: "workspace/unavailable" };
           const generation = pageGeneration;
-          setBusy(true);
+          if (action === "stop") {
+            pendingStops.set(args.runId, args);
+            bump();
+          } else setBusy(true);
           try {
             let result = null;
+            let startFrames;
             if (action === "start") {
-              result = await fetchJson("/runs", { method: "POST", body: JSON.stringify({ configId: args.configId }) }, before.id);
+              startFrames = beginRunRead();
+              try {
+                result = await fetchJson("/runs", { method: "POST", body: JSON.stringify({ configId: args.configId }) }, before.id);
+              } finally {
+                pendingRunReads.delete(startFrames);
+              }
             } else if (action === "restart") {
               result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}/restart`, { method: "POST", body: JSON.stringify({ cancelRestart: args.cancelRestart === true }) }, before.id);
             } else if (action === "stop") {
@@ -13867,7 +14854,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             } else if (action === "abandon") {
               result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}/abandon`, { method: "POST", body: "{}" }, before?.id);
             } else if (action === "clear") {
-              result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}`, { method: "DELETE", body: JSON.stringify({ confirm: true }) }, before?.id);
+              result = await deleteRun(args.runId, before?.id);
             } else if (action === "setMeta") {
               result = await fetchJson("/configs/meta", {
                 method: "PATCH",
@@ -13891,9 +14878,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             } else if (action === "removeGroup") {
               result = await fetchJson(`/groups?name=${encodeURIComponent(args.name)}${pageSession.state.revision === null ? "" : `&expectedRevision=${pageSession.state.revision}`}`, { method: "DELETE" }, before.id);
             }
-            if (generation !== pageGeneration) return result;
+            if (generation !== pageGeneration || !sameLoaded(before) || action === "stop" && pendingStops.get(args.runId) !== args) return result;
             const reassign = action === "setMeta" || action === "setOrder" || action === "removeGroup";
-            if (reassign && result?.ok === true && sameLoaded(before) && readToken === pageSession.readToken && pageSession.state.revision === revision) {
+            if (reassign && result?.ok === true && readToken === pageSession.readToken && pageSession.state.revision === revision) {
               const current = pageSession.state;
               const patch = action === "setOrder" ? applyOrderBatch(current, args) : action === "removeGroup" ? { groups: current.groups.filter((group) => group.name !== args.name) } : { configs: current.configs.map((item) => item.configId === args.configId ? { ...item, ...args.patch } : item) };
               pageSession.state = { ...current, ...patch, revision: result.revision ?? revision };
@@ -13901,65 +14888,56 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               bump();
             }
             if (result?.ok !== true) {
+              if (channelUnavailable(result)) return result;
               if (WRITE_ACTIONS.has(action) === false) {
                 reject({ configId: args.configId, label: args.label }, result ?? { code: "internal" });
               }
               bump();
               return result;
             }
-            if ((action === "start" || action === "restart") && typeof result.runId === "string") {
+            if (startFrames && typeof result.runId === "string") {
+              const configId = args.configId;
+              const runs = pageSession.state.runs;
+              const live = runs.find((run) => run.workspace === before.path && run.configId === configId);
+              if (!live || live.runId === args.runId && live.runId !== result.runId) {
+                const accepted = {
+                  runId: result.runId,
+                  configId,
+                  workspace: before.path,
+                  state: result.state,
+                  runSeq: result.runSeq,
+                  cleared: result.cleared === true,
+                  logOriginUnknown: true
+                };
+                const records = startFrames.filter((frame) => frame.runId === result.runId).reduce(applyRunFrame, [accepted]);
+                pageSession.state = { ...pageSession.state, runs: [...runs.filter((run) => run !== live), ...records] };
+              }
               pageSession.selectedWorkspacePath = before.path;
               pageSession.selectedRunId = result.runId;
-              pageSession.selectedConfigId = typeof result.configId === "string" ? result.configId : args.configId ?? null;
-              rememberDisplay(before.path, pageSession.state.configs.find((item) => item.configId === pageSession.selectedConfigId));
-              pageSession.openLogRunId = result.runId;
+              pageSession.selectedConfigId = configId;
               pageSession.rejected = null;
-              const nextRecord = pageSession.state.runs.find((run) => run.runId === result.runId);
-              const acceptedRecord = {
-                ...nextRecord ?? {},
-                runId: result.runId,
-                configId: pageSession.selectedConfigId,
-                workspace: before.path,
-                state: result.state ?? nextRecord?.state,
-                runSeq: result.runSeq ?? nextRecord?.runSeq,
-                cleared: result.cleared === true,
-                accepted: true
-              };
-              pageSession.state = {
-                ...pageSession.state,
-                runs: [...pageSession.state.runs.filter((run) => run.runId !== result.runId), acceptedRecord]
-              };
+              correctSelection();
               bump();
             }
             const rowAction = action === "start" || action === "restart" || action === "stop" || action === "abandon" || action === "clear";
             const reread = action === "createGroup" || action === "setGroup";
-            if (rowAction) {
-              if (before !== null) await settleRows(before, { reread: result?.ok === true || reread, rejectToken });
-              else if (pageSession.state.loaded === null) {
-                const runs = readRunsResponse(await fetchJson("/runs"), {});
-                if (generation === pageGeneration && pageSession.state.loaded === null && runs.ok) {
-                  pageSession.state = { ...pageSession.state, runs: runs.runs, preparing: runs.preparing ?? null };
-                  bump();
-                }
-              }
-              if (pageSession.state.runs.some((run) => run.accepted === true)) {
-                pageSession.state = { ...pageSession.state, runs: pageSession.state.runs.filter((run) => run.accepted !== true) };
-                bump();
-              }
-            }
+            if (rowAction) await settleRows(before, { reread: true, rejectToken });
             if (reread || !rowAction && reassign === false) {
               if (reread) await reloadRef.current(before);
               else await reloadRef.current(null, { clearFeedback: result?.ok === true, rejectToken });
             }
             return result;
           } catch (error) {
-            if (generation === pageGeneration && !WRITE_ACTIONS.has(action)) {
+            if (generation === pageGeneration && sameLoaded(before) && !WRITE_ACTIONS.has(action) && (action !== "stop" || pendingStops.get(args.runId) === args)) {
               reject({ configId: args.configId, label: args.label }, { code: "network", reason: String(error?.message ?? error) });
               bump();
             }
             return { ok: false, code: "network" };
           } finally {
-            if (generation === pageGeneration) setBusy(false);
+            if (action === "stop") {
+              if (pendingStops.get(args.runId) === args) pendingStops.delete(args.runId);
+              if (generation === pageGeneration) bump();
+            } else if (generation === pageGeneration) setBusy(false);
           }
         };
         const WRITE_ACTIONS = /* @__PURE__ */ new Set(["setMeta", "setGroup", "setOrder", "createGroup", "removeGroup"]);
@@ -13974,12 +14952,110 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           }
           return result;
         };
+        const readClearableOrphans = async (before, generation) => {
+          const [runsBody, scanBody] = await fetchBoth(before);
+          if (generation !== pageGeneration || !sameLoaded(before)) return { kind: "stale-workspace" };
+          const runs = readRunsResponse(runsBody, { workspaceId: before.id, title: before.title });
+          if (runs.ok !== true) {
+            return { kind: "unreadable", result: { code: runs.corrupted === true ? "store/corrupted" : "state/read-failed" } };
+          }
+          const scan = readScanResponse(scanBody, { workspaceId: before.id, title: before.title });
+          if (scan.ok !== true || scan.workspace === null || scan.workspace.id !== before.id || scan.workspace.path !== before.path) {
+            return { kind: "unreadable", result: { code: scan.corrupted === true ? "config/corrupted" : "state/read-failed" } };
+          }
+          const orphans = listPlanOf({
+            loaded: before,
+            configs: scan.configs,
+            runs: runs.runs,
+            anomaly: ANOMALY.NONE,
+            list: pageSession.list,
+            selected: null
+          }).orphans;
+          return { kind: "ok", clearableRunIds: new Set(orphanCleanupOf(orphans).clearableRunIds) };
+        };
+        const clearDeletedConfigs = async (confirm) => {
+          const generation = pageGeneration;
+          const before = pageSession.state.loaded;
+          if (before === null || !sameLoaded(confirm.workspace)) {
+            pushNotice(listText.clearDeletedSwitched);
+            bump();
+            return;
+          }
+          const runIds = Array.isArray(confirm.runIds) ? confirm.runIds : [];
+          if (runIds.length === 0) return;
+          setBusy(true);
+          try {
+            let cleared = 0;
+            let failed = 0;
+            let failure = null;
+            const replaceNotice = (text3) => {
+              pageSession.notices = (pageSession.notices ?? []).filter((item) => item.kind !== "clearDeleted");
+              if (text3 !== null) pushNotice(text3, { kind: "clearDeleted" });
+            };
+            const preflight = await readClearableOrphans(before, generation);
+            if (preflight.kind === "stale-workspace") return;
+            if (preflight.kind === "unreadable") {
+              await settleRows(before);
+              if (generation !== pageGeneration || !sameLoaded(before)) return;
+              replaceNotice(clearDeletedFailureText({ cleared: 0, failed: runIds.length, result: preflight.result }));
+              bump();
+              return;
+            }
+            if (runIds.some((runId) => preflight.clearableRunIds.has(runId) === false)) {
+              await settleRows(before);
+              if (generation !== pageGeneration || !sameLoaded(before)) return;
+              replaceNotice(listText.clearDeletedStateChanged);
+              bump();
+              return;
+            }
+            for (let index = 0; index < runIds.length; index += 1) {
+              const runId = runIds[index];
+              if (index > 0) {
+                const check = await readClearableOrphans(before, generation);
+                if (check.kind === "stale-workspace") return;
+                if (check.kind === "unreadable" || check.clearableRunIds.has(runId) === false) {
+                  failed = runIds.length - cleared;
+                  failure = failure ?? (check.kind === "unreadable" ? check.result : { reason: "not-clearable" });
+                  break;
+                }
+              }
+              try {
+                const result = await deleteRun(runId, before.id);
+                if (generation !== pageGeneration) return;
+                if (result?.ok === true || result?.code === "run/not-found") {
+                  cleared += 1;
+                  continue;
+                }
+                failed += 1;
+                failure = failure ?? result;
+              } catch (error) {
+                failed += 1;
+                failure = failure ?? (Number.isInteger(error?.status) ? { code: "http", status: error.status, reason: `HTTP ${error.status}` } : { code: "network", reason: String(error?.message ?? error) });
+              }
+            }
+            if (generation !== pageGeneration || !sameLoaded(before)) return;
+            await settleRows(before);
+            if (generation !== pageGeneration || !sameLoaded(before)) return;
+            replaceNotice(failed > 0 ? clearDeletedFailureText({ cleared, failed, result: failure }) : null);
+            bump();
+          } finally {
+            if (generation === pageGeneration) setBusy(false);
+          }
+        };
         const cancelRestartForPanel = async (record, label) => {
           return await commitConfig("restart", { runId: record.runId, configId: record.configId, label, cancelRestart: true });
         };
         function correctSelection() {
           const { workspacePath, runId, configId } = selectionOf(pageSession);
           const { runs, configs, loaded, storeCorrupted: storeCorrupted2, loadState } = pageSession.state;
+          if (isOnceRunId(runId)) {
+            if (!findOnce(pageSession.state, runId)) {
+              pageSession.deepOpen = false;
+              pageSession.deepFrozen = null;
+              clearSelection();
+            }
+            return;
+          }
           if (storeCorrupted2 || runId === null && configId === null) return;
           if (workspacePath === loaded?.path && loadState === "ok") {
             rememberDisplay(workspacePath, configs.find((item) => item.configId === configId));
@@ -13992,17 +15068,17 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             runs: runs.filter((run) => run.workspace === workspacePath),
             configIds: new Set(display ? [configId] : [])
           });
-          if (next === null) {
-            pageSession.selectedWorkspacePath = null;
-            pageSession.selectedRunId = null;
-            pageSession.selectedConfigId = null;
-            pageSession.selectedDisplay = null;
-            pageSession.openLogRunId = null;
-            return;
-          }
+          if (next === null) return clearSelection();
           pageSession.selectedRunId = next.runId;
           pageSession.selectedConfigId = next.configId;
           pageSession.openLogRunId = next.runId === null ? `${IDLE_PREFIX}${next.configId}` : next.runId;
+        }
+        function clearSelection() {
+          pageSession.selectedWorkspacePath = null;
+          pageSession.selectedRunId = null;
+          pageSession.selectedConfigId = null;
+          pageSession.selectedDisplay = null;
+          pageSession.openLogRunId = null;
         }
         function rememberDisplay(workspace, config) {
           pageSession.selectedDisplay = config ? { workspace, configId: config.configId, label: config.label ?? config.name ?? config.configId } : null;
@@ -14034,7 +15110,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           pageSession.rejected = null;
           bump();
         };
-        if (pageSession.logOpenKey !== null && pageSession.selectedRunId !== null && pageSession.selectedRunId !== pageSession.logOpenKey) {
+        const onceMenuId = pageSession.menu?.target?.config?.onceRun?.runId;
+        if (pageSession.logOpenKey !== null && pageSession.selectedRunId !== null && pageSession.selectedRunId !== pageSession.logOpenKey && onceMenuId !== pageSession.logOpenKey) {
           keepLogOpen(pageSession, pageSession.selectedRunId);
         }
         let logOpenDue = null;
@@ -14059,26 +15136,54 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           }, wait);
           return () => clearTimeout(timer);
         }, [logOpenRecordId, logOpenDue]);
-        const resolveMenuLog = async (menu) => {
-          const { runId, runSeq } = menu.target.record;
+        const resolveMenuLog = async (menu2) => {
+          const { runId, runSeq } = menu2.target.record;
           const generation = pageGeneration;
           const reply = readRunsResponse(await fetchJson("/runs").catch(() => null));
-          if (generation !== pageGeneration || pageSession.menu !== menu) return;
+          if (generation !== pageGeneration || pageSession.menu !== menu2) return;
           const latest = pageSession.state.runs.find((run) => run.runId === runId && run.runSeq === runSeq);
           const origin = reply.runs?.find((run) => run.runId === runId && run.runSeq === runSeq);
           if (!latest || !origin?.logPath) {
-            menu.target = { ...menu.target, record: { ...menu.target.record, logOriginFailed: true } };
+            menu2.target = { ...menu2.target, record: { ...menu2.target.record, logOriginFailed: true } };
           } else {
             const record = { ...latest, logOriginUnknown: false, remoteLog: origin.remoteLog === true, logPath: origin.logPath };
             pageSession.state = { ...pageSession.state, runs: pageSession.state.runs.map((item) => item === latest ? record : item) };
-            menu.target = { ...menu.target, record };
+            menu2.target = { ...menu2.target, record };
           }
           bump();
         };
-        const menuRecord = pageSession.menu?.target?.record;
-        if (menuRecord && !pageSession.state.runs.some((run) => run.runId === menuRecord.runId && run.runSeq === menuRecord.runSeq)) {
+        function currentTarget(target, workspace) {
+          if (target.kind === "log") return target.generation === openLogGeneration;
+          if (!sameLoaded(workspace)) return false;
+          if (target.kind === "group") return true;
+          const { record, config } = target;
+          const live = pageSession.state.runs;
+          if (!record) return !live.some((run2) => run2.workspace === workspace?.path && run2.configId === config?.configId);
+          if (isOnceRunId(record.runId)) return !!findOnce(pageSession.state, record.runId);
+          const run = live.find((item) => item.runId === record.runId);
+          return !!run && run.runSeq === record.runSeq && run.state === record.state && run.restartTransaction === record.restartTransaction;
+        }
+        const menu = pageSession.menu;
+        if (menu && !currentTarget(menu.target, menu.workspace)) {
           pageSession.menu = null;
           keepLogOpen(pageSession, null);
+        } else if (isOnceRunId(menu?.target.record?.runId)) {
+          const menuRun = findOnce(state, menu.target.record.runId);
+          menu.target.record = menuRun;
+          menu.items = rowMenuOf({ ephemeral: true, state: menuRun.state, clearing: pageSession.clearingOnce.has(menuRun.runId) });
+        }
+        function currentConfirm(confirm) {
+          const current = pageSession.state;
+          if (confirm.kind === "rebuildTasks") return current.target === confirm.boundWorkspace && current.loadFailure === "tasks-file-missing";
+          if (!sameLoaded(confirm.workspace)) return false;
+          if (confirm.kind === "clearOnce") return !!findOnce(current, confirm.runId);
+          if (confirm.kind === "clear") return current.runs.some((run) => run.runId === confirm.runId && CONFIRMED_TERMINAL.has(run.state));
+          return true;
+        }
+        if (pageSession.confirm && !currentConfirm(pageSession.confirm)) pageSession.confirm = null;
+        if (pageSession.deepOpen && pageSession.deepGeneration !== openLogGeneration) {
+          pageSession.deepOpen = false;
+          pageSession.deepFrozen = null;
         }
         const onLogFile = (row) => {
           const record = row.record ?? null;
@@ -14097,7 +15202,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             bump();
             return;
           }
-          const path = String(record.logPath);
+          const path = isOnceRunId(runId) ? `${API_PREFIX}/runs/${encodeURIComponent(runId)}/raw?${new URLSearchParams({ workspaceId: pageSession.state.loaded.id })}` : record.logPath;
           const settle = (outcome) => {
             if (pageSession.logOpenKey === runId) pageSession.logOpen = openLogSettle(pageSession.logOpen, outcome);
             if (outcome.ok === false) pushNotice("宿主没有打开文件的能力，请复制完整路径");
@@ -14180,11 +15285,19 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const rows = loadedRows(state);
         const extra = rows.runs.map((run) => pageSession.displayRows?.get(run.runId)).filter((config) => config && !rows.configs.some((c) => c.configId === config.configId));
         const displayConfigs = rows.configs.concat(extra);
+        if (hostSwitched && pageSession.list.showHidden === true) {
+          pageSession.list = { ...pageSession.list, showHidden: false };
+        }
         const listSearchWorkspace = state.loaded === null ? null : `${state.loaded.id ?? ""}
 ${state.loaded.path ?? ""}`;
         if (pageSession.listSearchWorkspace !== listSearchWorkspace) {
           pageSession.listSearchWorkspace = listSearchWorkspace;
           pageSession.listQuery = "";
+          pageSession.list = {
+            ...pageSession.list,
+            showHidden: false,
+            ephemeralCollapsed: /* @__PURE__ */ new Set()
+          };
         }
         const listQuery = typeof pageSession.listQuery === "string" ? pageSession.listQuery : "";
         const setListQuery = (value) => {
@@ -14201,8 +15314,6 @@ ${state.loaded.path ?? ""}`;
           notWritable: state.notWritable
         });
         const readFailure = readFailureOf({ anomaly, loadFailure: state.loadFailure, detail: state.loadDetail });
-        const noted = noteLoaded(pageSession.list, state.loaded?.path ?? null);
-        if (noted !== pageSession.list) pageSession.list = { ...noted, opened: pageSession.list.opened };
         const plan = listPlanOf({
           loaded: state.loaded,
           configs: displayConfigs,
@@ -14213,58 +15324,6 @@ ${state.loaded.path ?? ""}`;
         });
         const showListSearch = state.loaded !== null && state.storeCorrupted === false && (displayConfigs.length > 0 || plan.orphans.length > 0);
         const listSearch = createListSearch(showListSearch ? listQuery : "");
-        const workspaceItems = pageSession.workspaces?.list?.getSnapshot?.()?.items ?? [];
-        const otherNames = plan.others.map((group) => ({
-          path: group.path,
-          name: otherWorkspaceNameOf(workspaceItems.find((item) => item.path === group.path) ?? { path: group.path })
-        }));
-        const suffixes = otherWorkspaceSuffixes(otherNames);
-        const zeroedPaths = new Set(
-          plan.others.filter((group) => group.counts.running + group.counts.pending === 0).map((group) => group.path)
-        );
-        const presentPaths = new Set(plan.others.map((group) => group.path));
-        const zeroNext = refreshZeroOrder(pageSession.list, { zeroed: zeroedPaths, present: presentPaths });
-        let seenNext = new Set(zeroNext.seen ?? []);
-        for (const group of plan.others) {
-          const hasCounts = group.counts.running + group.counts.pending > 0;
-          if (hasCounts || group.hasTemp === true) seenNext = noteSeen(seenNext, group.path);
-        }
-        for (const path of [...seenNext]) if (presentPaths.has(path) === false) seenNext.delete(path);
-        if (zeroNext.zeroOrder.join("/") !== pageSession.list.zeroOrder.join("/") || [...seenNext].join("/") !== [...pageSession.list.seen ?? []].join("/")) {
-          pageSession.list = { ...pageSession.list, zeroOrder: zeroNext.zeroOrder, seen: seenNext };
-        }
-        const currentList = pageSession.list;
-        const zeroedSplit = splitZeroedGroups({ zeroOrder: currentList.zeroOrder });
-        const allOtherGroups = plan.others.map((group) => {
-          const counts = group.counts;
-          const name = otherNames.find((item) => item.path === group.path)?.name ?? group.path;
-          const headerShown = otherWorkspaceHeaderVisible({
-            counts,
-            showStopped: currentList.showStopped.get(group.path) === true,
-            reverted: currentList.wasLoaded.has(group.path),
-            temp: group.hasTemp,
-            seen: currentList.seen?.has(group.path) === true
-          });
-          const recent = zeroedSplit.keep.includes(group.path);
-          const folded = zeroedSplit.collapsed.includes(group.path);
-          const suffix = suffixes.get(group.path) ?? null;
-          return {
-            path: group.path,
-            name,
-            title: otherWorkspaceTitle(suffix === null ? name : `${name}（${suffix}）`, counts),
-            records: group.records,
-            showStopped: currentList.showStopped.get(group.path) === true,
-            // 展开当且仅当没有「已收起」标记;选择带来的临时展开不改标记
-            collapsed: workspaceExpandedOf({ collapsed: currentList.collapsed.has(group.path), temp: group.hasTemp }) === false,
-            // 归零过的分组头只有最近归零的三个常驻;更早的收进收纳条,展开时也列出来
-            shown: headerShown && (folded === false || currentList.zeroedBarOpen === true),
-            folded,
-            counts
-          };
-        }).sort((a, b) => a.name.localeCompare(b.name, "zh-Hans-CN") || a.path.localeCompare(b.path));
-        const otherGroups = allOtherGroups.filter((group) => group.shown);
-        const foldedGroups = allOtherGroups.filter((group) => group.folded === true && group.shown === false);
-        const foldedCount = foldedGroups.length;
         const noticeAreas = noticeAreasOf({
           state,
           switchNotice: null,
@@ -14288,12 +15347,13 @@ ${state.loaded.path ?? ""}`;
             return;
           }
           if (id === "rebuild-tasks") {
-            if (pageSession.state.loaded === null || pageSession.state.loadFailure !== "tasks-file-missing") return;
+            const boundWorkspace = state.target;
+            if (!boundWorkspace || state.loadFailure !== "tasks-file-missing" || busy || pageSession.tasksRebuild) return;
             pageSession.confirm = {
               kind: "rebuildTasks",
-              boundWorkspace: pageSession.state.loaded,
+              boundWorkspace,
               text: REBUILD_CONFIRM_TEXT,
-              notes: [],
+              notes: [`工作区：${boundWorkspace.path}`],
               okText: "重建任务文件"
             };
             bump();
@@ -14351,14 +15411,13 @@ ${state.loaded.path ?? ""}`;
         };
         const rowModelOf = (row) => {
           const state3 = row.record?.state ?? "idle";
+          const ephemeral = row.config?.ephemeral === true;
           const gray = grayReasonsOf({ anomaly, belongsOther: row.kind === "other" });
-          const buttons = buttonTableOf({
+          const buttons = ephemeral ? [] : buttonTableOf({
             state: state3,
             gray,
-            // 「强制停止（重试）」= 已经强制停止过一次仍未确认(停止未确认态)
-            stopForce: state3 === "stop-unconfirmed-live",
             cancelRestart: row.record?.state === "stopping" && row.record?.restartTransaction === "stopping"
-          }).map((button) => ({ ...button, enabled: button.enabled === true && busy === false }));
+          }).map((button) => ({ ...button, enabled: button.enabled && !busy && !stopPending(row.record) }));
           const hasRecord = row.record !== null && row.record !== void 0;
           const logPath = String(row.record?.logPath ?? "");
           const isSelectedRun = pageSession.logOpenKey !== null && pageSession.logOpenKey === row.record?.runId;
@@ -14389,7 +15448,7 @@ ${state.loaded.path ?? ""}`;
             badgeClass: badgeClassOfRun(state3),
             // 辅助标记并进徽章文字之后,行上不再单列一格
             badge: true,
-            aux: null,
+            aux: ephemeral ? listText.ephemeral : null,
             failureTitle: failureTitleOf(state3),
             queued: row.record?.queued === true,
             logWriteFailed: row.record?.logWriteFailed === true,
@@ -14413,11 +15472,12 @@ ${state.loaded.path ?? ""}`;
         const rowNodeOf = (row) => h(Row, {
           key: row.key ?? `row-${row.record?.runId ?? row.config?.configId}`,
           row: rowModelOf(row),
-          onRowPointerDown: listSearch.active ? null : onRowPointerDown,
+          onRowPointerDown: listSearch.active || row.config?.ephemeral === true ? null : onRowPointerDown,
           suppressClick,
           onSelect: () => selectRow(row),
           onAction: onRowAction,
           onMenu: (event) => {
+            if (busy || stopPending(row.record) || !currentTarget(row, state.loaded)) return;
             const reset = openLogResetCountdown(pageSession);
             if (reset !== pageSession.logOpen) pageSession.logOpen = reset;
             pageSession.menu = {
@@ -14430,9 +15490,11 @@ ${state.loaded.path ?? ""}`;
                 anomaly,
                 belongsOther: row.kind === "other",
                 temp: row.temp === true,
-                cancelRestart: row.record?.state === "stopping" && row.record?.restartTransaction === "stopping"
+                cancelRestart: row.record?.state === "stopping" && row.record?.restartTransaction === "stopping",
+                ephemeral: row.config?.ephemeral === true
               }),
-              groups: sequence.filter((unit) => unit.kind === "group").map((unit) => unit.meta),
+              groups: sequence.filter((unit) => unit.kind === "group" && unit.meta?.ephemeral !== true).map((unit) => unit.meta),
+              workspace: state.loaded,
               target: row
             };
             if (row.record?.logOriginUnknown) void resolveMenuLog(pageSession.menu);
@@ -14440,13 +15502,13 @@ ${state.loaded.path ?? ""}`;
           }
         });
         const onRowAction = (row, button) => {
-          if (button?.enabled !== true) return;
+          if (button?.enabled !== true || busy || stopPending(row.record) || !currentTarget(row, state.loaded)) return;
           const record = row.record ?? null;
           const configId = row.config?.configId ?? record?.configId ?? null;
           const label = row.label;
           if (button.id === "run") {
             if (record !== null) selectRecord(record);
-            void commitConfig("start", { configId, label });
+            void commitConfig("start", { configId, runId: record?.runId, label });
             return;
           }
           if (button.id === "restart") {
@@ -14454,25 +15516,26 @@ ${state.loaded.path ?? ""}`;
             void commitConfig("restart", { runId: record?.runId, configId, label });
             return;
           }
-          if (button.id === "stop") {
+          if (button.id === "stop" || button.id === "retryCleanup") {
             if (record !== null) selectRecord(record);
             const restartStopping = record?.state === "stopping" && record?.restartTransaction === "stopping";
             if (restartStopping) return void cancelRestartForPanel(record, label);
             void commitConfig("stop", {
               runId: record?.runId,
-              force: record?.state === "stopping" && !restartStopping || record?.state === "stop-unconfirmed-live",
+              force: forceStopOf(record),
+              configId,
               label
             });
           }
         };
         const onMenuPick = (item) => {
-          const menu = pageSession.menu;
+          const menu2 = pageSession.menu;
           pageSession.menu = null;
-          if (menu === null || item.enabled !== true) {
+          if (menu2 === null || item.enabled !== true || !currentTarget(menu2.target, menu2.workspace)) {
             bump();
             return;
           }
-          const target = menu.target;
+          const target = menu2.target;
           if (target?.kind === "log") {
             if (target.generation === logActionsRef.current?.generation) invokeLogAction(item.id);
             bump();
@@ -14489,6 +15552,7 @@ ${state.loaded.path ?? ""}`;
               }
               pageSession.confirm = {
                 kind: "removeGroup",
+                workspace: menu2.workspace,
                 name,
                 text: listText.removeGroupConfirm(name),
                 notes: [],
@@ -14504,18 +15568,20 @@ ${state.loaded.path ?? ""}`;
           const record = row.record ?? null;
           const configId = row.config?.configId ?? record?.configId ?? null;
           const label = row.label;
-          if (isRecordLevel(item.id) === true && record !== null) selectRecord(record);
-          if (item.id === "run") return void commitConfig("start", { configId, label });
-          if (item.id === "restart") return void commitConfig("restart", { runId: record?.runId, configId, label });
-          if (item.id === "stop") {
-            const restartStopping = record?.state === "stopping" && record?.restartTransaction === "stopping";
-            if (restartStopping) return void cancelRestartForPanel(record, label);
-            return void commitConfig("stop", { runId: record?.runId, force: true, label });
-          }
+          if (["run", "restart", "stop", "retryCleanup"].includes(item.id)) return onRowAction(row, item);
+          if (isRecordLevel(item.id) && record !== null) selectRecord(record);
           if (item.id === "abandon") return void commitConfig("abandon", { runId: record?.runId, label });
           if (item.id === "clear") {
-            pageSession.confirm = {
+            pageSession.confirm = row.config?.ephemeral ? {
+              kind: "clearOnce",
+              runId: record.runId,
+              workspace: pageSession.state.loaded,
+              text: listText.clearOnceConfirm(label ?? configId),
+              notes: [listText.clearOnceWarning],
+              okText: listText.menu.clearOnce
+            } : {
               kind: "clear",
+              workspace: menu2.workspace,
               runId: record?.runId,
               text: listText.clearConfirm(label ?? configId),
               notes: [
@@ -14526,6 +15592,14 @@ ${state.loaded.path ?? ""}`;
             };
             bump();
             return;
+          }
+          if (item.id === "editConfig") {
+            if (!menu2.workspace || !sameLoaded(menu2.workspace)) {
+              pushNotice("工作区已切换，请重新选择要编辑的配置。");
+              bump();
+              return;
+            }
+            return void openEditor("row", configId);
           }
           if (item.id === "hide") return void commitConfig("setMeta", { configId, label, patch: { hidden: true } });
           if (item.id === "moveOutGroup") return void commitConfig("setGroup", { configId, label, group: null });
@@ -14556,8 +15630,10 @@ ${state.loaded.path ?? ""}`;
           if (confirm === null) return;
           if (confirm.kind === "rebuildTasks" && (busy || pageSession.tasksRebuild !== null)) return;
           pageSession.confirm = null;
-          if (confirm.kind === "rebuildTasks") pageSession.tasksRebuild = confirm;
+          if (!currentConfirm(confirm)) return bump();
           if (confirm.kind === "clear") return void commitConfig("clear", { runId: confirm.runId });
+          if (confirm.kind === "clearOnce") return void clearOnce(confirm);
+          if (confirm.kind === "clearDeleted") return void clearDeletedConfigs(confirm);
           if (confirm.kind === "moveToNewGroup") {
             const name = String(confirm.value ?? "").trim();
             if (name === "") {
@@ -14588,34 +15664,29 @@ ${state.loaded.path ?? ""}`;
           }
           if (confirm.kind === "removeGroup") return void commitConfig("removeGroup", { name: confirm.name });
           if (confirm.kind === "rebuildTasks") {
-            if (!confirm.boundWorkspace || !sameLoaded(confirm.boundWorkspace)) {
-              pushNotice("工作区已切换，请重新选择要重建的任务文件");
-              bump();
-              return;
-            }
+            pageSession.tasksRebuild = confirm;
             const boundWorkspace = confirm.boundWorkspace;
             const generation = pageGeneration;
+            const readToken = pageSession.readToken;
+            const current = () => generation === pageGeneration && readToken === pageSession.readToken && currentConfirm(confirm);
             void (async () => {
               setBusy(true);
               try {
-                const result = await fetchJson("/tasks/rebuild", { method: "POST", body: JSON.stringify({ confirm: true }) }, boundWorkspace.id);
-                if (generation !== pageGeneration || !sameLoaded(boundWorkspace)) return;
-                if (result?.ok === true) await reload();
-                else if (result?.ok === false) {
-                  pushNotice(result.detail ?? `重建任务文件失败：${result.reason ?? result.code ?? "未知原因"}`, { kind: "event" });
-                  bump();
-                } else {
-                  pushNotice("重建请求已发送，但未取得明确结果。请重新读取确认是否恢复。", { kind: "event" });
+                const result = await submitRebuild({ request: (path, init) => fetchJson(path, init, boundWorkspace.id) });
+                if (!current()) return;
+                if (result?.ok === true) await reload(boundWorkspace);
+                else {
+                  pushNotice(result?.ok === false ? result.detail ?? `重建任务文件失败：${result.reason ?? result.code ?? "未知原因"}` : "重建请求已发送，但未取得明确结果。请重新读取确认是否恢复。", { kind: "event" });
                   bump();
                 }
               } catch (error) {
-                if (generation === pageGeneration && sameLoaded(boundWorkspace)) {
+                if (current()) {
                   pushNotice(`重建任务文件失败：${error?.message ?? error}`, { kind: "event" });
                   bump();
                 }
               } finally {
                 if (pageSession.tasksRebuild === confirm) pageSession.tasksRebuild = null;
-                if (generation === pageGeneration) setBusy(false);
+                if (generation === pageGeneration && readToken === pageSession.readToken) setBusy(false);
               }
             })();
             return;
@@ -14624,6 +15695,7 @@ ${state.loaded.path ?? ""}`;
         };
         const openGroupMenu = (event, { groupName = null, members = 0 } = {}) => {
           event?.preventDefault?.();
+          if (busy || !sameLoaded(state.loaded)) return;
           const anomaly2 = anomalyOf({
             storeCorrupted: pageSession.state.storeCorrupted,
             loadFailure: pageSession.state.loadFailure,
@@ -14635,6 +15707,7 @@ ${state.loaded.path ?? ""}`;
             x: Math.max(0, Number(event?.clientX) || 0),
             y: Math.max(0, Number(event?.clientY) || 0),
             items: groupHeaderMenuOf({ members, writableGray: gray.newConfig }),
+            workspace: state.loaded,
             target: { kind: "group", groupName }
           };
           bump();
@@ -14643,7 +15716,12 @@ ${state.loaded.path ?? ""}`;
           if (listSearch.active || pageSession.rowDrag || event.button !== 0 || event.isPrimary === false) return;
           pageSession.rowClickGuard = false;
           if (!dragId || busy || anomaly !== ANOMALY.NONE || pageSession.editorState || pageSession.editorBusy) return;
-          pageSession.rowDrag = beginListDrag(event, dragId, state, (dragged, batch) => {
+          const dragState = {
+            ...state,
+            configs: state.configs.filter((item) => item.ephemeral !== true),
+            groups: state.groups.filter((group) => group.ephemeral !== true)
+          };
+          pageSession.rowDrag = beginListDrag(event, dragId, dragState, (dragged, batch) => {
             pageSession.rowDrag = null;
             pageSession.rowClickGuard = dragged;
             const current = pageSession.state;
@@ -14656,7 +15734,10 @@ ${state.loaded.path ?? ""}`;
           const allowed = draggableOf({ ...row, kind: row.kind === "config" && row.record ? "record" : row.kind });
           startDrag(event, allowed.draggable && state.configs.some((item) => item.configId === configId) ? { kind: "config", configId } : null);
         };
-        const onGroupPointerDown = (event, unit, writing) => startDrag(event, writing ? null : { kind: "group", name: unit.group });
+        const onGroupPointerDown = (event, unit, writing) => {
+          if (unit.meta?.ephemeral === true) return;
+          startDrag(event, writing ? null : { kind: "group", name: unit.group });
+        };
         const suppressClick = (event) => {
           const suppress = pageSession.rowClickGuard && event.type === "click";
           pageSession.rowClickGuard = false;
@@ -14776,7 +15857,7 @@ ${state.loaded.path ?? ""}`;
                   toggle();
                 },
                 onPointerDown: listSearch.active ? void 0 : (event) => onGroupPointerDown(event, unit, writing),
-                onContextMenu: (event) => openGroupMenu(event, { groupName: unit.group, members: unit.members.length }),
+                onContextMenu: unit.meta?.ephemeral === true ? void 0 : (event) => openGroupMenu(event, { groupName: unit.group, members: unit.members.length }),
                 onKeyDown: (event) => {
                   if (event.key !== "Enter" && event.key !== " ") return;
                   event.preventDefault();
@@ -14789,49 +15870,15 @@ ${state.loaded.path ?? ""}`;
             );
             if (effectiveCollapsed) return [head];
             const rows2 = [...members, ...orphans].sort((a, b) => (a.config?.order ?? a.record?.order ?? Infinity) - (b.config?.order ?? b.record?.order ?? Infinity));
-            return [head, ...rows2.map(rowNodeOf)];
+            return [head, ...rows2.map((row2) => rowNodeOf({ ...row2, grouped: true }))];
           }
           const row = rowByConfig.get(unit.config.configId);
           return row === void 0 || matchedConfigRows.has(row) === false ? [] : [rowNodeOf(row)];
         });
-        const groupNodesOf = (group) => {
-          const head = h(OtherHeader, {
-            key: `other-${group.path}`,
-            group: { path: group.path, title: group.title, showStopped: group.showStopped },
-            collapsed: group.collapsed,
-            onToggle: () => {
-              pageSession.list = { ...pageSession.list, collapsed: toggledMap(pageSession.list.collapsed, group.path) };
-              bump();
-            },
-            onShowStopped: (value) => {
-              const showStopped = new Map(pageSession.list.showStopped);
-              if (value === true) showStopped.set(group.path, true);
-              else showStopped.delete(group.path);
-              pageSession.list = { ...pageSession.list, showStopped };
-              bump();
-            },
-            onMenu: null
-          });
-          if (group.collapsed) return [head];
-          const rowNodes = group.records.filter((item) => item.visible === true).sort((a, b) => (a.temp === true ? 1 : 0) - (b.temp === true ? 1 : 0)).map((item) => rowNodeOf({
-            kind: "other",
-            key: `other-${group.path}-${item.record.runId}`,
-            record: item.record,
-            config: null,
-            label: item.record.configLabel ?? item.record.configId,
-            hidden: false,
-            temp: item.temp === true,
-            inGroup: null,
-            selected: selectionHit(item.record)
-          }));
-          return [head, ...rowNodes];
-        };
-        const otherNodes = otherGroups.flatMap(groupNodesOf);
-        const foldedNodes = currentList.zeroedBarOpen === true ? foldedGroups.flatMap(groupNodesOf) : [];
         const storeCorrupted = state.storeCorrupted === true;
         const emptyState = displayConfigs.length === 0 && state.loaded !== null && anomaly !== ANOMALY.CONFIG_CORRUPTED;
         const { newConfig: newBlocked, editConfig: editBlocked } = grayReasonsOf({ anomaly });
-        const showHiddenToggle = state.loaded !== null && displayConfigs.length > 0 && state.storeCorrupted === false;
+        const showHiddenToggle = hostSwitched === false && state.loaded !== null && displayConfigs.length > 0 && state.storeCorrupted === false;
         const listSearchEmpty = showListSearch && listSearch.active && searchMatchCount === 0;
         const listSearchBar = showListSearch ? h("div", { className: "rd-list-search", "data-role": "list-search", role: "search" }, [
           h("div", { key: "row", className: "rd-list-search__row" }, [
@@ -14875,7 +15922,11 @@ ${state.loaded.path ?? ""}`;
         const currentLogActions = logActions !== null && logActions.generation === openLogGeneration ? logActions : null;
         const logMenuItems = currentLogActions === null ? [] : logMenuOf(currentLogActions);
         const logMenuVisible = logMenuItems.some((item) => item.enabled === true);
-        const moreVisible = showHiddenToggle || logMenuVisible;
+        const orphanCleanup = anomaly === ANOMALY.NONE || anomaly === ANOMALY.NOT_WRITABLE ? orphanCleanupOf(plan.orphans) : { clearableRunIds: [], blocked: 0, total: 0 };
+        const showOrphanCleanup = orphanCleanup.total > 0;
+        const orphanCleanupEnabled = orphanCleanup.clearableRunIds.length > 0 && busy === false;
+        const orphanCleanupTitle = busy === true ? listText.clearDeletedBusy : orphanCleanup.clearableRunIds.length === 0 ? listText.clearDeletedUnavailable : listText.clearDeletedTitle(orphanCleanup.clearableRunIds.length);
+        const moreVisible = showHiddenToggle || logMenuVisible || showOrphanCleanup;
         const resetLogOpenCountdown = () => {
           const next = openLogResetCountdown(pageSession);
           if (next === pageSession.logOpen) return;
@@ -14944,7 +15995,7 @@ ${state.loaded.path ?? ""}`;
               type: "button",
               className: "rd-float-reload rd-toolbar-new",
               "data-role": "open-configs",
-              disabled: busy || editBlocked !== null,
+              disabled: busy || pageSession.editorBusy || editBlocked !== null,
               title: editBlocked ?? "运行配置",
               "aria-label": "运行配置",
               "aria-haspopup": "dialog",
@@ -14958,12 +16009,36 @@ ${state.loaded.path ?? ""}`;
                 "div",
                 { className: "rd-listbar" },
                 showHiddenToggle ? h(ShowHiddenToggle, {
-                  checked: currentList.showHidden === true,
+                  checked: pageSession.list.showHidden === true,
                   onChange: (value) => {
                     pageSession.list = { ...pageSession.list, showHidden: value };
                     bump();
                   }
                 }) : null,
+                showOrphanCleanup ? h("button", {
+                  type: "button",
+                  className: "rd-menu__item",
+                  "data-role": "clear-deleted",
+                  "data-menu-item": "clearDeleted",
+                  disabled: orphanCleanupEnabled === false,
+                  title: orphanCleanupTitle,
+                  onClick: () => {
+                    if (moreRef.current !== null) moreRef.current.open = false;
+                    if (orphanCleanupEnabled === false) return;
+                    pageSession.confirm = {
+                      kind: "clearDeleted",
+                      workspace: state.loaded,
+                      runIds: [...orphanCleanup.clearableRunIds],
+                      text: listText.clearDeletedConfirm(orphanCleanup.clearableRunIds.length),
+                      notes: [
+                        listText.clearConfirmLogFile,
+                        orphanCleanup.blocked > 0 ? listText.clearDeletedRemaining(orphanCleanup.blocked) : null
+                      ].filter((note) => note !== null),
+                      okText: listText.menu.clearDeleted
+                    };
+                    bump();
+                  }
+                }, listText.menu.clearDeleted) : null,
                 logMenuVisible ? h(
                   "div",
                   { className: "rd-more__log-actions" },
@@ -15002,7 +16077,6 @@ ${state.loaded.path ?? ""}`;
               readFailure === null ? null : h(
                 "div",
                 { className: "rd-notice rd-read-failure", "data-role": "read-failure", "data-kind": readFailure.kind },
-                readFailure.kind === "migration" && typeof state.loadPaths?.legacy === "string" && state.loadPaths.legacy !== "" ? h("div", { className: "rd-read-failure__detail", "data-role": "read-failure-legacy" }, `旧配置文件：${state.loadPaths.legacy}`) : null,
                 readFailure.hint === null ? null : h("div", { className: "rd-read-failure__hint", "data-role": "read-failure-hint" }, readFailure.hint),
                 readFailure.actions.length === 0 ? null : h("div", { className: "rd-read-failure__actions" }, readFailure.actions.map((action) => h("button", {
                   key: action.id,
@@ -15010,6 +16084,7 @@ ${state.loaded.path ?? ""}`;
                   className: "rd-button rd-read-failure__action",
                   "data-role": "read-failure-action",
                   "data-action": action.id,
+                  disabled: action.id === "rebuild-tasks" && (busy || !state.target || !!pageSession.tasksRebuild),
                   onClick: (event) => {
                     event.preventDefault();
                     onReadFailureAction(action.id);
@@ -15083,7 +16158,7 @@ ${state.loaded.path ?? ""}`;
                     }, "复制路径")
                   ])
                 ]) : null,
-                state.loaded === null ? h("div", { className: "rd-empty", "data-role": "no-workspace" }, "打开一个工作区后点重新加载") : null,
+                state.loaded === null && state.staleError !== "subprocess-unavailable" ? h("div", { className: "rd-empty", "data-role": "no-workspace" }, "打开一个工作区后点重新加载") : null,
                 listSearchEmpty ? h("div", { className: "rd-empty rd-list-search-empty", "data-role": "list-search-empty" }, [
                   h("div", { key: "text" }, "没有匹配的运行配置"),
                   h("button", {
@@ -15127,25 +16202,13 @@ ${state.loaded.path ?? ""}`;
                   ])
                 ]) : null
               ),
-              storeCorrupted ? null : otherNodes,
-              storeCorrupted ? null : foldedNodes,
-              foldedCount > 0 && storeCorrupted !== true ? h("div", {
-                className: "rd-group rd-group--zeroed",
-                "data-role": "zeroed-groups",
-                role: "button",
-                tabIndex: 0,
-                "aria-expanded": currentList.zeroedBarOpen === true,
-                onClick: () => {
-                  pageSession.list = { ...pageSession.list, zeroedBarOpen: currentList.zeroedBarOpen !== true };
-                  bump();
-                },
-                onKeyDown: (event) => {
-                  if (event.key !== "Enter" && event.key !== " ") return;
-                  event.preventDefault();
-                  pageSession.list = { ...pageSession.list, zeroedBarOpen: currentList.zeroedBarOpen !== true };
-                  bump();
-                }
-              }, currentList.zeroedBarOpen === true ? listText.collapseZeroedGroups : listText.stoppedGroups(foldedCount)) : null
+              !storeCorrupted && plan.others.length > 0 ? h(OtherTasks, {
+                key: listSearchWorkspace,
+                groups: plan.others,
+                counts: plan.otherCounts,
+                workspaces: pageSession.workspaces?.list?.getSnapshot?.()?.items ?? [],
+                rowNodeOf
+              }) : null
             ),
             h("div", {
               className: "rd-splitter",
@@ -15172,6 +16235,7 @@ ${state.loaded.path ?? ""}`;
               ) : h(LogView, {
                 key: openLogGeneration,
                 runId: pageSession.openLogRunId,
+                workspaceId: logWorkspaceId,
                 generation: openLogGeneration,
                 searchState: logSearch,
                 record: openLogRun,
@@ -15184,6 +16248,7 @@ ${state.loaded.path ?? ""}`;
                 onOpenMenu: openLogMenu,
                 // 深搜模态框在面板这一层渲染:遮罩盖住整个面板,不只是日志区(需求 L709)
                 onDeepOpen: (frozen) => {
+                  pageSession.deepGeneration = openLogGeneration;
                   pageSession.deepFrozen = frozen;
                   pageSession.deepOpen = true;
                   deepOpenRef.current = true;
@@ -15194,6 +16259,7 @@ ${state.loaded.path ?? ""}`;
             ),
             h(Menu, {
               menu: pageSession.menu,
+              editBusy: busy || pageSession.editorBusy,
               logRow: pageSession.menu?.target?.record ? rowModelOf(pageSession.menu.target) : null,
               onLogFile: () => onLogFile(pageSession.menu.target),
               onLogCopy: () => copyText(String(pageSession.menu.target.record?.logPath ?? ""), "已复制原始日志文件路径"),
@@ -15225,7 +16291,7 @@ ${state.loaded.path ?? ""}`;
             runId: pageSession.openLogRunId,
             pattern: pageSession.deepFrozen?.pattern ?? "",
             options: pageSession.deepFrozen?.options ?? {},
-            fetchJson,
+            fetchJson: (path, init) => fetchJson(path, init, logWorkspaceId),
             onClose: () => {
               deepOpenRef.current = false;
               pageSession.deepOpen = false;
@@ -15395,7 +16461,7 @@ ${state.loaded.path ?? ""}`;
         const offset = { left: place.left - ball.x - BALL_BORDER, top: place.top - ball.y - BALL_BORDER };
         return h("span", { className, "aria-hidden": "true", style: { left: `${offset.left}px`, top: `${offset.top}px` } }, text3);
       }
-      function RunDashboardRoot() {
+      function RunDashboardRoot({ bus } = {}) {
         const ballBootRef = useRef(null);
         if (ballBootRef.current === null) {
           const viewport = { width: window.innerWidth, height: window.innerHeight };
@@ -15415,10 +16481,25 @@ ${state.loaded.path ?? ""}`;
         const suppressClickRef = useRef(0);
         const [runningCount, setRunningCount] = useState(0);
         const [badgeUnknown, setBadgeUnknown] = useState(false);
+        const ballButton = useRef(null);
         const dragRef = useRef(null);
         const panelDragRef = useRef(null);
         ballRef.current = ball;
         panelRef.current = panelRect;
+        useEffect(() => {
+          if (expanded || !bus) return;
+          let shake;
+          const unsubscribe = bus.subscribe((payload) => {
+            if (payload?.type !== AI_RUN_NOTIFY_TYPE) return;
+            shake?.cancel();
+            if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+            shake = ballButton.current?.animate(BALL_SHAKE_FRAMES, { duration: BALL_SHAKE_MS });
+          });
+          return () => {
+            unsubscribe();
+            shake?.cancel();
+          };
+        }, [bus, expanded]);
         useEffect(() => {
           if (expanded === true) return void 0;
           let alive = true;
@@ -15479,6 +16560,11 @@ ${state.loaded.path ?? ""}`;
         }, [expanded, cancelGesture]);
         const closePanel = () => {
           if (pageSession.deepOpen === true || pageSession.editorState !== null) return;
+          if (pageSession.editorOpening) {
+            pageSession.editorOpening.abort();
+            pageSession.editorOpening = null;
+            pageSession.editorBusy = false;
+          }
           cancelGesture();
           setExpanded(false);
         };
@@ -15633,6 +16719,7 @@ ${state.loaded.path ?? ""}`;
           "button",
           {
             type: "button",
+            ref: ballButton,
             className: "rd-ball",
             title: PANEL_LABEL,
             "aria-label": PANEL_LABEL,
@@ -15673,7 +16760,7 @@ ${state.loaded.path ?? ""}`;
           globalThis.navigator?.clipboard?.writeText?.(path);
         }
       });
-      const mountRoot = () => {
+      const mountRoot = (bus) => {
         const body = globalThis.document?.body;
         if (!body) return () => {
         };
@@ -15689,7 +16776,7 @@ ${state.loaded.path ?? ""}`;
           return () => {
           };
         }
-        root.render(h(RunDashboardRoot));
+        root.render(h(RunDashboardRoot, { bus }));
         return () => {
           try {
             root.unmount();
@@ -15703,6 +16790,7 @@ ${state.loaded.path ?? ""}`;
         inject: ["slots", "sessions", "workspaces"],
         apply(ctx) {
           ensureStyle(globalThis.document);
+          const bus = commonTools.setupCommonTools?.(ctx);
           const previousOverlay = pageSession.editorHost;
           pageGeneration += 1;
           Object.assign(pageSession, emptyPageSession());
@@ -15719,7 +16807,7 @@ ${state.loaded.path ?? ""}`;
           currentSessionId = mainSessionIdOf(sessionList?.getSnapshot?.());
           let disposeRoot = null;
           ctx.effect(() => {
-            disposeRoot = mountRoot();
+            disposeRoot = mountRoot(bus);
             return () => {
               pageGeneration += 1;
               disposeRoot?.();

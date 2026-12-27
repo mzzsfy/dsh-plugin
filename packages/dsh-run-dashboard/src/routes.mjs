@@ -1,8 +1,12 @@
 // REST 路由:面板与 Agent 工具的共同后端。
 // 每个处理器首行必须回问宿主闸门(由 withRouteGate 统一保证,见 index.js)。
 
+import { pipeline } from 'node:stream/promises'
+import { isEditorBase } from './editor-util.js'
 import { SCAN_IMPORT_MAX_KEYS } from './lib/config-editor.mjs'
 import { SCAN_PROGRESS_INTERVAL_MS } from './lib/project-scan.mjs'
+import { subprocessUnavailable } from './lib/service.mjs'
+import { requiresWindows } from './lib/targets.mjs'
 
 export const API_PREFIX = '/api/dsh-run-dashboard'
 
@@ -14,6 +18,7 @@ export const ROUTES = Object.freeze({
   runRestart: '/runs/:runId/restart',
   runAbandon: '/runs/:runId/abandon',
   runLog: '/runs/:runId/log',
+  onceRaw: '/runs/:runId/raw',
   runDisplay: '/runs/:runId/display',
   events: '/events',
   runSearch: '/runs/:runId/search',
@@ -36,7 +41,6 @@ export const ROUTES = Object.freeze({
   editorRecheck: '/editor/recheck',
   editorSave: '/editor/save',
   editorDuplicate: '/editor/duplicate',
-  editorSaveAs: '/editor/save-as',
   targets: '/targets',
   sdks: '/sdks',
   sdkTest: '/sdks/test',
@@ -55,7 +59,7 @@ const sendJson = (res, status, payload) => {
   res.end(typeof payload === 'string' ? payload : JSON.stringify(payload))
 }
 
-const readBody = async (req) => {
+const parseBody = async (req) => {
   const chunks = []
   for await (const chunk of req) chunks.push(chunk)
   if (chunks.length === 0) return {}
@@ -122,13 +126,49 @@ export function healthPayloadOf({ ok, name, phase, dataDir, capabilities, notes 
   }
 }
 
-export function createRouter({ ctx, name, getService, resolver, store, capabilities, dataDir }) {
+class SubprocessUnavailableError extends Error {}
+
+export function createRouter({ ctx, name, getService: ensureService, resolver, store, capabilities, dataDir }) {
+  // 通道可能在等待请求体、工作区或初始化时被撤销。
+  function requireSubprocess() {
+    if (capabilities?.().spawnProcess === false) throw new SubprocessUnavailableError()
+  }
+
+  async function getService() {
+    requireSubprocess()
+    const service = await ensureService()
+    requireSubprocess()
+    return service
+  }
+
+  async function readBody(req) {
+    const body = await parseBody(req)
+    requireSubprocess()
+    return body
+  }
+
   // 请求身份 → 工作区
-  async function workspaceOf(req) {
-    return resolver.resolve({
+  async function workspaceOf(req, workspaceId = header(req, WORKSPACE_HEADER)) {
+    const resolved = await resolver.resolve({
       sessionId: header(req, SESSION_HEADER),
-      workspaceId: header(req, WORKSPACE_HEADER),
+      workspaceId,
     })
+    requireSubprocess()
+    return resolved
+  }
+
+  function onceSnapshot(service, workspace) {
+    return { workspace, ...service.withAgentTasks(workspace, [], []) }
+  }
+
+  // 临时日志只供所属工作区使用。EventSource 无法设置自定义请求头，改从查询参数传递工作区标识。
+  async function checkOnceAccess(service, runId, req, res, url = null) {
+    const record = service.recordOf?.(runId)
+    if (record?.ephemeral !== true) return true
+    const resolved = await workspaceOf(req, url?.searchParams.get('workspaceId') ?? header(req, WORKSPACE_HEADER))
+    if (resolved.ok && resolved.workspace === record.workspace) return true
+    sendJson(res, 200, { ok: false, code: 'workspace/unavailable', reason: 'workspace-mismatch' })
+    return false
   }
 
   const routes = [
@@ -136,15 +176,16 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
       method: 'GET',
       path: ROUTES.health,
       handle: async (req, res) => {
+        const current = capabilities()
         sendJson(
           res,
           200,
           healthPayloadOf({
             ok: true,
             name,
-            phase: 'execution',
+            phase: current.spawnProcess ? 'execution' : 'health',
             dataDir,
-            capabilities: capabilities(),
+            capabilities: current,
             notes: resolver.notes(),
           }),
         )
@@ -169,9 +210,11 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
         const preparing = typeof service.preparingSnapshot === 'function'
           ? (await service.preparingSnapshot()).preparing ?? null
           : null
+        const resolved = header(req, WORKSPACE_HEADER) && service.withAgentTasks ? await workspaceOf(req) : null
         sendJson(res, 200, {
           ok: true,
           runs: snapshot.runs,
+          ...(resolved?.ok ? { once: onceSnapshot(service, resolved.workspace) } : {}),
           droppedCount: snapshot.droppedCount ?? 0,
           preparing,
           remoteLogRunIds: snapshot.remoteLogRunIds ?? [],
@@ -197,7 +240,9 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
           return
         }
         const service = await getService()
-        const result = await service.runAction('target.save', { target: body.target }, {})
+        const args = { target: body.target }
+        if (Object.hasOwn(body, 'base')) args.base = body.base
+        const result = await service.runAction('target.save', args, {})
         sendJson(res, 200, result)
       },
     },
@@ -210,8 +255,10 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
           sendJson(res, 200, { ok: false, code: 'target/not-found' })
           return
         }
+        const body = await readBody(req)
+        if (!body || typeof body !== 'object' || Array.isArray(body)) return sendJson(res, 200, { ok: false, code: 'config/invalid', reason: 'target-required' })
         const service = await getService()
-        const result = await service.runAction('target.delete', { targetId }, {})
+        const result = await service.runAction('target.delete', { targetId, base: body.base }, {})
         sendJson(res, 200, result)
       },
     },
@@ -355,6 +402,11 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
       handle: async (req, res, { url }) => {
         const service = await getService()
         const options = url.searchParams.get('localOnly') === 'true' ? { localOnly: true } : {}
+        if (options.localOnly) {
+          for (const key of ['section', 'engine', 'distro']) {
+            if (url.searchParams.has(key)) options[key] = url.searchParams.get(key)
+          }
+        }
         sendJson(res, 200, await service.runAction('environments', options, {}))
       },
     },
@@ -373,6 +425,10 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
           })
           return
         }
+        if (url.searchParams.get('once') === '1') {
+          sendJson(res, 200, { ok: true, ...onceSnapshot(await getService(), resolved.workspace) })
+          return
+        }
         const loaded = await store.read(resolved.workspace)
         if (loaded.ok === false) {
           // 读取失败提示要给出错位置与原因,恢复入口要打开两个文件:路径与详情一起带出
@@ -388,7 +444,6 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
             workspace: resolved.workspace,
             tasksPath: pathOf('tasksPathOf'),
             supplementPath: pathOf('supplementPathOf'),
-            legacyPath: pathOf('legacyPathOf'),
           })
           return
         }
@@ -400,12 +455,14 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
         const runs = service.list().filter((run) => run.workspace === resolved.workspace)
         // `.vscode` 可读但不可写是置灰态不是损坏:读取照常返回,同时告诉面板写操作要不要置灰
         const writable = typeof store?.writable === 'function' ? await store.writable(resolved.workspace) : true
+        const agentTasks = service.withAgentTasks?.(resolved.workspace, loaded.configs, loaded.groups)
+          ?? { configs: loaded.configs, groups: loaded.groups }
         sendJson(res, 200, {
           ok: true,
           workspace: resolved.workspace,
           revision: loaded.revision,
-          configs: loaded.configs,
-          groups: loaded.groups,
+          configs: agentTasks.configs,
+          groups: agentTasks.groups,
           runs,
           writable: writable !== false,
           // 对账提示与未归属任务:详情区第 5 项要显示「命令已被修改」「任务类型被改回」
@@ -419,6 +476,9 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
       method: 'POST',
       path: ROUTES.runs,
       handle: async (req, res) => {
+        const request = new AbortController()
+        if (res.destroyed) return
+        res.once('close', () => request.abort())
         const body = await readBody(req)
         if (body === null || typeof body?.configId !== 'string') {
           sendJson(res, 200, { ok: false, code: 'config/invalid', reason: 'configId-required' })
@@ -430,7 +490,7 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
           return
         }
         const service = await getService()
-        const result = await service.start({ configId: body.configId, workspace: resolved.workspace })
+        const result = await service.start({ configId: body.configId, workspace: resolved.workspace, waitForLaunch: false, signal: request.signal })
         sendJson(res, 200, result)
       },
     },
@@ -472,15 +532,15 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
           return
         }
         const revision = url.searchParams.get('expectedRevision')
-        const service = await getService()
         // editor=true 是编辑器的删除:载荷里的基准在同一把锁内校验,成功返回继续保存用的 base;
         // 其余调用方(面板与 Agent)走原删除,载荷不参与
         if (url.searchParams.get('editor') === 'true') {
           const body = await readBody(req)
-          if (!Array.isArray(body?.base?.ledger?.configs) || !Array.isArray(body?.base?.tasks)) {
+          if (!isEditorBase(body?.base)) {
             sendJson(res, 200, { ok: false, code: 'config/invalid', reason: body === null ? 'invalid-json' : 'invalid-base', parameter: 'base' })
             return
           }
+          const service = await getService()
           sendJson(res, 200, await service.deleteConfigEditor({
             workspace: resolved.workspace,
             configId,
@@ -489,6 +549,7 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
           }))
           return
         }
+        const service = await getService()
         const result = await service.deleteConfig({
           workspace: resolved.workspace,
           configId,
@@ -856,10 +917,10 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
         }
         const service = await getService()
         const opened = await service.openConfigEditor({ workspace: resolved.workspace })
-        if (process.platform !== 'win32' && Array.isArray(opened.targets)) {
-          return sendJson(res, 200, { ...opened, targets: opened.targets.filter(item => !['wsl-bare', 'wslc'].includes(item.type)) })
-        }
-        sendJson(res, 200, opened)
+        if (!opened.ok) return sendJson(res, 200, opened)
+        const targets = process.platform !== 'win32' && Array.isArray(opened.targets)
+          ? opened.targets.filter(item => !requiresWindows(item.type)) : opened.targets
+        sendJson(res, 200, { ...opened, targets, hostPlatform: process.platform })
       },
     },
     {
@@ -868,9 +929,10 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
       handle: async (req, res) => {
         const resolved = await workspaceOf(req)
         if (!resolved.ok) return sendJson(res, 200, { ok: false, code: 'workspace/unavailable', detail: '请先打开工作区。' })
-        const { action, targetId, paths, revision, cwd } = await readBody(req) ?? {}
+        const { action, targetId, paths, revision, cwd, stepCwds, configId, mode, root, extras, exclude, init } = await readBody(req) ?? {}
         const service = await getService()
-        sendJson(res, 200, await service.projectMapping({ workspace: resolved.workspace, action, targetId, paths, revision, cwd }))
+        sendJson(res, 200, await service.projectMapping({ workspace: resolved.workspace, action, targetId, paths, revision, cwd, stepCwds,
+          ...(configId !== undefined ? { configId, mode, root, extras, exclude, init } : {}) }))
       },
     },
     {
@@ -896,9 +958,18 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
           sendJson(res, 200, { ok: false, code: 'config/invalid', reason: 'configuration-required', parameter: 'configuration' })
           return
         }
-        const mode = body.mode === 'create' || body.mode === 'update' ? body.mode : null
+        const mode = ['create', 'update', 'save-as'].includes(body.mode) ? body.mode : null
         if (mode === null) {
           sendJson(res, 200, { ok: false, code: 'config/invalid', reason: 'invalid-mode', parameter: 'mode' })
+          return
+        }
+        if (mode === 'save-as' && (typeof body.missingConfigId !== 'string' || !body.missingConfigId.trim())) {
+          sendJson(res, 200, { ok: false, code: 'config/invalid', reason: 'configId-required', parameter: 'missingConfigId' })
+          return
+        }
+        // 单纯追加不需要先打开编辑器；改已有配置或同时改排序则必须提供原快照。
+        if ((mode === 'update' || (mode === 'create' && body.orders?.length)) && !isEditorBase(body.base)) {
+          sendJson(res, 200, { ok: false, code: 'config/invalid', reason: 'invalid-base', parameter: 'base' })
           return
         }
         const resolved = await workspaceOf(req)
@@ -912,41 +983,12 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
           configuration: body.configuration,
           mode,
           base: body.base ?? null,
-          overwrite: body.overwrite === true,
+          overwrite: mode === 'update' && body.overwrite === true,
+          ...(mode === 'save-as' ? { missingConfigId: body.missingConfigId } : {}),
           expectedRevision: typeof body.expectedRevision === 'number' ? body.expectedRevision : undefined,
-          orders: body.orders,
+          orders: mode === 'save-as' ? undefined : body.orders,
         })
         sendJson(res, 200, result)
-      },
-    },
-    {
-      // 另存为新配置:只从保存失败横幅上进入,新建一条配置,不沿用草稿的 label
-      method: 'POST',
-      path: ROUTES.editorSaveAs,
-      handle: async (req, res) => {
-        const body = await readBody(req)
-        if (body === null || typeof body?.configuration !== 'object' || body.configuration === null) {
-          sendJson(res, 200, { ok: false, code: 'config/invalid', reason: 'configuration-required', parameter: 'configuration' })
-          return
-        }
-        if (typeof body.missingConfigId !== 'string' || body.missingConfigId === '') {
-          sendJson(res, 200, { ok: false, code: 'config/invalid', reason: 'configId-required', parameter: 'configId' })
-          return
-        }
-        const resolved = await workspaceOf(req)
-        if (resolved.ok === false) {
-          sendJson(res, 200, { ok: false, code: 'workspace/unavailable' })
-          return
-        }
-        const service = await getService()
-        sendJson(res, 200, await service.saveConfigEditor({
-          workspace: resolved.workspace,
-          configuration: body.configuration,
-          mode: 'save-as',
-          base: null,
-          overwrite: false,
-          missingConfigId: body.missingConfigId,
-        }))
       },
     },
     {
@@ -958,6 +1000,10 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
           sendJson(res, 200, { ok: false, code: 'config/invalid', reason: 'configId-required', parameter: 'configId' })
           return
         }
+        if (!isEditorBase(body.base)) {
+          sendJson(res, 200, { ok: false, code: 'config/invalid', reason: 'invalid-base', parameter: 'base' })
+          return
+        }
         const resolved = await workspaceOf(req)
         if (resolved.ok === false) {
           sendJson(res, 200, { ok: false, code: 'workspace/unavailable' })
@@ -967,6 +1013,7 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
         sendJson(res, 200, await service.duplicateConfigEditor({
           workspace: resolved.workspace,
           configId: body.configId,
+          base: body.base,
           label: typeof body.label === 'string' ? body.label : undefined,
           expectedRevision: typeof body.expectedRevision === 'number' ? body.expectedRevision : undefined,
         }))
@@ -974,9 +1021,33 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
     },
     {
       method: 'GET',
+      path: ROUTES.onceRaw,
+      handle: async (req, res, { runId, url }) => {
+        const service = await getService()
+        if (!await checkOnceAccess(service, runId, req, res, url)) return
+        const record = service.recordOf(runId)
+        if (!record?.ephemeral) return sendJson(res, 404, { ok: false, code: 'run/not-found' })
+        const opened = await record.openReader()
+        if (!opened.ok) return sendJson(res, 404, { ok: false, code: 'log/unreadable', reason: opened.detail })
+        try {
+          const { size } = await opened.handle.stat()
+          res.writeHead(200, {
+            'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff',
+            'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; sandbox",
+          })
+          if (size === 0) return res.end()
+          await pipeline(opened.handle.createReadStream({ end: size - 1 }), res)
+        } finally {
+          await opened.handle.close()
+        }
+      },
+    },
+    {
+      method: 'GET',
       path: ROUTES.runLog,
       handle: async (req, res, { runId, url }) => {
         const service = await getService()
+        if (!await checkOnceAccess(service, runId, req, res)) return
         // 缺参数时必须是 undefined:Number(null) 是 0,会把默认值顶掉;
         // 空串同缺省;不是整数的查串原样交给服务层按 log/invalid-argument 拒绝
         const numberParam = (name) => {
@@ -1010,6 +1081,7 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
       handle: async (req, res, { runId }) => {
         const body = await readBody(req)
         const service = await getService()
+        if (!await checkOnceAccess(service, runId, req, res)) return
         // 参数名不在表里的一律回 internal(与 Agent 面「不认识的参数名」同一口径),
         // 类型不对归 log/invalid-argument,由 deep-search 的第 0 步判。
         if (rejectUnknownArgument(res, body, SEARCH_START_PARAMS)) return
@@ -1031,6 +1103,7 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
         const body = await readBody(req)
         const service = await getService()
         if (rejectUnknownArgument(res, body, SEARCH_PAGE_PARAMS)) return
+        if (!await checkOnceAccess(service, service.searchRunId?.(body?.snapshotId), req, res)) return
         sendJson(res, 200, await service.pageDeepSearch({
           snapshotId: body?.snapshotId,
           page: body?.page,
@@ -1045,6 +1118,7 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
         const body = await readBody(req)
         const service = await getService()
         if (rejectUnknownArgument(res, body, SEARCH_CONTEXT_PARAMS)) return
+        if (!await checkOnceAccess(service, service.searchRunId?.(body?.snapshotId), req, res)) return
         sendJson(res, 200, await service.contextDeepSearch({
           snapshotId: body?.snapshotId,
           matchIndex: body?.matchIndex,
@@ -1059,6 +1133,7 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
         const body = await readBody(req)
         const service = await getService()
         if (rejectUnknownArgument(res, body, SEARCH_RELEASE_PARAMS)) return
+        if (!await checkOnceAccess(service, service.searchRunId?.(body?.snapshotId), req, res)) return
         // 释放按面板归属:缺 panelId 时与发起/翻页/上下文同归默认桶,不跨面板释放别人的快照
         sendJson(res, 200, await service.releaseDeepSearch({ snapshotId: body?.snapshotId, panelId: panelIdOf(req) }))
       },
@@ -1069,6 +1144,8 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
       // 帧通道订阅(SSE)。GET 只过宿主闸门,由 index.js 的 withRouteGate 保证
       handle: async (req, res, { url }) => {
         const service = await getService()
+        const runId = url.searchParams.get('runId')?.trim()
+        if (runId && !await checkOnceAccess(service, runId, req, res, url)) return
         // 前端标识:优先用面板自带的连接标识,缺省由订阅请求的 clientId 决定
         await service.subscribeFrames({ req, res, url, fallbackClientId: panelIdOf(req) })
       },
@@ -1079,6 +1156,7 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
       handle: async (req, res, { runId }) => {
         const body = await readBody(req)
         const service = await getService()
+        if (!await checkOnceAccess(service, runId, req, res)) return
         const result = await service.stop({ runId, force: body?.force === true })
         sendJson(res, 200, { ...result, runId })
       },
@@ -1087,10 +1165,13 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
       method: 'POST',
       path: ROUTES.runRestart,
       handle: async (req, res, { runId }) => {
-        const service = await getService()
+        const request = new AbortController()
+        if (res.destroyed) return
+        res.once('close', () => request.abort())
         const body = await readBody(req)
-        const result = await service.restart(runId, { panelCancel: body?.cancelRestart === true })
-        sendJson(res, 200, { ...result, runId })
+        const service = await getService()
+        const result = await service.restart(runId, { panelCancel: body?.cancelRestart === true, signal: request.signal })
+        sendJson(res, 200, { runId, ...result })
       },
     },
     {
@@ -1106,13 +1187,14 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
       method: 'DELETE',
       path: ROUTES.run,
       handle: async (req, res, { runId }) => {
-        const service = await getService()
         const body = await readBody(req)
         // 清理是删记录:必须显式确认,与 Agent 路径同一条规则
         if (body?.confirm !== true) {
           sendJson(res, 200, { ok: false, code: 'run/clear-rejected', reason: 'confirm-required', runId })
           return
         }
+        const service = await getService()
+        if (!await checkOnceAccess(service, runId, req, res)) return
         const result = await service.clear(runId)
         sendJson(res, 200, { ...result, runId })
       },
@@ -1154,15 +1236,26 @@ export function createRouter({ ctx, name, getService, resolver, store, capabilit
       const pathname = url.pathname.startsWith(API_PREFIX)
         ? url.pathname.slice(API_PREFIX.length) || '/'
         : url.pathname
-      const found = match(req.method ?? 'GET', pathname)
+      let found
+      try {
+        found = match(req.method ?? 'GET', pathname)
+      } catch (error) {
+        if (error instanceof URIError) {
+          sendJson(res, 400, { ok: false, code: 'route/invalid-path', message: '请求路径编码非法' })
+          return
+        }
+        throw error
+      }
       if (found === null) {
         sendJson(res, 404, { ok: false, code: 'route/not-found', path: pathname })
         return
       }
       try {
+        if (found.route.path !== ROUTES.health) requireSubprocess()
         await found.route.handle(req, res, { ...found.params, url })
       } catch (error) {
         if (!res.headersSent) {
+          if (error instanceof SubprocessUnavailableError) return sendJson(res, 200, subprocessUnavailable())
           sendJson(res, 500, { ok: false, code: 'internal', message: String(error?.message ?? error) })
         }
       }

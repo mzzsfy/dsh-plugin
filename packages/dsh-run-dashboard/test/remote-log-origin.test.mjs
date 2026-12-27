@@ -10,6 +10,7 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { localDockerArgs, localDockerInspectName } from './helpers/local-docker.mjs'
 import { createService } from '../src/lib/service.mjs'
 import { createSettingsStore } from '../src/lib/settings.mjs'
 import { API_PREFIX, ROUTES, createRouter } from '../src/routes.mjs'
@@ -56,10 +57,12 @@ const waitState = async (service, runId, states) => {
 
 // SSH 的最后一个参数是完整远端命令。只有 run 等待终止，清理命令立即完成。
 const spawnProcess = ({ argv }) => {
-  const [binary, action] = argv[0] === 'ssh' ? argv.at(-1).split(' ', 2).map(word => word.replaceAll("'", '')) : argv
+  const [binary, action] = argv[0] === 'ssh'
+    ? argv.at(-1).split(' ', 2).map(word => word.replaceAll("'", ''))
+    : [argv[0], ...localDockerArgs(argv)]
   if (argv[0] === 'ssh' && action === 'run') assert.match(argv.at(-1), /'-w' '\/work'/, '远程工作目录由容器目标提供')
   assert.equal(binary, 'docker')
-  assert.ok(['run', 'rm', 'inspect'].includes(action))
+  assert.ok(['run', 'rm', 'inspect', 'image'].includes(action))
   const exit = Promise.withResolvers()
   const terminate = () => exit.resolve({ exitCode: action === 'inspect' ? 1 : 0, signal: null })
   if (action !== 'run') terminate()
@@ -90,17 +93,18 @@ const buildFixture = async (dir) => {
   const deps = {
     dataDir,
     spawnProcess,
+    // 停止前的身份复核也走独立探针，不能只替换进程状态查询。
+    async inspectCarrier(file, args) {
+      const name = file === 'ssh' ? /^docker inspect '([^']+)'$/.exec(args.at(-1))?.[1] : localDockerInspectName(file, args)
+      assert.ok(name)
+      throw Object.assign(new Error('absent'), { code: 1, stderr: `Error: No such container: ${name}` })
+    },
     loadWorkspace,
     settingsStore,
     timings: () => ({ gracefulMs: 80, forceMs: 800 }),
     containerLogHostDir: join(dir, 'remote-host-log'),
   }
-  const makeService = () => {
-    const service = createService(deps)
-    // 探针走独立通道，不让日志归属用例连接真实 SSH 或 Docker。
-    service.processes.carrierState = async () => 'clean'
-    return service
-  }
+  const makeService = () => createService(deps)
   return { workspace, localId, configs, makeService }
 }
 
@@ -183,7 +187,7 @@ test('远端日志归属:记录复用到另一目标后不再带出', async () =
       fx.configs[0].targetId = fx.localId
       const second = await service.start({ configId: 'c-remote', workspace: fx.workspace })
       assert.equal(second.ok, true, JSON.stringify(second))
-      assert.equal(second.runId, first.runId, '终态记录被复用')
+      assert.notEqual(second.runId, first.runId)
       assert.notEqual(await waitState(service, second.runId, ['running']), null)
       assert.equal((await callRuns(service)).remoteLogRunIds.includes(second.runId), false, '复用后属于本地容器,不带远端归属')
     } finally {

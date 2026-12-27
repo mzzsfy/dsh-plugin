@@ -1,4 +1,4 @@
-// 列表区纯逻辑:可见性总表、其他工作区分组头、按钮表与右键菜单、临时显示、归零收纳。
+// 列表区纯逻辑:可见性总表、其他工作区汇总、按钮表与右键菜单、临时显示。
 //
 // 这些函数决定「哪些行出现、每行给什么按钮与菜单项」,面板只负责把它们画出来,
 // 所以这里按需求第 2 节与第 6 节的表格逐格断言,不碰 DOM。
@@ -12,10 +12,8 @@ import {
   failureTitleOf,
   idleRowOf,
   listText,
-  otherWorkspaceCounts,
   otherWorkspaceNameOf,
   otherWorkspaceSuffixes,
-  otherWorkspaceTitle,
   undoTextOf,
 } from '../src/client-list/format.js'
 import {
@@ -24,14 +22,10 @@ import {
   blocksRow,
   configRowVisibility,
   isNotWritable,
-  otherWorkspaceHeaderVisible,
-  otherWorkspaceRowVisibility,
-  splitZeroedGroups,
   temporaryVisibility,
-  workspaceExpandedOf,
 } from '../src/client-list/visibility.js'
 import { buttonTableOf, grayReasonsOf, groupHeaderMenuOf, rowMenuOf } from '../src/client-list/menu.js'
-import { createListState, listPlanOf, nextSelection, noteLoaded, packNotices, refreshZeroOrder, toggledMap } from '../src/client-list/state.js'
+import { createListState, listPlanOf, nextSelection, packNotices } from '../src/client-list/state.js'
 
 const config = (configId, patch = {}) => ({ configId, name: configId, order: 1000, group: null, hidden: false, ...patch })
 const record = (runId, configId, state, workspace = '/work/a', patch = {}) => ({ runId, configId, workspace, state, runSeq: 1, ...patch })
@@ -52,7 +46,7 @@ test('无记录配置的占位记录:runId 带前缀,状态是未运行,不冒�
 test('徽章文字:未确认态与停止处理中带那句辅助标记', () => {
   assert.equal(badgeTextOfRun('running'), '运行中')
   assert.equal(badgeTextOfRun('stopping'), '运行中（停止处理中）')
-  assert.equal(badgeTextOfRun('stop-unconfirmed-live'), '运行中（停止未确认）')
+  assert.equal(badgeTextOfRun('stop-unconfirmed-live'), '停止未确认')
   assert.equal(badgeTextOfRun('stop-unconfirmed-cleanup'), '已停止（停止清理未确认）')
   assert.equal(badgeTextOfRun('queued'), '准备中')
   assert.equal(badgeTextOfRun('failed-exit'), '已停止')
@@ -62,14 +56,7 @@ test('徽章文字:未确认态与停止处理中带那句辅助标记', () => {
   assert.equal(failureTitleOf('running'), null)
 })
 
-test('分组头标题四格:两个数都为 0 时只写名称', () => {
-  assert.equal(otherWorkspaceTitle('服务', { running: 2, pending: 1 }), '服务，2 个运行中，1 个待确认')
-  assert.equal(otherWorkspaceTitle('服务', { running: 2, pending: 0 }), '服务，2 个运行中')
-  assert.equal(otherWorkspaceTitle('服务', { running: 0, pending: 1 }), '服务，1 个待确认')
-  assert.equal(otherWorkspaceTitle('服务', { running: 0, pending: 0 }), '服务')
-})
-
-test('分组头两个数:运行数只数 running,待确认数数两种未确认态', () => {
+test('外区汇总:运行数只数 running，待确认数单列，不显示未选中的过渡态和终态', () => {
   const records = [
     record('r1', 'c1', 'running', '/work/b'),
     record('r2', 'c2', 'stopping', '/work/b'),
@@ -78,9 +65,10 @@ test('分组头两个数:运行数只数 running,待确认数数两种未确认�
     record('r5', 'c5', 'queued', '/work/b'),
     record('r6', 'c6', 'stopped', '/work/b'),
   ]
-  assert.deepEqual(otherWorkspaceCounts(records), { running: 1, pending: 2 })
-  // 只有 stop-unconfirmed-cleanup 的工作区也有数
-  assert.deepEqual(otherWorkspaceCounts([records[3]]), { running: 0, pending: 1 })
+  const { others, otherCounts } = listPlanOf({ loaded: loadedA, runs: records })
+  assert.deepEqual(otherCounts, { running: 1, pending: 2 })
+  assert.deepEqual(others[0].records.map(row => row.record.runId), ['r1', 'r3', 'r4'])
+  assert.deepEqual(listPlanOf({ loaded: loadedA, runs: [records[3]] }).otherCounts, { running: 0, pending: 1 })
 })
 
 test('同名其他工作区附最短路径后缀;不重名的不附', () => {
@@ -103,6 +91,14 @@ test('同名工作区末段也相同:继续往上取直到能区分', () => {
   ]
   const suffixes = otherWorkspaceSuffixes(items)
   assert.deepEqual([...suffixes.values()].sort(), ['one', 'two'])
+})
+
+test('同名外区只差盘符或使用了相同别名时，保留能辨别归属的路径', () => {
+  for (const pair of [['C:/work/api', 'D:/work/api'], ['/apps/front', '/apps/back']]) {
+    const suffixes = otherWorkspaceSuffixes(pair.map(path => ({ path, name: 'api' })))
+    assert.equal(suffixes.size, pair.length)
+    assert.notEqual(suffixes.get(pair[0]), suffixes.get(pair[1]))
+  }
 })
 
 test('其他工作区名字优先取宿主快照的 title,没有时退回路径末段', () => {
@@ -153,22 +149,6 @@ test('第 0 条前置例外:文件级损坏时配置行与配置存在的已确�
   assert.equal(blocksRow({ record: null, anomaly: ANOMALY.TARGET_UNREACHABLE }), false)
 })
 
-test('第 0 条:迁移失败时全部记录行显示且显示名退回 configId', () => {
-  const plan = configRowVisibility({ record: record('r1', 'c1', 'stopped'), config: config('c1', { hidden: true }), anomaly: ANOMALY.MIGRATION_FAILED })
-  assert.equal(plan.show, true)
-  assert.equal(plan.nameOfRecord, true)
-  assert.equal(blocksRow({ record: record('r1', 'c1', 'stopped'), anomaly: ANOMALY.MIGRATION_FAILED }), false)
-})
-
-test('第 4 条:其他工作区 running 与两种未确认态始终显示,其余看「显示已停止」', () => {
-  assert.equal(otherWorkspaceRowVisibility({ record: record('r1', 'c1', 'running', '/work/b') }).show, true)
-  assert.equal(otherWorkspaceRowVisibility({ record: record('r1', 'c1', 'stop-unconfirmed-live', '/work/b') }).show, true)
-  assert.equal(otherWorkspaceRowVisibility({ record: record('r1', 'c1', 'stop-unconfirmed-cleanup', '/work/b') }).show, true)
-  assert.equal(otherWorkspaceRowVisibility({ record: record('r1', 'c1', 'queued', '/work/b') }).show, false)
-  assert.equal(otherWorkspaceRowVisibility({ record: record('r1', 'c1', 'stopped', '/work/b') }).show, false)
-  assert.equal(otherWorkspaceRowVisibility({ record: record('r1', 'c1', 'stopped', '/work/b'), showStopped: true }).show, true)
-})
-
 // ---------- 归属汇总 ----------
 
 test('归属:记录按工作区路径分派,孤儿记录落在已加载工作区之外的记录数组里', () => {
@@ -197,18 +177,19 @@ test('归属:工作区字段缺失的记录不显示行,计入缺失计数', () 
   assert.equal(plan.others.length, 0)
 })
 
-test('归属:已加载工作区为空时全部记录都属于其他工作区', () => {
+test('归属:没有已加载工作区时全部运行中记录都属于其他工作区，已停止的不留空组', () => {
   const plan = listPlanOf({
     loaded: null,
     configs: [],
-    runs: [record('r1', 'c1', 'running', '/work/a'), record('r2', 'c2', 'stopped', '/work/b')],
+    runs: [record('r1', 'c1', 'running', '/work/a'), record('r2', 'c2', 'running', '/work/b'), record('r3', 'c3', 'stopped', '/work/c')],
     list: listOf(),
   })
   assert.equal(plan.configRows.length, 0)
   assert.deepEqual(plan.others.map((group) => group.path).sort(), ['/work/a', '/work/b'])
+  assert.equal(plan.otherCounts.running, 2)
 })
 
-test('临时显示:选中的其他工作区已停止记录不看「显示已停止」也出现,且不计入分组头两个数', () => {
+test('临时显示:选中的外区已停止记录仍可见，不计入运行数和待确认数', () => {
   const plan = listPlanOf({
     loaded: { id: 'w-b', path: '/work/b', title: '工作区 B' },
     configs: [],
@@ -219,9 +200,8 @@ test('临时显示:选中的其他工作区已停止记录不看「显示已停�
   const group = plan.others.find((item) => item.path === '/work/a')
   const row = group.records.find((item) => item.record.runId === 'r1')
   assert.equal(row.temp, true, '选中的那条临时显示')
-  assert.equal(group.records.find((item) => item.record.runId === 'r2').visible, false, '没选中的那条照常收起')
-  assert.deepEqual(group.counts, { running: 0, pending: 0 }, '临时显示的行不计入两个数')
-  assert.equal(otherWorkspaceTitle('工作区 A', group.counts), '工作区 A', '两个数都为 0 时标题不带数字')
+  assert.equal(group.records.length, 1, '没选中的那条不列出')
+  assert.deepEqual(plan.otherCounts, { running: 0, pending: 0 })
 })
 
 test('临时显示:选中的隐藏配置的已确认终态记录在开关关闭时出现', () => {
@@ -266,60 +246,20 @@ test('临时显示:临时可见性只对不可见的行成立,分组折叠时要
   assert.deepEqual(temporaryVisibility({ normalVisible: false, groupCollapsed: false }), { temp: true, expandGroup: false })
 })
 
-// ---------- 分组头 ----------
-
-test('分组头出现条件:数大于 0、开关打开、变回其他工作区且还有记录、选择指向它', () => {
-  assert.equal(otherWorkspaceHeaderVisible({ counts: { running: 1, pending: 0 } }), true)
-  assert.equal(otherWorkspaceHeaderVisible({ counts: { running: 0, pending: 0 } }), false)
-  assert.equal(otherWorkspaceHeaderVisible({ counts: { running: 0, pending: 0 }, showStopped: true }), true)
-  assert.equal(otherWorkspaceHeaderVisible({ counts: { running: 0, pending: 0 }, reverted: true }), true)
-  assert.equal(otherWorkspaceHeaderVisible({ counts: { running: 0, pending: 0 }, temp: true }), true)
-  // 出现过之后归零不消失
-  assert.equal(otherWorkspaceHeaderVisible({ counts: { running: 0, pending: 0 }, seen: true }), true)
-  assert.equal(otherWorkspaceHeaderVisible({ counts: { running: 0, pending: 0 }, seen: false }), false)
+test('外区汇总:同一运行标识只数一次，工作区切换后不再统计新主区的任务', () => {
+  const runs = [record('r1', 'api', 'running'), record('r2', 'api', 'running', '/work/b'), record('r3', 'web', 'running', '/work/b')]
+  const fromA = listPlanOf({ loaded: loadedA, runs: [...runs, runs[1]] })
+  assert.deepEqual(fromA.otherCounts, { running: 2, pending: 0 })
+  assert.equal(fromA.missingCount, 1)
+  const fromB = listPlanOf({ loaded: { path: '/work/b' }, runs })
+  assert.deepEqual(fromB.otherCounts, { running: 1, pending: 0 })
+  assert.deepEqual(fromB.others.map(group => group.path), ['/work/a'])
 })
 
-test('分组头展开当且仅当没有已收起标记;选择带来的临时展开不改标记', () => {
-  assert.equal(workspaceExpandedOf({ collapsed: false }), true)
-  assert.equal(workspaceExpandedOf({ collapsed: true }), false)
-  assert.equal(workspaceExpandedOf({ collapsed: true, temp: true }), true)
-})
-
-test('折叠标记只由用户点击写入:初值没有标记,切换一次有标记,再切一次回来', () => {
-  let list = createListState()
-  assert.equal(list.collapsed.has('/work/b'), false)
-  list = { ...list, collapsed: toggledMap(list.collapsed, '/work/b') }
-  assert.equal(list.collapsed.get('/work/b'), true)
-  list = { ...list, collapsed: toggledMap(list.collapsed, '/work/b') }
-  assert.equal(list.collapsed.has('/work/b'), false)
-})
-
-test('工作区成为已加载工作区:它的折叠标记作废,归零资格一并清掉', () => {
-  let list = listOf({ collapsed: new Map([['/work/b', true]]), zeroOrder: ['/work/b'] })
-  list = noteLoaded(list, '/work/b')
-  assert.equal(list.collapsed.has('/work/b'), false)
-  assert.equal(list.zeroOrder.includes('/work/b'), false)
-  assert.equal(list.wasLoaded.has('/work/b'), true, '变回其他工作区时按「还有未清理记录」出现')
-})
-
-test('归零收纳:只留最近归零的三个,更早的收进「还有 N 个工作区已全部停止」', () => {
-  const zeroOrder = ['/w1', '/w2', '/w3', '/w4', '/w5']
-  const split = splitZeroedGroups({ zeroOrder })
-  assert.deepEqual(split.keep, ['/w5', '/w4', '/w3'])
-  assert.deepEqual(split.collapsed, ['/w2', '/w1'])
-  assert.equal(split.hiddenCount, 2)
-  assert.equal(listText.stoppedGroups(split.hiddenCount), '还有 2 个工作区已全部停止')
-})
-
-test('归零集合每次变化都重算:新归零的进列表,脱离归零的删掉,重新归零排到队尾', () => {
-  let list = listOf({ zeroOrder: ['/w1', '/w2', '/w3'] })
-  // /w1 又开始运行:脱离归零集合
-  list = refreshZeroOrder(list, { zeroed: new Set(['/w2', '/w3']), present: new Set(['/w1', '/w2', '/w3']) })
-  assert.deepEqual(list.zeroOrder, ['/w2', '/w3'])
-  // /w1 重新归零:按新的归零时刻排到队尾
-  list = refreshZeroOrder(list, { zeroed: new Set(['/w1', '/w2', '/w3']), present: new Set(['/w1', '/w2', '/w3']) })
-  assert.deepEqual(list.zeroOrder, ['/w2', '/w3', '/w1'])
-  assert.deepEqual(splitZeroedGroups({ zeroOrder: list.zeroOrder }).keep, ['/w1', '/w3', '/w2'])
+test('不同工作区里留存的已停止记录再多也不占入口，不匹配归属的选择不能使其出现', () => {
+  const runs = Array.from({ length: 6 }, (_, i) => record(`r${i}`, 'api', 'stopped', `/other/${i}`))
+  const selected = { workspacePath: '/other/1', runId: 'r0' }
+  assert.deepEqual(listPlanOf({ loaded: loadedA, runs, selected }).others, [])
 })
 
 // ---------- 按钮表 ----------
@@ -404,34 +344,33 @@ test('置灰清单:五种状态共用一份,`.vscode` 不可写只少运行、�
   assert.equal(readonly.editConfig, null, '编辑器打得开')
   assert.equal(readonly.plan, '.vscode 目录不可写')
   assert.equal(isNotWritable(ANOMALY.NOT_WRITABLE), true)
-  assert.equal(NOT_WRITABLE_STATES.length, 5)
+  assert.deepEqual(NOT_WRITABLE_STATES, [ANOMALY.CONFIG_CORRUPTED, ANOMALY.TARGET_UNREACHABLE, ANOMALY.NOT_WRITABLE])
 })
 
 test('置灰清单:文件级损坏的悬停按细分原因取那一句', () => {
   assert.equal(grayReasonsOf({ anomaly: ANOMALY.CONFIG_CORRUPTED }).plan, '配置文件损坏')
-  assert.equal(grayReasonsOf({ anomaly: ANOMALY.MIGRATION_FAILED }).plan, '配置尚未迁移完成')
-  assert.equal(grayReasonsOf({ anomaly: ANOMALY.MIGRATION_COLLISION }).plan, '配置尚未迁移完成')
 })
 
 // ---------- 右键菜单 ----------
 
-test('右键菜单:只留运行、列表整理和标识，不带配置编辑操作', () => {
+test('右键菜单:编辑配置位于运行操作之后、移到分组之前', () => {
   const items = rowMenuOf({ kind: 'record', state: 'running', inGroup: true })
   assert.deepEqual(items.map(item => `${item.group}:${item.id}`), [
     'run:run', 'run:restart', 'run:stop',
-    'config:manageGroup', 'config:hide',
+    'config:editConfig', 'config:manageGroup', 'config:hide',
     'ids:copyConfigId', 'ids:copyRunId',
   ])
 })
 
-test('右键菜单:终态记录可彻底清空日志和移到分组，但不能改配置内容', () => {
+test('右键菜单:终态记录可清日志、编辑和分组，不直接提供复制或删除配置', () => {
   const items = menuById(rowMenuOf({ kind: 'record', state: 'stopped', anomaly: ANOMALY.NONE }))
   assert.equal(items.get('run').enabled, true)
   assert.equal(items.get('restart').enabled, false)
   assert.equal(items.get('clear').enabled, true)
   assert.equal(items.get('clear').text, '彻底清空日志')
   assert.equal(items.has('viewLog'), false)
-  assert.equal(items.has('editConfig'), false)
+  assert.equal(items.get('editConfig').enabled, true)
+  assert.equal(items.get('editConfig').level, 'config')
   assert.equal(items.has('duplicate'), false)
   assert.equal(items.get('hide').enabled, true)
   assert.equal(items.has('deleteConfig'), false)
@@ -452,6 +391,11 @@ test('右键菜单:配置行没有「重启」可点、没有「清理」、没�
   assert.equal(items.has('copyRunId'), false)
   assert.equal(items.get('copyConfigId').enabled, true)
   assert.equal(items.has('openLogDir'), false)
+})
+
+test('右键菜单:进程内一次性任务只保留复制配置 id，不提供任何写盘或运行操作', () => {
+  const items = rowMenuOf({ kind: 'config', state: 'idle', ephemeral: true })
+  assert.deepEqual(items.map(item => `${item.group}:${item.id}`), ['ids:copyConfigId'])
 })
 
 test('右键菜单:隐藏配置的行(开关开着)「隐藏」不出现', () => {
@@ -499,14 +443,17 @@ test('右键菜单:临时显示的行没有任何配置级项', () => {
   assert.equal(items.has('viewLog'), false)
 })
 
-test('右键菜单:五种不可写状态下配置级项一律置灰且悬停写明原因', () => {
+test('右键菜单:不可写时整理项置灰；编辑入口允许只读查看，损坏或不可访问时说明原因', () => {
   for (const anomaly of NOT_WRITABLE_STATES) {
     const items = menuById(rowMenuOf({ kind: 'record', state: 'stopped', anomaly }))
     for (const id of ['hide', 'manageGroup']) {
       assert.equal(items.get(id).enabled, false, `${anomaly} 下 ${id} 必须置灰`)
       assert.ok(items.get(id).title)
     }
-    for (const id of ['editConfig', 'duplicate', 'deleteConfig']) assert.equal(items.has(id), false)
+    const edit = items.get('editConfig')
+    assert.equal(edit.enabled, anomaly === ANOMALY.NOT_WRITABLE)
+    assert.equal(edit.title, grayReasonsOf({ anomaly }).editConfig)
+    for (const id of ['duplicate', 'deleteConfig']) assert.equal(items.has(id), false)
   }
 })
 

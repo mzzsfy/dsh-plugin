@@ -1,6 +1,6 @@
 # dsh-bug-perf
 
-宿主缺陷兜底与性能补丁集合。补丁大多在浏览器半区执行;宿主半区含会话列表瘦身、历史窗口收敛与终端输出合并(`terminalCoalesce`;分别包装 `sessionController.list`、`sessionController.follow/page/events` 与 `BrowserTerminal#output`),同时负责配置分发,并接收/落盘浏览器上报的采样。每个功能独立开关、独立失败,结构不匹配时记录原因或静默失效/静默等待,不影响页面与其它补丁。
+宿主缺陷兜底与性能补丁集合。补丁大多在浏览器半区执行;宿主半区含会话列表瘦身、历史窗口收敛、终端输出合并与终端快照瘦身(`listSlim` / `sessionWindow` / `terminalCoalesce` / `terminalSnapshot`;分别包装 `sessionController.list`、`sessionController.follow/page/events`、`BrowserTerminal#output` 与终端序列化器),同时负责配置分发,并接收/落盘浏览器上报的采样。每个功能独立开关、独立失败,结构不匹配时记录原因或静默失效/静默等待,不影响页面与其它补丁。
 
 定位:官方修复落地前的运行期兜底,不是宿主行为的替代实现。升级 dsh 后应复核宿主版本是否已修复,再决定是否保留。
 
@@ -17,13 +17,15 @@
 | session/follow 重建合并 | `restartCoalesce` | discussion #11272:每次 assistant rebaseline 都全量重建 `session/follow` | 包装 `RemoteStream.prototype.restart`,同一 stream 在窗口内的多次重启只保留一次尾随执行;`restart()` 无参数,最新一次可代表期间全部重建请求 |
 | 终端输出看门狗 | `terminalWatchdog` | discussion #11271:并发 `terminal/attach` 流释放后 UI 输出冻结 | 监控 `webTerminals` 视图;本端曾持有写权、输出停滞超过阈值且仍持有 attach 流时调用 `view.connect()` 重连,冷却期内不重复;终端进程已退出或失败时不再重连 |
 | 终端输出合并 | `terminalCoalesce` | 宿主对每个 PTY chunk 广播一帧、客户端逐帧 ack 并逐帧提交渲染,吞吐被单帧成本锁死(实测 `seq 1 20000` 仅约 182 行/秒,且内容越多越慢) | 宿主半区包装 `BrowserTerminal#output`:有订阅者时把连续小块按窗口(默认 8ms)合并成一次广播,累积到 32KB 立即刷出;无订阅者直通;开关在每次派发读取,运行中关闭立即排空并直通、重新开启无需重装;启动时关闭也会先装好现有终端,无终端时低频探测补装;进程退出与卸载前排空;逐帧 ack 的根因仍在宿主 |
+| 终端快照瘦身 | `terminalSnapshot` | 切回终端时宿主 `BrowserTerminal.attach` 用 `SerializeAddon.serialize()` 重建整屏与滚动历史;历史含逐格 SGR/光标移动时快照可达数 MB,传输、解析与 xterm 恢复都压在主线程 | 宿主半区在终端首次 attach 前包装该实例的序列化器:完整快照超过预算(默认 512KiB)且存在滚动历史时,把可视区外的历史降为纯文本(关闭自动换行、逐行 CRLF,留在回滚缓冲),再清可视区并追加 `serialize({ scrollback: 0 })` 恢复可视区样式、光标与模式;无历史、优化后不更小或读取异常时回退完整快照。实时输出与输入路径不变;历史样式、超链接与软折行标记会被丢弃 |
+| 终端字宽测量代理 | `terminalWidthMeasure` | 切回带终端的会话时 xterm 重建宽度缓存,逐字写入测量文本再读 `offsetWidth` 会强制布局 | 仅虚拟化 `.xterm-char-measure-element` 的测量文本。先查页面和跨刷新缓存；未命中时，普通等宽样式下的可见 ASCII 和基本汉字经同源 iframe 校验后使用原生 Canvas。复杂字素、校验不符或 Canvas 不可用时使用镜像，镜像无法模拟的排版走原生 DOM。空闲时分片预热常见字符，不预热全量汉字 |
 | 会话流保活 | `socketKeepAlive` | 公网/反代链路下,宿主短周期心跳把仍可用的连接判为失联 | 在 `/api/remote.mux` 连接空闲(客户端自己没有上行帧)时发送一条随机 streamId 的 `item` 帧;宿主对任意入帧刷新存活标记,未知 streamId 的 item 被忽略;仅覆盖补丁安装之后新建的连接,发过保活帧的连接被协议级关闭码关闭时累计,累计两次即熔断、健康存活后清零 |
-| 任务状态流上限 | `jobStreamLimit` | 会话行与其它消费方(会话头、文件夹运行标记、子会话树等)各订阅一条常驻 `job/list` 流(实测 361 条 job 流),job 变化时宿主逐条推全量帧,主线程出现数百毫秒长任务,页面越用越卡 | 默认窗口只放行未归档会话前 `base` 条;当前视图的会话与点击过的会话不占窗口(否则窗口被名册占满后打开会话看不到任务状态);归档会话与超出窗口的会话只在点击时订阅;总数到 `max` 后淘汰最先加入的一条 |
+| 任务状态流上限 | `jobStreamLimit` | 会话行、会话头、文件夹运行标记和子会话树等会订阅 `job/list`，同一会话共享流；大量会话同时推送会占用主线程 | 默认窗口先到先得，放行未归档会话前 `base` 条；当前视图及点击放行不占窗口，仍受 `max` 限制。满时优先淘汰最早的普通窗口条目，跳过当前视图。未显示标记不代表没有任务。 |
 | 会话停滞自愈 | `stuckSession` | 连接重建期间会话停在 loading 且长时间无任何进展 | 会话流无有效消息行且直接子节点是加载提示时进入停滞计时;计时期间节点数、有效行数或最后一行文本长度任一变化都视为进展并重新计时,页面不可见或定时器被挂起时作废本轮计时;持续无进展超过阈值才调用宿主 `connection.reconnect()` 主动重建连接(中止当前 generation 并立即重试,不刷新页面、不丢草稿),重建后重新计时;连续多次无效才显示提示条与刷新入口 |
 | 会话列表瘦身 | `listSlim` | 会话多时 `session/list` 枚举和投影开销大;恢复同一会话也会发布多次 `api-session/added` | 宿主半区包装 `sessionController.list`:无请求不预热,首次真实请求按需构建,并发共享;仅保留 `KEEP_PROJECTIONS` 中的列表投影。已有会话按宿主摘要更新,队列变化时撤回该行的过期提示。非 owner、关闭时直接调用宿主原方法。 |
 | 历史窗口收敛 | `sessionWindow` | 宿主首屏与重连窗口固定为 500 条消息 / 至少 2 轮(`HISTORY_PAGE_OPTIONS`),工具密集的会话一轮就有上千事件:实测首屏可达 17MB(含 context-manager 的 fork 预取,当时 2000 条/页、现 100 条/页)、上万事件,客户端一次渲染 55 个条目、4176 个节点,打开与重连出现 1.3–2.1s 长任务 | 宿主半区包装 `sessionController.follow` / `page` / `events`,把 `maxMessages`、`turnWindow.minMessages`、`minTurns` 都按配置收敛(只降不升),并保证 `minMessages ≤ maxMessages`;首屏规模实际由 `minMessages` 决定,`maxMessages` 只兜上限;请求身份字段不动,关闭、形状不符或读取配置抛错时透传原请求 |
 
-这些补丁的根因仍在宿主内部(`cancellableStream` 丢弃同 tick 的 `next()` 值、terminal-controller 队列交错、终端输出逐帧 ack 与逐帧渲染、assistant rebaseline 状态机、会话流心跳判死与重建成本叠加、列表投影无按需裁剪),本插件只消除用户可观察到的后果,不改变根因。
+这些补丁的根因仍在宿主内部(`cancellableStream` 丢弃同 tick 的 `next()` 值、terminal-controller 队列交错、终端输出逐帧 ack 与逐帧渲染、终端快照不区分历史样式与可视区渲染、assistant rebaseline 状态机、会话流心跳判死与重建成本叠加、列表投影无按需裁剪),本插件只消除用户可观察到的后果,不改变根因。
 
 终端会话切换卡顿的复现、测量与宿主侧根因见 [终端会话切换卡顿排查](docs/终端会话切换卡顿排查.md)。
 
@@ -47,6 +49,11 @@
     terminalCoalesce:
       enabled: true
       windowMs: 8
+    terminalSnapshot:
+      enabled: true
+      budgetKiB: 512
+    terminalWidthMeasure:
+      enabled: true
     socketKeepAlive:
       enabled: true
       intervalMs: 1500
@@ -84,6 +91,9 @@
 | `terminalWatchdog.cooldownMs` | `60000` | 同一视图两次自愈的最小间隔;下限 1000,上限 3600000 |
 | `terminalCoalesce.enabled` | `true` | 关闭后已安装的包装保留但每次输出直通,重新开启无需重装;启动时关闭也会先装好现有终端,无终端时低频探测补装 |
 | `terminalCoalesce.windowMs` | `8` | 合并窗口(毫秒);窗口越大帧数越少,代价是输出延迟;下限 4,上限 500 |
+| `terminalSnapshot.enabled` | `true` | 关闭后已安装的序列化器包装保留但每次快照直通,重新开启无需重装 |
+| `terminalSnapshot.budgetKiB` | `512` | 完整快照预算(KiB);未超过时原样保留样式,超过时只把可视区外的滚动历史降为纯文本;下限 64,上限 8192 |
+| `terminalWidthMeasure.enabled` | `true` | 关闭后不安装浏览器半区字宽代理,终端测宽走原生;页面加载时读取配置,修改后刷新页面生效 |
 | `socketKeepAlive.enabled` | `true` | 关闭后不包装 `WebSocket`,不发送任何保活帧 |
 | `socketKeepAlive.intervalMs` | `1500` | 空闲多久发一条保活帧;下限 500,上限 60000 |
 | `jobStreamLimit.enabled` | `true` | 关闭后不限制 `job/list` 订阅数 |
@@ -103,7 +113,7 @@
 | `diag.enabled` | `false` | 开启后按采样次数把性能摘要写入宿主数据文件;关闭并刷新后内存采样仍运行,但无 diag 上报请求与落盘 |
 | `diag.reportEvery` | `12` | 每多少次采样上报一次(每次采样间隔固定);下限 1,上限 720 |
 
-客户端补丁的配置在页面加载时读取一次,修改保存后刷新页面生效;宿主半区提供 `GET/POST /api/dsh-bug-perf/config`:GET 返回归一化配置,POST 先按节深合并(只改一个字段不会重置同节其它字段)再归一化写回当前 profile 的行配置(经 `configEditor`)。`listSlim`、`sessionWindow` 与 `terminalCoalesce` 在宿主半区执行,开关与阈值由对应服务方法每次调用时读取行配置,设置保存即热更;`terminalCoalesce` 对已有终端会预先装好包装,无终端时由低频探测在首个终端出现时补装。配置路由不设自有认证,路由首行经共享 route-gate 回问宿主 `webserver/authorize` 事件复用宿主闸门(无 cookie 401;`ctx.bail` 缺失的精简上下文放行)。
+客户端补丁的配置在页面加载时读取一次,修改保存后刷新页面生效;宿主半区提供 `GET/POST /api/dsh-bug-perf/config`:GET 返回归一化配置,POST 先按节深合并(只改一个字段不会重置同节其它字段)再归一化写回当前 profile 的行配置(经 `configEditor`)。`listSlim`、`sessionWindow`、`terminalCoalesce` 与 `terminalSnapshot` 在宿主半区执行,开关与阈值由对应服务方法或快照调用每次读取行配置,设置保存即热更;`terminalCoalesce` 对已有终端会预先装好包装,无终端时由低频探测在首个终端出现时补装;`terminalSnapshot` 在终端首次 attach 时为其序列化器加包装,同样由低频探测等待首个终端。配置路由不设自有认证,路由首行经共享 route-gate 回问宿主 `webserver/authorize` 事件复用宿主闸门(无 cookie 401;`ctx.bail` 缺失的精简上下文放行)。
 
 迁移说明:旧版 `dsh-session-manager` 的 `listSlimEnabled` 不再读取;开关现在是本插件配置表单中的 `listSlim.enabled`,默认 `true`(之前关闭过该功能的用户升级后会重新开启)。`dsh-session-manager` 0.10.0 及更早版本仍带丢失调用方上下文的列表包装,必须与本次发布同批升级到 0.11.0;只升级本插件不能消除旧包装的鉴权绕过。
 
@@ -119,7 +129,8 @@
 - 历史窗口收敛的目标方法只在类原型上查找实现;`follow` / `page` / `events` 任一缺失时只跳过该入口,全部缺失才记录原因并跳过装载。关闭装载时删除实例上的同名属性,回到原型实现。
 - 列表接口返回形状不符(`items` 不是数组):本次原样透传,不缓存。
 - 单条投影 `values` 形状不符:该条原样返回,其余条目照常裁剪并缓存。
-- 默认窗口按 `watchRows` 调用顺序(先到先得,调用方可能是侧边栏行、会话头、文件夹运行标记或子会话树)放行,不保证正好是可见行;当前视图的会话不占窗口额度,额度按"占窗口且不是当前视图"实时计算,某行成为当前视图即让出。窗口不按会话活跃度重排:重排要释放消费方已持有的流,调用方的持有记录与实际流会脱节(静默丢任务状态),因此不做自动替换;被拒或已被淘汰的行表现为不显示任务状态,不影响会话本身。
+- **没有任务状态标记不等于没有任务**。窗口外、已归档或被淘汰的行可能未订阅；点击或打开会话后再查看。主会话和各级子代理按各自 id 订阅，不合并数量。限制只影响状态可见性，不取消或阻止后台任务。
+- 默认窗口按 `watchRows` 调用顺序(先到先得,调用方可能是侧边栏行、会话头、文件夹运行标记或子会话树)放行,不保证正好是可见行;当前视图的会话不占窗口额度,额度按"占窗口且不是当前视图"实时计算,某行成为当前视图即让出。窗口不按会话活跃度重排。`base` 和 `max` 按整条截断，默认窗口不得超过总上限。
 - 到达 `max` 后淘汰最老的条目,优先淘汰占窗口的条目,当前视图的会话不被淘汰。
 - 归档判定依赖 `workspaces` 服务快照的 `archivedSessionIds`,并且只在快照 `phase` 为 `ready` 时生效;服务缺失、快照未就绪或读取抛错时一律按未归档处理(只受 `base` 限制)。会话来源不再是判定依据:子 agent 会话与主会话同等计入默认窗口。
 - 归档集合变化由 `workspaces.list` 推送后合并到一次微任务回收已归档会话的自动放行流,点击放行与当前视图的流保留;某个订阅在判定当时被拒后由调用方重新挂载或用户点击再订阅,补丁不代调用方重试。
@@ -130,6 +141,7 @@
 - 路由注册失败/路由表冻结:记录日志,不影响宿主。
 - 安装点包在 try/catch 内:客户端安装失败只进入 `window.__dshBugPerf.features`;宿主半区装载失败走宿主 `[dsh-bug-perf]` warn。运行期错误走浏览器 console 的 `[dsh-bug-perf]` 日志,不阻断页面渲染。
 - 客户端补丁都有还原句柄:apply 把各补丁的 `dispose` 收进一个 `ctx.effect`,插件卸载/HMR 重建时逆序还原(定时器、`PerformanceObserver`、`error` 监听、`RemoteStream.prototype.restart`、`webTerminals.view`、`jobs.watchRows`、停滞提示条与两类样式);同页重放时还会先摘掉上一代(`window[Symbol.for('@mzzsfy/dsh-bug-perf/dispose')]`),因此不会按代数叠加定时器与监听。据此 `already installed` 只出现在同代重复安装,不再是跨代残留的表现。
+- 缺 `HTMLElement.offsetWidth` 访问器、`Node.textContent` 访问器、`getComputedStyle`、`document.body` 或同源 iframe 创建失败:字宽代理跳过安装,或只记录一次原因并回退原生测宽;已安装的代理异常后按原生路径继续,不影响终端与页面其它元素。字宽持久化在 `localStorage` 不可用、读取/解析/写入异常或配额不足时跳过持久缓存或停止更新,测宽继续由页面内存缓存承担;空闲预热失败或中止时同样回退或停止,不阻断终端。
 
 ## 排查问题
 
@@ -152,7 +164,8 @@
 | `features.<功能>.reason` | 跳过原因 | `disabled`、`already installed`、`waiting for ...`、`... unavailable`、`webTerminals.view missing`、宿主日志里的 `未启用`、模块/结构错误 |
 | `features.applyError` | apply 阶段未捕获错误 | 非空时先修装载问题,不要继续看曲线 |
 | `features.diag` | 上报是否启动 | `installed: true` 表示定时器已按配置启动;关闭时为 `reason: "disabled"` |
-| `features.jobStreamLimit.state` | 任务流准入计数 | `windowUsed` 占默认窗口的条数(占窗口且当前不是主视图,实时派生);`active` 常驻流总数;`current` / `clicked` 定向放行新建条数;`rejected` / `rejectedArchived` 被拒次数;`evicted` 到上限淘汰条数;`reclaimed` 归档回收条数;`archived` 归档集合大小(只在归档快照变化时刷新);`keys` 当前持有流的会话键(准入顺序) |
+| `features.jobStreamLimit.state` | 任务流准入计数 | `windowUsed` 占默认窗口的条数(占窗口且当前不是主视图,实时派生);`active` 本补丁持有的订阅数，不保证已收到数据;`current` / `clicked` 定向放行新建条数;`rejected` / `rejectedArchived` 被拒次数;`evicted` 到上限淘汰条数;`reclaimed` 归档回收条数;`archived` 归档集合大小(未获取权威快照为 `null`);`keys` 当前持有流的会话键(准入顺序) |
+| `features.jobStreamLimit.state.roster(sessionId)` | 按需核对单个会话 | `unwatched` 本补丁未持有订阅；`unknown` 已订阅但快照无可核对列表；`observed` 只在快照明确含数组时给出 `count`，空数组才是已知空。主测宿主空帧和断流都会移除键，缺键无法确认空。诊断不发请求。 |
 | `diag.enabled` | 当前实际上报状态 | 默认 `false`;配置开启并刷新后为 `true` |
 | `diag.samples` | 内存采样序列 | 每项 `{t, heapMB, nodes, sockets, liveSockets, activeStreams, messages, sent}` |
 | `diag.sockets` | 连接统计 | 环形缓冲只保留最近 64 条;`closed` 标记连接已关闭 |
@@ -268,6 +281,7 @@ tail -n 3 "${DSH_HOME:-$HOME/.dsh}"/dsh-bug-perf/diag-*.jsonl
 | `[dsh-bug-perf] session recovered after N reconnect attempt(s)` | 重建后恢复 |
 | `[dsh-bug-perf] socket keepalive disabled: ...` | 保活被熔断或主动关闭,原因在冒号后 |
 | `[dsh-bug-perf] watchdog tick failed: ...` / `apply failed: ...` | 运行期/装载期异常;先处理它 |
+| `[dsh-bug-perf] terminal width proxy disabled: ...` | 字宽代理创建 iframe 或测宽失败后已回退原生,原因在冒号后 |
 | `[dsh-bug-perf] 列表瘦身 已装载 (keep=... ttl=...ms)` | 宿主列表瘦身装载成功 |
 | `[dsh-bug-perf] 列表瘦身 ... 跳过/装载失败 ...` | 宿主结构不匹配或装载异常 |
 
@@ -286,7 +300,9 @@ tail -n 3 "${DSH_HOME:-$HOME/.dsh}"/dsh-bug-perf/diag-*.jsonl
 - 看门狗只恢复客户端消费链的卡死,不修复宿主侧丢帧;自愈会断开旧 attach 流,冻结期间的输入本来未生效。
 - 看门狗只对运行中的终端自愈:已退出/失败的终端不再 `connect()` 重放,避免在切回已退出终端后多出一次重连与快照。
 - 只读旁观视图(本端从未持有写权)不触发自愈,避免多客户端场景抢控制权。
-- 会话切换到带终端的会话会卸载并重新挂载终端,宿主 `snapshot` 重放完整滚动条;终端内容样式密集、滚动条长或持续输出时,客户端主线程会被 xterm 解析与 DOM 渲染占满。这属于宿主行为,本插件不拦截快照;测量与宿主侧修复建议见[终端会话切换卡顿排查](docs/终端会话切换卡顿排查.md)。
+- 会话切换到带终端的会话会卸载并重新挂载终端;`terminalSnapshot` 只去掉可视区外滚动历史的样式,可视区本身仍按原样渲染。可视区逐格密集着色时 xterm 的 DOM 渲染成本仍在(隔离夹具实测可占总长任务的大部分),这部分需宿主保留终端实例或换渲染器才能消除;历史快照的体积、传输与解析成本由本补丁降低。测量与取舍见[终端会话切换卡顿排查](docs/终端会话切换卡顿排查.md)。
+- 字宽缓存先查页面内存，再按计算样式、设备像素比、文档语言和文本哈希查 `localStorage`。命中时无需创建镜像或调用 Canvas。两级容量有界，持久化不存终端原文，写入节流并在 pagehide/卸载时同步落盘；存储不可用、损坏或超配额时仍可用内存缓存。字体加载事件使已加载的旧宽度失效。系统字体文件在两次访问之间更换且样式签名不变时仍可能命中旧值；多个标签页并发写入以最后一次快照为准。
+- 前台和空闲预热共用冷测量逻辑。仅当 xterm 按单字重复测量、样式符合要求时，分别对可见 ASCII 和基本汉字用隐藏 iframe 核对首个字符与代表字。整组等宽且与 `OffscreenCanvas` 逐项一致后，后续字符仍逐个测量，只有宽度等于校验值才采用。抽样不能证明每个回退字体的所有字形都等价。未知宽度、组合字符、表情、特殊间距和 Canvas 异常使用镜像；自定义 `@font-face`、不支持的布局及镜像异常沿用原生 DOM。镜像仍可能触发页面布局，优化不消除终端挂载和渲染耗时。
 - 合并窗口内的重复重建被折叠为“首次立即执行 + 窗口内一次尾随执行”,20 次间隔 5ms 的 `restart()` 实测产生约 2-3 次 attach。
 - 保活帧只在会话流连接上发送,且不替代宿主心跳;链路真正断开时仍会走宿主重连流程。
 - 保活补丁只覆盖安装之后新建的连接,且每个被覆盖的连接常驻一条检查定时器;关闭开关后恢复原始 `WebSocket`,已存在但不被覆盖的连接本来就没有保活。
@@ -302,7 +318,7 @@ tail -n 3 "${DSH_HOME:-$HOME/.dsh}"/dsh-bug-perf/diag-*.jsonl
 - 历史窗口收敛只下调请求预算与轮边界下限,不改变宿主的分页与补齐语义:首屏变小后向上滚动会多出几次 history 分页往返;按 `throughSeq` 跳转到旧消息时,客户端会继续向前翻页直到覆盖目标,功能正确但往返次数增加。首屏条目从 55 降到 32(默认 200/30/2)后,目标会话的长任务从 2136ms 降到 1316ms(-38%);再继续减条目不再下降,剩余开销是客户端固定渲染成本,插件层无法消除。
 - 窗口由 turn 边界主导:宿主切窗条件是"消息数达到 `minMessages` 且跨过 `minTurns` 个轮起点",两者都是下限,配置大于宿主默认值不会放大窗口。所以首屏规模由 `minMessages` 决定,`maxMessages` 只在消息特别密时才起作用;目标会话 46,314 事件的实测首屏 559 事件 / 841KB,降到 `minMessages: 30` 后为 358 事件 / 372KB。
 - 包装是宿主进程级的,对宿主内所有调用方生效:`dsh-boss-simulator` 的 session-adapter 用 `maxMessages: 100` 翻页,配置低于 100 时它的往返次数会上升(它不带预算的 `follow` 不受影响);`dsh-context-manager` 为 fork 锚点发 `maxMessages: 100` 的 follow,配置低于 100 时其翻页往返次数会上升(近轮不受影响)。
-- 依赖官方内部结构(`RemoteStream`、`webTerminals.view/views/connect`、会话流协议帧格式与 `/api/remote.mux` 路径、`[data-chat-flow]` 容器与加载提示文本、`sessionController.list` 与列表投影形状、`sessionController.follow/page/events` 的请求字段与原型方法位置、`ctx.invocation.peer.principal` 主体判定),宿主升级后需按 `兼容性测试.md` 的 L3 重新验证。
+- 依赖官方内部结构(`RemoteStream`、`webTerminals.view/views/connect`、会话流协议帧格式与 `/api/remote.mux` 路径、`[data-chat-flow]` 容器与加载提示文本、`sessionController.list` 与列表投影形状、`sessionController.follow/page/events` 的请求字段与原型方法位置、`BrowserTerminal#attach` 与序列化器/屏幕缓冲、`ctx.invocation.peer.principal` 主体判定),宿主升级后需按 `兼容性测试.md` 的 L3 重新验证。
 - `diag` 默认关闭;开启后每 `reportEvery` 次采样发一次 JSON POST,payload 全部放在请求体;不重试、不补发,页面关闭时未发送的样本会丢失。内存采样始终运行,关闭上报不等于关闭采样。2 MB 轮转由 L1 用例覆盖;宿主重启后继续追加按实现语义描述,尚未单独实测。
 
 ## dsh 版本兼容

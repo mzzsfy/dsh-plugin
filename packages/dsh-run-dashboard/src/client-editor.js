@@ -9,18 +9,20 @@
 //   - placeholder 与目标下拉只作输入提示与限选:目标只能取现存目标,合法性仍由保存校验兜底
 
 import {
-  BEFORE_RUN_HELP,
-  BUILD_HELP,
   ENV_EDITOR_HELP,
   ENV_EDITOR_LABEL,
+  HOOKS_HELP,
+  NEW_DRAFT_KEY,
   NO_SELECTION_TEXT,
   SAVE_ACTION,
   applyEdit,
   cancelEditor,
   confirmOverwriteText,
+  draftOf,
   fieldErrorOf,
   groupSections,
   linesToArgs,
+  newDraft,
   openedState,
   payloadOfDraft,
   rebuildPromptOf,
@@ -29,7 +31,9 @@ import {
   saveFailureOf,
   selectionAfterSave,
 } from './editor-page.js'
-import { SELECTED_CONFLICT_HINT, reloadOnly, resetConflicts } from './editor-util.js'
+import { SELECTED_CONFLICT_HINT, isEditorBase, registerConflict, reloadOnly, resetConflicts } from './editor-util.js'
+import { WINDOWS_ENGINES } from './client-docker-servers.js'
+import { ORDER_STEP } from './lib/order.mjs'
 
 export const PACKAGE_NAME = '@mzzsfy/dsh-run-dashboard'
 export const STYLE_ID = 'rd-editor-style'
@@ -170,7 +174,16 @@ const CSS = `
 .rd-editor__row .rd-editor__row-label { height: 100%; }
 .rd-editor__row--hidden .rd-editor__row-label { color: var(--rd-text-2); font-style: italic; }
 .rd-editor__hidden { display: flex; color: var(--rd-text-2); }
-.rd-editor__drag-handle { color: var(--rd-text-3); width: 12px; flex: 0 0 12px; height: 16px; cursor: grab; opacity: .55; background: radial-gradient(circle, currentColor 1px, transparent 1.5px) 0 0 / 6px 6px; }
+.rd-editor__drag-handle { display: grid; align-items: center; flex: 0 0 12px; height: 16px; color: var(--rd-text-3); cursor: grab; }
+.rd-editor__drag-handle::before {
+  content: '';
+  height: 2px;
+  border-radius: 999px;
+  background: currentColor;
+  box-shadow: 0 -4px currentColor, 0 4px currentColor;
+}
+.rd-editor__row:hover .rd-editor__drag-handle { color: var(--rd-text-2); }
+.rd-editor__drag-handle:active { cursor: grabbing; }
 .rd-editor__row-label { border: 0; background: none; padding: 0; font: inherit; color: inherit; text-align: left; min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .rd-editor__detail-head { display: flex; align-items: center; gap: 4px; padding: 0 16px 0 20px; height: 52px; position: sticky; top: 0; z-index: 2; background: var(--rd-bg-panel); border-bottom: 1px solid var(--rd-line); }
 .rd-editor__detail-title { font-weight: 600; font-size: 16px; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -189,6 +202,9 @@ const CSS = `
 .rd-editor__shade { position: absolute; inset: 0; z-index: 4; display: grid; place-items: center; background: color-mix(in srgb, var(--rd-text) 20%, transparent); padding: 16px; }
 .rd-editor__delete { display: grid; gap: 12px; width: min(360px, 100%); max-height: 100%; overflow: auto; min-width: 0; padding: 20px; background: var(--rd-bg-panel); border: 1px solid var(--rd-line); border-radius: var(--dsw-radius-md); box-shadow: var(--rd-shadow-overlay); overflow-wrap: anywhere; }
 .rd-editor__delete strong { font-size: 15px; }
+.rd-editor__delete.rd-editor__leave { width: min(420px, 100%); }
+.rd-editor__leave .rd-editor__discard { color: var(--rd-err); border-color: transparent; }
+.rd-editor__leave .rd-editor__discard:hover:enabled { background: var(--dsw-alias-interactive-bg-hover-danger); }
 .rd-editor__delete #rd-delete-note { color: var(--rd-text-2); }
 .rd-editor__delete .rd-button { min-height: 32px; padding-inline: 14px; }
 .rd-editor__delete [data-role=editor-delete-confirm] { color: var(--rd-err); border-color: currentColor; }
@@ -326,11 +342,11 @@ export function unmountOverlay(host) {
 export async function openConfigEditor({ entry, configId, request }) {
   const payload = await request('/editor')
   if (payload?.ok !== true) {
-    return { ok: false, code: payload?.code ?? 'internal', reason: payload?.reason ?? null }
+    return { ok: false, code: payload?.code ?? 'internal', reason: payload?.reason ?? null, message: payload?.message }
   }
   const state = openedState(payload, { mode: entry === 'manage' ? 'edit' : 'create' })
   // 纯层不认设置损坏标记:目标建议要靠它区分「列表为空」与「读不出来」
-  const withSettings = { ...state, settingsCorrupted: payload.settingsCorrupted === true }
+  const withSettings = { ...state, hostPlatform: payload.hostPlatform, settingsCorrupted: payload.settingsCorrupted === true }
   if (entry === 'manage') {
     withSettings.selectedId = state.drafts.has(configId) ? configId : state.drafts.keys().next().value ?? null
   }
@@ -359,23 +375,24 @@ export async function submitSave({ state, request, action, overwrite = false }) 
   if (draft === null) return { ok: false, failure: { kind: 'field', parameter: 'label', reason: 'empty', locked: false } }
   const mode = action === SAVE_ACTION.SAVE_AS ? 'save-as' : action === SAVE_ACTION.CREATE ? 'create' : 'update'
   const configuration = payloadOfDraft(draft)
+  if (mode === 'save-as') delete configuration.configId
+  const stored = state.configs?.find(item => item.configId === draft.configId)
+  // 批量排序优先于单条配置。两种输入只提交一个值，不修改放弃表单时要用的拖动结果。
+  const orders = mode === 'save-as' ? undefined : state.orders?.map(item => item.configId === draft.configId && draft.order != null ? { ...item, order: draft.order } : item)
+  if (draft.order != null && (mode === 'save-as' || (draft.order !== stored?.order && !orders?.some(item => item.configId === draft.configId)))) configuration.order = draft.order
   // 更新时省略字段表示保留旧值，改回通用命令或解除实例必须显式清空。
   if (mode === 'update') {
-    const stored = state.configs?.find(item => item.configId === draft.configId)
     if (stored?.sdkProfileId && !draft.sdkProfileId) configuration.sdkProfileId = null
-    // 解除实例：服务端更新把 null/省略当沿用旧值，客户端用空串标记「解除」使其写入显式 null
-    if (draft.sdkId === null || draft.sdkId === '' || (stored?.sdkId && configuration.sdkId === undefined)) {
-      configuration.sdkId = ''
-    }
+    if (draft.sdkId === null || (stored?.sdkId && configuration.sdkId === undefined)) configuration.sdkId = null
   }
   const result = await request('/editor/save', {
     method: 'POST',
     body: JSON.stringify({
       mode,
       configuration,
-      orders: state.orders,
+      orders,
       base: state.base,
-      missingConfigId: draft.configId,
+      missingConfigId: mode === 'save-as' ? draft.configId : undefined,
       overwrite,
     }),
   })
@@ -390,16 +407,35 @@ export async function submitSave({ state, request, action, overwrite = false }) 
   }
 }
 
-// 覆盖:以「最后一次选择覆盖那一刻」的磁盘为基准,不丢期间新增的用户任务
+// 复核快照只授权本条草稿的这次明确覆盖，不能改变普通保存、复制和删除的基准。
 export async function submitOverwrite({ state, request }) {
-  return submitSave({ state, request, action: SAVE_ACTION.UPDATE, overwrite: true })
+  const review = state.banner?.review
+  if (!canOverwrite(state)) {
+    return { ok: false, failure: { kind: 'internal', text: '覆盖确认已失效，请重新加载。' } }
+  }
+  return submitSave({ state: { ...state, base: review.base }, request, action: review.action, overwrite: true })
 }
 
 // 复制:立即写盘,不改变选择
 export async function submitDuplicate({ state, request, configId }) {
-  const result = await request('/editor/duplicate', { method: 'POST', body: JSON.stringify({ configId }) })
-  if (result?.ok !== true) return { ok: false, result }
-  return { ok: true, result, config: result.config, revision: result.revision }
+  let result
+  try {
+    result = await request('/editor/duplicate', { method: 'POST', body: JSON.stringify({ configId, base: state.base }) })
+  } catch {
+    // 服务端可能已提交，不能继续沿用旧基准或自动重试。
+    result = null
+  }
+  if (result?.ok === true && result.config?.configId && isEditorBase(result.base)) return { ok: true, result }
+  const inconsistent = result?.inconsistent || result?.restoreFailed || result?.keptExternal
+  if (result?.ok === false && !inconsistent) {
+    const text = ['config/conflict', 'config/externally-modified'].includes(result.code)
+      ? '配置已在其他地方修改，未复制。请先保留草稿内容，再重新打开编辑器。'
+      : '复制失败，请重新打开编辑器后再试。'
+    return { ok: false, result, failure: { kind: 'duplicate', text } }
+  }
+  const reason = inconsistent ? '复制未完成，任务和配置可能不一致'
+    : result?.ok === true ? '配置已复制，但无法确认最新内容' : '无法确认复制结果'
+  return { ok: false, readOnly: true, failure: { kind: 'duplicate', text: `${reason}。请先复制草稿内容，再重新打开编辑器核对。` } }
 }
 
 // 重建任务文件:二次确认之后才调用
@@ -418,11 +454,6 @@ export const FIELD_PLACEHOLDER = Object.freeze({
   'options.env': '一行一个 KEY=VALUE',
   group: '留空为未分组',
   order: '留空排在列表末尾',
-  'build.command': '如 npm run build',
-  'build.args': '用空格分隔，含空格的参数用双引号括起',
-  'build.cwd': '留空跟随运行目录',
-  'build.timeoutMs': '正整数毫秒，留空用默认值',
-  beforeRun: '一行一条前置命令',
 })
 
 // 目标字段的文案按状态取,互斥顺序:损坏 > 占位/已删 > 空列表 > 常规
@@ -444,10 +475,13 @@ const selectedConfigOf = (state) => {
 // 目标建议:现存目标原样给出,value 是写入草稿的 targetId;损坏或空列表给空数组,不让用户猜 ID
 export function targetSuggestionsOf(state) {
   const targets = state?.settingsCorrupted === true ? [] : state?.targets ?? []
+  const windowsHost = state?.hostPlatform === 'win32'
   return targets
     .filter((target) => typeof target?.targetId === 'string' && target.targetId !== '')
+    .filter(target => windowsHost || !['wslc', 'docker-wsl'].includes(target.type))
     .map((target) => {
-      const kind = { local: '本机', 'wsl-bare': 'WSL', ssh: 'SSH 主机', wslc: 'WSLC', 'docker-local': 'Docker', 'docker-remote': '远程 Docker' }[target.type] ?? '其他环境'
+      const engine = windowsHost ? WINDOWS_ENGINES.find(item => item.type === target.type) : null
+      const kind = engine?.label ?? { local: '本机', 'wsl-bare': 'WSL', ssh: 'SSH 主机', 'docker-local': 'Docker', 'docker-remote': '远程 Docker' }[target.type] ?? '其他环境'
       const sdk = state.sdks?.find(item => item.sdkId === target.sdkId)
       const generated = `${target.type}-${target.targetId.slice(0, 6)}`
       const name = target.name !== target.targetId && target.name !== generated ? target.name : ''
@@ -457,14 +491,6 @@ export function targetSuggestionsOf(state) {
         label: [...new Set(parts)].join(' · '),
       }
   })
-}
-
-// 无 SDK 实例时，一个环境下拉同时承载系统命令路径。
-export function systemTargetSuggestionsOf(state) {
-  return targetSuggestionsOf(state).map((item) => ({
-    ...item,
-    label: `系统命令（${item.label}）`,
-  }))
 }
 
 // 字段的建议文案:目标按状态算,其余查表;未知字段返回 null,视图就不挂 placeholder
@@ -509,8 +535,6 @@ export function editorLayoutOf(state) {
       emptyText: NO_SELECTION_TEXT,
       sections: selected === null ? [] : sectionsWithTargetWiring(fieldSectionsOf(selected), state),
       envEditor: { label: ENV_EDITOR_LABEL, help: ENV_EDITOR_HELP },
-      buildHelp: BUILD_HELP,
-      beforeRunHelp: BEFORE_RUN_HELP,
     },
     banner: state.banner ?? null,
     fieldError: fieldErrorOf(state.saveError),
@@ -559,12 +583,9 @@ export function fieldSectionsOf(config) {
     },
     {
       kind: 'lifecycle',
-      title: '生命周期',
-      help: `${BUILD_HELP} ${BEFORE_RUN_HELP}`,
-      fields: [
-        { key: 'build', label: 'build', kind: 'text', value: config.build?.command ?? '', placeholder: placeholderOf('build.command') },
-        { key: 'beforeRun', label: 'beforeRun', kind: 'lines', value: linesToArgs(config.beforeRun), placeholder: placeholderOf('beforeRun') },
-      ],
+      title: '启动前步骤',
+      help: HOOKS_HELP,
+      fields: [{ key: 'hooks', label: '启动前步骤', kind: 'hooks', value: config.hooks ?? [] }],
     },
   ]
 }
@@ -582,11 +603,57 @@ export function toolbarOf(state) {
   }
 }
 
-// 草稿上的局部修改(编辑器内的编辑一律不写盘)
+// 放弃表单时保留尚未提交的拖动结果。
+function originalDraft(state) {
+  const draft = draftOf(state.configs.find(item => item.configId === state.selectedId))
+  draft.order = state.orders?.find(item => item.configId === state.selectedId)?.order ?? draft.order
+  return draft
+}
+
+const draftText = draft => JSON.stringify({
+  ...draft, targetId: draft.targetId || '', sdkId: draft.sdkId ?? null,
+  envLines: draft.envLines.filter(row => row.key || row.value),
+})
+
+function updatedDrafts(state) {
+  const selected = state.drafts.get(state.selectedId)
+  const draftDirty = !!selected && draftText(selected) !== draftText(originalDraft(state))
+  return { ...state, importSuccess: 0, draftDirty, dirty: draftDirty || Boolean(state.orders?.length) }
+}
+
 export function editDraft(state, configId, patch) {
-  const draft = state.drafts.get(configId)
+  const draft = state.selectedId === configId ? state.drafts.get(configId) : undefined
   if (draft === undefined) return state
-  return { ...state, drafts: new Map(state.drafts).set(configId, applyEdit(draft, patch)), dirty: true }
+  return updatedDrafts({ ...state, drafts: new Map(state.drafts).set(configId, applyEdit(draft, patch)) })
+}
+
+export function orderDrafts(state, ids) {
+  const drafts = new Map()
+  const orders = []
+  for (const id of ids) {
+    const draft = state.drafts.get(id)
+    if (draft.configId == null) drafts.set(id, draft)
+    else {
+      const order = (orders.length + 1) * ORDER_STEP
+      orders.push({ configId: id, order })
+      drafts.set(id, { ...draft, order })
+    }
+  }
+  return updatedDrafts({ ...state, drafts, orders })
+}
+
+export function switchDraft(state, selectedId) {
+  const drafts = new Map(state.drafts)
+  if (state.selectedId === NEW_DRAFT_KEY) drafts.delete(NEW_DRAFT_KEY)
+  else if (state.selectedId != null) drafts.set(state.selectedId, originalDraft(state))
+  const creating = selectedId === NEW_DRAFT_KEY
+  if (creating) drafts.set(selectedId, newDraft())
+  if (!drafts.has(selectedId)) return state
+  return {
+    ...state, drafts, selectedId, mode: creating ? 'create' : 'edit',
+    draftDirty: false, dirty: Boolean(state.orders?.length), importSuccess: 0,
+    saveError: state.readOnly ? state.saveError : null, conflict: resetConflicts(), banner: null,
+  }
 }
 
 // 拖动的落点:编辑器里的顺序调整和其他字段一样随保存写盘,取消一并放弃
@@ -601,8 +668,10 @@ export function reorderDraft(configs, configId, toIndex) {
 
 // ---------- 横幅(保存结果与外部修改) ----------
 
-// 冲突横幅的出口:轮次未满时给「重新加载」与「覆盖」,满了只剩重新加载
-const conflictActionsOf = (conflict) => (reloadOnly(conflict) ? ['reload'] : ['reload', 'overwrite'])
+function canOverwrite(state) {
+  const review = state.banner?.review
+  return isEditorBase(review?.base) && review.selectedId === state.selectedId && !reloadOnly(state.conflict)
+}
 
 /**
  * 编辑器右栏顶上那一条横幅:一次只挂一条。
@@ -619,45 +688,17 @@ export function bannerOf(state) {
   const saveError = state?.saveError
   if (saveError === null || saveError === undefined) return null
   if (saveError.kind === 'conflict') {
-    // 冲突出口只由轮次决定:两个来源共用同一份 rounds,不在两处各判一遍
-    const actions = conflictActionsOf(state?.conflict)
-    // 路径 A:打开期间收到重新检查结果,横幅来自状态里的 banner(actions 由冲突计数定)。
-    // text 取横幅自己的那一句(conflictBannerOf 给的就是「配置文件已被外部修改」),下面再附后果明细
-    const fromBanner = state?.banner
-    if (fromBanner !== null && fromBanner !== undefined && fromBanner.kind === 'conflict') {
-      // 重新检查的结果可能只给 banner(没有 diff):两份来源合起来取,缺哪份都不丢后果文案
-      const detail = confirmOverwriteText({
-        diff: fromBanner.diff ?? saveError.diff,
-        restoredCount: fromBanner.restoredCount ?? saveError.restoredCount,
-        protectedLabels: fromBanner.protectedLabels ?? saveError.protectedLabels,
-        syntaxError: fromBanner.syntaxError ?? saveError.syntaxError,
-      })
-      // 选中项被外部改过:再补一句后果提示(第 3 节选中项那一句)
-      const selectedHint = fromBanner.highlightSelected === true ? SELECTED_CONFLICT_HINT : null
-      const parts = [fromBanner.text ?? '配置文件已被外部修改', detail]
-      if (selectedHint !== null) parts.push(selectedHint)
-      return {
-        kind: 'conflict',
-        text: parts.join(String.fromCharCode(10)),
-        actions,
-      }
-    }
-    // 路径 B:保存请求本身被判成冲突,横幅直接来自这次保存结果
-    return {
-      kind: 'conflict',
-      text: `配置文件已被外部修改\n${confirmOverwriteText({
-        diff: saveError.diff,
-        restoredCount: saveError.restoredCount,
-        protectedLabels: saveError.protectedLabels,
-        syntaxError: saveError.syntaxError,
-      })}`,
-      actions,
-    }
+    const allowed = canOverwrite(state)
+    const diff = state.banner?.diff ?? saveError.diff
+    const parts = ['配置文件已被外部修改', confirmOverwriteText({ diff, canOverwrite: allowed })]
+    if (state.banner?.highlightSelected) parts.push(SELECTED_CONFLICT_HINT)
+    return { kind: 'conflict', text: parts.join('\n'), actions: allowed ? ['reload', 'overwrite'] : ['reload'] }
   }
   if (saveError.kind === 'not-found') {
     return { kind: 'not-found', text: saveError.text ?? '保存失败：配置已被删除', actions: ['save-as'] }
   }
   if (saveError.kind === 'corrupted') return { kind: 'corrupted', text: saveError.text ?? '保存失败', actions: [] }
+  if (saveError.kind === 'duplicate') return { kind: 'duplicate', text: saveError.text, actions: [] }
   if (saveError.kind === 'internal') {
     return { kind: 'internal', text: saveError.text ?? '保存失败', actions: [] }
   }
@@ -692,23 +733,34 @@ export function applySaveFailure(state, failure) {
   return { ...state, saveError: failure ?? null, conflict: gone ? resetConflicts() : state.conflict, banner: null }
 }
 
+// 覆盖再次冲突时撤销原确认，不自动采信下一次外部修改。
+export function applyOverwriteConflict(state, failure) {
+  const previous = state.banner?.diff
+  const merged = previous !== undefined && failure?.diff === undefined ? { ...failure, diff: previous } : failure
+  return { ...applySaveFailure(state, merged), conflict: registerConflict(state.conflict) }
+}
+
 /**
- * 用户点了「覆盖」:以这一刻为基准重读磁盘(r24 L228-230)。
- * 返回 { ok:true, state } 或 { ok:false, code, reason }:重读失败不进入覆盖。
- * 重读判出冲突就记一轮,下一次冲突时轮次已满只剩重新加载。
+ * 保存冲突先在锁内复核出基准 B 并展示覆盖；用户点击覆盖时只提交这份 B。
+ * B 不完整时不提供覆盖，避免把未校验的磁盘内容当成确认依据。
  */
-export async function recheckBeforeOverwrite({ state, request }) {
+export async function reviewConflictForOverwrite({ state, request, action, nextId = null }) {
   const result = await request('/editor/recheck', { method: 'POST', body: JSON.stringify({ base: state.base }) })
   if (result?.ok !== true) return { ok: false, code: result?.code ?? 'internal', reason: result?.reason ?? null }
-  const changed = result.changed === true
+  if (!isEditorBase(result)) return { ok: false, code: 'internal', reason: '未取得完整的配置和任务快照，未覆盖。请重新加载后再试。' }
+  const base = { ledger: result.ledger, tasks: result.tasks }
+  if (Array.isArray(result.managedTaskLabels)) base.managedTaskLabels = result.managedTaskLabels
   return {
     ok: true,
     state: {
       ...state,
-      saveError: null,
-      // 磁盘那一刻确实变了才算一轮;没变不虚记
-      conflict: changed ? { rounds: (state.conflict?.rounds ?? 0) + 1 } : state.conflict,
-      base: { ledger: result.ledger, tasks: result.tasks },
+      conflict: registerConflict(state.conflict),
+      banner: {
+        kind: 'conflict',
+        review: { action, base, selectedId: state.selectedId, nextId },
+        diff: result.diff,
+        highlightSelected: Array.isArray(result.diff?.configs) && result.diff.configs.includes(state.selectedId),
+      },
     },
   }
 }

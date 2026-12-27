@@ -27,6 +27,7 @@ const withWorkspace = async (fn, { scripts, settings, onWorkspace, orphanIds } =
   const orphans = new Set()
   const editor = createConfigEditor({
     workspace,
+    store: createWorkspaceStore(),
     settings: settings ?? (async () => ({
       ok: true,
       settings: { targets: [{ targetId: 't-local', type: 'local', name: '本机' }], sdks: [] },
@@ -960,8 +961,8 @@ test('导入:同进程不同编辑器对同一工作区串行,不并发进入写
   }
   await withWorkspace(
     async ({ workspace }) => {
-      const first = createConfigEditor({ workspace, settings, orphanIds: () => new Set() })
-      const second = createConfigEditor({ workspace, settings, orphanIds: () => new Set() })
+      const first = createConfigEditor({ workspace, settings, store: createWorkspaceStore() })
+      const second = createConfigEditor({ workspace, settings, store: createWorkspaceStore() })
       const scanned = await first.scanProjects()
       const key = scanned.suggestions[0].key
       const results = await Promise.all([
@@ -1003,8 +1004,8 @@ test('导入:同一工作区的 ws 与 ws/. 视为同键并串行导入', async 
   }
   await withWorkspace(
     async ({ workspace }) => {
-      const first = createConfigEditor({ workspace, settings, orphanIds: () => new Set() })
-      const second = createConfigEditor({ workspace: `${workspace}/.`, settings, orphanIds: () => new Set() })
+      const first = createConfigEditor({ workspace, settings, store: createWorkspaceStore() })
+      const second = createConfigEditor({ workspace: `${workspace}/.`, settings, store: createWorkspaceStore() })
       const scanned = await first.scanProjects()
       const key = scanned.suggestions[0].key
       const results = await Promise.all([
@@ -1074,8 +1075,8 @@ test('导入:不同工作区的导入不互相排队', async () => {
       const secondWorkspace = join(workspace, '..', 'ws-second')
       await mkdir(join(secondWorkspace, '.vscode'), { recursive: true })
       await writeFile(join(secondWorkspace, 'package.json'), packageJsonOf(scripts), 'utf8')
-      const first = createConfigEditor({ workspace, settings, orphanIds: () => new Set() })
-      const second = createConfigEditor({ workspace: secondWorkspace, settings, orphanIds: () => new Set() })
+      const first = createConfigEditor({ workspace, settings, store: createWorkspaceStore() })
+      const second = createConfigEditor({ workspace: secondWorkspace, settings, store: createWorkspaceStore() })
       const firstScanned = await first.scanProjects()
       const secondScanned = await second.scanProjects()
       const results = await Promise.all([
@@ -1104,7 +1105,10 @@ test('导入:上一次导入抛错后链不堵死,后续导入继续执行', asy
     async ({ editor, workspace }) => {
       const scanned = await editor.scanProjects()
       const key = scanned.suggestions[0].key
-      await assert.rejects(editor.importScan({ keys: [key] }), /settings failed/)
+      const failed = await editor.importScan({ keys: [key] })
+      assert.equal(failed.code, 'internal')
+      assert.equal(failed.reason, 'callback-failed')
+      assert.match(failed.detail, /settings failed/)
       const retry = await editor.importScan({ keys: [key] })
       assert.equal(retry.ok, true, JSON.stringify(retry))
       assert.equal(retry.added, 1)
@@ -1493,7 +1497,7 @@ test('路由:新入口经 withRouteGate 的宿主闸门、同源与 JSON 校验'
       return { ok: true, added: 0, skipped: 0, configIds: [], revision: 0 }
     },
   }
-  const ctxWith = (admission) => ({
+  const ctxWith = (admission = { kind: 'allow', peer: { signal: { aborted: false } } }) => ({
     get: (name) => (name === 'webServer' ? { name: 'webServer' } : undefined),
     bail: () => admission,
   })
@@ -1515,7 +1519,7 @@ test('路由:新入口经 withRouteGate 的宿主闸门、同源与 JSON 校验'
         },
         {
           label: '跨源',
-          ctx: ctxWith(undefined),
+          ctx: ctxWith(),
           status: 403,
           type: 'application/json; charset=utf-8',
           headers: { origin: 'http://evil.example', host: '127.0.0.1:3080' },
@@ -1524,7 +1528,7 @@ test('路由:新入口经 withRouteGate 的宿主闸门、同源与 JSON 校验'
         },
         {
           label: '非 JSON',
-          ctx: ctxWith(undefined),
+          ctx: ctxWith(),
           status: 400,
           type: 'application/json; charset=utf-8',
           headers: { 'content-type': 'text/plain', host: '127.0.0.1:3080' },
@@ -1533,7 +1537,7 @@ test('路由:新入口经 withRouteGate 的宿主闸门、同源与 JSON 校验'
         },
         {
           label: '合法同源 JSON',
-          ctx: ctxWith(undefined),
+          ctx: ctxWith(),
           status: 200,
           type: 'application/json; charset=utf-8',
           headers: {

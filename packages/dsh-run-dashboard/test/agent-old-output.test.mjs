@@ -2,7 +2,7 @@
 // log 工具返回的 totalBytes 与 lines 都不含 DSH 写入位置之后的字节
 // (写入位置之后的字节一律不读、不显示、不计入)。
 //
-// 走真实 createTool + createService,隔离临时目录,不碰 ~/.dsh。
+// 走注入工具和真实服务，使用隔离临时目录。
 // 夹具:不可终止的假子进程(同 stop-upper-bound.test.mjs 的挤占思路),其 stdout 由测试喂入;
 // 已放弃确认的旧进程用直接追加文件末尾来模拟「旧进程继续往同一份文件里写」。
 
@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 
-import { createTool } from '../src/tool.mjs'
+import { createActionTools } from '../src/tool.mjs'
 import { createService } from '../src/lib/service.mjs'
 import { createWorkspaceStore } from '../src/lib/workspace.mjs'
 import { createSettingsStore } from '../src/lib/settings.mjs'
@@ -107,23 +107,23 @@ async function makeFixture() {
     timings: () => ({ gracefulMs: 120, forceMs: 300 }),
   })
   await service.init()
-  const tool = createTool({
-    call: async (action, args) => service.runAction(action, args, { workspace, workspaceReason: null }),
+  const [run, config] = createActionTools({
+    call: async (action, args) => service.runAction(action, args, { workspace, workspaceScoped: true }),
   })
-  const inv = async (args) => await tool.execute(args, {})
+  const inv = args => (args.action === 'config.save' ? config : run).execute(args, {})
   const teardown = async () => {
     for (const stuck of host.spawned) stuck.release()
     await service.shutdown().catch(() => {})
     await delay(50)
     await safeRm(dir)
   }
-  return { dir, workspace, dataDir, settingsStore, store, host, service, tool, inv, teardown }
+  return { dir, workspace, dataDir, settingsStore, store, host, service, inv, teardown }
 }
 
 const save = async (inv, configId, label) => {
   const saved = await inv({
     action: 'config.save',
-    configuration: { configId, label, command: process.execPath, args: ['-e', 'setInterval(()=>{},1000)'] },
+    data: { configId, label, command: process.execPath, args: ['-e', 'setInterval(()=>{},1000)'] },
   })
   assert.ok(saved.ok !== false, JSON.stringify(saved))
   return saved
@@ -135,13 +135,13 @@ test('ACC-AGENT-25 放弃确认后再运行,旧进程续写同一份日志文件
     await save(fx.inv, 'old25', '旧输出')
 
     // 运行 1:进入 running,喂一段第一轮的输出
-    const first = await fx.inv({ action: 'start', configId: 'old25' })
+    const first = await fx.inv({ action: 'start', id: 'old25' })
     assert.ok(first.ok !== false, JSON.stringify(first))
     const runId = first.runId
     assert.ok(await waitFor(() => fx.service.recordOf(runId)?.state === 'running'), '第一轮进入 running')
     fx.host.spawned[0].push('first-tick\n')
     const firstOpened = await waitFor(async () => {
-      const page = await fx.inv({ action: 'log', runId })
+      const page = await fx.inv({ action: 'log', id: runId })
       return page.ok !== false && page.totalBytes > 0 ? page : null
     })
     assert.ok(firstOpened !== null, '第一轮日志可读')
@@ -151,13 +151,13 @@ test('ACC-AGENT-25 放弃确认后再运行,旧进程续写同一份日志文件
 
     // 停不掉:强制停止发不出去(与 ACC-LIFE-12 同一手法),立即落 stop-unconfirmed-live
     fx.service.processes.stopGracefully = async () => ({ ok: false, reason: 'signal-failed' })
-    const stopped = await fx.inv({ action: 'stop', runId })
+    const stopped = await fx.inv({ action: 'stop', id: runId })
     assert.ok(stopped.ok !== false, JSON.stringify(stopped))
     assert.equal(stopped.outcome, 'stopUnconfirmedLive', JSON.stringify(stopped))
     assert.equal(fx.service.recordOf(runId).state, 'stop-unconfirmed-live')
 
     // 放弃确认:记录转 failed-exit 且带失败标记;旧进程仍在但 DSH 不再管理它
-    const abandoned = await fx.inv({ action: 'run.abandon', runId, confirm: true })
+    const abandoned = await fx.inv({ action: 'run.abandon', id: runId, query: 'confirm=true' })
     assert.ok(abandoned.ok !== false, JSON.stringify(abandoned))
     assert.equal(abandoned.state, 'failed-exit', JSON.stringify(abandoned))
     assert.equal(fx.service.recordOf(runId).failureMark, 'failed-exit')
@@ -176,24 +176,25 @@ test('ACC-AGENT-25 放弃确认后再运行,旧进程续写同一份日志文件
       }
     })()
 
-    // 再运行:同一 runId 复用,受理返回的 runSeq 仍是现值;等推进到 running 后 cleared 已为真
-    const second = await fx.inv({ action: 'start', configId: 'old25' })
+    // 再运行沿用配置日志位置，但旧编号不再指向新记录。
+    const second = await fx.inv({ action: 'start', id: 'old25' })
     assert.ok(second.ok !== false, JSON.stringify(second))
-    assert.equal(second.runId, runId, '复用同一条记录')
-    assert.ok(await waitFor(() => fx.service.recordOf(runId)?.state === 'running'), '第二轮进入 running')
-    const secondRecord = fx.service.recordOf(runId)
+    assert.notEqual(second.runId, runId)
+    assert.ok(await waitFor(() => fx.service.recordOf(second.runId)?.state === 'running'), '第二轮进入 running')
+    assert.equal((await fx.inv({ action: 'log', id: runId })).code, 'run/not-found')
+    const secondRecord = fx.service.recordOf(second.runId)
     assert.ok(secondRecord.runSeq > first.runSeq, `runSeq 递增:${first.runSeq} → ${secondRecord.runSeq}`)
     assert.equal(secondRecord.cleared, true, '新一代已过清空点')
 
     // 第二轮喂自己的输出
     fx.host.spawned[1].push('second-tick\n')
     assert.ok(await waitFor(async () => {
-      const page = await fx.inv({ action: 'log', runId })
+      const page = await fx.inv({ action: 'log', id: second.runId })
       return page.ok !== false && page.lines.some((text) => text.includes('second-tick'))
     }), '第二轮输出进入本代日志')
 
     // 旧进程还在写同一份文件:它的续写位于新一代写入位置之后
-    const record = fx.service.recordOf(runId)
+    const record = fx.service.recordOf(second.runId)
     const writtenPos = fx.service.windowOf(record).writtenPos
     const extra = Buffer.from('old-after-position\n')
     await (async () => {
@@ -208,7 +209,7 @@ test('ACC-AGENT-25 放弃确认后再运行,旧进程续写同一份日志文件
     assert.ok(fileStat.size > writtenPos, `文件长度(${fileStat.size})应大于写入位置(${writtenPos})`)
 
     // log 工具:totalBytes 取 min(文件长度, 写入位置),lines 不返回写入位置之后的内容
-    const opened = await fx.inv({ action: 'log', runId })
+    const opened = await fx.inv({ action: 'log', id: second.runId })
     assert.ok(opened.ok !== false, JSON.stringify(opened))
     assert.equal(opened.totalBytes, writtenPos, `totalBytes 不含写入位置之后的字节:文件 ${fileStat.size} vs 写入位置 ${writtenPos}`)
     assert.equal(opened.lines.some((text) => text.includes('old-after-position')), false, '写入位置之后的续写不进入 lines')
@@ -217,12 +218,12 @@ test('ACC-AGENT-25 放弃确认后再运行,旧进程续写同一份日志文件
     assert.equal(opened.totalLines, 1, 'totalLines 只按写入位置以内的内容计')
 
     // 游标越过写入位置:按越界处理,不读写入位置之后
-    const beyond = await fx.inv({ action: 'log', runId, afterByte: writtenPos + 1, runSeq: opened.runSeq })
+    const beyond = await fx.inv({ action: 'log', id: second.runId, query: `afterByte=${writtenPos + 1}&runSeq=${opened.runSeq}` })
     assert.equal(beyond.ok, false, JSON.stringify(beyond))
     assert.equal(beyond.code, 'log/invalid-cursor', JSON.stringify(beyond))
 
     // 行号越过写入位置:按越界处理
-    const beyondLine = await fx.inv({ action: 'log', runId, beforeLine: opened.totalLines + 1, runSeq: opened.runSeq })
+    const beyondLine = await fx.inv({ action: 'log', id: second.runId, query: `beforeLine=${opened.totalLines + 1}&runSeq=${opened.runSeq}` })
     assert.equal(beyondLine.ok, false, JSON.stringify(beyondLine))
     assert.equal(beyondLine.code, 'log/invalid-cursor', JSON.stringify(beyondLine))
   } finally {
@@ -234,22 +235,22 @@ test('ACC-AGENT-25 写入位置之后追加再多行也不计入:totalBytes 与 
   const fx = await makeFixture()
   try {
     await save(fx.inv, 'app25', '追加')
-    const started = await fx.inv({ action: 'start', configId: 'app25' })
+    const started = await fx.inv({ action: 'start', id: 'app25' })
     assert.ok(started.ok !== false, JSON.stringify(started))
     const runId = started.runId
     assert.ok(await waitFor(() => fx.service.recordOf(runId)?.state === 'running'), '进入 running')
     fx.host.spawned[0].push('base\n')
     const readable = await waitFor(async () => {
-      const page = await fx.inv({ action: 'log', runId })
+      const page = await fx.inv({ action: 'log', id: runId })
       return page.ok !== false && page.totalBytes > 0 ? page : null
     })
     assert.ok(readable, `日志可读 记录=${JSON.stringify({ cleared: fx.service.recordOf(runId)?.cleared, state: fx.service.recordOf(runId)?.state, runSeq: fx.service.recordOf(runId)?.runSeq })}`)
 
     // 已放弃确认(与第一例同手法)之后,外部在写入位置之后追加多行
     fx.service.processes.stopGracefully = async () => ({ ok: false, reason: 'signal-failed' })
-    const stopped = await fx.inv({ action: 'stop', runId })
+    const stopped = await fx.inv({ action: 'stop', id: runId })
     assert.equal(stopped.ok, true, JSON.stringify(stopped))
-    const abandoned = await fx.inv({ action: 'run.abandon', runId, confirm: true })
+    const abandoned = await fx.inv({ action: 'run.abandon', id: runId, query: 'confirm=true' })
     assert.equal(abandoned.ok, true, JSON.stringify(abandoned))
     const logFile = fx.service.logPathOf(fx.service.recordOf(runId))
     const writtenBefore = fx.service.windowOf(fx.service.recordOf(runId)).writtenPos
@@ -261,7 +262,7 @@ test('ACC-AGENT-25 写入位置之后追加再多行也不计入:totalBytes 与 
       await handle.close()
     }
 
-    const opened = await fx.inv({ action: 'log', runId })
+    const opened = await fx.inv({ action: 'log', id: runId })
     assert.ok(opened.ok !== false, JSON.stringify(opened))
     assert.equal(opened.totalBytes, writtenBefore, 'totalBytes = 写入位置,不含追加字节')
     assert.equal(opened.lines.some((text) => text.includes('EXTRA-')), false, 'lines 不含写入位置之后的行')

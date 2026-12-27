@@ -1,11 +1,17 @@
 # dsh-run-dashboard bundle patch:把本包 host 平面行注册进 profile 根
 # (`dsh plugin add @mzzsfy/dsh-run-dashboard` 应用):
-#   - 运行看板:/api/dsh-run-dashboard 前缀路由 + 单个 Agent 工具 run_dashboard;
+#   - 运行看板:/api/dsh-run-dashboard 前缀路由 + runner_run 和 runner_config 工具;
 #     进程经 ctx.subprocess 拉起,不用 ctx.shell。
 #   - client 半区随宿主条目进入客户端模块表(dsh.client.platform=web),
-#     不依赖任何公共 client 包。
+#     公共 client 依赖 common-tools 由本文件自带装载行提供。
 # 数据目录缺省 <DSH_HOME>/dsh-run-dashboard,可经 env DSH_RUN_DASHBOARD_DATA_DIR 覆盖。
 
 - insert:
     - id: dsh-run-dashboard
       name: '@mzzsfy/dsh-run-dashboard'
+
+# 公共 client 依赖的装载行:宿主按包名合并成单份 client 模块;本包自带这一行,
+# 装运行看板即可独立使用公共推送总线。
+- insert:
+    - id: run-dashboard-dsh-common-tools
+      name: '@mzzsfy/dsh-common-tools'

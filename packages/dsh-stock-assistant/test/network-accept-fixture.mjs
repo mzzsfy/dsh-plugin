@@ -6,11 +6,17 @@ import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 import { setupCommonTools } from '@mzzsfy/dsh-common-tools/host'
 import { apply } from '../src/index.js'
-import { makeSecurity } from '../src/market-model.mjs'
+import { makeSecurity, marketStateOf } from '../src/market-model.mjs'
 import { memoryStorage, provider, route } from './helpers.mjs'
 
 export const STOCK = '@mzzsfy/dsh-stock-assistant', PEER = 'fixture-peer'
 const name = '网络验收标的', code = '600519'
+// 休市报价须归属最近收盘日,否则跨自然日会被判过期并触发补拉
+const quoteAt = () => {
+  const phase = marketStateOf('XSHG', Date.now())
+  if ((phase.state === 'closed' || phase.state === 'preopen') && phase.lastCloseDate) return Math.floor(Date.parse(`${phase.lastCloseDate}T15:00:00+08:00`) / 1000)
+  return Math.floor(Date.now() / 1000)
+}
 const clientAssets = async () => {
   const react = await build({ stdin: { contents: `import React from 'react'; import * as dom from 'react-dom/client'; window.modules={react:React,'react-dom/client':dom}`, resolveDir: fileURLToPath(new URL('..', import.meta.url)) }, bundle: true, write: false, format: 'iife' })
   const setup = `const stop = [], ctx = {fiber:{entry:{options:{name:${JSON.stringify(STOCK)}}}}, effect(fn){const off = fn();stop.push(off);return off}, layout:{panelInfo:{getSnapshot:()=>({activePanelId:'stock-assistant'}),subscribe:()=>()=>{}}}, slots:{inject(_,fn){return fn()},register(opts,render){if(opts.name==='main')root.render(render());return ()=>{}}}};
@@ -40,7 +46,7 @@ export async function networkFixture(t) {
     const gate = holds.get(period || kind)
     if (gate) await gate.promise
     if (res.destroyed) return
-    const data = kind === 'quotes' ? { diff: [{ f12: code, f13: 1, f14: name, f2: 12.35, f18: 12, f124: Math.floor(Date.now() / 1000) }] }
+    const data = kind === 'quotes' ? { diff: [{ f12: code, f13: 1, f14: name, f2: 12.35, f18: 12, f124: quoteAt() }] }
       : kind === 'kline' ? { code, market: 1, dktotal: 1, klines: [`${period === '102' ? '2026-10-23' : '2026-10-20'},12,13,14,11,100,1000`] } : null
     res.writeHead(data ? 200 : 404, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ rc: 0, data }))
   }), cleanup)

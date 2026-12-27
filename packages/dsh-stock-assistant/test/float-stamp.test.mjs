@@ -39,10 +39,11 @@ const stateWith = quotes => ({
 const runtimeStub = state => ({ getSnapshot: () => state, subscribe: () => () => {}, subscribeTrend: () => () => {}, trendRevision: () => 0, trendContext: () => 'test', getTrend: () => null, openDetail() {} })
 // 必须锚到元素 class: 样式表里也有 .ssb-float-stamp-stale 定义, 全文匹配会永远为真
 const stampOf = html => (html.match(/<span class="ssb-float-stamp[^"]*"[^>]*>/) || [''])[0]
-const renderFloat = async (state, pref = { open: true, mode: 'list', live: true }) => {
+const renderFloat = async (state, pref = { open: true, mode: 'list', live: true }, trend = null) => {
   const { plugin, store } = await loadClient()
   store.set('ssb-floating', JSON.stringify({ ids: [a.id, b.id], live: true, ...pref }))
-  return { html: renderToStaticMarkup(React.createElement(plugin.__testing.FloatingTicker, { runtime: runtimeStub(state) })), plugin }
+  const runtime = { ...runtimeStub(state), getTrend: () => trend }
+  return { html: renderToStaticMarkup(React.createElement(plugin.__testing.FloatingTicker, { runtime })), plugin }
 }
 
 test('时刻解析只认真实时间, 缺失与坏值不落成 0', async () => {
@@ -56,13 +57,36 @@ test('时刻解析只认真实时间, 缺失与坏值不落成 0', async () => {
   assert.equal(timestampOf('not-a-time'), null)
 })
 
-test('价格时刻优先取成交时间, 来源没给才退回取数时刻', async () => {
+test('STOCK-06 价格时刻不拿取数时刻补齐', async () => {
   const { plugin } = await loadClient()
   const { priceTimeOf } = plugin.__testing
   const quoteAt = '2026-11-09T01:30:00.000Z', receivedAt = Date.parse('2026-11-09T01:31:00.000Z')
   assert.equal(priceTimeOf({ quoteAt, receivedAt }), Date.parse(quoteAt), '用户问的是这个价是几点的, 成交时间才是答案')
-  assert.equal(priceTimeOf({ quoteAt: null, receivedAt }), receivedAt, '没有成交时间才退回取数时刻')
+  assert.equal(priceTimeOf({ quoteAt: null, receivedAt }), null)
   assert.equal(priceTimeOf({}), null)
+})
+
+test('STOCK-06 休市选中、刚取回的旧价与时间未知互不遮蔽', async () => {
+  const now = Date.now()
+  const quote = (quoteAt, sessionState = 'trading') => ({ quote: { quoteAt, sessionState, last: '10.00', receivedAt: now } })
+  for (const stamp of [null, now + 60 * 1000, 'bad-date']) {
+    const { html } = await renderFloat(stateWith({ [a.id]: quote(stamp, 'closed'), [b.id]: quote(now - 10 * 60 * 1000) }))
+    assert.match(stampOf(html), /时刻未知/)
+    assert.match(stampOf(html), /数据已过时/)
+    assert.match(html, STAMP_TEXT)
+  }
+  const { html } = await renderFloat(stateWith({ [a.id]: quote(null), [b.id]: quote(now) }))
+  assert.match(stampOf(html), /时刻未知/)
+  assert.doesNotMatch(stampOf(html), /数据已过时/)
+})
+
+test('STOCK-06 图价没有来源时刻不借用分时取回时间或另一份报价', async () => {
+  const now = Date.now()
+  const state = stateWith({ [a.id]: { quote: { last: '10.00', quoteAt: now, receivedAt: now } } })
+  const pref = { open: true, mode: 'kline', securityId: a.id }
+  const { html } = await renderFloat(state, pref, { fetchedAt: now, candles: [{ close: 11 }] })
+  assert.match(stampOf(html), /时刻未知/)
+  assert.doesNotMatch(stampOf(html), /\d\d:\d\d:\d\d/)
 })
 
 test('列表模式展示最旧价时刻, 陈旧只看还在刷新的报价', async () => {
@@ -117,8 +141,8 @@ test('悬浮窗底部渲染价格时刻并在陈旧时给非文本标记', async
   const { html } = await renderFloat(stateWith({ [a.id]: fresh, [b.id]: stale }))
   assert.match(html, STAMP_TEXT, '底部同时给只数与最旧价时刻')
   assert.match(stampOf(html), /ssb-float-stamp ssb-float-stamp-stale/, '最旧的一份陈旧时标出, 不能只报最新那只')
-  assert.match(html, /aria-label="2 只，最近价时刻 [^"]*，数据已过时"/, '陈旧不只靠颜色: 读屏与触屏经 aria-label 拿到')
-  assert.match(html, /最近价时刻 /, '悬停给出完整日期与时刻')
+  assert.match(html, /aria-label="2 只，最早已知价格时刻 [^"]*，数据已过时"/, '陈旧不只靠颜色: 读屏与触屏经 aria-label 拿到')
+  assert.match(html, /最早已知价格时刻 /, '悬停给出完整日期与时刻')
 
   const allFresh = { [a.id]: fresh, [b.id]: { quote: { last: '21.00', quoteAt: iso(now - 3 * 1000), receivedAt: now - 3 * 1000 } } }
   const { html: freshHtml } = await renderFloat(stateWith(allFresh))

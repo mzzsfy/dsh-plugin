@@ -35,8 +35,12 @@ function errorMessage({ phase, stage, timedOut, code, signal, spawnMessage, last
   return prefix + ' 失败（' + outcome + '）' + (lastProgressText ? '，最后进展：' + lastProgressText : '') + (outputPath ? '，输出：' + outputPath : '')
 }
 
-export function terminateProcessTree(child, { force = false } = {}) {
-  if (!child?.pid || (!force && (child.exitCode !== null || child.signalCode !== null))) return
+function running(child) {
+  return Boolean(child?.pid) && child.exitCode === null && child.signalCode === null
+}
+
+export function terminateProcessTree(child) {
+  if (!running(child)) return
   if (process.platform === 'win32') {
     const executable = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe')
     spawn(executable, ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', shell: false }).on('error', () => {})
@@ -51,14 +55,9 @@ async function queryTree(pid, seen, list = listProcesses, treeReader = readProce
     if (!Array.isArray(rows)) return null
     const tree = await treeReader(pid, { rows })
     if (!tree) return null
-      if (tree.root) seen.set(tree.root.pid, { pid: tree.root.pid, processStartedAt: tree.root.startedAt })
-      for (const item of tree.processes ?? []) if (item?.pid) seen.set(item.pid, { pid: item.pid, processStartedAt: item.startedAt })
-      for (const item of rows) {
-        if (!Number.isInteger(item.pid) || seen.has(item.pid)) continue
-        const known = seen.get(item.pid)
-        if (known) continue
-      }
-      return { root: tree?.root ?? null, processes: tree?.processes ?? [] }
+    if (tree.root) seen.set(tree.root.pid, { pid: tree.root.pid, processStartedAt: tree.root.startedAt })
+    for (const item of tree.processes ?? []) if (item?.pid) seen.set(item.pid, { pid: item.pid, processStartedAt: item.startedAt })
+    return { root: tree.root ?? null, processes: tree.processes ?? [] }
   } catch {
     return null
   }
@@ -130,7 +129,6 @@ export function runProcess({
     let outputHandle = null
     let verificationStarted = false
     let verificationPromise = null
-    let closeTimer
     if (outputPath) {
       try {
         await mkdir(dirname(outputPath), { recursive: true })
@@ -153,7 +151,6 @@ export function runProcess({
       if (settled) return
       settled = true
       clearTimeout(timer)
-      clearTimeout(closeTimer)
       clearInterval(pollTimer)
       child?.stdout?.destroy()
       child?.stderr?.destroy()
@@ -215,23 +212,15 @@ export function runProcess({
       resolve({ ok: isOk, code, signal, timedOut, stillRunning, stillRunningConfirmed, residualPids, pid: child?.pid ?? null, stdoutTail, stderrTail, durationMs: endedAt - startedAt, ...evidence })
     }
     const hasIdentifiedChild = () => [...roots.values()].some((root) => Number.isInteger(root.pid) && root.pid !== child?.pid)
-    const collectRoots = async (pid, seen, { initial = false } = {}) => {
+    const collectRoots = async (pid, seen) => {
       if (!Number.isInteger(pid)) return null
-      const previous = initial ? null : (pollDone ?? Promise.resolve())
-      if (previous) await previous
-      const run = (async () => {
-        const tree = await queryTree(pid, seen, list, readTree)
-        if (!tree) return null
-        // 子进程可能在 root 退出后才被枚举到，统一并入 roots。
-        if (tree.root) roots.set(tree.root.pid, { pid: tree.root.pid, processStartedAt: tree.root.startedAt })
-        for (const item of tree.processes) if (item.pid) roots.set(item.pid, { pid: item.pid, processStartedAt: item.startedAt })
-        return tree
-      })()
-      pollDone = run.catch(() => null)
-      return run
+      if (pollDone) return pollDone
+      pollDone = queryTree(pid, seen, list, readTree)
+      try { return await pollDone } finally { pollDone = null }
     }
     try {
-      child = spawn(executable, args, { shell: false, cwd, env, detached: process.platform !== 'win32', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+      const launch = query?.spawn ?? spawn
+      child = launch(executable, args, { shell: false, cwd, env, detached: process.platform !== 'win32', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     } catch (error) {
       spawnError = error
       stderrTail = error.message
@@ -241,7 +230,7 @@ export function runProcess({
     }
     child.once('spawn', () => {
       spawned = true
-      void collectRoots(child.pid, roots, { initial: true })
+      void collectRoots(child.pid, roots)
     })
     child.stdout.setEncoding('utf8')
     child.stderr.setEncoding('utf8')
@@ -263,23 +252,25 @@ export function runProcess({
     child.on('exit', (code, signal) => {
       childExit = { code, signal }
     })
+    const terminateIfRunning = async () => {
+      if (!spawned || !running(child)) return
+      await collectRoots(child.pid, roots)
+      // 采样期间进程可能已经退出，不能再给旧 PID 发信号。
+      if (running(child)) terminate(child)
+    }
     const confirmTimeout = async () => {
       if (timedOut) return
       timedOut = true
       clearTimeout(timer)
-      if (spawned && child?.pid) {
-        const pending = pollDone
-        if (pending) await pending
-        await collectRoots(child.pid, roots)
-        terminate(child, { force: true })
-      }
+      clearInterval(pollTimer)
+      await pollDone
+      await terminateIfRunning()
       const exited = spawned && child?.pid ? await waitForChildExit(child, KILL_GRACE_MS) : true
       if (!exited) {
-        if (spawned && child?.pid) await collectRoots(child.pid, roots)
-        if (spawned && child?.pid) terminate(child, { force: true })
+        await terminateIfRunning()
         await waitForChildExit(child, KILL_GRACE_MS)
       }
-      // close 只可能在超时前触发；超时后必须走统一残留核验，不能被提前误判为已退出。
+      // 超时后必须走统一残留核验，不能被迟到的 close 提前结算。
       const residual = spawned && child?.pid ? await residualProcesses(roots, list) : []
       if (residual === null) {
         residualPids = []
@@ -290,7 +281,7 @@ export function runProcess({
         stillRunning = residual.length > 0
         stillRunningConfirmed = residual.length > 0
       }
-      if (residual && residual.length === 0 && !hasIdentifiedChild() && spawned && child?.pid) {
+      if (residual && residual.length === 0 && !hasIdentifiedChild() && spawned && running(child)) {
         const late = await collectRoots(child.pid, roots)
         if (late) {
           const again = await residualProcesses(roots, list)
@@ -313,14 +304,14 @@ export function runProcess({
       verificationPromise = confirmTimeout().catch(() => finish(childExit.code ?? null, childExit.signal ?? null))
       return verificationPromise
     }
-    child.on('close', (code, signal) => {
+    child.on('close', async (code, signal) => {
       childExit = { code, signal }
-      if (timedOut || verificationStarted) {
-        if (!verificationStarted) void settleTimeout()
-        return
-      }
-      const delay = Math.max(0, QUERY_INTERVAL_MS - (Date.now() - startedAt) % QUERY_INTERVAL_MS)
-      closeTimer = setTimeout(() => { if (!settled && !timedOut && !verificationStarted) void finish(code, signal) }, delay)
+      if (settled || verificationStarted) return
+      // 进程已退出，不能在等待采样时再触发超时终止；已发出的采样仍属于本次证据。
+      clearTimeout(timer)
+      clearInterval(pollTimer)
+      await pollDone
+      await finish(code, signal)
     })
     pollTimer = setInterval(() => {
       if (spawned && child?.pid && !settled) void collectRoots(child.pid, roots)

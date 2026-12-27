@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { createTask, defineWorkItem, authorizeTask } from '../lib/core/task.mjs'
 import { recordRun } from '../lib/core/task.mjs'
 import { convergeRunUsage, mergeRunUsage, taskUsageSummary } from '../lib/core/usage.mjs'
+import { projectTaskDetail, projectTaskSummary } from '../lib/core/query.mjs'
 
 function seededAggregate() {
   const now = () => 1
@@ -20,6 +21,55 @@ function withRun(agg) {
 }
 
 const USAGE = { invocationKey: 'inv-1', inputTokens: 10, outputTokens: 5, model: 'm' }
+
+test('BOSS-02 未上报不落零；已知零与未上报按任一顺序合并均为部分', () => {
+  const empty = withRun(seededAggregate())
+  const missing = mergeRunUsage(empty, { runId: 'r1' }).result.aggregate
+  assert.equal(missing.runs.r1.tokenTotal, null)
+  const zero = { ...USAGE, inputTokens: 0, outputTokens: 0 }
+  for (const entries of [[null, zero], [zero, null]]) {
+    let agg = empty
+    for (const usage of entries) agg = mergeRunUsage(agg, { runId: 'r1', usage }).result.aggregate
+    assert.equal(agg.runs.r1.usageCoverage, 'partial')
+    assert.deepEqual(taskUsageSummary(agg), { tokenTotal: 0, coverage: 'partial' })
+  }
+  assert.deepEqual(taskUsageSummary({ runs: { r1: { usageCoverage: 'complete', tokenTotal: 0 }, r2: missing.runs.r1 } }), { tokenTotal: 0, coverage: 'partial' })
+})
+
+test('BOSS-02 历史记录无完整度，逐次、任务和迟到归并保留证据，不推断完整', () => {
+  for (const [fields, tokenTotal, coverage] of [
+    [{}, null, 'unknown'], [{ tokenTotal: 0 }, null, 'unknown'], [{ tokenTotal: 9 }, 9, 'partial'],
+    [{ knownTokenTotal: 5 }, 5, 'partial'], [{ tokenTotal: null, usageCoverage: 'complete' }, null, 'unknown'],
+  ]) {
+    const agg = withRun(seededAggregate())
+    const run = agg.runs.r1
+    delete run.usageCoverage
+    Object.assign(run, fields, { state: 'settled' })
+    const before = { ...run }
+    for (const view of [projectTaskSummary(agg), projectTaskDetail(agg, {})]) {
+      assert.deepEqual(view.usage, { tokenTotal, coverage })
+      assert.deepEqual([view.runs[0].tokenTotal, view.runs[0].usageCoverage], [tokenTotal, coverage])
+    }
+    assert.deepEqual(run, before)
+    const next = mergeRunUsage(agg, { runId: 'r1', usage: USAGE }).result.aggregate
+    assert.deepEqual(taskUsageSummary(next), { tokenTotal: (tokenTotal ?? 0) + 15, coverage: 'partial' })
+  }
+})
+
+test('BOSS-03 调用或单次执行的总数溢出时，不抹除之前有效的用量', () => {
+  for (const outputTokens of [0, 1]) {
+    const agg = withRun(seededAggregate())
+    agg.runs.r1.observedUsage = { good: USAGE, bad: { inputTokens: Number.MAX_SAFE_INTEGER, outputTokens } }
+    const next = convergeRunUsage(agg, 'r1').result.aggregate
+    assert.deepEqual(taskUsageSummary(next), { tokenTotal: 15, coverage: 'partial' })
+    assert.equal(next.runs.r1.usageDiagnostic.invocationKey, 'bad')
+  }
+})
+
+test('BOSS-03 跨执行相加溢出时，不展示不精确的完整总数', () => {
+  const runs = { good: { tokenTotal: 15, usageCoverage: 'complete' }, bad: { tokenTotal: Number.MAX_SAFE_INTEGER, usageCoverage: 'complete' } }
+  assert.deepEqual(taskUsageSummary({ runs }), { tokenTotal: null, coverage: 'unknown' })
+})
 
 test('retry 同 invocationKey 不双计,不一致拒绝', () => {
   const agg = mergeRunUsage(withRun(seededAggregate()), { runId: 'r1', usage: USAGE }).result.aggregate

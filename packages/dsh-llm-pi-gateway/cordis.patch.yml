@@ -4,5 +4,9 @@
 # No provider takeover or static disable is performed.
 
 - insert:
+    - id: llm-pi-gateway-dsh-common-tools
+      name: '@mzzsfy/dsh-common-tools'
+
+- insert:
     - id: llm-pi-gateway
       name: '@mzzsfy/dsh-llm-pi-gateway'

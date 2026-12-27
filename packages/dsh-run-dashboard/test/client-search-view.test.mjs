@@ -347,7 +347,7 @@ async function searchIn(host, keyword) {
 
 // 装配与 index.js 同一套:createService 拿真实的运行记录、保留窗口与写日志,
 
-// createDeepSearch 的六个来源也照 index.js 接(记录、损坏、日志路径、内存上限、窗口、删除)。
+// 深搜从真实窗口服务获取同一日志句柄，覆盖窗口边界以便模拟写入进度。
 
 async function withServer(fn) {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-search-view-'))
@@ -423,12 +423,9 @@ async function withServer(fn) {
   deepRef.current = createDeepSearch({
     lookup: (runId) => service?.store?.byRunId(runId) ?? null,
     corrupted: () => service?.store?.isCorrupted() === true,
-    logPathOf: (record) => logPathIn(dataDir, record.workspace, record.configId),
     limitBytes: () => limitMiB * 1024 * 1024,
-    windowOf: () => ({ startByte, writtenPos, total: writtenPos, windowStartByte: startByte }),
-    // 适配器的旧形态:返回值不像结构化结论,深搜会自己 open 日志文件,窗口仍按这里的声明取
-
-    windowOfResolved: async () => ({ startByte, writtenPos }),
+    windowOfResolved: (record, consume) => service.windowOfResolved(record, ({ handle, resolved }) =>
+      consume({ handle, resolved: { ...resolved, windowStartByte: startByte, writtenPos } })),
     deletedOf: () => false,
   })
   const router = createRouter({

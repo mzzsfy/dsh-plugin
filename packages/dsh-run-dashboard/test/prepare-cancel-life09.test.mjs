@@ -89,7 +89,6 @@ async function makeService() {
       {
         version: 1,
         txn: { seq: 1, state: 'committed', tasksDigest: null, configsDigest: null },
-        migration: null,
         groups: [],
         retiredIds: [],
         configs: [
@@ -97,7 +96,7 @@ async function makeService() {
             configId: CONFIG_ID,
             label: 'life09',
             task: { taskLabel: 'life09', command: 'never-run', args: [] },
-            build: { command: BUILD_MARKER, args: [] },
+            hooks: [{ kind: 'build', command: BUILD_MARKER, args: [] }],
             order: 0,
           },
         ],
@@ -159,7 +158,7 @@ test('ACC-LIFE-09 执行中 stop 中断准备：记录删除、list 不返回、
     assert.equal(fx.service.recordOf(first.runId), null, '取消后内存记录删除')
     assert.equal(await firstPreparation.exited.then(() => true), true, '准备句柄已收到终止并退出')
 
-    const listed = await fx.service.runAction('list', {})
+    const listed = await fx.service.runAction('list', {}, { workspace: fx.workspace })
     assert.equal(listed.ok, true, `list 必须可读:${JSON.stringify(listed)}`)
     assert.deepEqual(listed.runs.filter((row) => row.runId === first.runId), [], 'list 不返回已取消记录')
     const disk = await readRuns(fx.dataDir)
@@ -168,7 +167,7 @@ test('ACC-LIFE-09 执行中 stop 中断准备：记录删除、list 不返回、
     const rawDisk = JSON.parse(await readFile(runsPathOf(fx.dataDir), 'utf8'))
     assert.deepEqual(rawDisk.runs.filter((row) => row.runId === first.runId), [], '磁盘原文件不含取消记录')
 
-    const oldStop = await fx.service.runAction('stop', { runId: first.runId })
+    const oldStop = await fx.service.runAction('stop', { runId: first.runId }, { workspace: fx.workspace })
     assert.deepEqual(oldStop, { ok: false, code: ERR.RUN_NOT_FOUND }, '旧 runId 的 stop 返回 run/not-found')
     const oldRestart = await fx.service.runAction('restart', { runId: first.runId }, { workspace: fx.workspace })
     assert.equal(oldRestart.ok, false)

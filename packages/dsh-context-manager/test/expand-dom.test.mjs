@@ -512,19 +512,19 @@ test('扩写悬浮窗:打开聚焦后,结果态可聚焦顺序保持稳定且完
   }))
   const { createRoot } = await import('react-dom/client')
   const root = createRoot(document.getElementById('root'))
-  const focusables = () => Array.from(document.querySelectorAll('.cx-expand button, .cx-expand textarea'))
+  const focusables = () => Array.from(document.querySelectorAll('.cx-expand button, .cx-expand textarea, .cx-expand input'))
     .filter((element) => !element.disabled && element.tabIndex !== -1)
-    .map((element) => (element.tagName === 'TEXTAREA' ? element.id : element.textContent.trim()))
+    .map((element) => (element.tagName === 'BUTTON' ? element.textContent.trim() : element.id))
   try {
     await act(async () => { root.render(React.createElement(overlay, { controller: store.controller })) })
     const original = document.getElementById('cx-expand-original')
     assert.equal(document.activeElement && document.activeElement.id, 'cx-expand-original')
     assert.deepEqual(focusables(), [
-      '关闭', '简单', '详细', '编辑', 'cx-expand-original', '生成',
+      '关闭', 'cx-expand-original', '简单', '详细', '编辑', 'cx-expand-auto-send', '生成',
     ])
     await act(async () => { document.querySelector('.cx-expand__prompt-toggle').click() })
     assert.deepEqual(focusables(), [
-      '关闭', '简单', '详细', '收起', 'cx-expand-prompt', '取消', '保存', 'cx-expand-original', '生成',
+      '关闭', 'cx-expand-original', '简单', '详细', '收起', 'cx-expand-prompt', '取消', '保存', 'cx-expand-auto-send', '生成',
     ], '展开提示词后,输入区与取消/保存按钮必须进入原有焦点顺序')
     await act(async () => { original.focus() })
     await act(async () => {
@@ -535,8 +535,8 @@ test('扩写悬浮窗:打开聚焦后,结果态可聚焦顺序保持稳定且完
     })
     assert.equal(document.activeElement === original, true, '完成聚焦不得打断正在编辑的原文区')
     assert.deepEqual(focusables(), [
-      '关闭', '简单', '详细', '收起', 'cx-expand-prompt', '取消', '保存',
-      'cx-expand-original', 'cx-expand-result',
+      '关闭', 'cx-expand-result', 'cx-expand-original', '简单', '详细', '收起', 'cx-expand-prompt', '取消', '保存',
+      'cx-expand-auto-send',
       '重新生成', '复制结果', '修改', '发送 (10s)',
     ])
   } finally {
@@ -1228,6 +1228,45 @@ test('扩写悬浮窗:复制结果、切换风格、停止生成与新控件焦�
   } finally {
     await act(async () => { root.unmount() })
     globalThis.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment
+    restore()
+  }
+})
+
+test('EXP-01 弹窗开关随时可达，关闭后保留结果且不显示自动发送承诺', async () => {
+  const { overlay, dom, restore } = loadOverlayWithDom()
+  const previous = globalThis.IS_REACT_ACT_ENVIRONMENT
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const document = dom.window.document
+  const store = makeStore(expandSnapshot({ autoSendEnabled: true }))
+  const changes = []
+  store.controller.setAutoSendEnabled = enabled => {
+    changes.push(enabled)
+    store.set({ autoSendEnabled: enabled, autoSendRemainingMs: 0 })
+  }
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(document.getElementById('root'))
+  try {
+    await act(async () => root.render(React.createElement(overlay, { controller: store.controller })))
+    const panel = document.querySelector('[role="dialog"]')
+    const toggle = panel.querySelector('input[role="switch"]')
+    assert.ok(toggle && toggle.checked && !toggle.disabled, '流中即可关闭')
+    toggle.focus()
+    await act(async () => store.set({ phase: 'result', result: '完整结果', autoSendRemainingMs: 5000,
+      focusReason: 'result', focusSeq: 2 }))
+    assert.equal(document.activeElement, toggle)
+    await act(async () => toggle.closest('label').click())
+    assert.deepEqual(changes, [false])
+    assert.equal(toggle.checked, false)
+    assert.equal(document.getElementById('cx-expand-result').value, '完整结果')
+    assert.doesNotMatch(panel.textContent, /生成完成后自动发送|即将自动发送/)
+    assert.match(panel.textContent, /手动发送/)
+    assert.equal(store.getSendCalls(), 0)
+    await act(async () => store.set({ autoSendSaveError: '偏好未保存', autoSendCancelError: '撤销未确认' }))
+    assert.match(panel.textContent, /偏好未保存/)
+    assert.match(panel.textContent, /撤销未确认/)
+  } finally {
+    await act(async () => root.unmount())
+    globalThis.IS_REACT_ACT_ENVIRONMENT = previous
     restore()
   }
 })
@@ -2362,7 +2401,17 @@ test('扩写悬浮窗:Alt+Enter 复用发送入口,空结果与处理中不发�
   let allowExpand = false
   const controller = createMirrorController(
     api, '/api/context/expand-config', '/api/context/expand', '/api/context/expand-model',
-    async () => {
+    async (url) => {
+      if (String(url) === '/api/context/expand-auto-send/claim') {
+        return new Response(JSON.stringify({ owner: 'client', state: 'client' }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (String(url) === '/api/context/expand-auto-send/cancel') {
+        return new Response(JSON.stringify({ state: 'canceled' }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        })
+      }
       if (!allowExpand) throw new Error('本用例暂不请求扩写')
       return new Response(new ReadableStream({
         start(stream) {
@@ -2508,7 +2557,10 @@ test('扩写悬浮窗:Alt+Enter 复用发送入口,空结果与处理中不发�
     const fromResult = new dom.window.KeyboardEvent('keydown', {
       key: 'Enter', altKey: true, bubbles: true, cancelable: true,
     })
-    await act(async () => { resultField.dispatchEvent(fromResult) })
+    await act(async () => {
+      resultField.dispatchEvent(fromResult)
+      for (let index = 0; index < 5; index += 1) await new Promise(resolve => setImmediate(resolve))
+    })
     assert.equal(fromResult.defaultPrevented, true)
     assert.equal(writeCalls, 4)
     assert.equal(submitCalls, 4)

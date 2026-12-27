@@ -3,17 +3,9 @@
 // 不复制任何样式副本:client.js 自带的 <style> 原样生效。
 //
 // 用法:node test/visual-host.mjs [--port 0] [--fixture quota|balance|plan] [--width 760]
-// 依赖 esbuild 与 react/react-dom 来自仓库内已有的 node_modules,不新增安装。
+import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { readFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { fileURLToPath, pathToFileURL } from 'node:url'
-import { dirname, join } from 'node:path'
-
-const here = dirname(fileURLToPath(import.meta.url))
-const packageRoot = join(here, '..')
-const repoRoot = join(packageRoot, '..', '..')
-const depsRoot = join(repoRoot, 'packages', 'dsh-stock-assistant', 'node_modules')
+import { build } from 'esbuild'
 
 const HOUR = 60 * 60 * 1000
 const DAY = 24 * HOUR
@@ -180,11 +172,6 @@ function balanceHistory(now) {
 const ENTRY = `
 import React from 'react'
 import { createRoot } from 'react-dom/client'
-import { commonToolsStub, createLoaderStub } from './stub.js'
-
-// 桩必须在 client.js 求值前就位,因此把 client 源码作为文本注入到函数里执行,
-// 避免打包期 import 提升导致 loader 尚未定义
-import clientSourceText from './client-text.js'
 
 const modules = {
   react: React,
@@ -239,9 +226,7 @@ if (captured === null) {
 `
 
 const STUB = `
-import React from 'react'
-
-export const commonToolsStub = {
+const commonToolsStub = {
   toast: { show() {} },
   setupCommonTools() {
     return { subscribe() { return () => {} }, publish() {} }
@@ -265,7 +250,7 @@ export const commonToolsStub = {
   },
 }
 
-export function createLoaderStub(requireFn, onLoad) {
+function createLoaderStub(requireFn, onLoad) {
   return {
     load(definition) {
       const exported = definition.factory(requireFn)
@@ -303,30 +288,24 @@ function argument(name, fallback) {
 }
 
 async function buildBundle() {
-  const workDir = await mkdtemp(join(tmpdir(), 'usage-panel-visual-'))
-  await writeFile(join(workDir, 'entry.js'), ENTRY)
-  await writeFile(join(workDir, 'stub.js'), STUB)
-  // client.js 以文本模块交付:保证桩先就位,且不经过 import 提升
-  const clientText = await readFile(join(packageRoot, 'src', 'client.js'), 'utf8')
-  await writeFile(
-    join(workDir, 'client-text.js'),
-    'export default ' + JSON.stringify(clientText) + '\n',
-  )
-  const esbuild = await import(pathToFileURL(join(depsRoot, 'esbuild', 'lib', 'main.js')).href)
-  const result = await esbuild.build({
-    entryPoints: [join(workDir, 'entry.js')],
+  // 客户端以文本注入，保证加载器先就位。浏览器依赖从夹具目录正常解析。
+  const clientText = await readFile(new URL('../src/client.js', import.meta.url), 'utf8')
+  const result = await build({
+    stdin: {
+      contents: `const clientSourceText = ${JSON.stringify(clientText)};\n${STUB}\n${ENTRY}`,
+      resolveDir: import.meta.dirname,
+      loader: 'jsx',
+    },
     bundle: true,
     write: false,
     format: 'esm',
     platform: 'browser',
     target: 'es2022',
     jsx: 'transform',
-    loader: { '.js': 'jsx' },
     define: { 'process.env.NODE_ENV': '"development"' },
-    nodePaths: [depsRoot],
     logLevel: 'silent',
   })
-  return { code: result.outputFiles[0].text, workDir }
+  return result.outputFiles[0].text
 }
 
 const port = Number(argument('port', '0'))
@@ -339,7 +318,7 @@ let notifyConfig = fixtureName === 'balance'
 let savedAccounts = null
 let accountsRevision = 0
 
-const { code: bundleCode, workDir } = await buildBundle()
+const bundleCode = await buildBundle()
 
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost')
@@ -448,11 +427,3 @@ server.listen(port, '127.0.0.1', () => {
   const actual = server.address().port
   process.stdout.write('visual-host http://127.0.0.1:' + actual + '/?fixture=' + fixtureName + '\n')
 })
-
-for (const signal of ['SIGINT', 'SIGTERM']) {
-  process.on(signal, async () => {
-    server.close()
-    await rm(workDir, { recursive: true, force: true })
-    process.exit(0)
-  })
-}

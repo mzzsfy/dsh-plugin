@@ -308,6 +308,33 @@ test('Menu_关闭后_文档级按下监听不残留', async () => {
   assert.equal(closeCount, 0, '关闭后的 mousedown 不触发 onClose')
 })
 
+test('行操作：悬停未选行即可操作，移出隐藏，选中行常驻', async () => {
+  const actions = []
+  const view = await mountView('row', () => ({
+    row: {
+      label: '服务二', selected: false, record: { runId: 'r2', state: 'running' },
+      buttons: [{ id: 'run', enabled: false }, { id: 'stop', enabled: true }, { id: 'restart', enabled: true }],
+    },
+    onAction: (row, button) => actions.push([row.record.runId, button.id]),
+    onSelect: () => actions.push('选中'),
+  }))
+  const row = view.document.querySelector('.rd-row')
+  const buttons = () => [...row.querySelectorAll('[data-action]')].map(node => node.dataset.action).sort()
+  const move = type => view.React.act(async () => row.dispatchEvent(new view.window.MouseEvent(type, { bubbles: true })))
+  assert.deepEqual(buttons(), [])
+  await move('mouseover')
+  assert.deepEqual(buttons(), ['restart', 'stop'])
+  assert.equal(row.getAttribute('aria-selected'), 'false')
+  await view.React.act(async () => row.querySelector('[data-action="stop"]').click())
+  assert.deepEqual(actions, [['r2', 'stop']])
+  await move('mouseout')
+  assert.deepEqual(buttons(), [])
+  await view.render({ ...view.props, row: { ...view.props.row, selected: true } })
+  await move('mouseover')
+  await move('mouseout')
+  assert.deepEqual(buttons(), ['restart', 'stop'])
+})
+
 test('Row_按Enter或Space_触发选中', async () => {
   // Given:一行挂在文档里
   const selected = []

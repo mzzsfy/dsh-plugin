@@ -6,6 +6,7 @@ import { readFile, writeFile, mkdir, rename, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
 import { recordFromDisk, recordToDisk } from './record.mjs'
+import { isContainerTargetType } from './targets.mjs'
 
 export const RUNS_FILE = 'runs.json'
 export const RUNS_VERSION = 1
@@ -52,8 +53,15 @@ export async function readRuns(dataDir) {
   const records = []
   const dropped = []
   const seenRunIds = new Set()
-  // 本机卸载回执不属于运行记录的公开字段。只认同一次启动、同一代的未确认记录。
+  // 回执绑定启动身份，外部日志轮换不影响托管范围的退出事实。
   const exits = new Map()
+  // 日志归属随启动冻结，不是当前配置的属性。内部索引不进入运行摘要。
+  const containers = new Map()
+  if (Array.isArray(raw.containerLogs)) {
+    for (const item of raw.containerLogs) {
+      if (typeof item?.runId === 'string') containers.set(item.runId, item)
+    }
+  }
   if (Array.isArray(raw.localExits)) {
     for (const item of raw.localExits) {
       if (typeof item?.runId === 'string') exits.set(item.runId, item)
@@ -61,25 +69,33 @@ export async function readRuns(dataDir) {
   }
   for (const [index, item] of raw.runs.entries()) {
     const parsed = recordFromDisk(item)
-    // runId 不是字符串、或与前面某条重复:这一格不显示行,保留书写顺序最前的那一条
+    // 缺少可读身份的单行可单列诊断。编号重复时无法判断哪一条仍控制进程，不能自动覆盖。
     if (parsed.ok === false) {
       dropped.push({ index, reason: parsed.reason })
       continue
     }
     if (seenRunIds.has(parsed.record.runId)) {
-      dropped.push({ index, reason: 'runId-duplicate', runId: parsed.record.runId })
-      continue
+      return {ok:false, reason:'store/corrupted', detail:'runId-duplicate'}
     }
     seenRunIds.add(parsed.record.runId)
+    const container = containers.get(parsed.record.runId)
+    if (container?.runSeq === parsed.record.runSeq && container.startedAt === parsed.record.startedAt && isContainerTargetType(container.type)) {
+      parsed.record.containerLogType = container.type
+      parsed.record.containerLogInData = container.inData === true
+    }
     const receipt = exits.get(parsed.record.runId)
-    if (parsed.record.state === 'stop-unconfirmed-live' && receipt?.runSeq === parsed.record.runSeq &&
-        parsed.record.startedAt !== null && receipt.startedAt === parsed.record.startedAt) {
-      parsed.record.localExitSeq = receipt.runSeq
+    if (parsed.record.state === 'stop-unconfirmed-live' && parsed.record.startedAt && receipt?.startedAt === parsed.record.startedAt) {
+      parsed.record.localExitConfirmed = true
     }
     records.push(parsed.record)
   }
-  // 同一个工作区里同一个 configId 出现两条及以上:一整份坏(一条配置同时只该有一条记录;
-  // 不同工作区的同名配置是两条配置,各有一条记录不算损坏,r24 L665)
+  const conflict = configConflict(records)
+  if (conflict) return conflict
+  return { ok: true, records, dropped, droppedCount: dropped.length, missing: false }
+}
+
+// 读取与合并写入共用同一唯一性检查。两份单独有效的快照，合并后也可能冲突。
+export function configConflict(records) {
   const byConfig = new Map()
   for (const record of records) {
     const configId = typeof record.configId === 'string' && record.configId !== '' ? record.configId : null
@@ -91,7 +107,7 @@ export async function readRuns(dataDir) {
   if (conflicting.length > 0) {
     return { ok: false, reason: 'config-duplicate', detail: conflicting }
   }
-  return { ok: true, records, dropped, droppedCount: dropped.length, missing: false }
+  return null
 }
 
 // 原子写:先写临时文件再重命名,任何时刻磁盘上是完整旧内容或完整新内容。
@@ -99,9 +115,13 @@ export async function writeRuns(dataDir, records, signal) {
   const file = runsPathOf(dataDir)
   await mkdir(dirname(file), { recursive: true })
   const payload = { version: RUNS_VERSION, runs: records.map(recordToDisk) }
+  const containerLogs = records.filter(record => record.containerLogType)
+  if (containerLogs.length) payload.containerLogs = containerLogs.map(({ runId, runSeq, startedAt, containerLogType: type, containerLogInData }) => ({
+    runId, runSeq, startedAt, type, ...(containerLogInData ? { inData: true } : {}),
+  }))
   const localExits = records.filter(record => record.state === 'stop-unconfirmed-live' &&
-    record.startedAt && record.localExitSeq === record.runSeq)
-  if (localExits.length) payload.localExits = localExits.map(({ runId, runSeq, startedAt }) => ({ runId, runSeq, startedAt }))
+    record.startedAt && record.localExitConfirmed === true)
+  if (localExits.length) payload.localExits = localExits.map(({ runId, startedAt }) => ({ runId, startedAt }))
   const text = `${JSON.stringify(payload, null, 2)}\n`
   const tmp = `${file}.${randomUUID()}.tmp`
   try {

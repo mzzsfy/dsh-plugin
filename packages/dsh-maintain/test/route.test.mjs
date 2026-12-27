@@ -1281,6 +1281,7 @@ test('冷安全模式：预检预览所有可禁用第三方，包括已明确�
   assert.equal(statuses[COLD_NAMES.compatible], 'ok')
   assert.equal(statuses[COLD_NAMES.warn], 'warn')
   assert.equal(statuses[COLD_NAMES.block], 'block')
+  assert.equal(response.payload.pluginCompatibilityBlocked, false)
   assert.deepEqual(await snapshotPackageAssets(f.profileDir), before)
   await assert.rejects(lstat(f.record), { code: 'ENOENT' })
   assert.deepEqual(f.events, [])
@@ -1372,6 +1373,84 @@ test('冷安全模式：显式保留的硬不兼容项阻断预检和受理', as
   assert.equal(denied.status, 409)
   assert.deepEqual(denied.payload.incompatible.map(({ name }) => name), [COLD_NAMES.block])
   assert.equal(f.runManagedUpgrade.mock.callCount(), 0)
+})
+
+test('冷安全模式：强制安装开关忽略保留项兼容阻断并继续提交', { timeout: COLD_TEST_TIMEOUT_MS }, async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const f = await makeColdUpgrade(t, { blockedRetained: [COLD_NAMES.protected] })
+  const request = { ...COLD_REQUEST, ignorePluginBlocks: true }
+  const preview = await post(f.routes, '/api/maintain/preflight', request)
+  assert.equal(preview.status, 200)
+  assert.equal(preview.payload.ok, true)
+  assert.equal(preview.payload.pluginBlocksIgnored, true)
+  assert.deepEqual(preview.payload.safeMode.ignoredIncompatible, [COLD_NAMES.protected])
+  assert.equal(typeof preview.payload.safeMode.fingerprint, 'string')
+  const denied = await post(f.routes, '/api/maintain/upgrade', COLD_REQUEST)
+  assert.equal(denied.status, 409)
+  assert.match(denied.payload.error, new RegExp(COLD_NAMES.protected))
+  assert.equal(f.runManagedUpgrade.mock.callCount(), 0)
+  try {
+    const accepted = await post(f.routes, '/api/maintain/upgrade', { ...request, safeModeFingerprint: preview.payload.safeMode.fingerprint })
+    assert.equal(accepted.status, 200, accepted.payload.error)
+    f.startRunner.resolve()
+    await f.enteredPreparation.promise
+  } finally { f.finishPreparation.resolve() }
+  const result = await waitForColdResult(f)
+  assert.equal(result.switched, true, result.error)
+  assert.deepEqual((await f.readJson(f.manifest)).dsh.profile.bundles, COLD_RETAINED)
+  t.mock.timers.tick(RESTART_DELAY_MS + 1)
+  await f.exit.promise
+  await f.unlocked
+})
+
+test('忽略插件兼容阻断开关必须是布尔值或缺省', async () => {
+  const { routes } = makeCtx({
+    services: IDLE_SERVICES,
+    dependencies: DEPS({ runManagedUpgrade: makeRunnerStub() }),
+  })
+  for (const path of ['/api/maintain/preflight', '/api/maintain/upgrade']) {
+    for (const ignorePluginBlocks of [null, 'yes', 1]) {
+      const response = await post(routes, path, { targetVersion: '9.9.9', ignorePluginBlocks })
+      assert.equal(response.status, 400, path + ' ' + String(ignorePluginBlocks))
+      assert.match(response.payload.error, /ignorePluginBlocks/)
+    }
+  }
+})
+
+test('普通升级：强制安装开关只放行插件兼容阻断，仍拒绝环境阻断', async () => {
+  const runner = makeRunnerStub()
+  const blocked = {
+    ...PREFLIGHT_OK,
+    ok: false,
+    pluginSummary: { block: 1, warn: 0, ok: 0, total: 1 },
+    plugins: [{ name: '@scope/a', version: '1.0.0', status: 'block', reasons: ['不兼容'] }],
+  }
+  const { routes } = makeCtx({
+    services: IDLE_SERVICES,
+    dependencies: DEPS({ runManagedUpgrade: runner, runPreflight: async () => blocked }),
+  })
+  const normal = await post(routes, '/api/maintain/preflight', { targetVersion: '9.9.9' })
+  assert.equal(normal.payload.ok, false)
+  const forced = await post(routes, '/api/maintain/preflight', { targetVersion: '9.9.9', ignorePluginBlocks: true })
+  assert.equal(forced.payload.ok, true)
+  assert.equal(forced.payload.pluginBlocksIgnored, true)
+  const accepted = await post(routes, '/api/maintain/upgrade', { targetVersion: '9.9.9', ignorePluginBlocks: true })
+  assert.equal(accepted.status, 200)
+  assert.equal(runner.calls.length, 1)
+
+  const env = makeCtx({
+    services: IDLE_SERVICES,
+    dependencies: DEPS({
+      runManagedUpgrade: makeRunnerStub(),
+      runPreflight: async () => ({ ok: false, environmentOk: false, checks: [{ id: 'disk', label: '磁盘空间', status: 'block' }] }),
+    }),
+  })
+  const envPreview = await post(env.routes, '/api/maintain/preflight', { targetVersion: '9.9.9', ignorePluginBlocks: true })
+  assert.equal(envPreview.payload.ok, false)
+  const envDenied = await post(env.routes, '/api/maintain/upgrade', { targetVersion: '9.9.9', ignorePluginBlocks: true })
+  assert.equal(envDenied.status, 409)
+  assert.match(envDenied.payload.error, /环境检查未通过/)
+  assert.equal(env.routes.size > 0, true)
 })
 
 test('冷安全模式：指纹绑定显式选择及其来源，受理拒绝替换请求', async (t) => {

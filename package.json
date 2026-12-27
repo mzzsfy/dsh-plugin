@@ -32,12 +32,17 @@
     "@deepseek-ai/schemastery": "3.18.4",
     "croner": "^10.0.1",
     "lightweight-charts": "^5.2.1",
+    "lmfpd-sdk": "^0.2.2",
     "playwright": "1.63.0",
+    "semver": "^7.8.6",
     "ssh2": "^1.17.0",
+    "undici": "^8.12.3",
     "ws": "^8.22.0",
     "zod": "4.6.6"
   },
   "devDependencies": {
+    "@xterm/addon-serialize": "0.14.0",
+    "@xterm/headless": "6.0.0",
     "esbuild": "0.28.2",
     "js-yaml": "^4.3.2",
     "jsdom": "26.1.0",

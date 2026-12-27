@@ -1,10 +1,10 @@
 // 列表区的文案与派生形态(需求第 2 节、第 6 节)。
 //
 // 这里只做「输入状态 → 显示什么」的纯转换,不碰 React、不发请求:
-//   分组头标题两个数的四格写法、同名工作区的最短路径后缀、行上的徽章辅助标记、
+//   同名工作区的最短路径后缀、行上的徽章辅助标记、
 //   无记录配置的占位记录形态、写盘失败的回滚提示。
 
-import { auxiliaryMarkOf, badgeOf, hasFailureMark } from '../lib/state.mjs'
+import { auxiliaryMarkOf, badgeOf, hasFailureMark, isNormalStop } from '../lib/state.mjs'
 
 // 无记录配置在列表里的占位记录前缀:它只用来做行键,不是真 runId(r24 L370)
 export const IDLE_PREFIX = 'idle:'
@@ -37,10 +37,8 @@ export function idleRowOf(config) {
 // r24 正文写了措辞的一律照抄;没写措辞的按同一句式补齐,集中在这一张表里改
 export const listText = Object.freeze({
   showHidden: '显示全部隐藏配置',
-  showStopped: '显示已停止',
-  stoppedGroups: (count) => `还有 ${count} 个工作区已全部停止`,
-  // 收纳条展开之后它自己变成「收起」
-  collapseZeroedGroups: '收起',
+  ephemeral: '临时',
+  clearDeletedUnavailable: '已删除配置的记录尚未确认结束，暂无可清理记录',
   expand: '展开',
   collapse: '收起',
   menu: Object.freeze({
@@ -53,8 +51,11 @@ export const listText = Object.freeze({
     interruptPrepare: '中断准备',
     cancelRestart: '取消重启',
     clear: '彻底清空日志',
+    clearOnce: '清理日志',
+    clearDeleted: '清理已删除配置',
     abandon: '放弃确认',
     retryCleanup: '重试清理',
+    editConfig: '编辑配置',
     hide: '隐藏',
     removeEmptyGroup: '移除空分组',
     manageGroup: '移到分组',
@@ -71,9 +72,17 @@ export const listText = Object.freeze({
   removeGroupConfirm: (name) => `移除空分组「${name}」？`,
   removeGroupUnavailable: '这个分组里还有配置，不能移除',
   clearConfirm: (label) => `彻底清空「${label}」的日志？`,
+  clearOnceConfirm: (label) => `清理「${label}」的日志？`,
+  clearOnceWarning: '临时任务和原始日志文件将同时删除，不可恢复。',
   // 第 3 节:清理同时删日志文件,二次确认要写明不可恢复;没通过过清空点的那一档多一句
   clearConfirmLogFile: '运行记录和原始日志文件将被删除，不可恢复。',
   clearConfirmPrevious: '该文件是上一轮运行留下的内容',
+  clearDeletedConfirm: (count) => `清理当前工作区中 ${count} 条已删除配置的运行记录？`,
+  clearDeletedTitle: (count) => `清理当前工作区中 ${count} 条已删除配置的记录和日志`,
+  clearDeletedRemaining: (count) => `另有 ${count} 条已删除配置的记录尚未确认结束，不会被清理。`,
+  clearDeletedBusy: '正在处理',
+  clearDeletedSwitched: '工作区已切换，请重新选择要清理的已删除配置',
+  clearDeletedStateChanged: '已删除配置的状态已变化，未执行清理，请重新选择要清理的记录',
   // 第 2 节:写盘失败时该次操作回滚,列表区显示「本次操作已撤销」和原因
   undo: (reason) => `本次操作已撤销：${reason}`,
 })
@@ -98,6 +107,29 @@ export function undoTextOf(result) {
   return reason ?? '配置文件写入失败'
 }
 
+export function cleanupFailureReason(result) {
+  let reason = null
+  if (result?.code === 'network') reason = '网络连接失败，请重新加载工作区确认结果'
+  else if (result?.code === 'http') reason = `服务端返回 HTTP ${result.status}`
+  else if (result?.code === 'store/corrupted') reason = '运行记录文件损坏'
+  else if (result?.code === 'config/corrupted') reason = '配置读取损坏'
+  else if (result?.code === 'state/read-failed') reason = '工作区状态读取失败，请重新加载后再试'
+  else if (result?.reason === 'log-remove-failed') reason = '原始日志文件删除失败'
+  else if (result?.reason === 'write-failed') reason = '运行记录文件写入失败'
+  else if (result?.reason === 'not-clearable') reason = '记录状态已变化，不能清理'
+  else if (typeof result?.reason === 'string' && result.reason !== '') reason = result.reason
+  else if (typeof result?.code === 'string' && result.code !== '') reason = result.code
+  return reason ?? '未知原因'
+}
+
+// 批量清理的失败提示:说明已清理多少条,以及一条可理解的失败原因
+export function clearDeletedFailureText({ cleared = 0, failed = 0, result = null }) {
+  const reason = cleanupFailureReason(result)
+  return cleared > 0
+    ? `已清理 ${cleared} 条已删除配置的记录，${failed} 条清理失败（${reason}）。`
+    : `清理已删除配置失败：${failed} 条未清理（${reason}）。`
+}
+
 const BADGE_WORD = Object.freeze({ 准备中: '准备中', 运行中: '运行中', 已停止: '已停止' })
 
 // 徽章配色:三种徽章各自的点色名(配色由面板的样式表给)
@@ -107,6 +139,9 @@ const BADGE_CLASS_OF = Object.freeze({
   已停止: 'rd-badge--stopped',
 })
 
+// 正常停止沿用已停止徽章,额外标记为灰色实心点;失败与停止清理未确认保持异常色。
+const NORMAL_STOP_BADGE_CLASS = 'rd-badge--normal-stop'
+
 export function badgeClassOfRun(state) {
   let badge = null
   try {
@@ -114,12 +149,14 @@ export function badgeClassOfRun(state) {
   } catch {
     return ''
   }
-  return BADGE_CLASS_OF[badge] ?? ''
+  const base = BADGE_CLASS_OF[badge] ?? ''
+  return base !== '' && isNormalStop(state) === true ? `${base} ${NORMAL_STOP_BADGE_CLASS}` : base
 }
 
 // 行上的徽章文字:徽章名,未确认态与停止处理中带上那句辅助标记(r24 L524)。
 // 状态认不出时返回 null(显示判定另有兜底)
 export function badgeTextOfRun(state) {
+  if (state === 'stop-unconfirmed-live') return auxiliaryMarkOf(state)
   let badge = null
   try {
     badge = badgeOf(state)
@@ -142,28 +179,6 @@ const FAILURE_TEXT = Object.freeze({
 
 export const failureTitleOf = (state) =>
   state !== undefined && state !== null && hasFailureMark(state) ? FAILURE_TEXT[state] ?? '运行失败' : null
-
-// 其他工作区分组头的两个数(r24 L86):运行数只数 running,待确认数数两种未确认态。
-// 临时显示的行不计入,所以调用方只传入按可见性总表会作为普通行出现的记录
-export function otherWorkspaceCounts(records) {
-  let running = 0
-  let pending = 0
-  for (const record of records ?? []) {
-    if (record?.state === 'running') running += 1
-    else if (record?.state === 'stop-unconfirmed-live' || record?.state === 'stop-unconfirmed-cleanup') pending += 1
-  }
-  return { running, pending }
-}
-
-// 分组头标题的四格写法(r24 L86):两个数按零与非零组合成四种,都为 0 时只有名字
-export function otherWorkspaceTitle(name, counts) {
-  const running = counts?.running ?? 0
-  const pending = counts?.pending ?? 0
-  if (running > 0 && pending > 0) return `${name}，${running} 个运行中，${pending} 个待确认`
-  if (running > 0) return `${name}，${running} 个运行中`
-  if (pending > 0) return `${name}，${pending} 个待确认`
-  return name
-}
 
 // 路径分段:两种分隔符都算,盘符与空段在规整时去掉
 export function pathSegments(path) {
@@ -192,9 +207,13 @@ export function otherWorkspaceSuffixes(workspaces) {
     for (let take = 1; take <= depth; take += 1) {
       const suffixes = remainders.map((segments) => segments.slice(Math.max(0, segments.length - take)).join('/'))
       if (new Set(suffixes).size === remainders.length) {
-        items.forEach((item, index) => out.set(item.path, suffixes[index]))
+        items.forEach((item, index) => out.set(item.path, suffixes[index] || item.path))
         break
       }
+    }
+    // 仅盘符不同、或同一父目录内使用相同别名，父目录后缀无法消歧。
+    if (!out.has(items[0].path)) {
+      for (const item of items) out.set(item.path, item.path)
     }
   }
   return out

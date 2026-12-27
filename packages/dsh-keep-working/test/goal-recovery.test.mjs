@@ -45,9 +45,9 @@ const queuedMessage = (seq, text = '排队消息') => ({
 
 /**
  * 最小宿主:真实扫描入口、持久层观察、目标服务记录与可物化的空闲 agent。
- * sent 记录每次投递尝试(抛错前也计,用于断言不重发);goalWrites 只记目标写操作。
+ * sent 记录每次投递尝试(抛错前也计);goalReads 记录读取时已有的投递次数。
  */
-function stubHost({ records, goalsView, noGoalsService = false, goalFaults = {}, sendFault, onSend } = {}) {
+function stubHost({ records, goalsView, noGoalsService = false, goalReadFault, sendFault } = {}) {
   const sent = []
   const goalReads = []
   const goalWrites = []
@@ -55,25 +55,21 @@ function stubHost({ records, goalsView, noGoalsService = false, goalFaults = {},
   const agents = new Map()
   const find = (id) => records.find((item) => item.header.id === id)
   const service = noGoalsService ? undefined : {
-    get: (agent) => {
-      goalReads.push(agent)
-      if (goalFaults.get) throw goalFaults.get
+    get: () => {
+      goalReads.push(sent.length)
+      if (goalReadFault) throw goalReadFault
       return goalsView
     },
-    resume: (agent, ref) => {
-      goalWrites.push({ operation: 'resume', agent, ref })
-      if (goalFaults.resume) throw goalFaults.resume
-    },
-    create: () => goalWrites.push({ operation: 'create' }),
-    edit: () => goalWrites.push({ operation: 'edit' }),
-    clear: () => goalWrites.push({ operation: 'clear' }),
+    resume: () => goalWrites.push('resume'),
+    create: () => goalWrites.push('create'),
+    edit: () => goalWrites.push('edit'),
+    clear: () => goalWrites.push('clear'),
   }
   const agentsService = {
     get: (id) => agents.get(id),
     resume: async ({ resumeSessionId }) => {
       const record = find(resumeSessionId)
       const deliver = (via) => (message) => {
-        onSend?.(via)
         sent.push({ id: resumeSessionId, via, message })
         if (sendFault) throw sendFault
       }
@@ -127,7 +123,7 @@ test('恢复边界:异常终态、宿主级取消与未闭合算边界,人的停
   }
   assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'aborted', reason: { kind: 'disposed' } })), true)
   assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'aborted', reason: { kind: 'parent' } })), true)
-  assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'aborted' })), true, '识别不出的取消按宿主级')
+  assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'aborted' })), false, '缺原因不得授权恢复')
   assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'aborted', reason: { kind: 'user' } })), false)
   assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'completed' })), false)
   assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'forked' })), false)
@@ -286,19 +282,19 @@ test('冷扫 active：物化核实真人积压，实时队列不匹配时不发�
   assert.deepEqual(events.at(-1).data.inserted, [original])
 })
 
-test('冷扫 live 优先:live 视图覆盖折叠相位,决定补发与是否恢复目标', async () => {
-  const toActive = [turnStart(1), goalChange(2, 'paused'), turnEnd(3, { kind: 'interrupted' })]
+test('冷扫 live 优先:物化后只读当前相位复判补发资格', async () => {
+  const toActive = [turnStart(1), goalChange(2, 'paused'), turnEnd(3, { kind: 'completed' })]
   const h1 = stubHost({ records: [{ header: { id: 's1' }, events: toActive }], goalsView: ACTIVE_VIEW })
   await scan(h1)
-  assert.equal(h1.sent.length, 1, '折叠 paused,live active: 照常补发')
+  assert.equal(h1.agents.size, 1, '折叠 paused: 空回合进入物化')
+  assert.equal(h1.sent.length, 0, 'live active: 正常收尾交给目标驱动')
   assert.deepEqual(h1.goalWrites, [], 'live active 不写目标')
 
   const toPaused = [turnStart(1), goalChange(2, 'active'), turnEnd(3, { kind: 'interrupted' })]
   const h2 = stubHost({ records: [{ header: { id: 's1' }, events: toPaused }], goalsView: PAUSED_VIEW })
   await scan(h2)
   assert.equal(h2.sent.length, 1, '折叠 active,live paused: 照常补发')
-  assert.equal(h2.goalWrites.length, 1, '按当前 paused 相位恢复')
-  assert.deepEqual(h2.goalWrites[0].ref, { id: 'g1', revision: 5 })
+  assert.deepEqual(h2.goalWrites, [], 'live paused 不写目标')
 })
 
 test('冷扫 live 优先:折叠无目标而 live 已挂 active,失败回合末标不拦补发', async () => {
@@ -312,22 +308,22 @@ test('冷扫 live 优先:折叠无目标而 live 已挂 active,失败回合末�
 })
 
 test('冷扫目标切换:末次 goal/change 决定相位,clear 后按普通规则', async () => {
-  const switched = [turnStart(1), goalChange(2, 'active'), goalChange(3, 'paused'), turnEnd(4, { kind: 'interrupted' })]
-  const h1 = stubHost({ records: [{ header: { id: 's1' }, events: switched }], goalsView: PAUSED_VIEW })
+  const switched = [turnStart(1), goalChange(2, 'active'), goalChange(3, 'paused'), turnEnd(4, { kind: 'completed' })]
+  const h1 = stubHost({ records: [{ header: { id: 's1' }, events: switched }] })
   await scan(h1)
   assert.equal(h1.sent.length, 1)
-  assert.equal(h1.goalWrites.length, 1, '切换后的 paused 相位参与发送后恢复')
-  assert.deepEqual(h1.goalWrites[0].ref, { id: 'g1', revision: 5 })
+  assert.match(h1.sent[0].message.content[0].text, /没有可见输出/, '切换到 paused 后按普通空回合补发')
+  assert.deepEqual(h1.goalWrites, [])
 
-  const cleared = [turnStart(1), goalChange(2, 'active'), goalClear(3), turnEnd(4, { kind: 'interrupted' })]
+  const cleared = [turnStart(1), goalChange(2, 'active'), goalClear(3), turnEnd(4, { kind: 'completed' })]
   const h2 = stubHost({ records: [{ header: { id: 's1' }, events: cleared }], goalsView: undefined })
   await scan(h2)
   assert.equal(h2.sent.length, 1, 'clear 后无目标按普通规则补发')
-  assert.match(h2.sent[0].message.content[0].text, /dsh已重启/)
+  assert.match(h2.sent[0].message.content[0].text, /没有可见输出/)
   assert.deepEqual(h2.goalWrites, [])
 })
 
-test('冷扫非 active:无目标普通规则,paused 发送后恢复,其余相位零目标写', async () => {
+test('冷扫非 active:按普通规则裁决,所有相位零目标写', async () => {
   const views = {
     paused: PAUSED_VIEW,
     blocked: { id: 'g1', revision: 5, phase: 'blocked' },
@@ -341,25 +337,23 @@ test('冷扫非 active:无目标普通规则,paused 发送后恢复,其余相位
       const result = await scan(h)
       return { h, result }
     }
-    const expectedWrites = phase === 'paused' ? 1 : 0
     {
       const { h, result } = await run([turnEnd(3, { kind: 'interrupted' })])
       assert.equal(result.resumed, 1, `${phase}/interrupted`)
       assert.match(h.sent[0].message.content[0].text, /dsh已重启/, `${phase}/interrupted`)
-      assert.equal(h.goalWrites.length, expectedWrites, `${phase}/interrupted 目标写`)
-      if (expectedWrites === 1) assert.deepEqual(h.goalWrites[0].ref, { id: 'g1', revision: 5 })
+      assert.deepEqual(h.goalWrites, [], `${phase}/interrupted 目标写`)
     }
     {
       const { h } = await run([turnEnd(3, { kind: 'error' })])
       assert.equal(h.sent.length, 1, `${phase}/error`)
       assert.match(h.sent[0].message.content[0].text, /dsh已重启/, `${phase}/error`)
-      assert.equal(h.goalWrites.length, expectedWrites, `${phase}/error 目标写`)
+      assert.deepEqual(h.goalWrites, [], `${phase}/error 目标写`)
     }
     {
       const { h, result } = await run([assistantAt(3, '   '), turnEnd(4, { kind: 'completed' })])
       assert.equal(result.resumed, 1, `${phase}/空回合`)
       assert.match(h.sent[0].message.content[0].text, /没有可见输出/, `${phase}/空回合`)
-      assert.equal(h.goalWrites.length, expectedWrites, `${phase}/空回合 目标写`)
+      assert.deepEqual(h.goalWrites, [], `${phase}/空回合 目标写`)
     }
     for (const [label, tail] of [
       ['可见回答', [assistantAt(3, '正常交代'), turnEnd(4, { kind: 'completed' })]],
@@ -388,29 +382,29 @@ test('冷扫非 active:无目标普通规则,paused 发送后恢复,其余相位
   assert.equal(silentOff.sent.length, 0, 'resumeSilentTurns 关闭时空回合不补')
 })
 
-test('发送后恢复:双开且当前 paused 才按最新 id revision resume', async () => {
-  for (const [label, overrides, expected] of [
-    ['双开', {}, 1],
-    ['关闭恢复目标', { resumeGoals: false }, 0],
-    ['关闭恢复暂停目标', { resumePausedGoals: false }, 0],
-    ['双关', { resumeGoals: false, resumePausedGoals: false }, 0],
+test('冷扫 paused：目标恢复开关不影响消息投递，投递后不再读写目标', async () => {
+  for (const [label, overrides] of [
+    ['双开', {}],
+    ['关闭恢复目标', { resumeGoals: false }],
+    ['关闭恢复暂停目标', { resumePausedGoals: false }],
+    ['双关', { resumeGoals: false, resumePausedGoals: false }],
   ]) {
     const events = [turnStart(1), goalChange(2, 'paused'), turnEnd(3, { kind: 'interrupted' })]
     const h = stubHost({ records: [{ header: { id: 's1' }, events }], goalsView: PAUSED_VIEW })
     await scan(h, { overrides })
     assert.equal(h.sent.length, 1, `${label}: 发送不受开关影响`)
-    assert.equal(h.goalWrites.length, expected, label)
-    if (expected === 1) assert.deepEqual(h.goalWrites[0].ref, { id: 'g1', revision: 5 }, `${label}: 只交 id 和 revision`)
+    assert.ok(h.goalReads.length > 0 && h.goalReads.every(count => count === 0), `${label}: 仅投递前读取目标`)
+    assert.deepEqual(h.goalWrites, [], label)
   }
 })
 
 test('冷扫无 goals 服务:事件折叠回退裁决,发送零目标写', async () => {
-  const normal = [turnStart(1), goalChange(2, 'active'), assistantAt(3, '正常交代'), turnEnd(4, { kind: 'completed' })]
+  const normal = [turnStart(1), goalChange(2, 'active'), turnEnd(3, { kind: 'completed' })]
   const h1 = stubHost({ records: [{ header: { id: 's1' }, events: normal }], noGoalsService: true })
   await scan(h1)
   assert.equal(h1.sent.length, 0, 'active 折叠视图正常收尾静默')
 
-  const anomaly = [turnStart(1), goalChange(2, 'active'), turnEnd(3, { kind: 'error' })]
+  const anomaly = [turnStart(1), goalChange(2, 'active'), doneLine(3), turnEnd(4, { kind: 'error' })]
   const h2 = stubHost({ records: [{ header: { id: 's1' }, events: anomaly }], noGoalsService: true })
   const result = await scan(h2)
   assert.equal(result.resumed, 1, 'active 折叠异常补发')
@@ -441,8 +435,7 @@ test('跨代接管:队列输入直接跳过,非 active 无队列重放尾态投�
   assert.equal(h2.sent.length, 1)
   assert.equal(h2.sent[0].via, 'followup')
   assert.match(h2.sent[0].message.content[0].text, /dsh已重启/, '重放尾态取代陈旧 goal 裁决')
-  assert.equal(h2.goalWrites.length, 1)
-  assert.deepEqual(h2.goalWrites[0].ref, { id: 'g1', revision: 5 })
+  assert.deepEqual(h2.goalWrites, [], '接管只补发消息')
 })
 
 test('投递故障:发送抛错由扫描捕获保留重试,无重发无目标写', async () => {
@@ -471,42 +464,15 @@ test('跨代接管:发送抛错保留条目重试,本轮不再投第二次', asy
   assert.deepEqual(h.goalWrites, [])
 })
 
-test('发送后目标故障:读取或恢复抛错只告警,消息不重发', async () => {
-  const events = [turnStart(1), goalChange(2, 'paused'), turnEnd(3, { kind: 'interrupted' })]
-  const h1 = stubHost({
-    records: [{ header: { id: 's1' }, events }],
-    goalsView: PAUSED_VIEW,
-    goalFaults: { get: new Error('目标读取失败') },
-  })
-  const result1 = await scan(h1)
-  assert.equal(result1.resumed, 1, 'get 抛错: 消息已发出')
-  assert.equal(h1.sent.length, 1)
-  assert.deepEqual(h1.goalWrites, [])
-  assert.equal(h1.warnings.length, 1, '仅发送后复核告警一次')
-  assert.match(h1.warnings[0], /目标读取失败/)
-
-  const h2 = stubHost({
-    records: [{ header: { id: 's1' }, events }],
-    goalsView: PAUSED_VIEW,
-    goalFaults: { resume: new Error('GOAL_INVALID_TRANSITION') },
-  })
-  await scan(h2)
-  assert.equal(h2.sent.length, 1, 'resume 抛错不重发')
-  assert.equal(h2.goalWrites.length, 1, '恢复尝试已记录')
-  assert.match(h2.warnings[0], /GOAL_INVALID_TRANSITION/)
-})
-
-test('发送顺序:先投递后复核目标,写目标在发送成功之后', async () => {
-  const events = [turnStart(1), goalChange(2, 'paused'), turnEnd(3, { kind: 'interrupted' })]
-  let writesAtSend
+test('冷扫 live 目标读取抛错：回退到事件折叠的 active 判定，只补发一次', async () => {
+  const events = [turnStart(1), goalChange(2, 'active'), doneLine(3), turnEnd(4, { kind: 'error' })]
   const h = stubHost({
     records: [{ header: { id: 's1' }, events }],
-    goalsView: PAUSED_VIEW,
-    onSend: () => { writesAtSend = h.goalWrites.length },
+    goalReadFault: new Error('目标读取失败'),
   })
-  await scan(h)
-  assert.equal(h.sent[0].via, 'followup')
-  assert.equal(writesAtSend, 0, '发送时目标尚未写')
-  assert.equal(h.goalWrites.length, 1, '发送成功后按 paused 相位恢复')
-  assert.deepEqual(h.goalWrites[0].ref, { id: 'g1', revision: 5 })
+  const result = await scan(h)
+  assert.equal(result.resumed, 1)
+  assert.deepEqual(h.sent.map(item => item.via), ['followup'])
+  assert.ok(h.goalReads.length > 0 && h.goalReads.every(count => count === 0), '仅投递前尝试读取')
+  assert.deepEqual(h.goalWrites, [])
 })

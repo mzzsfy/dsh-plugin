@@ -2,6 +2,7 @@
 // 脚本仍是同一类,按形态二选一:脚本文本 {command} 或脚本文件 {file, interpreter, interpreterArgs, args}。
 // 只画状态、把编辑回传为 onEdit({ hooks }),不写盘、不执行。
 import { formatArguments, parseArguments } from './model/argument-line.js'
+import { useDraftSort } from './client-draft-sort.js'
 
 const HOOK_OPTIONS = Object.freeze([
   { id: 'build', label: '构建' },
@@ -24,8 +25,10 @@ const STYLE = `
 .rd-hooks__kind-option{text-align:left;padding:6px 10px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:inherit;cursor:pointer}
 .rd-hooks__kind-option:hover:enabled{background:var(--dsw-alias-interactive-bg-hover)}
 .rd-hooks__kind-option:disabled{opacity:0.5;cursor:not-allowed}
-.rd-hooks__list{display:flex;flex-direction:column;gap:2px}
-.rd-hooks__row{display:flex;align-items:center;gap:8px;min-height:32px;padding:4px 8px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:inherit;cursor:pointer;text-align:left}
+.rd-hooks__list{display:flex;flex-direction:column}
+.rd-hooks__list>.rd-sort-item{display:flex;align-items:center;min-width:0}
+.rd-hooks__list>.rd-sort-item:not(:last-child){padding-bottom:2px}
+.rd-hooks__row{display:flex;flex:1;min-width:0;align-items:center;gap:8px;min-height:32px;padding:4px 8px;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:inherit;cursor:pointer;text-align:left}
 .rd-hooks__row:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .rd-hooks__row--selected{background:color-mix(in srgb,var(--dsw-alias-brand-primary) 12%,transparent)}
 .rd-hooks__order{min-width:16px;color:var(--dsw-alias-label-tertiary)}
@@ -44,8 +47,6 @@ const STYLE = `
 .rd-hooks__form-option input{margin:0}
 `
 
-// 脚本形态由字段决定:带文件字段是脚本文件,否则是脚本文本(沿用旧 {command})。
-// 脚本形态由字段决定:带文件字段是脚本文件,否则是脚本文本(沿用旧 {command})。
 const scriptFormOf = (item) => (typeof item.file === 'string' ? 'file' : 'text')
 const stringListOf = (value) => (Array.isArray(value) ? value.filter((entry) => typeof entry === 'string') : [])
 // 文本脚本只写 {command};文件脚本只写文件四字段。
@@ -66,18 +67,8 @@ function isHook(value) {
   return false
 }
 
-// 缺省列表由旧字段按序转换:build 一步,再是 beforeRun 的每个字符串。
 export function hooksOfDraft(draft) {
-  if (Array.isArray(draft?.hooks)) return draft.hooks.filter(isHook)
-  const list = []
-  if (draft?.build) list.push({ kind: 'build' })
-  const beforeRun = draft?.beforeRun
-  if (Array.isArray(beforeRun)) {
-    for (const command of beforeRun) {
-      if (typeof command === 'string') list.push({ kind: 'script', command })
-    }
-  }
-  return list
+  return Array.isArray(draft?.hooks) ? draft.hooks.filter(isHook) : []
 }
 
 function hasBuild(list) {
@@ -89,12 +80,6 @@ function configName(configs, configId) {
   return found?.label?.trim() || found?.name?.trim() || ''
 }
 
-function buildReason({ list, profile, buildEditor }) {
-  if (hasBuild(list)) return '已包含构建步骤'
-  if (!profile?.build && !buildEditor) return '当前 SDK 没有构建能力'
-  return undefined
-}
-
 export function createRunHooks({ h, hooks, toolIcon }) {
   const styleNode = () => h('style', {
     key: 'style',
@@ -104,7 +89,7 @@ export function createRunHooks({ h, hooks, toolIcon }) {
   const icon = (name, fallback) => toolIcon?.(name) ?? fallback
   // 参数输入保留输入原文(含尾随空格与未闭合引号),失焦后再按规范格式回显。
   // 定义在 createRunHooks 闭包里,组件类型稳定,不会按键重挂导致失焦。
-  function ArgumentsField({ field: fieldName, label: fieldLabel, value, disabled, serialize }) {
+  function ArgumentsField({ field: fieldName, label: fieldLabel, value, textProps, serialize }) {
     const [editing, setEditing] = hooks.useState(null)
     const formatted = formatArguments(value)
     const text = editing !== null && editing.formatted === formatted ? editing.text : formatted
@@ -115,7 +100,7 @@ export function createRunHooks({ h, hooks, toolIcon }) {
         className: 'rd-hooks__input',
         'data-hook-field': fieldName,
         value: text,
-        disabled,
+        ...textProps,
         spellCheck: false,
         placeholder: '空格分隔，双引号分组',
         onChange: (event) => {
@@ -126,7 +111,7 @@ export function createRunHooks({ h, hooks, toolIcon }) {
         onBlur: () => setEditing(null),
       }))
   }
-  return function RunHooks({ draft, configs, profile, onEdit, disabled, buildEditor }) {
+  return function RunHooks({ draft, configs, profile, onEdit, disabled, textProps = { disabled } }) {
     const list = hooksOfDraft(draft)
     const [selected, setSelected] = hooks.useState(null)
     const [editing, setEditing] = hooks.useState(null)
@@ -135,14 +120,14 @@ export function createRunHooks({ h, hooks, toolIcon }) {
     const editIndex = editing !== null && editing < list.length ? editing : null
     const emit = (next) => onEdit?.({ hooks: next })
     const selfId = draft?.configId
-    const buildDisabledReason = buildReason({ list, profile, buildEditor })
+    const buildDisabledReason = hasBuild(list) ? '已包含构建步骤' : undefined
 
     const add = (kind) => {
       setKindMenu(false)
       let item
       if (kind === 'build') {
         if (buildDisabledReason !== undefined) return
-        item = { kind: 'build' }
+        item = profile?.build ? { kind: 'build' } : { kind: 'build', command: '' }
       } else if (kind === 'reference') {
         item = { kind: 'reference', configId: '' }
       } else {
@@ -161,15 +146,20 @@ export function createRunHooks({ h, hooks, toolIcon }) {
       setEditing((prev) => (prev === null ? null : prev === index ? null : prev > index ? prev - 1 : prev))
       emit(list.filter((_, i) => i !== index))
     }
-    const move = (index, delta) => {
-      const target = index + delta
-      if (target < 0 || target >= list.length) return
-      const next = [...list]
-      ;[next[index], next[target]] = [next[target], next[index]]
-      setSelected(target)
-      setEditing((prev) => (prev === null ? null : prev === index ? target : prev === target ? index : prev))
+    const reorder = (next, from, to) => {
+      // 选中项和编辑项可以不同，且脚本内容允许重复，按位置而不是名称跟踪。
+      const follow = index => {
+        if (index === null) return null
+        if (index === from) return to
+        if (from < index && index <= to) return index - 1
+        if (to <= index && index < from) return index + 1
+        return index
+      }
+      setSelected(follow)
+      setEditing(follow)
       emit(next)
     }
+    const grip = useDraftSort({ h, hooks, draft, items: list, disabled, onSort: reorder })
 
     const optionDisabled = {
       build: buildDisabledReason !== undefined,
@@ -222,7 +212,7 @@ export function createRunHooks({ h, hooks, toolIcon }) {
     }
 
     const rowLabel = (item) => {
-      if (item.kind === 'build') return '构建'
+      if (item.kind === 'build') return Object.hasOwn(item, 'command') ? item.command || '请填写构建命令' : 'SDK 模板'
       if (item.kind === 'script') return scriptLabel(item)
       if (item.configId === '') return '引用另一运行配置'
       const missingName = configName(configs, item.configId)
@@ -231,33 +221,55 @@ export function createRunHooks({ h, hooks, toolIcon }) {
 
     const rows = list.length === 0
       ? [h('div', { key: 'empty', className: 'rd-hooks__empty' }, '启动前没有要运行的任务')]
-      : list.map((item, index) => h('button', {
-          key: `row-${index}`,
+      : list.map((item, index) => h('div', { key: `row-${index}`, role: 'listitem', className: 'rd-sort-item' },
+        grip(index, rowLabel(item)),
+        h('button', {
           type: 'button',
-          role: 'listitem',
           className: index === selectedIndex ? 'rd-hooks__row rd-hooks__row--selected' : 'rd-hooks__row',
           'data-hook-row': index,
           'data-hook-kind': item.kind,
           'aria-pressed': index === selectedIndex ? 'true' : 'false',
           onClick: () => {
             setSelected(index)
-            if (!Array.isArray(draft?.hooks)) setEditing(index)
+            if (textProps.readOnly) setEditing(index)
           },
         },
         h('span', { key: 'order', className: 'rd-hooks__order' }, String(index + 1)),
         h('span', { key: 'kind', className: 'rd-hooks__row-kind' }, KIND_LABEL[item.kind]),
         h('span', { key: 'label', className: 'rd-hooks__row-label' }, rowLabel(item)),
-      ))
+      )))
 
     let editor = null
     const item = editIndex === null ? null : list[editIndex]
     if (item?.kind === 'build') {
-      const legacyBuild = draft?.build
+      const custom = Object.hasOwn(item, 'command')
+      const update = (field, value) => {
+        const next = { ...item }
+        if (value === '' && field !== 'command') delete next[field]
+        else next[field] = value
+        replace(editIndex, next)
+      }
+      const input = (field, label, placeholder, type = 'text') => h('label', { key: field, className: 'rd-hooks__field' },
+        h('span', { className: 'rd-hooks__field-label' }, label),
+        h('input', {
+          ...textProps, className: 'rd-hooks__input', type, placeholder, 'data-hook-field': field,
+          value: item[field] ?? '', ...(type === 'number' && { min: 1, step: 1 }),
+          onChange: event => {
+            const value = event.currentTarget.value
+            update(field, value && type === 'number' ? Number(value) : value)
+          },
+        }))
       editor = h('div', { key: 'edi:b', className: 'rd-hooks__editor', 'data-hook-editor': 'build' },
-        h('div', { key: 'label', className: 'rd-hooks__editor-title' }, '构建'),
-        buildEditor === undefined || buildEditor === null
-          ? h('span', { key: 'note', className: 'rd-hooks__note' }, legacyBuild ? '构建设置沿用已有配置' : '构建设置沿用当前 SDK 的编译命令')
-          : buildEditor)
+        profile?.build || !custom ? h('div', { key: 'mode', className: 'rd-hooks__form', role: 'radiogroup', 'aria-label': '构建方式' },
+          [['template', 'SDK 模板'], ['custom', '自定义命令']].map(([value, text]) => h('label', { key: value, className: 'rd-hooks__form-option' },
+            h('input', { type: 'radio', name: 'rd-hooks-build-form', value, 'data-hook-field': 'buildForm', checked: custom === (value === 'custom'),
+              disabled: disabled || (value === 'template' && !profile?.build),
+              onChange: () => replace(editIndex, value === 'custom' ? { kind: 'build', command: '' } : { kind: 'build' }),
+            }), text))) : null,
+        custom ? input('command', '构建命令', '如 npm') : h('span', { className: 'rd-hooks__note' }, profile?.build ? '使用当前 SDK 的编译命令' : '当前模板不支持构建，请改用自定义命令或删除此步骤。'),
+        custom && h(ArgumentsField, { field: 'args', label: '构建参数', value: item.args ?? [], textProps, serialize: args => update('args', args.length ? args : '') }),
+        custom && input('cwd', '构建目录', '留空跟随运行目录'),
+        custom && input('timeoutMs', '构建超时（毫秒）', '正整数毫秒，留空用默认值', 'number'))
     } else if (item?.kind === 'reference') {
       editor = h('div', { key: 'edi:r', className: 'rd-hooks__editor', 'data-hook-editor': 'reference' },
         h('label', { key: 'label', className: 'rd-hooks__field' },
@@ -309,7 +321,7 @@ export function createRunHooks({ h, hooks, toolIcon }) {
                   className: 'rd-hooks__input',
                   'data-hook-field': 'file',
                   value: file,
-                  disabled,
+                  ...textProps,
                   spellCheck: false,
                   placeholder: '脚本文件路径',
                   onChange: (event) => filePatch({ file: event.currentTarget.value }),
@@ -321,7 +333,7 @@ export function createRunHooks({ h, hooks, toolIcon }) {
                   className: 'rd-hooks__input',
                   'data-hook-field': 'interpreter',
                   value: interpreter,
-                  disabled,
+                  ...textProps,
                   spellCheck: false,
                   placeholder: '必填:解释器路径',
                   onChange: (event) => filePatch({ interpreter: event.currentTarget.value }),
@@ -329,8 +341,8 @@ export function createRunHooks({ h, hooks, toolIcon }) {
                 interpreter.trim() === ''
                   ? h('span', { className: 'rd-hooks__field-error', 'data-hook-error': 'interpreter' }, '解释器路径必填')
                   : null),
-              h(ArgumentsField, { key: 'interpreterArgs', field: 'interpreterArgs', label: '解释器参数', value: interpreterArgs, disabled, serialize: (next) => filePatch({ interpreterArgs: next }) }),
-              h(ArgumentsField, { key: 'args', field: 'args', label: '脚本参数', value: args, disabled, serialize: (next) => filePatch({ args: next }) }),
+              h(ArgumentsField, { key: 'interpreterArgs', field: 'interpreterArgs', label: '解释器参数', value: interpreterArgs, textProps, serialize: (next) => filePatch({ interpreterArgs: next }) }),
+              h(ArgumentsField, { key: 'args', field: 'args', label: '脚本参数', value: args, textProps, serialize: (next) => filePatch({ args: next }) }),
             ]
           : h('label', { key: 'label', className: 'rd-hooks__field' },
               h('span', { className: 'rd-hooks__field-label' }, '脚本文本'),
@@ -339,7 +351,7 @@ export function createRunHooks({ h, hooks, toolIcon }) {
                 rows: 3,
                 'data-hook-field': 'command',
                 value: textOf(item.command),
-                disabled,
+                ...textProps,
                 spellCheck: false,
                 placeholder: '在当前运行目标中执行的脚本',
                 onChange: (event) => replace(editIndex, { ...scriptTextOf(item), command: event.currentTarget.value }),
@@ -377,24 +389,6 @@ export function createRunHooks({ h, hooks, toolIcon }) {
         disabled: disabled || selectedIndex === null,
         onClick: () => { if (selectedIndex !== null) remove(selectedIndex) },
       }, '删除'),
-      h('button', {
-        key: 'up',
-        type: 'button',
-        className: 'rd-button rd-hooks__up',
-        'data-hook-action': 'up',
-        'aria-label': '上移',
-        disabled: disabled || selectedIndex === null || selectedIndex === 0,
-        onClick: () => { if (selectedIndex !== null) move(selectedIndex, -1) },
-      }, '上移'),
-      h('button', {
-        key: 'down',
-        type: 'button',
-        className: 'rd-button rd-hooks__down',
-        'data-hook-action': 'down',
-        'aria-label': '下移',
-        disabled: disabled || selectedIndex === null || selectedIndex === list.length - 1,
-        onClick: () => { if (selectedIndex !== null) move(selectedIndex, 1) },
-      }, '下移'),
     ])
 
     const parts = [toolbar, h('div', { key: 'list', className: 'rd-hooks__list', role: 'list' }, rows)]

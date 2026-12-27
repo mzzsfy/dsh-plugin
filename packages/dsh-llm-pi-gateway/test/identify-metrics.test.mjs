@@ -22,6 +22,7 @@ function loadClient(React, fetchImpl) {
     React,
     document: globalThis.document,
     MutationObserver: globalThis.MutationObserver,
+    AbortSignal,
     fetch: fetchImpl,
     setTimeout, clearTimeout, setInterval, clearInterval, TextDecoder, TextEncoder,
   })
@@ -64,6 +65,59 @@ async function mountModal(React, ReactDOMClient, dom, fetchImpl) {
   await settleOnce(React)
   const identifyButton = () => [...container.querySelectorAll('tbody tr')][0].querySelector('td:last-child button')
   return { container, root, identifyButton }
+}
+
+async function resultCard(result) {
+  enableAct()
+  const React = loadReact()
+  const dom = installDom()
+  const { fetchImpl } = makeStub({ result })
+  try {
+    const { container, root, identifyButton } = await mountModal(React, loadReactDom(), dom, fetchImpl)
+    await React.act(async () => { identifyButton().click() })
+    await settleOnce(React)
+    const text = container.querySelector('[aria-label="模型识别结果"]').textContent
+    await React.act(async () => { root.unmount() })
+    return text
+  } finally {
+    dom.restore()
+    disableAct()
+  }
+}
+
+test('FP-01 三份有数字的回答全部未达标，响应不冒充可评分', async () => {
+  const samples = Array.from({ length: 3 }, () => ({ numbers: 199, expected_count: 300, textChars: 600, complete: false }))
+  const text = await resultCard({ decision: 'unscorable', predictionName: null, samples, error: '回答数字不足目标的三分之二' })
+  assert.match(text, /收到响应 3\/3.*可评分 0\/3/)
+  assert.match(text, /无法评分.*回答数字不足/)
+  assert.doesNotMatch(text, /条有效|已评分/)
+})
+
+test('FP-01 纯文字算响应，空回答不算，达标的截断样本仍可评分', async () => {
+  const samples = [
+    { numbers: 200, expected_count: 300, textChars: 640, complete: true, truncated: true },
+    { numbers: 0, expected_count: 300, textChars: 8, complete: false },
+    { numbers: 0, expected_count: 300, textChars: 0, complete: false, stopReason: 'timeout' },
+  ]
+  const text = await resultCard({ decision: 'partial', usedOutputs: 1, samples })
+  assert.match(text, /收到响应 2\/3.*可评分 1\/3/)
+  assert.match(text, /#1 200 个数字\(残缺\)/)
+  assert.match(text, /只能给出排名/)
+})
+
+test('FP-01 门槛上的三份回答均参与评分', async () => {
+  const samples = Array.from({ length: 3 }, () => ({ numbers: 200, expected_count: 300, textChars: 640, complete: true }))
+  const text = await resultCard({ decision: 'scored', usedOutputs: 3, samples })
+  assert.match(text, /收到响应 3\/3.*可评分 3\/3/)
+  assert.match(text, /最像：glm-5.3-flash/)
+})
+
+for (const [decision, predictionName] of [['not_model', '不像语言模型回答'], ['unscorable', '暂不可评分']]) {
+  test(`FP-02 ${decision} 的说明不是模型候选`, async () => {
+    const text = await resultCard({ decision, predictionName, evidence: { reason: '未生成排名' } })
+    assert.doesNotMatch(text, /最像：/)
+    assert.match(text, /未生成排名/)
+  })
 }
 
 test('结果卡展示首字延迟与平均吞吐,挑战框也带首字与吞吐', async () => {

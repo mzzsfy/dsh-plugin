@@ -3,8 +3,7 @@ import assert from 'node:assert/strict'
 import {
   createGoalGate,
   goalGateBlock,
-  markGoalFailure,
-  markGoalProgress,
+  markRecovery,
   producedEvidence,
   attemptsIn,
   messagesIn,
@@ -18,24 +17,20 @@ test('目标闸门:新会话不拦', () => {
   assert.equal(goalGateBlock(createGoalGate(), config), undefined)
 })
 
-test('目标闸门:连续零产出到顶才拦', () => {
+test('目标闸门:用完恢复次数才拦下一次', () => {
   const gate = createGoalGate()
-  markGoalFailure(gate)
-  markGoalFailure(gate)
-  assert.equal(goalGateBlock(gate, config), undefined, '未到上限继续重试')
-  markGoalFailure(gate)
+  for (let i = 0; i < 3; i++) {
+    assert.equal(goalGateBlock(gate, config), undefined, '未到上限继续重试')
+    markRecovery(gate)
+  }
   assert.equal(goalGateBlock(gate, config), '连续零产出')
 })
 
-test('目标闸门:有产出就清零,长任务不会因总量被挡', () => {
-  const gate = createGoalGate()
-  for (let round = 0; round < 20; round += 1) {
-    markGoalFailure(gate)
-    markGoalFailure(gate)
-    markGoalProgress(gate)
-    markGoalFailure(gate)
-  }
+test('目标闸门:接回待发项时只剩未用的恢复次数', () => {
+  const gate = createGoalGate(2)
   assert.equal(goalGateBlock(gate, config), undefined)
+  markRecovery(gate)
+  assert.equal(goalGateBlock(gate, config), '连续零产出')
 })
 
 const errorStream = [
@@ -136,6 +131,10 @@ test('产出口径:tool/call 算模型输出,tool/result 不算', () => {
   assert.equal(producedEvidence({ tailText: '', attempts: [errorStream], messages: messagesIn([toolCall]) }), true, 'usage/finish 流被 tool/call 证据覆盖后仍判有产出')
 })
 
-test('失败计数默认上限:maxGoalFailures 缺省为 3', () => {
-  assert.equal(resolveConfig().maxGoalFailures, 3)
+test('默认恢复四次，第五次才被拦截', () => {
+  const settings = resolveConfig()
+  const gate = createGoalGate(3)
+  assert.equal(goalGateBlock(gate, settings), undefined)
+  markRecovery(gate)
+  assert.equal(goalGateBlock(gate, settings), '连续零产出')
 })

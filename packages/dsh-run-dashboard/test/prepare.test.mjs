@@ -1,4 +1,4 @@
-// 准备阶段:build 与 beforeRun。用假宿主起真实进程,守的是顺序、失败归属与超时。
+// 准备阶段:用假宿主起本机夹具进程，守住有序步骤、失败归属与超时。
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { PassThrough } from 'node:stream'
 
 import { createFakeSubprocess } from './helpers/subprocess.mjs'
 import { createService } from '../src/lib/service.mjs'
@@ -50,6 +51,7 @@ const withService = async (fn, spawnWrap = (spec, fake) => fake.spawn(spec)) => 
     dataDir,
     spawnProcess: (spec) => spawnWrap(spec, fake),
     loadWorkspace: (ws) => store.read(ws),
+    workspaceStore: store,
     scanWorkspace: (ws) => store.scan(ws),
     inspectWorkspace: (ws) => store.inspect(ws),
     settingsStore,
@@ -69,7 +71,7 @@ const waitState = async (service, runId, wanted, timeoutMs = 20000) => {
   const deadline = Date.now() + timeoutMs
   let last = null
   while (Date.now() < deadline) {
-    last = service.recordOf(runId)?.state ?? null
+    last = service.runsState().runs.find(record => record.runId === runId)?.state ?? null
     if (list.includes(last)) return last
     await delay(50)
   }
@@ -91,12 +93,12 @@ test('ACC-WS-79 按运行记录读取单项显示字段，不返回命令及环�
     const reply = await service.readRunDisplay(runId)
     assert.equal(reply.ok, true)
     assert.ok(Number.isInteger(reply.config.order))
-    assert.deepEqual(reply.config, { configId, label: '显示名称', group: null, order: reply.config.order, hidden: false })
+    assert.deepEqual(reply.config, { configId, label: '显示名称', group: 'by-ai', order: reply.config.order, hidden: false })
     assert.deepEqual(await service.readRunDisplay('missing'), { ok: false, code: 'run/not-found' })
   })
 })
 
-test('ACC-LOG-02 每次取得名额后只截断一次，两次启动均保留完整输出', async () => {
+for (const prepare of [false, true]) test(`ACC-LOG-02 连续启动：${prepare ? '主命令拉起后由准备句柄再清空一次' : '无准备时只在取得名额后清空一次'}`, async () => {
   const { default: fs } = await import('node:fs/promises')
   const { syncBuiltinESMExports } = await import('node:module')
   const { statSync } = await import('node:fs')
@@ -105,7 +107,7 @@ test('ACC-LOG-02 每次取得名额后只截断一次，两次启动均保留完
     const configId = 'clear-once'
     const saved = await saveConfig(service, workspace, {
       configId, label: '单次清空', command: process.execPath, args: ['-e', 'console.log(333)'],
-      options: { cwd: workspace, env: {} }, beforeRun: ['echo 111', 'echo 222'],
+      options: { cwd: workspace, env: {} }, hooks: prepare ? [{ kind: 'script', command: 'echo 111' }, { kind: 'script', command: 'echo 222' }] : [],
     })
     assert.equal(saved.ok, true)
     const file = service.logPathOf({ configId, workspace })
@@ -114,12 +116,27 @@ test('ACC-LOG-02 每次取得名额后只截断一次，两次启动均保留完
     const open = fs.open
     const spawn = fake.spawn.bind(fake)
     const events = []
+    const output = []
+    service.events.on('output', (runId, chunk) => output.push(chunk.buffer))
     fake.spawn = spec => {
-      events.push('启动')
-      return spawn(spec)
+      const child = spawn(spec)
+      events.push(['启动', service.store.all()[0].runSeq])
+      return child
     }
     fs.open = async (path, flags, ...args) => {
-      if (path !== file || flags !== 'w') return open(path, flags, ...args)
+      if (path !== file) return open(path, flags, ...args)
+      if (flags === 'r+') {
+        const handle = await open(path, flags, ...args)
+        events.push('打开写入句柄')
+        const truncate = handle.truncate.bind(handle)
+        handle.truncate = async length => {
+          const before = statSync(file).size
+          await truncate(length)
+          events.push(['句柄清空', before, statSync(file).size])
+        }
+        return handle
+      }
+      if (flags !== 'w') return open(path, flags, ...args)
       const before = statSync(file).size
       const owner = service.queue.activeRunId()
       const handle = await open(path, flags, ...args)
@@ -128,14 +145,24 @@ test('ACC-LOG-02 每次取得名额后只截断一次，两次启动均保留完
     }
     syncBuiltinESMExports()
     try {
-      for (const seq of [1, 2]) {
+      for (const seq of prepare ? [1, 3] : [1, 2]) {
         events.length = 0
+        output.length = 0
         const size = statSync(file).size
         const { runId } = await service.runAction('start', { configId }, { workspace })
         assert.equal(await waitState(service, runId, 'exited'), 'exited')
-        assert.equal(service.recordOf(runId).runSeq, seq)
-        assert.deepEqual(events, [[runId, size, 0], '启动', '启动', '启动'])
-        assert.deepEqual((await readFile(file, 'utf8')).trim().split(/\s+/), ['111', '222', '333'])
+        assert.equal(service.recordOf(runId).runSeq, prepare ? seq + 1 : seq)
+        const bytes = Buffer.concat(output)
+        const main = Buffer.from('333\n')
+        const expected = [[runId, size, 0], '打开写入句柄', ['启动', seq]]
+        if (prepare) {
+          assert.match(bytes.toString(), /^执行前置步骤 1\/2：脚本 .+\r?\n111\r?\n执行前置步骤 2\/2：脚本 .+\r?\n222\r?\n333\n$/)
+          expected.push(['启动', seq], ['启动', seq], ['句柄清空', bytes.length - main.length, 0])
+        } else {
+          assert.deepEqual(bytes, main)
+        }
+        assert.deepEqual(events, expected)
+        assert.deepEqual(await readFile(file), main)
       }
     } finally {
       fs.open = open
@@ -149,7 +176,7 @@ test('ACC-LOG-08 两条前置命令均占准备名额，主命令启动时已释
     const configId = 'slot'
     const saved = await saveConfig(service, workspace, {
       configId, label: '名额', command: process.execPath, args: ['-e', '1'],
-      options: { cwd: workspace, env: {} }, beforeRun: ['echo first', 'echo second'],
+      options: { cwd: workspace, env: {} }, hooks: [{ kind: 'script', command: 'echo first' }, { kind: 'script', command: 'echo second' }],
     })
     assert.equal(saved.ok, true)
     const observations = []
@@ -180,7 +207,7 @@ test('ACC-LOG-08 两条前置命令均占准备名额，主命令启动时已释
   })
 })
 
-test('顺序:build 先跑,beforeRun 后跑,主命令最后', async () => {
+test('顺序:按 hooks 先构建再执行脚本,主命令最后', async () => {
   await withService(async ({ service, workspace }) => {
     const order = join(workspace, 'order.txt')
     const node = process.execPath
@@ -190,8 +217,10 @@ test('顺序:build 先跑,beforeRun 后跑,主命令最后', async () => {
       command: node,
       args: ['-e', 'require("fs").appendFileSync("order.txt","main\\n");setInterval(()=>{},1000)'],
       options: { cwd: workspace, env: {} },
-      build: { command: node, args: ['-e', 'require("fs").appendFileSync("order.txt","build\\n")'] },
-      beforeRun: [`"${node}" -e "require('fs').appendFileSync('order.txt','before\\n')"`],
+      hooks: [
+        { kind: 'build', command: node, args: ['-e', 'require("fs").appendFileSync("order.txt","build\\n")'] },
+        { kind: 'script', command: `"${node}" -e "require('fs').appendFileSync('order.txt','before\\n')"` },
+      ],
     })
     assert.equal(saved.ok, true, JSON.stringify(saved))
     const started = await service.runAction('start', { configId: 'ord' }, { workspace })
@@ -209,7 +238,7 @@ test('顺序:build 先跑,beforeRun 后跑,主命令最后', async () => {
   })
 })
 
-test('失败归属:build 非零退出落 failed-build,beforeRun 不执行', async () => {
+test('失败归属:构建非零退出落 failed-build,后续脚本不执行', async () => {
   await withService(async ({ service, workspace }) => {
     const marker = join(workspace, 'before-ran.txt')
     const node = process.execPath
@@ -219,8 +248,10 @@ test('失败归属:build 非零退出落 failed-build,beforeRun 不执行', asyn
       command: node,
       args: ['-e', '1'],
       options: { cwd: workspace, env: {} },
-      build: { command: `"${node}" -e "process.exit(3)"` },
-      beforeRun: [`"${node}" -e "require('fs').writeFileSync('before-ran.txt','yes')"`],
+      hooks: [
+        { kind: 'build', command: `"${node}" -e "console.error('build-failed');process.exitCode=3"` },
+        { kind: 'script', command: `"${node}" -e "require('fs').writeFileSync('before-ran.txt','yes')"` },
+      ],
     })
     assert.equal(saved.ok, true, JSON.stringify(saved))
     const started = await service.runAction('start', { configId: 'bfail' }, { workspace })
@@ -229,8 +260,15 @@ test('失败归属:build 非零退出落 failed-build,beforeRun 不执行', asyn
     assert.equal(state, 'failed-build', `实际 ${state}`)
     const record = service.recordOf(started.runId)
     assert.equal(record.failureMark, 'failed-build')
+    assert.equal(record.failureStage, 'build')
+    assert.match(record.failureDetail, /退出码 3/)
+    assert.equal(record.runSeq, 1)
     // 前一步失败后一步不执行
     await assert.rejects(readFile(marker, 'utf8'))
+    const log = await service.readLog({ runId: started.runId })
+    assert.equal(log.runSeq, 1)
+    assert.match(log.lines[0].text, /^执行前置步骤 1\/2：编译 .+/)
+    assert.deepEqual(log.lines.slice(1).map(line => line.text), ['build-failed'])
   })
 })
 
@@ -240,7 +278,7 @@ test('ACC-LOG-06 首次清空代次为一，中断准备后保留已写日志', 
     const saved = await saveConfig(service, workspace, {
       configId, label: '中断准备', command: process.execPath, args: ['-e', '1'],
       options: { cwd: workspace, env: {} },
-      beforeRun: [`"${process.execPath}" -e "console.log('ready-for-stop',process.pid);setTimeout(()=>{},15000)"`],
+      hooks: [{ kind: 'script', command: `"${process.execPath}" -e "console.log('ready-for-stop',process.pid);setTimeout(()=>{},15000)"` }],
     })
     assert.equal(saved.ok, true)
     const pending = service.runAction('start', { configId }, { workspace })
@@ -251,13 +289,14 @@ test('ACC-LOG-06 首次清空代次为一，中断准备后保留已写日志', 
     assert.equal(record.cleared, true)
     assert.equal(record.runSeq, 1)
     const file = service.logPathOf(record)
+    const ready = /^ready-for-stop (\d+)\r?\n/m
     let bytes = await readFile(file)
-    for (let i = 0; i < 200 && !bytes.includes('ready-for-stop'); i++) {
+    for (let i = 0; i < 200 && !ready.test(bytes.toString()); i++) {
       await delay(25)
       bytes = await readFile(file)
     }
-    assert.ok(bytes.includes('ready-for-stop'))
-    const pid = Number(bytes.toString().match(/ready-for-stop (\d+)/)[1])
+    assert.match(bytes.toString(), ready)
+    const pid = Number(bytes.toString().match(ready)[1])
     assert.ok(pidAlive(pid))
     const stopped = await service.stop({ runId })
     assert.equal(pidAlive(pid), false)
@@ -265,6 +304,7 @@ test('ACC-LOG-06 首次清空代次为一，中断准备后保留已写日志', 
     await pending
     assert.equal(service.recordOf(runId), null)
     assert.deepEqual(await readFile(file), bytes)
+    assert.match(bytes.toString(), /^执行前置步骤 1\/1：脚本 .+\r?\nready-for-stop \d+\r?\n$/)
   })
 })
 
@@ -277,7 +317,7 @@ test('失败归属:beforeRun 非零退出落 failed-beforeRun', async () => {
       command: node,
       args: ['-e', '1'],
       options: { cwd: workspace, env: {} },
-      beforeRun: [`"${node}" -e "process.exit(4)"`],
+      hooks: [{ kind: 'script', command: `"${node}" -e "process.exit(4)"` }],
     })
     assert.equal(saved.ok, true, JSON.stringify(saved))
     const started = await service.runAction('start', { configId: 'prfail' }, { workspace })
@@ -288,27 +328,121 @@ test('失败归属:beforeRun 非零退出落 failed-beforeRun', async () => {
   })
 })
 
-test('准备阶段:build 的输出进日志文件', async () => {
+for (const asyncFailure of [false, true]) test(`准备成功但主命令${asyncFailure ? '异步' : '同步'}拉起失败：不清空准备日志，保留失败详情`, async () => {
+  await withService(async ({ service, workspace }) => {
+    const configId = 'spawn-fail'
+    const saved = await saveConfig(service, workspace, {
+      configId, label: '拉起失败', command: process.execPath, args: ['-e', '1'],
+      hooks: [{ kind: 'script', command: `"${process.execPath}" -e "console.log('prepared')"` }],
+    })
+    assert.equal(saved.ok, true)
+    const { runId } = await service.runAction('start', { configId }, { workspace })
+    assert.equal(await waitState(service, runId, ['failed-spawn', 'failed-beforeRun', 'exited']), 'failed-spawn')
+    const record = service.recordOf(runId)
+    assert.equal(record.runSeq, 1)
+    assert.equal(record.failureStage, '拉起')
+    assert.match(record.failureDetail, /主命令拉起失败/)
+    const log = await service.readLog({ runId })
+    assert.equal(log.runSeq, 1)
+    assert.equal(await readFile(service.logPathOf(record), 'utf8'), '执行前置步骤 1/1：脚本 拉起失败\nprepared\n')
+    assert.deepEqual(log.lines.map(line => line.text), ['执行前置步骤 1/1：脚本 拉起失败', 'prepared'])
+  }, (spec, fake) => {
+    if (!fake.spawned.length) return fake.spawn(spec)
+    const error = Object.assign(new Error('主命令拉起失败'), { code: 'ENOENT' })
+    if (!asyncFailure) throw error
+    return { stdout: new PassThrough(), stderr: new PassThrough(), done: delay(20).then(() => { throw error }) }
+  })
+})
+
+test('本地结构化 SDK 直接传参：静默运行后宿主才报告创建失败，仍能找回完整准备输出', async () => {
+  const done = Promise.withResolvers()
+  await withService(async ({ service, workspace }) => {
+    const configId = 'sdk-launch'
+    const saved = await saveConfig(service, workspace, {
+      configId, label: '结构化启动', sdkProfileId: 'go',
+      sdkValues: { output: process.execPath, programArgs: ['-e', '1'] },
+      hooks: [{ kind: 'script', command: `"${process.execPath}" -e "console.log('prepared')"` }],
+    })
+    assert.equal(saved.ok, true, JSON.stringify(saved))
+    const { runId } = await service.runAction('start', { configId }, { workspace })
+    assert.equal(await waitState(service, runId, ['running', 'failed-beforeRun', 'failed-spawn']), 'running')
+    const record = service.recordOf(runId)
+    assert.equal(await readFile(service.logPathOf(record), 'utf8'), '')
+    done.reject(Object.assign(new Error('SDK 拉起失败'), { code: 'ENOENT' }))
+    assert.equal(await waitState(service, runId, ['failed-spawn', 'failed-exit']), 'failed-spawn')
+    assert.equal(await readFile(service.logPathOf(record), 'utf8'), '执行前置步骤 1/1：脚本 结构化启动\nprepared\n')
+    assert.deepEqual((await service.readLog({ runId })).lines.map(line => line.text), ['执行前置步骤 1/1：脚本 结构化启动', 'prepared'])
+  }, (spec, fake) => {
+    if (!fake.spawned.length) return fake.spawn(spec)
+    assert.deepEqual(spec.argv, [process.execPath, '-e', '1'])
+    return { stdout: new PassThrough(), stderr: new PassThrough(), done: done.promise, terminate: () => done.resolve({ exitCode: 1 }) }
+  })
+})
+
+test('本地 SDK 释放准备日志副本时，两条管道的首块仍按抵达顺序入队', async () => {
+  const stdout = new PassThrough(), stderr = new PassThrough()
+  const done = Promise.withResolvers(), closing = Promise.withResolvers(), release = Promise.withResolvers()
+  const finish = () => { release.resolve(); stdout.end(); stderr.end(); done.resolve({ exitCode: 0 }) }
+  await withService(async ({ service, workspace }) => {
+    const configId = 'sdk-order'
+    const saved = await saveConfig(service, workspace, {
+      configId, label: '主日志顺序', sdkProfileId: 'go',
+      sdkValues: { output: process.execPath, programArgs: ['-e', '1'] }, hooks: [{ kind: 'script', command: 'echo prepared' }],
+    })
+    assert.equal(saved.ok, true)
+    const { runId } = await service.runAction('start', { configId }, { workspace })
+    const writer = service.processes.writerOf(runId)
+    const close = writer.finishStartup
+    writer.finishStartup = async () => { closing.resolve(); await release.promise; await close() }
+    try {
+      stdout.write('A')
+      await closing.promise
+      stderr.write('B')
+    } finally { finish() }
+    assert.equal(await waitState(service, runId, 'exited'), 'exited')
+    assert.equal(await readFile(service.logPathOf(service.recordOf(runId)), 'utf8'), 'AB')
+  }, (spec, fake) => fake.spawned.length ? { stdout, stderr, done: done.promise, terminate: finish } : fake.spawn(spec))
+})
+
+test('准备阶段:build 实时写入日志，静默主命令一拉起即切换为空日志', async () => {
   await withService(async ({ service, workspace }) => {
     const node = process.execPath
+    const configId = 'bout'
     const saved = await saveConfig(service, workspace, {
-      configId: 'bout',
+      configId,
       label: '构建输出',
       command: node,
       args: ['-e', 'setInterval(()=>{},1000)'],
       options: { cwd: workspace, env: {} },
-      build: { command: `"${node}" -e "console.log('build-line')"` },
+      hooks: [{ kind: 'build', command: `"${node}" -e "console.log('build-line');const timer=setInterval(()=>{if(require('fs').existsSync('release'))clearInterval(timer)},25)"` }],
     })
     assert.equal(saved.ok, true, JSON.stringify(saved))
-    const started = await service.runAction('start', { configId: 'bout' }, { workspace })
-    const state = await waitState(service, started.runId, 'running')
-    assert.equal(state, 'running', `实际 ${state}`)
-    const log = await service.readLog({ runId: started.runId, limitLines: 100 })
-    assert.ok(
-      (log.lines ?? []).some((line) => line.text.includes('build-line')),
-      JSON.stringify((log.lines ?? []).map((line) => line.text)),
-    )
-    await service.stop({ runId: started.runId })
+    const pending = service.runAction('start', { configId }, { workspace })
+    const file = service.logPathOf({ workspace, configId })
+    let bytes = ''
+    for (let i = 0; i < 200 && !/^build-line$/m.test(bytes); i++) {
+      await delay(25)
+      bytes = await readFile(file, 'utf8').catch(() => '')
+    }
+    const [{ runId }] = service.store.all()
+    const state = service.recordOf(runId).state
+    const building = await service.readLog({ runId, limitLines: 100 })
+    await writeFile(join(workspace, 'release'), '')
+    const started = await pending
+    assert.equal(started.ok, true, JSON.stringify(started))
+    assert.equal(state, 'building')
+    assert.equal(building.runSeq, 1)
+    assert.ok(building.lines.some(line => line.text === 'build-line'))
+    assert.equal(await waitState(service, runId, 'running'), 'running')
+    assert.equal(service.recordOf(runId).runSeq, 2)
+    assert.match(bytes, /^执行前置步骤 1\/1：编译 .+\r?\nbuild-line\n$/)
+    assert.equal(await readFile(file, 'utf8'), '')
+    const log = await service.readLog({ runId })
+    assert.equal(log.runSeq, 2)
+    assert.deepEqual(log.lines, [])
+    assert.equal(log.totalBytes, 0)
+    assert.equal(log.nextByte, 0)
+    await service.stop({ runId })
   })
 })
 
@@ -322,7 +456,7 @@ test('超时:build 跑到界后被制终止后仍落 failed-build', async () => 
       args: ['-e', '1'],
       options: { cwd: workspace, env: {} },
       // 睡 30 秒,但 1 秒就判超时
-      build: { command: `"${node}" -e "setTimeout(()=>{},30000)"`, timeoutMs: 1000 },
+      hooks: [{ kind: 'build', command: `"${node}" -e "setTimeout(()=>{},30000)"`, timeoutMs: 1000 }],
     })
     assert.equal(saved.ok, true, JSON.stringify(saved))
     const started = await service.runAction('start', { configId: 'btimeout' }, { workspace })
@@ -366,7 +500,7 @@ test('超时:build 的孙进程在终态后不再存活(整树范围)', async ()
       command: node,
       args: ['-e', '1'],
       options: { cwd: workspace, env: {} },
-      build: { command: `"${node}" "${parentFile}"`, timeoutMs: BUILD_TIMEOUT_MS },
+      hooks: [{ kind: 'build', command: `"${node}" "${parentFile}"`, timeoutMs: BUILD_TIMEOUT_MS }],
     })
     assert.equal(saved.ok, true, JSON.stringify(saved))
     const started = await service.runAction('start', { configId: 'btree' }, { workspace })
@@ -402,9 +536,9 @@ test('超时:build 的孙进程在终态后不再存活(整树范围)', async ()
   })
 })
 
-test('runPrepare:没有 build 与 beforeRun 时直接成功', async () => {
+test('runPrepare:空步骤直接成功', async () => {
   const result = await runPrepare({
-    config: { command: 'x', options: {}, build: null, beforeRun: [] },
+    steps: [],
     makeInvocation: async () => ({ kind: 'direct', argv: [], env: {}, cwd: undefined }),
     spawnProcess: () => {
       throw new Error('不该被调用')
@@ -418,7 +552,7 @@ test('runPrepare:没有 build 与 beforeRun 时直接成功', async () => {
 test('ACC-LIFE-29 准备超时上界已到仍未退出时返回失败详情并带进程树残留标记', async () => {
   const { runPrepare } = await import('../src/lib/prepare.mjs')
   const result = await runPrepare({
-    config: { build: { command: 'stuck', timeoutMs: 5 } },
+    steps: [{ kind: 'build', command: 'stuck', timeoutMs: 5 }],
     makeInvocation: async composed => ({ kind: 'direct', argv: ['stuck'], cwd: '.', composed }),
     spawnProcess: () => ({ done: new Promise(() => {}), pid: 123, stdout: null, stderr: null }),
     killTree: () => {},
@@ -438,7 +572,7 @@ test('ACC-LIFE-61 单次准备逐项执行 build 与 beforeRun，同次命令的
   const invoked = []
   const carrier = { kind: 'carrier', argv: ['carrier', '--name', 'fixed-instance', 'sh', '-lc', 'step'], cwd: '/same', env: {} }
   const result = await runPrepare({
-    config: { options: { cwd: '/same' }, build: { command: 'build', cwd: '/build' }, beforeRun: ['first', 'second'] },
+    steps: [{ kind: 'build', command: 'build', cwd: '/build' }, { kind: 'script', command: 'first', cwd: '/same' }, { kind: 'script', command: 'second', cwd: '/same' }],
     makeInvocation: async (command, cwd, slot) => {
       invoked.push([command, cwd, slot])
       return carrier
@@ -526,7 +660,7 @@ test('beforeRun 的空白项是合法项:逐条交给执行器,按原顺序,成�
       command: node,
       args: ['-e', 'setInterval(()=>{},1000)'],
       options: { cwd: workspace, env: {} },
-      beforeRun: [step('one'), '', '   ', step('two'), '\t', step('three')],
+      hooks: [step('one'), '', '   ', step('two'), '\t', step('three')].map(command => ({ kind: 'script', command })),
     })
     assert.equal(saved.ok, true, JSON.stringify(saved))
     const started = await service.runAction('start', { configId: 'blank' }, { workspace })

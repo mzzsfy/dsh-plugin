@@ -1,16 +1,14 @@
 // ACC-STORE-52: tasks.json 不存在时跳过对账与撞名判定,而账本为空但文件存在时照常做撞名判定;
-// 迁移先识别残留再做撞名判定。
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { labelCollision, reconcile } from '../src/lib/reconcile.mjs'
 import { createWorkspaceStore } from '../src/lib/workspace.mjs'
 import { createSettingsStore } from '../src/lib/settings.mjs'
-import { detectResidual, legacyEntriesOf, readLegacyDocument } from '../src/lib/migration.mjs'
 
 const config = (over = {}) => ({
   configId: 'c-1', label: 'A',
@@ -28,7 +26,6 @@ test('ACC-STORE-52 tasks.json 不存在时不判撞名;账本为空文件存在�
   const ledger = {
     version: 1,
     txn: { seq: 1, state: 'committed', tasksDigest: null, configsDigest: null },
-    migration: { sourceFingerprint: null, completedAt: '2026-01-01T00:00:00.000Z', globalIds: [] },
     groups: [], retiredIds: [],
     configs: [config({ configId: 'c-a', label: 'A' }), config({ configId: 'c-b', label: 'A' })],
   }
@@ -60,15 +57,4 @@ test('ACC-STORE-52 tasks.json 不存在时不判撞名;账本为空文件存在�
     { label: '用户任务', type: 'shell', command: 'ls2' },
   ] })
   assert.equal(rec.unattributed.length, 0)
-})
-
-test('ACC-STORE-52 迁移先识别残留再做撞名判定:残留任务不算撞名', () => {
-  // 上次迁移中断留下的 DSH 任务(与计划一致):被残留认领(accepted),不算撞名
-  const planned = [{ configId: 'c-1', label: 'A', config: config({ configId: 'c-1', label: 'A', taskLabel: 'A' }) }]
-  const resp = detectResidual([
-    { label: 'A', type: 'process', command: 'echo', args: ['a'], options: {} },
-  ], planned)
-  assert.equal(resp.allPresent, true, '残留任务全在')
-  assert.equal(resp.accepted.has('A'), true, '残留任务被认领')
-  assert.deepEqual(resp.mismatched, [], '无对不上的条目')
 })

@@ -317,10 +317,15 @@ test('帧:空洞登记的规则封闭', async () => {
   assert.equal(hit.hit, true)
   assert.deepEqual(hit.holes, [{ startByte: 20, endByte: 40 }], '被命中的那条消耗掉,别的登记留下')
   assert.equal(tests.matchHole(hit.holes, 20).hit, false, '同一条登记不会被命中两次')
-  // 叠刀:切点落在多字节字符上时按码点退,不劈成半个字符
-  assert.equal(tests.codeUnitSafeCut('中文日志', 2), '日志')
+})
+
+test('P2-01 重叠帧按 UTF-8 字节截取，切点落在字符中间时退至码点起点', async () => {
+  const { tests } = await loadClient()
+  assert.equal(tests.codeUnitSafeCut('中文日志', 6), '日志')
   assert.equal(tests.codeUnitSafeCut('中文日志', 0), '中文日志')
-  assert.equal(tests.codeUnitSafeCut('中文日志', 9), '')
+  assert.equal(tests.codeUnitSafeCut('中文日志', 12), '')
+  assert.equal(tests.codeUnitSafeCut('中\u{1F680}文', 7), '文')
+  assert.equal(tests.codeUnitSafeCut('中\u{1F680}文', 5), '\u{1F680}文')
 })
 
 test('帧:输出文本按行并入区间,末尾不足一行的片段留在最后一行', async () => {

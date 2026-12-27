@@ -23,7 +23,6 @@ const corruptScan = (reason, detail) => ({
   workspace: '/work/a',
   tasksPath: '/work/a/.vscode/tasks.json',
   supplementPath: '/work/a/.vscode/dsh-tasks.json',
-  legacyPath: '/work/a/.dsh/run/configs.json',
 })
 const reloadButton = (document) => [...document.querySelectorAll('button, [role="button"]')].find((node) => (node.textContent ?? '').includes('重新加载工作区'))
 const actionButtons = (document) => [...document.querySelectorAll('[data-role="read-failure-action"]')]

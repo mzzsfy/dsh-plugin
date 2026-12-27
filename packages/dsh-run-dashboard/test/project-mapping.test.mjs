@@ -63,20 +63,27 @@ test('项目清单：禁止挂载到根、日志区或有卷冲突的环境，�
   assert.equal((await edit('preview')).ok, false)
 })
 
-test('项目清单：旧绝对目录、缺失子目录、跨目标准备不能在已有文件和新副本之间混跑', async t => {
+test('R-ENV 远端 Docker：预览、确认和启动仅允许挂载内、清单中存在的工作目录', async t => {
   const { mappings, edit, workspace, resolve } = await fixture(t)
   const target = resolve()
   const plan = (cwd, steps = []) => mappings.plan(workspace, target, { config: { options: { cwd: '/app' } }, steps: [{ target, cwd }, ...steps] })
   assert.equal((await plan('/existing')).mapping, null)
-  const { revision } = await edit('preview')
+  const { revision } = await edit('preview', { stepCwds: ['/app', '/app/src'] })
+  assert.ok(revision)
+  for (const cwd of ['/existing', '/app2/src', '/app/missing', 'missing']) {
+    assert.equal((await edit('preview', { stepCwds: [cwd] })).ok, false, cwd)
+    assert.equal((await edit('confirm', { revision, stepCwds: [cwd] })).ok, false, cwd)
+  }
   assert.equal((await edit('confirm', { revision })).ok, true)
-  for (const cwd of ['/existing', '/app/src', 'missing']) assert.equal((await plan(cwd)).ok, false)
+  for (const cwd of ['/existing', '/app2/src', '/app/missing', 'missing']) assert.equal((await plan(cwd)).ok, false)
   assert.equal((await plan('src', [{ target: { type: 'local', targetId: null } }])).ok, false)
   const valid = await plan('src')
   assert.deepEqual(valid.directories, ['src'])
+  assert.deepEqual((await plan('/app')).directories, [])
+  assert.deepEqual((await plan('/app/src')).directories, ['src'])
 })
 
-test('主机项目目录为根时，副本的工作目录不能利用根路径折叠越界', async t => {
+test('R-ENV SSH：主目录和步骤目录都要在预览时拒绝绝对路径、越界和缺失目录', async t => {
   const { mappings, edit, workspace, resolve, target, server, setCwd } = await fixture(t)
   // SSH 环境由勾选作为运行目标的连接派生:环境 ID 即 serverId
   server.asEnvironment = true
@@ -84,13 +91,26 @@ test('主机项目目录为根时，副本的工作目录不能利用根路径�
   target.targetId = serverIdOf(server)
   target.sshHost = server.sshHost
   delete target.image
-  setCwd('/')
+  setCwd('')
   const { revision } = await edit('preview')
+  assert.ok(revision)
+  const invalid = ['/', '/src', '/other', '../src', '${workspaceFolder}/../src', '${workspaceFolderBasename}/src', 'src/../../src', 'C:/src', 'missing',
+    '../files/src', '../../files/src', '${workspaceFolder}/../../files/src', 'tmp/../${workspaceFolder}/../src']
+  for (const cwd of invalid) {
+    for (const input of [{ cwd }, { stepCwds: [cwd] }]) {
+      assert.equal((await edit('preview', input)).ok, false, JSON.stringify(input))
+      assert.equal((await edit('confirm', { revision, ...input })).ok, false, JSON.stringify(input))
+    }
+  }
+  assert.equal((await edit('preview', { cwd: '${workspaceFolder}/src', stepCwds: ['src'] })).ok, true)
+  assert.equal((await edit('preview', { cwd: null })).revision, revision)
   assert.equal((await edit('confirm', { revision })).ok, true)
-  for (const cwd of ['../src', '${workspaceFolder}/../src', '${workspaceFolderBasename}/src', 'src/../../src', 'C:/src']) {
-    const result = await mappings.plan(workspace, resolve(), { config: { options: { cwd } }, steps: [] })
+  for (const cwd of invalid) {
+    const result = await mappings.plan(workspace, resolve(), { config: {}, steps: [{ target: resolve(), cwd }] })
     assert.equal(result.ok, false, cwd)
     assert.equal(result.reason, 'project-unavailable')
   }
-  assert.ok(server.auth, 'SSH 上传需要可验证的连接')
+  const plan = { config: {}, steps: [{ target: resolve(), cwd: '${workspaceFolder}/src' }] }
+  assert.deepEqual((await mappings.plan(workspace, resolve(), plan)).directories, ['src'])
+  assert.deepEqual((await mappings.plan(workspace, resolve(), plan, '/tmp/delivery/files')).directories, ['src'])
 })

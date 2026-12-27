@@ -23,7 +23,7 @@ const READY_NOTICE_DELAY = 15 * 1000
 // 死循环,上界防热路径线性扫描被超大配置放大;官方初始条目(局域网 IP 等)
 // 由部署派生,不在淘汰范围
 export const Config = z.object({
-  maxHosts: z.number().step(1).min(1).max(4096).default(100).description('注册域名容量,超出按最久未访问淘汰'),
+  maxHosts: z.number().step(1).min(1).max(4096).default(100).description('动态登记的入口容量，超出按最久未访问淘汰。登记不等于登录，认证仍由宿主处理。'),
 })
 
 // 信任数组受支持形态:可变数组才能承载运行时登记(各代宿主的共同源码形态,
@@ -387,7 +387,7 @@ export function apply(ctx, config) {
     shadowMethod('registerFallback', (handler, previous) => previous.call(webServer, wrap(handler)))
 
     // 启动横幅:绑定、容量与既有信任条目一屏可见
-    console.log('auto-trust-all: 动态信任已启用 (bind ' + webServer.host + ', 容量 ' + maxHosts + '), 既有信任 ' + initialHosts.length + ' 项: ' + (initialHosts.join(', ') || '无'))
+    console.log('auto-trust-all: 动态信任已启用 (bind ' + webServer.host + ', 容量 ' + maxHosts + '), 既有信任 ' + initialHosts.length + ' 项: ' + (initialHosts.join(', ') || '无') + '。入口登记不等于登录，认证仍由宿主处理。')
   }
 
   if (ready()) {

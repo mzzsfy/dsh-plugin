@@ -910,18 +910,19 @@ window.__ModuleLoader__.load({
       if (observer !== null) observer.takeRecords()
     }
 
-    // 事件过滤:childList 通道仅元素级变更放行(流式文本节点级变更不相关);
+    // 重写已有文本或替换文本节点都可能是改名；域外流式正文不调度扫描。
+    function inNameScope(parent) {
+      const cell = parent?.closest?.(CELL_TAG)
+      return cell?.querySelector(SELECTOR_ICON_SLOT) != null || parent?.closest?.(SELECTOR_ROW1) != null
+    }
+
     // characterData 通道按目标域精确放行(语言切换的 label 原地改写、卡片改名),
     // 域外文本变更(流式输出正文)不唤醒;attributes 通道仅 style 且命中头像槽
     // 才放行(行内隐藏被外部清除后的自愈重贴入口,域外属性写不唤醒)
     function onMutations(mutations) {
       for (const record of mutations) {
         if (record.type === 'characterData') {
-          const parent = record.target.parentElement
-          if (parent === null) continue
-          const cell = parent.closest(CELL_TAG)
-          const inCell = cell !== null && cell.querySelector(SELECTOR_ICON_SLOT) !== null
-          if (!inCell && parent.closest(SELECTOR_ROW1) === null) continue
+          if (!inNameScope(record.target.parentElement)) continue
         } else if (record.type === 'attributes') {
           const target = record.target
           if (record.attributeName !== 'style') continue
@@ -936,7 +937,7 @@ window.__ModuleLoader__.load({
               if (node.nodeType === 1) { relevant = true; break }
             }
           }
-          if (!relevant) continue
+          if (!relevant && !inNameScope(record.target)) continue
         }
         schedule()
         return

@@ -119,7 +119,8 @@ function assertDeletedProjectionParity(deleted, sessionsById) {
 
 test('parity 已删除投影:倒序与标题回退', () => {
   assertDeletedProjectionParity([
-    { sessionId: 'a', path: 'C:\\w\\a', deletedAt: 100 },
+    { sessionId: 'a', path: 'C:\\w\\a', deletedAt: 100,
+      children: [{ sessionId: 'd', path: 'C:\\w\\d', parentSession: 'a', heldPath: 'C:\\held\\d-1' }] },
     { sessionId: 'b', path: 'C:\\w\\b', deletedAt: 300 },
     { sessionId: 'c', path: 'C:\\w\\c', deletedAt: 200 },
   ], { a: { displayTitle: '会话 A' } })

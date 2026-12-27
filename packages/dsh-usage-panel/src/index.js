@@ -337,7 +337,7 @@ function parseEndpointUrl(value, label) {
 function normalizeAccounts(input) {
   requireOk(Array.isArray(input), 'accounts 必须是数组')
   requireOk(input.length <= MAX_ACCOUNTS, '账号数量超过上限 ' + MAX_ACCOUNTS)
-  return input.map((raw, index) => {
+  const accounts = input.map((raw, index) => {
     requireOk(raw !== null && typeof raw === 'object', '第 ' + (index + 1) + ' 个账号格式非法')
     const type = String(raw.type || '')
     requireOk(ACCOUNT_TYPES.indexOf(type) >= 0, '未知平台类型: ' + type)
@@ -368,8 +368,8 @@ function normalizeAccounts(input) {
         }
       : null
     const id = typeof raw.id === 'string' && raw.id.length > 0 ? raw.id : 'acct-' + String(index)
-    // 序列键以「id:后缀」拼接,id 含冒号会破坏键解析与孤儿清理的账号段切分
-    requireOk(id.indexOf(':') < 0, '账号 id 不得包含冒号: ' + id)
+    // 序列键以「id:后缀」拼接、按逗号批量查询:含冒号/逗号会破坏键解析与账号过滤
+    requireOk(id.indexOf(':') < 0 && id.indexOf(',') < 0, '账号 id 不得包含冒号或逗号: ' + id)
     return {
       id,
       name: typeof raw.name === 'string' && raw.name.trim().length > 0 ? raw.name.trim() : type,
@@ -389,6 +389,12 @@ function normalizeAccounts(input) {
       notifyState: normalizeNotifyState(raw.notifyState),
     }
   })
+  const ids = new Set()
+  for (const account of accounts) {
+    requireOk(!ids.has(account.id), '账号 id 重复: ' + account.id)
+    ids.add(account.id)
+  }
+  return accounts
 }
 
 // 响应剥离明文凭据:apiKey 用 hasKey 表达;自定义头/体按字段名脱敏,
@@ -945,9 +951,11 @@ export function apply(ctx, configRef) {
     const owned = () => !disposed && config !== null && Array.isArray(config.accounts) && config.accounts.includes(account)
     const queriedAt = Date.now()
     const inflight = inflightQueries.get(account.id)
-    if (inflight !== undefined) return inflight
+    // 同 id 编辑保存后是新账号对象,旧对象的在途查询不能复用到新账号上
+    if (inflight !== undefined && inflight.account === account) return inflight.promise
+    const entry = { account, promise: null }
     const run = queryAccount(account, lifecycle.signal).then((result) => {
-      inflightQueries.delete(account.id)
+      if (inflightQueries.get(account.id) === entry) inflightQueries.delete(account.id)
       if (!owned()) return { ...result, ok: false, orphaned: true }
       const backoff = pollEntry(account)
       if (result.ok) {
@@ -961,10 +969,11 @@ export function apply(ctx, configRef) {
       backoff.onFailure(Math.floor(queriedAt / 1000))
       return result
     }).catch((error) => {
-      inflightQueries.delete(account.id)
+      if (inflightQueries.get(account.id) === entry) inflightQueries.delete(account.id)
       throw error
     })
-    inflightQueries.set(account.id, run)
+    entry.promise = run
+    inflightQueries.set(account.id, entry)
     return run
   }
 

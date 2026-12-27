@@ -2,7 +2,7 @@
 // 分页 limit 非法/时间窗口过大 → 可读校验错误,不静默少报(DATA-12)
 import { createHash } from 'node:crypto'
 import { fail, pass } from './command.mjs'
-import { taskUsageSummary } from './usage.mjs'
+import { runUsageSummary, taskUsageSummary } from './usage.mjs'
 import { ACTIVE_RUN_STATES, acceptedReportFor, artifactRevisionOf, currentArtifactRejected, effectiveAcceptance, expireStaleRuns } from './task.mjs'
 
 const DEFAULT_PAGE_LIMIT = 50
@@ -118,7 +118,7 @@ export function projectTaskSummary(raw) {
     activeRunCount: Object.values(aggregate.runs).filter((r) => ACTIVE_RUN_STATES.has(r.state)).length,
     runs: Object.values(aggregate.runs).map((r) => ({
       runId: r.runId, phase: r.phase, state: r.state,
-      startedAt: r.startedAt, endedAt: r.endedAt, tokenTotal: r.tokenTotal, usageCoverage: r.usageCoverage,
+      startedAt: r.startedAt, endedAt: r.endedAt, ...runUsageSummary(r),
       actualModel: attribution.get(r.runId) ?? null,
     })),
     usage: taskUsageSummary(aggregate),
@@ -153,12 +153,12 @@ export function projectTaskDetail(raw, globalControl) {
       attemptOrdinal: r.attemptOrdinal, executionEpoch: r.executionEpoch,
       globalStopGeneration: r.globalStopGeneration, sessionId: r.sessionId,
       startedAt: r.startedAt, endedAt: r.endedAt,
-      tokenTotal: r.tokenTotal, usageCoverage: r.usageCoverage,
+      ...runUsageSummary(r),
       actualModel: attribution.get(r.runId) ?? null,
       stopObserved: r.stopObserved ?? null,
       reportDiagnostic: r.reportDiagnostic ?? null,
       usageDiagnostic: r.usageDiagnostic ?? null,
-      dispatchError: r.dispatchError ?? null,
+      dispatchError: r.state === 'unknown' || r.state === 'rejected' ? r.dispatchError ?? null : null,
     })),
     reports: Object.values(aggregate.reports).map((r) => ({
       reportId: r.reportId, runId: r.runId, verdict: r.verdict, historical: r.historical,

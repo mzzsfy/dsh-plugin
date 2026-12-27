@@ -74,8 +74,7 @@ const sdkConfig = (over = {}) => ({
   group: '组一',
   order: 1,
   hidden: false,
-  build: null,
-  beforeRun: [],
+  hooks: [{ kind: 'script', command: 'go version' }],
   sdkProfileId: 'go-single',
   sdkValues: SDK_VALUES(),
   ...over,
@@ -96,6 +95,8 @@ test('SDK 草稿:加载保留 sdkProfileId 与 sdkValues,编辑与保存 payload
   assert.deepEqual(payload.sdkValues, { source: 'cmd/new.go', args: ['-race'], debug: false })
   assert.equal(payload.command, 'app')
   assert.deepEqual(payload.args, ['--config', 'my conf.json'])
+  assert.deepEqual(payload.hooks, [{ kind: 'script', command: 'go version' }])
+  assert.equal('build' in payload || 'beforeRun' in payload, false)
 })
 
 test('SDK 草稿:三类型字段都按原类型往返,数组与对象是拷贝', () => {

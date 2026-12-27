@@ -9,11 +9,10 @@ import { join } from 'node:path'
 
 import { createConfigEditor } from '../src/lib/config-editor.mjs'
 
-const MIGRATED = { sourceFingerprint: null, completedAt: '2026-01-01T00:00:00.000Z', globalIds: [] }
 const ledgerOf = (configs) => ({
   version: 1,
   txn: { seq: 2, state: 'committed', tasksDigest: 'd', configsDigest: 'd' },
-  migration: MIGRATED, retiredIds: [], groups: [], configs,
+  retiredIds: [], groups: [], configs,
 })
 const diskConfig = (configId, label, args) => ({ configId, label, task: { taskLabel: label, command: 'echo', args }, order: 0 })
 const task = (label, args) => ({ label, type: 'process', command: 'echo', args, options: {} })
@@ -47,10 +46,11 @@ test('ACC-STORE-32 对调后两个 configId 各执行原命令;显示名取对�
   assert.equal(afterRead.txn.seq, before.txn.seq, '读取不改 revision')
   assert.equal(afterRead.configs.find((c) => c.configId === 'c-a').label, 'A', '读取不写盘(磁盘还是旧名)')
   // 下一次写盘(只改显示元数据,不碰名字):对账改动随这次成功保存一起提交与落盘
-  const saved = await editor.saveConfiguration({ configuration: { configId: 'c-a', label: 'A', command: 'echo', args: ['a'], hidden: true }, mode: 'update', base: opened.base, expectedRevision: opened.revision })
+  const saved = await editor.saveConfiguration({ configuration: { configId: 'c-a', hidden: true }, mode: 'update', base: opened.base, expectedRevision: opened.revision })
   assert.equal(saved.ok, true, JSON.stringify(saved))
   const afterSave = JSON.parse(await readFile(suppPath, 'utf8'))
   assert.equal(afterSave.txn.seq, before.txn.seq + 1, '保存把 revision 加 1')
+  assert.deepEqual(afterSave.configs.map(item => [item.configId, item.task.taskLabel, item.task.args]), [['c-a', 'B', ['a']], ['c-b', 'A', ['b']]])
   assert.equal(afterSave.configs.find((c) => c.configId === 'c-a').hidden, true, '这次保存的改动落盘')
 })
 

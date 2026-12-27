@@ -1650,8 +1650,8 @@ window.__ModuleLoader__.load({
     const HEAD_HINT = '开关与选项自动保存。悬停选项查看说明。'
     const CATEGORY_HINTS = {
       completed: 'AI 单个回合正常结束，不代表整个任务一定完成',
-      error: 'AI 回合因错误结束，或被手动停止',
-      interrupted: '会话关闭时，未正常结束的回合被标记为中断',
+      error: 'AI 回合因错误结束。手动停止不发通知',
+      interrupted: '宿主报告回合中断，或明确因会话释放、上级取消、宿主钩子而停止。取消原因不明时不通知',
       approval: 'AI 请求工具授权，或因等待审批结束回合',
       ask: 'AI 向用户提出问题，等待回答',
       'max-tokens': 'AI 回复达到输出长度上限',
@@ -2798,9 +2798,10 @@ window.__ModuleLoader__.load({
         // 工作区文件夹运行标记:服务快照投影 + DOM 组容器下标对位,状态变化经
         // 订阅与 DOM 变更(合并窗口)双通道驱动;开关读宿主配置,变更刷新页面生效
         // 所需服务缺席时仅运行标记不激活,不阻塞通知、音效与设置页。
-        ctx.inject(['jobs', 'uiSession'], (activityCtx) => {
+        // sessionStatus 是独立点分服务,uiSession 实例本身不提供该属性。
+        ctx.inject(['jobs', 'uiSession.sessionStatus'], (activityCtx) => {
           const jobs = activityCtx.get('jobs')
-          const sessionStatus = activityCtx.get('uiSession').sessionStatus
+          const sessionStatus = activityCtx.get('uiSession.sessionStatus')
           let foldEnabled = null
           // 行内运行点为独立开关,与总开关同一次配置读取决出;未决前不标行
           let rowEnabled = null

@@ -6,15 +6,36 @@
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { z } from 'zod'
 
-import { normalizePricingRules } from './pricing.js'
+import { CURRENCIES, UNIT_PER_MILLION, isTwoSegmentModel, completePricingRules } from './pricing.js'
 
 const DOMAIN_NAME = 'usage_pricing'
 const TABLE_RULES = 'rules'
 const ROW_KEY = 'current'
 
-// 行形状只约束容器:规则条目是上游 wire 形状,由 routes 侧 zod 校验,
-// 存储层放宽以免未来字段演进把整域读挂;revision/updatedAt 给默认值,
-// 存量行缺这两列时仍可读入
+// 读写共用校验，存量数据允许省略旧版可选字段。先验证再去重，避免把坏行丢成空表。
+const time = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/)
+const monthDay = z.int().min(1).max(31)
+const condition = z.union([
+  z.object({ kind: z.literal('dailyWindow'), from: time, to: time }),
+  z.object({ kind: z.literal('weekdays'), days: z.array(z.int().min(0).max(6)) }),
+  z.object({ kind: z.literal('monthDays'), from: monthDay, to: monthDay }),
+  z.object({ kind: z.literal('dateRange'), from: z.iso.date(), to: z.iso.date() }).refine(({ from, to }) => from <= to),
+])
+const amount = z.number().nonnegative()
+const ruleSchema = z.object({
+  model: z.string().refine(isTwoSegmentModel),
+  unit: z.literal(UNIT_PER_MILLION).optional(),
+  currency: z.enum(CURRENCIES).nullable(),
+  price: z.object({ input: amount, output: amount, cacheRead: amount, cacheWrite: amount }),
+  conditions: z.array(condition),
+})
+const singleCurrency = rules => new Set(rules.map(rule => rule.currency).filter(Boolean)).size <= 1
+export const pricingRulesSchema = z.array(ruleSchema).refine(singleCurrency)
+const storedRulesSchema = z.array(ruleSchema.partial({ currency: true }).extend({
+  conditions: ruleSchema.shape.conditions.nullish(),
+})).refine(singleCurrency)
+
+// 域只约束容器，可读的坏表仍允许用户主动重置。
 export const pricingDomain = defineDomain({
   name: DOMAIN_NAME,
   version: 1,
@@ -29,15 +50,18 @@ export const pricingDomain = defineDomain({
 
 const EMPTY_RECORD = Object.freeze({ rules: Object.freeze([]), revision: 0, updatedAt: 0 })
 
-// 读入即归一:存量规则(迁移前的 profile 配置或旧版本写入)可能在数组里重复
-// 同模式无条件规则,与匹配器「同档取表内首条」口径一致
-const normalizeRecord = (record) => ({ ...record, rules: normalizePricingRules(record.rules) })
+const normalizeRecord = (record) => {
+  storedRulesSchema.parse(record.rules)
+  return { ...record, rules: completePricingRules(record.rules) }
+}
 
 export class PricingStore {
   constructor(facility, options = {}) {
     this.now = options.now ?? Date.now
     this.table = undefined
     this.record = EMPTY_RECORD
+    this.invalid = false
+    this.persisted = false
     this.openError = undefined
     // 域打开完成才允许写读走持久层;降级态恒 false
     this.opened = false
@@ -53,7 +77,14 @@ export class PricingStore {
     const domain = await facility.open(pricingDomain)
     this.table = domain.table(TABLE_RULES)
     const stored = this.table.get(ROW_KEY)
-    this.record = stored === undefined ? EMPTY_RECORD : normalizeRecord(stored)
+    this.persisted = stored !== undefined
+    try {
+      this.record = normalizeRecord(stored ?? EMPTY_RECORD)
+    } catch (error) {
+      if (!(error instanceof z.ZodError)) throw error
+      this.invalid = true
+      this.record = { ...stored, rules: [] }
+    }
     this.opened = true
   }
 
@@ -76,7 +107,7 @@ export class PricingStore {
 
   // 是否已有任何写入(迁移据此判断要不要导入存量配置)
   hasRecord() {
-    return this.record.revision > 0 || this.record.rules.length > 0
+    return this.persisted
   }
 
   degradedError() {
@@ -85,22 +116,24 @@ export class PricingStore {
   }
 
   // 整表替换:先落盘再更新内存快照,失败保持旧值
+  async save(rules) {
+    const next = normalizeRecord({ rules, revision: this.record.revision + 1, updatedAt: this.now() })
+    await this.table.put(ROW_KEY, next)
+    this.record = next
+    this.invalid = false
+    this.persisted = true
+    return next.rules
+  }
+
   replace(rules) {
-    return this.enqueue(async () => {
-      const next = normalizeRecord({ rules, revision: this.record.revision + 1, updatedAt: this.now() })
-      await this.table.put(ROW_KEY, next)
-      this.record = next
-      return next.rules
-    })
+    return this.enqueue(() => this.save(rules))
   }
 
   // 一次性导入存量 profile 规则:域内已有记录时不覆盖(用户可能已在新编辑器改过)
   importLegacy(rules) {
     return this.enqueue(async () => {
       if (this.hasRecord()) return false
-      const next = normalizeRecord({ rules, revision: this.record.revision + 1, updatedAt: this.now() })
-      await this.table.put(ROW_KEY, next)
-      this.record = next
+      await this.save(rules)
       return true
     })
   }

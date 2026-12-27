@@ -15,10 +15,7 @@ import { createSettingsStore } from '../src/lib/settings.mjs'
 import { supplementPathOf } from '../src/lib/ledger.mjs'
 import { targetIdOf } from '../src/lib/settings.mjs'
 
-// scan 的顶层键在正常态固定为这九个,一个都不省略
-const SCAN_KEYS = ['corrupted', 'reason', 'corruptedReasons', 'revision', 'legacy', 'unownedTasks', 'groups', 'configs', 'runs']
-// 损坏态在九个键之上多带 legacyPath
-const SCAN_CORRUPTED_KEYS = [...SCAN_KEYS, 'legacyPath']
+const SCAN_KEYS = ['corrupted', 'reason', 'corruptedReasons', 'revision', 'unownedTasks', 'groups', 'configs', 'runs']
 
 const sortedKeys = (value) => Object.keys(value).sort()
 
@@ -72,10 +69,11 @@ const withService = async (fn, { settings } = {}) => {
   const fake = createFakeSubprocess()
   const service = createService({
     dataDir,
+    inspectEnvironment: async () => ({ stdout: '' }),
     spawnProcess: (spec) => fake.spawn(spec),
     loadWorkspace: (ws) => store.read(ws),
     scanWorkspace: (ws) => store.scan(ws),
-    inspectWorkspace: (ws) => store.inspect(ws),
+    workspaceStore: store,
     settingsStore,
   })
   try {
@@ -104,9 +102,7 @@ test('契约:scan 正常态顶层键一个不少,且不多带损坏态才有的�
     assert.equal(scan.corrupted, false)
     assert.equal(scan.reason, null, 'corrupted 为假时 reason 是 null')
     assert.deepEqual(scan.corruptedReasons, [], 'corrupted 为假时 corruptedReasons 是空数组')
-    assert.deepEqual(sortedKeys(scan.legacy), ['exists', 'migrated'])
-    assert.equal(scan.legacy.exists, false)
-    assert.equal(scan.legacy.migrated, false, '没有迁移记录就是未迁移,不假装已迁移')
+    assert.equal('legacy' in scan, false)
     assert.ok(Array.isArray(scan.unownedTasks))
     assert.ok(Array.isArray(scan.groups))
     assert.ok(Array.isArray(scan.configs))
@@ -147,7 +143,7 @@ test('契约:scan 里被配置认领的任务不出现在 unownedTasks', async (
   })
 })
 
-test('契约:scan 损坏态取值固定,legacyPath 只在迁移档出现', async () => {
+test('契约:scan 损坏态仅诊断现行文件', async () => {
   await withService(async ({ service, workspace }) => {
     // 补充文件是语法错误:文件级损坏
     await writeFile(supplementPathOf(workspace), '{ 这不是 JSON', 'utf8')
@@ -177,7 +173,7 @@ test('契约:scan 损坏态但任务文件解析不了时 unownedTasks 为空数
   })
 })
 
-test('契约:scan 已迁移时 legacy.migrated 为真且不看旧文件在不在', async () => {
+test('契约:scan 不公开外部写入的历史元数据', async () => {
   await withService(async ({ service, workspace }) => {
     await service.runAction(
       'config.save',
@@ -190,7 +186,8 @@ test('契约:scan 已迁移时 legacy.migrated 为真且不看旧文件在不在
     await writeFile(supplementPathOf(workspace), `${JSON.stringify(supplement, null, 2)}\n`, 'utf8')
     const scan = await service.runAction('scan', {}, { workspace })
     assert.equal(scan.ok, true, JSON.stringify(scan))
-    assert.deepEqual(scan.legacy, { exists: false, migrated: true }, '有源指纹即视为已迁移,旧文件不在也一样')
+    assert.equal('legacy' in scan, false)
+    assert.equal(scan.configs[0].configId, 'demo')
   })
 })
 
@@ -203,14 +200,13 @@ test('契约:scan 任务文件里没有任务时 unownedTasks 是空数组', asy
   })
 })
 
-test('契约:scan 的 legacy 在账本还没有迁移记录时为未迁移', async () => {
+test('契约:只读扫描不建账本，首次保存不写旧协议', async () => {
   await withService(async ({ service, workspace }) => {
     // 起点:账本还不存在,也没有任何旧配置。这一步只读,不写盘
     const before = await service.runAction('scan', {}, { workspace })
     assert.equal(before.ok, true, JSON.stringify(before))
-    assert.deepEqual(before.legacy, { exists: false, migrated: false }, '没有迁移记录就是未迁移')
+    await assert.rejects(readFile(supplementPathOf(workspace)), { code: 'ENOENT' })
 
-    // 首次写入会顺手补上迁移记录(第 3 节 L251 的「首次访问」),之后就是已迁移
     const saved = await service.runAction(
       'config.save',
       { configuration: { configId: 'demo', label: 'demo-svc', command: process.execPath, args: ['-e', '1'] } },
@@ -218,7 +214,8 @@ test('契约:scan 的 legacy 在账本还没有迁移记录时为未迁移', asy
     )
     assert.equal(saved.ok, true, JSON.stringify(saved))
     const after = await service.runAction('scan', {}, { workspace })
-    assert.equal(after.legacy.migrated, true, '写过盘就有迁移记录')
+    assert.equal('legacy' in after, false)
+    assert.equal('migration' in await supplementOf(workspace), false)
   })
 })
 

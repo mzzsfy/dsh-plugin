@@ -1,5 +1,5 @@
 import { posix, win32 } from 'node:path'
-import { expandVars } from './vars.mjs'
+import { expandVars, WORKSPACE_FOLDER, WORKSPACE_FOLDER_BASENAME } from './vars.mjs'
 import { CONTAINER_WORK_ROOT, isContainerTargetType } from './targets.mjs'
 
 // 目标不带运行路径:承载类目标(非本机)的运行路径由启动时的运行命令指定(配置的 options.cwd)。
@@ -13,6 +13,16 @@ const badPath = (value) => /[\0\r\n\\]/.test(value) || windowsOnlyPath(value)
 const insideOf = (root, path) => {
   const relative = posix.relative(root, path)
   return relative === '..' || relative.startsWith('../') ? null : relative
+}
+
+// SSH 副本或 WSL 共享根尚未确定，先检查相对路径，避免在 / 下归一化时吞掉越界的 ..。
+export function invalidProjectRelativeCwd(cwd) {
+  if (cwd == null || cwd === '' || cwd === WORKSPACE_FOLDER) return false
+  if (typeof cwd !== 'string' || badPath(cwd) || posix.isAbsolute(cwd)) return true
+  const relative = cwd.startsWith(`${WORKSPACE_FOLDER}/`) ? cwd.slice(WORKSPACE_FOLDER.length + 1) : cwd
+  if (relative.includes(WORKSPACE_FOLDER) || relative.includes(WORKSPACE_FOLDER_BASENAME)) return true
+  const path = posix.normalize(relative)
+  return path === '..' || path.startsWith('../') || posix.isAbsolute(path)
 }
 
 // 解析一次启动的运行路径。`cwd` 是这次启动指定的工作目录,承载类目标下是目标内路径;

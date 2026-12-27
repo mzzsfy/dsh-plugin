@@ -7,11 +7,9 @@
 import { access, constants, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
-import { configOfFlat, flatConfigOf, sdkIdOf, sdkMetaOf, taskCopyOf } from './config-task.mjs'
+import { configOfFlat, flatConfigOf, normalizeName, sdkIdOf, sdkMetaOf, taskCopyOf } from './config-task.mjs'
 import { SUPPLEMENT_FILE, VSCODE_DIR, parseTasksText } from './jsonc.mjs'
 import { ORDER_STEP } from './order.mjs'
-// 生命周期字段的形状校验与写入路径共用同一套(第 5 节的唯一出处)
-import { validateBuildShape } from './prepare.mjs'
 // 启动前任务的形状契约(UI-03 的唯一出处)
 import { validateHooks } from '../model/run-hooks.js'
 
@@ -26,13 +24,12 @@ export const TXN_STATE_COMMITTED = 'committed'
 export const SUPPLEMENT_TOP_FIELDS = Object.freeze([
   'version',
   'txn',
-  'migration',
   'groups',
   'retiredIds',
   'configs',
 ])
 
-// 文件级损坏的原因清单(随异常态出现的十一个)
+// 文件级损坏的原因清单
 export const CORRUPTED_REASONS = Object.freeze([
   'syntax-error',
   'shape-invalid',
@@ -43,8 +40,6 @@ export const CORRUPTED_REASONS = Object.freeze([
   'duplicate-entry',
   'tasks-file-missing',
   'storage-path-invalid',
-  'migration-failed',
-  'migration-collision',
 ])
 
 // 不随异常态、只随动作出现的三个
@@ -68,8 +63,6 @@ export const CORRUPTED_HOVER_TEXT = Object.freeze({
   'duplicate-entry': '配置文件里有重复条目',
   'tasks-file-missing': '任务文件缺失',
   'storage-path-invalid': '存储目录不可用',
-  'migration-failed': '迁移失败',
-  'migration-collision': '迁移产物撞名',
   'command-missing': '启动命令为空',
   'taskLabel-mismatch': '任务与补充文件对不上',
   'settings-corrupted': '全局设置损坏',
@@ -140,6 +133,27 @@ export function validateGroupName(rawName) {
   return { ok: true, name }
 }
 
+export function groupByName(groups, name) {
+  const key = normalizeName(name)
+  return groups.find(item => normalizeName(item.name) === key)
+}
+
+// 持久分组与读取采用同一判重口径；临时分组只在内存中按展示名叠加。
+export function withGroupMetadata(groups, name, { ephemeral = false } = {}) {
+  const items = Array.isArray(groups) ? groups : []
+  if (ephemeral ? items.some(item => item.name === name) : groupByName(items, name)) return items
+  const maxSeq = items.reduce((max, item) => (
+    Number.isInteger(item?.createdSeq) ? Math.max(max, item.createdSeq) : max
+  ), 0)
+  return [...items, {
+    name,
+    collapsed: false,
+    lastOrder: null,
+    createdSeq: maxSeq + 1,
+    ...(ephemeral === true ? { ephemeral: true } : {}),
+  }]
+}
+
 // configId 的形状:小写字母、数字、连字符;1 到 64;不以连字符开头或结尾
 const CONFIG_ID_RE = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/
 const WINDOWS_RESERVED = new Set([
@@ -165,7 +179,7 @@ export function validateLabel(raw) {
   return { ok: true, label }
 }
 
-// 保存侧的口径:启动命令不许为空。迁移降级写出的空命令配置能读,但不能这样保存
+// 外部清空命令仍能读取，保存时不接受新空命令。
 export function validateCommand(raw) {
   if (typeof raw !== 'string') return { ok: false, reason: 'not-string' }
   const command = raw.trim()
@@ -182,16 +196,6 @@ export { taskFileFingerprintOf as digestOfTasks } from './config-task.mjs'
 
 // 把一条平铺配置归一成内部形态;非法字段由校验层先拦,这里只做形状收敛
 export function normalizeConfig(raw) {
-  const source = isPlainObject(raw?.task) ? raw.task : raw
-  const options = isPlainObject(source?.options) ? source.options : {}
-  const cwd = typeof options.cwd === 'string' && options.cwd !== '' ? options.cwd : null
-  const env = {}
-  if (isPlainObject(options.env)) {
-    for (const [key, value] of Object.entries(options.env)) {
-      if (typeof value !== 'string') continue
-      env[key] = value
-    }
-  }
   // 任务副本:r24 只把任务字段放在这里,省略规则与适配器同一份(见 config-task 的 taskCopyOf)
   const task = taskCopyOf({
     taskLabel: isPlainObject(raw?.task) ? raw.task.taskLabel : raw?.taskLabel,
@@ -213,28 +217,11 @@ export function normalizeConfig(raw) {
     targetId: typeof raw.targetId === 'string' && raw.targetId !== '' ? raw.targetId : null,
     // SDK 实例绑定:非空字符串才保留,null 与「没写」不长键
     ...(sdkIdOf(raw) !== null ? { sdkId: sdkIdOf(raw) } : {}),
-    envVars: isPlainObject(raw.envVars) ? { ...raw.envVars } : {},
-    // 构建步骤:没有构建步骤时整个字段省略
-    build: normalizeBuild(raw.build),
-  // 前置命令:字符串数组,每一项都是一条命令行。空白项是合法项(r24 L349 只要求是字符串),
-  // 读写都保留、执行时逐条交给执行器,不在这里过滤
-  beforeRun: Array.isArray(raw.beforeRun) ? raw.beforeRun.filter((line) => typeof line === 'string') : [],
-  // 启动前任务:显式数组(含 [])与「没写」是两种口径,缺省不长键(sdkMeta 同款)
-  ...(Array.isArray(raw.hooks) ? { hooks: raw.hooks.map((item) => (isPlainObject(item) ? { ...item } : item)) } : {}),
+    ...(Array.isArray(raw.hooks) ? { hooks: structuredClone(raw.hooks) } : {}),
     // SDK 元数据:profileId 缺失时两个键按不存在,值表缺值按 {}
     ...(sdkMetaOf(raw) ?? {}),
     // 未声明字段由调用方挂在 extra 下(见 validateLedgerShape)
   }
-}
-
-// beforeRun 的结构(r24 L349):字符串数组,每一项是一条命令行。
-// 空白项是合法项 —— 它只是一个字符串,执行时逐条交给执行器,不在这里过滤也不拒绝;
-// 没写、null、空数组三种都等于「没有前置命令」,不算损坏
-export function validateBeforeRunShape(beforeRun) {
-  if (beforeRun === undefined || beforeRun === null) return { ok: true }
-  if (!Array.isArray(beforeRun)) return { ok: false, reason: 'shape' }
-  if (beforeRun.some((line) => typeof line !== 'string')) return { ok: false, reason: 'item-not-string' }
-  return { ok: true }
 }
 
 // SDK 元数据的结构:sdkProfileId 是非空字符串,两个键一起缺省才算没有(没有只有 sdkValues 的形态);
@@ -257,20 +244,10 @@ export function validateSdkMetaShape(sdkProfileId, sdkValues) {
   return { ok: true }
 }
 
-// build 的结构:command 必填,args 默认空,cwd 省略时用配置的 options.cwd,timeoutMs 正整数
-export function normalizeBuild(raw) {  if (!isPlainObject(raw)) return null
-  if (typeof raw.command !== 'string' || raw.command.trim() === '') return null
-  const build = { command: raw.command.trim() }
-  if (Array.isArray(raw.args) && raw.args.length > 0) build.args = raw.args.map((item) => String(item))
-  if (typeof raw.cwd === 'string' && raw.cwd !== '') build.cwd = raw.cwd
-  if (Number.isInteger(raw.timeoutMs) && raw.timeoutMs > 0) build.timeoutMs = raw.timeoutMs
-  return build
-}
-
 // 配置里本文未声明的字段:原样带走(挂在 extra 下),写回时排在本文件声明的字段之后。
 // 任务副本里的未知子键挂在 extra.task 下,由 config-task 合回副本。
 const CONFIG_KNOWN_FIELDS = new Set([
-  'configId', 'label', 'task', 'targetId', 'group', 'order', 'hidden', 'build', 'beforeRun', 'envVars', 'sdkId',
+  'configId', 'label', 'task', 'targetId', 'group', 'order', 'hidden', 'sdkId',
   'hooks', 'sdkProfileId', 'sdkValues',
 ])
 const TASK_KNOWN_FIELDS = new Set(['taskLabel', 'command', 'args', 'options'])
@@ -297,7 +274,6 @@ export function emptyLedger() {
   return {
     version: SUPPLEMENT_VERSION,
     txn: null,
-    migration: null,
     groups: [],
     retiredIds: [],
     configs: [],
@@ -352,8 +328,9 @@ export function validateLedgerShape(raw, options = {}) {
   const seenIds = new Set()
   for (const [index, item] of raw.configs.entries()) {
     if (!isPlainObject(item)) return { ok: false, reason: 'shape-invalid', detail: `configs[${index}] 必须是对象` }
-    if (typeof item.configId !== 'string' || item.configId === '') {
-      return { ok: false, reason: 'shape-invalid', detail: `configs[${index}].configId 必须是字符串` }
+    const id = validateConfigId(item.configId)
+    if (!id.ok) {
+      return { ok: false, reason: 'shape-invalid', detail: `configs[${index}].configId 不合法: ${id.reason}` }
     }
     if (typeof item.label !== 'string' || item.label.trim() === '') {
       return { ok: false, reason: 'shape-invalid', detail: `configs[${index}].label 必须是非空字符串` }
@@ -374,19 +351,10 @@ export function validateLedgerShape(raw, options = {}) {
     if (item.task.options !== undefined && !isPlainObject(item.task.options)) {
       return { ok: false, reason: 'shape-invalid', detail: `configs[${index}].task.options 必须是对象` }
     }
-    // 生命周期字段的结构按第 5 节判(r24 L224 指向第 5 节):与写入路径共用同一套校验,
-    // 不合法就报 shape-invalid,绝不静默丢字段。null 与「没写」同义,由校验器自己放行
-    const buildShape = validateBuildShape(item.build)
-    if (buildShape.ok === false) {
-      return { ok: false, reason: 'shape-invalid', detail: `configs[${index}].${buildShape.field} 不合法: ${buildShape.reason}` }
+    for (const key of ['build', 'beforeRun']) {
+      if (Object.hasOwn(item, key)) return { ok: false, reason: 'shape-invalid', detail: `configs[${index}].${key} 不受支持，请使用 hooks` }
     }
-    const beforeRunShape = validateBeforeRunShape(item.beforeRun)
-    if (beforeRunShape.ok === false) {
-      return { ok: false, reason: 'shape-invalid', detail: `configs[${index}].beforeRun 不合法: ${beforeRunShape.reason}` }
-    }
-    // 启动前任务按模型层契约判(UI-03):显式数组(含 [])走 hooks 口径,null 与「没写」同义;
-    // 非法就报 shape-invalid,绝不静默丢字段
-    if (item.hooks !== undefined && item.hooks !== null) {
+    if (item.hooks !== undefined) {
       const hooksShape = validateHooks(item.hooks)
       if (hooksShape.ok === false) {
         return { ok: false, reason: 'shape-invalid', detail: `configs[${index}].${hooksShape.field} 不合法: ${hooksShape.reason}` }
@@ -396,7 +364,7 @@ export function validateLedgerShape(raw, options = {}) {
     if (sdkShape.ok === false) {
       return { ok: false, reason: 'shape-invalid', detail: `configs[${index}].${sdkShape.field} 不合法: ${sdkShape.reason}` }
     }
-    // order:只有个别缺 order 而其余都有 → order-invalid;全部缺 → 允许(迁移或首次编号)
+    // order:只有个别缺 order 而其余都有 → order-invalid;全部缺 → 首次编号
     if (item.order !== undefined && !Number.isSafeInteger(item.order)) {
       return { ok: false, reason: 'order-invalid', detail: `configs[${index}].order 不是安全整数` }
     }
@@ -411,7 +379,7 @@ export function validateLedgerShape(raw, options = {}) {
   if (withOrder.length > 0 && withOrder.length !== configs.length) {
     return { ok: false, reason: 'order-invalid', detail: '只有部分配置带 order' }
   }
-  // 全部缺 order(迁移或首次编号):按配置书写顺序从 0 起大步长等距编号
+  // 全部缺 order:按配置书写顺序从 0 起大步长等距编号
   if (configs.length > 0 && withOrder.length === 0) {
     for (const [index, config] of configs.entries()) config.order = index * ORDER_STEP
   }
@@ -427,7 +395,7 @@ export function validateLedgerShape(raw, options = {}) {
       if (named.ok === false) {
         return { ok: false, reason: 'shape-invalid', detail: `groups[${index}].name 不合法: ${named.reason}` }
       }
-      const lower = named.name.toLowerCase()
+      const lower = normalizeName(named.name)
       if (seenNames.has(lower)) {
         return { ok: false, reason: 'duplicate-entry', detail: `组名重复(不区分大小写): ${named.name}` }
       }
@@ -480,16 +448,6 @@ export function validateLedgerShape(raw, options = {}) {
     }
   }
 
-  // migration:不是对象、或字段类型不对,一律按缺失处理(第 3 节 L185);形状对但自相矛盾由 migration 判定
-  let migration = null
-  if (isPlainObject(raw.migration)) {
-    const { sourceFingerprint, completedAt, globalIds } = raw.migration
-    const fingerprintOk = sourceFingerprint === null || typeof sourceFingerprint === 'string'
-    if (fingerprintOk && typeof completedAt === 'string' && Array.isArray(globalIds)) {
-      migration = { ...raw.migration }
-    }
-  }
-
   // 本文未声明的顶层字段:保留并原样写回(第 3 节 L189)
   const extra = {}
   for (const [key, value] of Object.entries(raw)) {
@@ -502,7 +460,6 @@ export function validateLedgerShape(raw, options = {}) {
     ledger: {
       version: Number.isInteger(raw.version) ? raw.version : SUPPLEMENT_VERSION,
       txn,
-      migration,
       groups,
       retiredIds,
       configs,
@@ -542,7 +499,6 @@ const compactOptions = (flat) => {
 export function ledgerToDisk(ledger) {
   const out = { version: ledger.version ?? SUPPLEMENT_VERSION }
   if (ledger.txn !== undefined && ledger.txn !== null) out.txn = ledger.txn
-  if (ledger.migration !== undefined && ledger.migration !== null) out.migration = ledger.migration
   if (Array.isArray(ledger.groups) && ledger.groups.length > 0) {
     // lastOrder 键一定在:零成员分组写 null,不省略(第 2 节 L124)
     out.groups = ledger.groups.map((g) => ({
@@ -570,7 +526,7 @@ const flatForDisk = (config) => (isPlainObject(config?.task) ? config : flatConf
 // 写补充文件(原子替换)。**任何**写失败都以结构化结果返回,不往外抛:
 // 调用方靠这个结果决定要不要把任务文件退回原样,抛出去就等于留半件。
 // 自己造的临时文件无论成败都清掉 —— 目录里留一个 .tmp 会让下一次读取看到不该有的东西
-export async function writeSupplement(workspace, ledger) {
+export async function writeSupplement(workspace, ledger, expectedText) {
   const file = supplementPathOf(workspace)
   const text = `${JSON.stringify(ledgerToDisk(ledger), null, 2)}\n`
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
@@ -578,6 +534,12 @@ export async function writeSupplement(workspace, ledger) {
   try {
     await mkdir(dirname(file), { recursive: true })
     await writeFile(tmp, text, 'utf8')
+    // 外部手改不一定更新序号，原子替换前再核对锁内读到的原文。
+    if (expectedText !== undefined) {
+      const current = await readSupplement(workspace)
+      if (!current.ok) return current
+      if (current.text !== expectedText) return { ok: false, code: 'config/conflict', reason: 'ledger-changed' }
+    }
     await rename(tmp, file)
     renamed = true
     return { ok: true }

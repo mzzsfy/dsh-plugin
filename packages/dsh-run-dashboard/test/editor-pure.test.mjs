@@ -6,7 +6,6 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 
 import {
-  CONFLICT_LIMIT,
   COPY_NAME_LIMIT,
   copyNameCandidate,
   diffSnapshot,
@@ -21,13 +20,11 @@ import {
   taskSemanticsWithoutLabel,
 } from '../src/editor-util.js'
 import {
-  BEFORE_RUN_HELP,
-  BUILD_HELP,
+  HOOKS_HELP,
   ENTRY_HOVER,
   NO_RUNS_TEXT,
   NO_SELECTION_TEXT,
   SAVE_ACTION,
-  afterOverwriteChoice,
   applyEdit,
   draftOf,
   entryAvailable,
@@ -110,7 +107,7 @@ test('外部修改:格式化重排(空白、换行、键序、任务顺序)不�
   assert.equal(diffSnapshot(base, current).changed, false)
 })
 
-test('外部修改:configs 每一条的任一子字段变化都算(label/hidden/order/group/build/beforeRun/targetId)', () => {
+test('外部修改:configs 每一条的任一子字段变化都算(label/hidden/order/group/hooks/targetId)', () => {
   const base = { ledger: ledgerOf([configOf()]), tasks: [taskOf()] }
   for (const patch of [
     { label: '改名' },
@@ -118,8 +115,8 @@ test('外部修改:configs 每一条的任一子字段变化都算(label/hidden/
     { order: 5 },
     { group: '组一' },
     { targetId: 't2' },
-    { build: { command: 'npm run build' } },
-    { beforeRun: ['echo hi'] },
+    { hooks: [{ kind: 'build', command: 'npm run build' }] },
+    { hooks: [{ kind: 'script', command: 'echo hi' }] },
     { task: { command: 'node2' } },
     { taskLabel: '另一个' },
   ]) {
@@ -176,17 +173,17 @@ test('外部修改:四类豁免——(3)读取时的规范化(cwd 空串与省�
   assert.equal(diffSnapshot(base, current).changed, false)
 })
 
-test('外部修改:四类豁免——(4)migration 段的键变化不算,txn 不在比对范围', () => {
+test('外部修改:四类豁免——(4)事务序号变化不属于配置语义变更', () => {
   const base = {
-    ledger: ledgerOf([configOf()], { migration: { sourceFingerprint: 'abc', completedAt: 't1', globalIds: ['g1'] } }),
+    ledger: ledgerOf([configOf()], { txn: { seq: 6 } }),
     tasks: [taskOf()],
   }
   const current = {
-    ledger: ledgerOf([configOf()], { migration: { sourceFingerprint: 'abc', completedAt: 't2', globalIds: [] }, txn: { seq: 7 } }),
+    ledger: ledgerOf([configOf()], { txn: { seq: 7 } }),
     tasks: [taskOf()],
   }
   assert.equal(diffSnapshot(base, current).changed, false)
-  assert.equal(ledgerSemantics({ txn: { seq: 1 } }).migration, null, 'txn 不进语义')
+  assert.deepEqual(ledgerSemantics(base.ledger), ledgerSemantics(current.ledger))
 })
 
 test('外部修改:两者同时动过时,文件清单里两个文件都出现', () => {
@@ -275,18 +272,11 @@ test('taskLabel:digest 命中不止一条、或命中的那条被别的配置指
 
 // ---------- 连续冲突计数 ----------
 
-test('冲突计数:每选一次覆盖加一轮,第二轮之后只允许重新加载,重新加载与成功保存清零', () => {
-  assert.equal(CONFLICT_LIMIT, 2)
-  let state = { conflict: { rounds: 0 } }
-  assert.equal(reloadOnly(state.conflict), false)
-  state = reloadOnly(registerConflict(state.conflict)) ? state : afterOverwriteChoice(state)
-  assert.equal(state.conflict.rounds, 1)
-  assert.deepEqual(state.banner.actions, ['reload', 'overwrite'])
-  state = afterOverwriteChoice(state)
-  assert.equal(state.conflict.rounds, 2)
-  assert.deepEqual(state.banner.actions, ['reload'], '连续两次冲突之后只允许重新加载')
-  assert.equal(reloadOnly(state.conflict), true)
-  assert.equal(resetConflicts().rounds, 0)
+test('冲突计数:首次冲突可复核，连续冲突后只允许重新加载', () => {
+  const first = registerConflict(resetConflicts())
+  assert.equal(reloadOnly(first), false)
+  assert.equal(reloadOnly(registerConflict(first)), true)
+  assert.equal(reloadOnly(resetConflicts()), false)
 })
 
 // ---------- 入口可用性 ----------
@@ -300,11 +290,9 @@ test('入口:正常与全局设置损坏可用,.vscode 不可写可用但保存�
   assert.equal(readonly.saveHover, '.vscode 目录不可写')
 })
 
-test('入口:四种异常态置灰并给对应的悬停文案', () => {
+test('入口:异常态置灰并给对应的悬停文案', () => {
   assert.equal(entryAvailable('config-corrupted'), false)
   assert.equal(entryStateOf('config-corrupted').hover, ENTRY_HOVER['config-corrupted'])
-  assert.equal(entryStateOf('migration-failed').hover, '配置尚未迁移完成')
-  assert.equal(entryStateOf('migration-collision').hover, '配置尚未迁移完成')
   assert.equal(entryAvailable('workspace-unreadable'), false)
   // 运行记录损坏:入口不出现,零配置空态的那个按钮留着但点不动
   const runStore = entryStateOf('run-store-corrupted')
@@ -367,14 +355,12 @@ test('保存失败:taskLabel 对不上按 config/corrupted 提示重新加载', 
 
 // ---------- 字段与草稿 ----------
 
-test('字段说明:build/beforeRun 写明标准输入接空与未分配伪终端', () => {
-  for (const help of [BUILD_HELP, BEFORE_RUN_HELP]) {
-    assert.match(help, /准备命令不能是交互式的（标准输入接空）/)
-    assert.match(help, /未分配伪终端，输出可能被缓冲/)
-  }
+test('字段说明:启动前步骤写明标准输入接空与未分配伪终端', () => {
+  assert.match(HOOKS_HELP, /标准输入接空/)
+  assert.match(HOOKS_HELP, /未分配伪终端/)
 })
 
-test('草稿往返:负载与草稿之间不丢字段,空命令保持为空(迁移降级配置不替用户编命令)', () => {
+test('草稿往返:负载与草稿之间不丢字段,空命令保持为空', () => {
   const config = {
     configId: 'c1',
     label: 'svc',
@@ -385,8 +371,7 @@ test('草稿往返:负载与草稿之间不丢字段,空命令保持为空(迁�
     group: '组一',
     order: 3,
     hidden: true,
-    build: { command: 'npm run build', args: [], cwd: '/w', timeoutMs: 1000 },
-    beforeRun: ['echo hi'],
+    hooks: [{ kind: 'build', command: 'npm run build', args: [], cwd: '/w', timeoutMs: 1000 }, { kind: 'script', command: 'echo hi' }],
   }
   const draft = draftOf(config)
   assert.equal(draft.command, '')
@@ -394,8 +379,7 @@ test('草稿往返:负载与草稿之间不丢字段,空命令保持为空(迁�
   const payload = payloadOfDraft(draft)
   assert.equal(payload.command, '')
   assert.deepEqual(payload.options.env, { A: '1', B: '2' })
-  assert.deepEqual(payload.build, config.build)
-  assert.deepEqual(payload.beforeRun, ['echo hi'])
+  assert.deepEqual(payload.hooks, config.hooks)
   assert.equal(payload.group, '组一')
 })
 

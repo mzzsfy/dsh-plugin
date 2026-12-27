@@ -6,6 +6,9 @@ export const IMPORT_FAIL_RE = /failed to import|did not activate/
 export const TOKEN_RE = /token=([A-Za-z0-9_-]{8,})/g
 export const UPSTREAM_PATHS = ['/chat/completions', '/messages']
 export const PLATFORM_GATED_BUNDLES = ['@mzzsfy/dsh-shell-select']
+export function expectedBundles(bundleNames, platform = process.platform) {
+  return platform === 'win32' ? bundleNames : bundleNames.filter(name => !PLATFORM_GATED_BUNDLES.includes(name))
+}
 // 0.4.0-alpha.1 起后台任务(如会话标题生成)完成时弹系统 toast,其 innerText 命中
 // roundtrip 探针的 error 选择器([role="alert"]),把对话回合误判为带错。toast 是
 // 宿主任务通知而非对话回合错误:以「任务完成 + 耗时 + tokens」三元组合为结构签名

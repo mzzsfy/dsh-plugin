@@ -55,7 +55,7 @@ async function makeService(t) {
     migration: null, groups: [], retiredIds: [],
     configs: [{
       configId: CONFIG_ID, label: 'life62', task: { taskLabel: 'life62', command: 'never-run', args: [] },
-      build: { command: BUILD_MARKER, args: [] }, order: 0,
+      hooks: [{ kind:'build', command: BUILD_MARKER, args: [] }], order: 0,
     }],
   }), 'utf8')
   const spawned = []
@@ -70,7 +70,6 @@ async function makeService(t) {
     },
     loadWorkspace: (ws) => workspaceStore.read(ws),
     scanWorkspace: (ws) => workspaceStore.scan(ws),
-    inspectWorkspace: (ws) => workspaceStore.inspect(ws),
     settingsStore, workspaceStore,
   })
   await service.init()

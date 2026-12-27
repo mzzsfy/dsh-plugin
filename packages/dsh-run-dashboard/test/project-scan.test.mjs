@@ -364,7 +364,7 @@ poem = "poetry_demo.cli:main"
   const entries = new Map(
     result.suggestions
       .filter((item) => item.args[0] === '-c')
-      .map((item) => [item.key, item]),
+      .map((item) => [item.key.slice(0, item.key.lastIndexOf(':')), item]),
   )
   assert.equal(entries.size, 5)
   const demo = entries.get('python:declared/pyproject.toml:entry:demo')

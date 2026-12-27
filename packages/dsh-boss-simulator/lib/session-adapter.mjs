@@ -44,7 +44,10 @@ export function createSessionAdapter({ sessionController }) {
     if (!session || typeof session.running !== 'boolean') throw new Error('停止核对无法确认会话运行状态')
     const verified = await sessionController.projections({ sessionId }, signal)
     if (!Number.isSafeInteger(projection.asOfSeq) || verified?.asOfSeq !== projection.asOfSeq || JSON.stringify(verified.values?.inbox) !== JSON.stringify(inbox)) throw new Error('停止核对期间会话投影发生变化')
-    return { sessionId, running: session.running, pendingItemIds: [...new Set(pendingItemIds)], stopped: !session.running && pendingItemIds.length === 0, asOfSeq: projection.asOfSeq }
+    const relisting = await sessionController.list({}, signal)
+    const rechecked = relisting.items.find((item) => item.sessionId === sessionId)
+    if (!rechecked || typeof rechecked.running !== 'boolean' || rechecked.running !== session.running) throw new Error('停止核对期间会话运行状态变化或无法确认')
+    return { sessionId, running: rechecked.running, pendingItemIds: [...new Set(pendingItemIds)], stopped: !rechecked.running && pendingItemIds.length === 0, asOfSeq: projection.asOfSeq }
   }
 
   // 事件监听同时返回 snapshot 历史和后续 durable 事件,由调用方按本次 requestId 过滤。

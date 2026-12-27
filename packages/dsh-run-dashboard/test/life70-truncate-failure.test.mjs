@@ -153,7 +153,7 @@ test('life70 未开始记录重试:同一记录仍落同一终态,runSeq 不换�
     // failed-beforeRun 是已确认终态:同一记录被受理复用,cleared 为假让 runSeq 不加一
     const again = await service.start({ configId: CONFIG_ID, workspace })
     assert.equal(again.ok, true, JSON.stringify(again))
-    assert.equal(again.runId, first.runId, '同一配置同一工作区复用同一条记录')
+    assert.notEqual(again.runId, first.runId)
     assert.equal(again.runSeq, 1, '复用受理时 runSeq 仍是 1')
     assert.equal(again.cleared, false, '复用受理时 cleared 仍为假')
     const record = await assertClearPointFailure(service, again.runId, /^log-truncate-failed: /)
@@ -192,13 +192,13 @@ test('life70 同落 failed-beforeRun:检查失败与清空实现失败同落点�
     const prior = service.recordOf(first.runId)
     // 清空点检查失败:轮到推进读账本时把配置抽走(受理后的 queued 时机,settings-running-target 同款钩子)
     ledger.beforeRead = async () => {
-      if (service.recordOf(first.runId)?.state !== 'queued') return
+      if (service.store.byConfigId(CONFIG_ID, workspace)?.state !== 'queued') return
       ledger.beforeRead = null
       ledger.configs = []
     }
     const checkedStart = await service.start({ configId: CONFIG_ID, workspace })
     assert.equal(checkedStart.ok, true, JSON.stringify(checkedStart))
-    const checked = await assertClearPointFailure(service, first.runId, /^config-missing$/)
+    const checked = await assertClearPointFailure(service, checkedStart.runId, /^config-missing$/)
     assert.equal(checked.runSeq, prior.runSeq, '检查失败不换代')
     // 恢复配置,日志路径预建目录:清空实现失败走同一个落点
     ledger.configs = [configurationOf(workspace)]

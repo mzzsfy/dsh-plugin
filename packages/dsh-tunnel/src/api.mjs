@@ -93,7 +93,7 @@ export function createApi({ tunnelsApi, readUi, updateUi, lanOrigin, logSystem }
   const routes = [
     { method: 'GET', segments: ['tunnels'], handler: async ({ url }) => {
       const result = await tunnelsApi.list({ probe: url.searchParams.get('probe') === '1' })
-      return { items: result.tunnels }
+      return { items: result.tunnels, ...(result.persistenceWarning ? { persistenceWarning: result.persistenceWarning } : {}) }
     } },
     { method: 'POST', segments: ['tunnels'], handler: ({ req, body }) => {
       // entryHost: 本次管理请求所在的 Host, 唯一会因同名子域名隧道自劫持的地址

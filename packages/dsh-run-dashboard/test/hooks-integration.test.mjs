@@ -2,7 +2,7 @@
 // 契约:.work/run-dashboard-reference/idea-targets/sdk-profiles.md「启动前只提供三种操作」与 ui.md UI-03。
 // 守的是 start 一条链:hooks 按列表顺序串行、引用项沿用被引用配置自己的 env/cwd、
 // 任一步失败即中止且主命令不启动、循环/缺失引用在启动准入即拒绝且不截断既有日志、
-// hooks 存在(含空数组)时旧 build/beforeRun 一律忽略、无 hooks 时旧字段按原序转换。
+// 有序步骤是唯一入口，顶层旧字段必须拒绝，不能静默丢步骤。
 // 夹具与 test/integration.test.mjs 的 withService 同一套接线:设置存储 + 工作区 store + 假宿主 subprocess。
 
 import { test } from 'node:test'
@@ -56,14 +56,16 @@ const withService = async (fn) => {
     spawnProcess: (spec) => fake.spawn(spec),
     loadWorkspace: (ws) => store.read(ws),
     scanWorkspace: (ws) => store.scan(ws),
-    inspectWorkspace: (ws) => store.inspect(ws),
     settingsStore,
     workspaceStore: store,
     deepSearch,
   })
   try {
     await service.init()
-    return await fn({ service, workspace, dataDir, store })
+    const output = []
+    service.events.on('output', (runId, chunk) => output.push({ runId, buffer: chunk.buffer }))
+    const outputOf = (runId) => Buffer.concat(output.filter(item => item.runId === runId).map(item => item.buffer))
+    return await fn({ service, workspace, dataDir, store, outputOf })
   } finally {
     await service.shutdown()
     await delay(100)
@@ -96,10 +98,18 @@ const waitTerminal = async (service, runId) => {
   }
 }
 
-// 本次运行落盘的完整日志文本
+// 只读当前代，准备时的完整输出另从事件核对。
 const readLogText = async (service, runId, limitLines = 200) => {
   const page = await service.runAction('log', { runId, limitLines }, {})
-  return page.ok === true ? page.lines.map((line) => line.text ?? '').join('\n') : ''
+  assert.equal(page.ok, true, JSON.stringify(page))
+  return page.lines.map((line) => line.text ?? '').join('\n')
+}
+
+const assertMainLog = async (service, runId, text) => {
+  const record = service.recordOf(runId)
+  assert.equal(record.runSeq, 2)
+  assert.equal(await readLogText(service, runId), text)
+  assert.equal(await readFile(service.logPathOf(record), 'utf8'), `${text}\n`)
 }
 
 // script 步骤的命令是交给目标内外壳的整条命令行:可执行文件带引号,路径含空格不被拆
@@ -115,10 +125,10 @@ test('容器 SDK 只存实例引用，读取时派生环境且不把容器路径
     const listed = await service.runAction('sdks', {}, {})
     assert.equal(listed.items.find(item => item.id === sdk.sdkId).targetId, targetId)
     const sdkValues = { classpath: './compiled classes', mainClass: 'Example' }
-    const incomplete = await saveConfig(service, workspace, { configId: 'missing-build', label: '没有编译字段', sdkValues, sdkId: sdk.sdkId, hooks: [{ kind: 'build' }] })
+    const incomplete = await saveConfig(service, workspace, { configId: 'missing-build', label: '没有编译字段', sdkValues, sdkProfileId:'java', sdkId: sdk.sdkId, hooks: [{ kind: 'build' }] })
     assert.equal(incomplete.ok, false)
     assert.match(incomplete.parameter, /^sdkValues\.(outDir|source)$/)
-    const saved = await saveConfig(service, workspace, { configId: 'sample', label: 'sample', sdkValues, sdkId: sdk.sdkId })
+    const saved = await saveConfig(service, workspace, { configId: 'sample', label: 'sample', sdkValues, sdkProfileId:'java', sdkId: sdk.sdkId })
     assert.equal(saved.ok, true, JSON.stringify(saved))
     const opened = await service.openEditor({ workspace })
     assert.equal(opened.sdks[0].targetId, targetId)
@@ -135,12 +145,31 @@ test('容器 SDK 只存实例引用，读取时派生环境且不把容器路径
   })
 })
 
+test('同步模板：保存重开保留参数，拒绝把同步任务本身放到远端执行', async () => {
+  await withService(async ({ service, workspace }) => {
+    const sync = { configId: 'sync', label: '同步', sdkProfileId: 'rsync',
+      sdkValues: { source: './src/', destination: 'build-box:/srv/app/', exclude: ['*.log'] } }
+    const saved = await saveConfig(service, workspace, sync)
+    assert.equal(saved.ok, true, JSON.stringify(saved))
+    const opened = await service.openEditor({ workspace })
+    assert.deepEqual(opened.configs[0].sdkValues, sync.sdkValues)
+    assert.equal(opened.configs[0].command, 'rsync')
+    const invalid = await saveConfig(service, workspace, { ...sync, sdkValues: { ...sync.sdkValues, destination: '/tmp' } })
+    assert.equal(invalid.parameter, 'sdkValues.destination')
+    const target = await service.runAction('target.save', { target: { type: 'docker', serverId: 'local', name: '构建', image: 'test' } }, {})
+    assert.equal(target.ok, true)
+    const rejected = await saveConfig(service, workspace, { ...sync, targetId: target.targetIds[0] })
+    assert.equal(rejected.ok, false)
+    assert.match(rejected.reason, /本机/)
+  })
+})
+
 test('内置 SDK 指定的安装目录内缺少程序时，不使用系统 PATH 的同名程序', async () => {
   await withService(async ({ service, workspace }) => {
     const sdk = { sdkId: 'node-empty', type: 'node', binDir: workspace }
     assert.ok((await service.runAction('sdk.save', { sdk }, {})).ok)
     const configId = 'no-fallback'
-    const saved = await saveConfig(service, workspace, { configId, label: '空目录', sdkId: sdk.sdkId, sdkValues: { entry: 'a.js' } })
+    const saved = await saveConfig(service, workspace, { configId, label: '空目录', sdkProfileId:'node', sdkId: sdk.sdkId, sdkValues: { entry: 'a.js' } })
     assert.equal(saved.ok, true, JSON.stringify(saved))
     const opened = await service.openEditor({ workspace })
     assert.equal(opened.configs[0].runnable, false)
@@ -152,7 +181,7 @@ test('内置 SDK 指定的安装目录内缺少程序时，不使用系统 PATH 
 })
 
 test('SDK 实例：保存重开后主配置和引用分别使用所选安装目录，删除引用版本不截断日志', async () => {
-  await withService(async ({ service, workspace }) => {
+  await withService(async ({ service, workspace, outputOf }) => {
     const run = { executable: process.execPath, args: ['-e', `console.log('sdk-dir:' + require('path').basename(process.env.PATH.split(require('path').delimiter)[0]))`] }
     const profile = { schemaVersion: 1, id: 'tool', name: '工具', run }
     assert.equal((await service.saveSdkProfile(profile)).ok, true)
@@ -164,7 +193,7 @@ test('SDK 实例：保存重开后主配置和引用分别使用所选安装目�
       const added = await service.runAction('sdk.save', { sdk }, {})
       assert.equal(added.ok, true, JSON.stringify(added))
       const hooks = id === 'app' ? [{ kind: 'reference', configId: 'dep' }] : []
-      const saved = await saveConfig(service, workspace, { configId: id, label: id, sdkId, hooks })
+      const saved = await saveConfig(service, workspace, { configId: id, label: id, sdkId, sdkProfileId:profile.id, hooks })
       assert.equal(saved.ok, true, JSON.stringify(saved))
     }
     const opened = await service.openEditor({ workspace })
@@ -176,19 +205,19 @@ test('SDK 实例：保存重开后主配置和引用分别使用所选安装目�
     const started = await start()
     assert.equal(started.ok, true, JSON.stringify(started))
     assert.equal(await waitTerminal(service, started.runId), 'exited')
-    const text = await readLogText(service, started.runId)
-    assert.deepEqual(text.match(/sdk-dir:bin-\w+/g), ['sdk-dir:bin-dep', 'sdk-dir:bin-app'])
+    assert.deepEqual(outputOf(started.runId).toString().match(/^sdk-dir:bin-\w+$/gm), ['sdk-dir:bin-dep', 'sdk-dir:bin-app'])
+    await assertMainLog(service, started.runId, 'sdk-dir:bin-app')
     const deleted = await service.runAction('sdk.delete', { sdkId: 'bin-dep', force: true }, {})
     assert.equal(deleted.ok, true)
     const rejected = await start()
     assert.equal(rejected.ok, false)
     assert.equal(rejected.reason, 'sdk-unavailable')
-    assert.equal(await readLogText(service, started.runId), text)
+    await assertMainLog(service, started.runId, 'sdk-dir:bin-app')
   })
 })
 
 test('hooks:文件脚本按解释器选项、文件、参数执行，路径含空格且保留空参数', async () => {
-  await withService(async ({ service, workspace }) => {
+  await withService(async ({ service, workspace, outputOf }) => {
     const file = 'setup file.cjs'
     await writeFile(join(workspace, file), `console.log(JSON.stringify([process.execArgv,process.argv.slice(2)]))`)
     const hook = { kind: 'script', interpreter: process.execPath, interpreterArgs: ['--no-warnings'], file, args: ['two words', '', 'end'] }
@@ -200,13 +229,15 @@ test('hooks:文件脚本按解释器选项、文件、参数执行，路径含�
     const started = await service.start({ workspace, configId })
     assert.equal(started.ok, true, JSON.stringify(started))
     assert.equal(await waitTerminal(service, started.runId), 'exited')
-    const text = await readLogText(service, started.runId)
-    assert.ok(text.includes(JSON.stringify([hook.interpreterArgs, hook.args])), text)
+    const [title, ...lines] = outputOf(started.runId).toString().split(/\r?\n/)
+    assert.equal(title, '执行前置步骤 1/1：脚本 执行文件')
+    assert.deepEqual(lines, [JSON.stringify([hook.interpreterArgs, hook.args]), '123', ''])
+    await assertMainLog(service, started.runId, '123')
   })
 })
 
 test('hooks:同一列表混合执行脚本、SDK 构建和引用，重新打开后仍按指定顺序', async () => {
-  await withService(async ({ service, workspace }) => {
+  await withService(async ({ service, workspace, outputOf }) => {
     const command = mark => ({ executable: process.execPath, args: ['-e', `console.log('${mark}')`] })
     const profile = { schemaVersion: 1, id: 'ordered-cli', name: '准备顺序', build: command('compiled'), run: command('launched') }
     assert.equal((await service.saveSdkProfile(profile)).ok, true)
@@ -223,20 +254,26 @@ test('hooks:同一列表混合执行脚本、SDK 构建和引用，重新打开�
     const started = await service.start({ workspace, configId: 'mixed' })
     assert.equal(started.ok, true, JSON.stringify(started))
     assert.equal(await waitTerminal(service, started.runId), 'exited')
-    const text = await readLogText(service, started.runId)
-    assert.deepEqual(text.match(/initial|compiled|nested|generated|launched/g), ['initial', 'compiled', 'nested', 'generated', 'launched'])
+    assert.deepEqual(outputOf(started.runId).toString().split(/\r?\n/), [
+      '执行前置步骤 1/4：脚本 混合', 'initial',
+      '执行前置步骤 2/4：编译 混合', 'compiled',
+      '执行前置步骤 3/4：脚本 生成', 'nested',
+      '执行前置步骤 4/4：运行配置 生成', 'generated',
+      'launched', '',
+    ])
+    await assertMainLog(service, started.runId, 'launched')
   })
 })
 
 test('hooks:按列表顺序串行执行,主命令最后', async () => {
-  await withService(async ({ service, workspace }) => {
+  await withService(async ({ service, workspace, outputOf }) => {
     const saved = await saveConfig(service, workspace, {
       configId: 'orderly',
       label: '有序',
       command: process.execPath,
       args: ['-e', "console.log('main-after-hooks')"],
       hooks: [
-        { kind: 'script', command: scriptLine("console.log('h1-start'); setTimeout(() => console.log('h1-end'), 300)") },
+        { kind: 'script', command: scriptLine("console.log('h1-start'); setTimeout(() => process.stdout.write('h1-end'), 300)") },
         { kind: 'script', command: scriptLine("console.log('h2')") },
       ],
     })
@@ -244,20 +281,17 @@ test('hooks:按列表顺序串行执行,主命令最后', async () => {
     const started = await service.runAction('start', { configId: 'orderly' }, { workspace })
     assert.equal(started.ok, true, JSON.stringify(started))
     assert.equal(await waitTerminal(service, started.runId), 'exited')
-    const text = await readLogText(service, started.runId)
-    // h1-end 延迟 300ms 才出现:h2 若与 h1 并行,就会插在 start 与 end 之间
-    const order = ['h1-start', 'h1-end', 'h2', 'main-after-hooks'].map((mark) => text.indexOf(mark))
-    for (const [index, at] of order.entries()) {
-      assert.ok(at >= 0, `日志缺 ${['h1-start', 'h1-end', 'h2', 'main-after-hooks'][index]}: ${text.slice(0, 300)}`)
-    }
-    assert.ok(order[0] < order[1], 'h1 自己的两行要按序')
-    assert.ok(order[1] < order[2], 'h2 必须等 h1 整步结束才跑(串行)')
-    assert.ok(order[2] < order[3], '主命令在全部 hooks 之后')
+    // 第一步延迟输出且末尾没有换行，第二步的标题仍须另起一行。
+    assert.deepEqual(outputOf(started.runId).toString().split(/\r?\n/), [
+      '执行前置步骤 1/2：脚本 有序', 'h1-start', 'h1-end',
+      '执行前置步骤 2/2：脚本 有序', 'h2', 'main-after-hooks', '',
+    ])
+    await assertMainLog(service, started.runId, 'main-after-hooks')
   })
 })
 
 test('hooks:引用项在被引用配置自己的 env 与 cwd 下执行,成功后才轮到主命令', async () => {
-  await withService(async ({ service, workspace }) => {
+  await withService(async ({ service, workspace, outputOf }) => {
     await mkdir(join(workspace, 'dep-dir'), { recursive: true })
     await mkdir(join(workspace, 'app-dir'), { recursive: true })
     const depSaved = await saveConfig(service, workspace, {
@@ -290,13 +324,11 @@ test('hooks:引用项在被引用配置自己的 env 与 cwd 下执行,成功后
     const started = await service.runAction('start', { configId: 'app' }, { workspace })
     assert.equal(started.ok, true, JSON.stringify(started))
     assert.equal(await waitTerminal(service, started.runId), 'exited', '引用成功后主命令照常运行')
-    const text = await readLogText(service, started.runId)
-    assert.ok(text.includes('dep-env:dep-value'), `引用项用的是被引用配置自己的 env: ${text.slice(0, 300)}`)
-    assert.equal(text.includes('dep-env:owner-shadow'), false, '主配置的 env 不得渗进引用项')
-    assert.ok(text.includes('dep-cwd:dep-dir'), `引用项在被引用配置自己的 cwd 里跑: ${text.slice(0, 300)}`)
-    assert.ok(text.includes('app-env:owner-shadow'), '主配置的 env 归主配置自己的步骤')
-    assert.ok(text.includes('app-cwd:app-dir'), '主配置的 cwd 归主配置自己的步骤')
-    assert.ok(text.indexOf('app-main') > text.indexOf('dep-env:'), '引用项成功退出后才执行主命令')
+    const [title, ...lines] = outputOf(started.runId).toString().split(/\r?\n/)
+    assert.equal(title, '执行前置步骤 1/1：运行配置 被引用')
+    const main = ['app-env:owner-shadow', 'app-cwd:app-dir', 'app-main']
+    assert.deepEqual(lines, ['dep-env:dep-value', 'dep-cwd:dep-dir', ...main, ''], '引用项和主命令按顺序各自使用自己的 env 与 cwd')
+    await assertMainLog(service, started.runId, main.join('\n'))
   })
 })
 
@@ -318,10 +350,11 @@ test('hooks:任一步失败即中止,后续步骤与主命令都不执行', asyn
     assert.equal(started.ok, true, '失败中止发生在受理之后的执行段,start 本身受理')
     assert.equal(await waitTerminal(service, started.runId), 'failed-beforeRun', '脚本步失败落 failed-beforeRun')
     const record = service.recordOf(started.runId)
+    assert.equal(record.runSeq, 1)
     assert.equal(record.failureStage, 'beforeRun')
     assert.match(record.failureDetail, /退出码 3/, `失败详情带退出码: ${record.failureDetail}`)
     const text = await readLogText(service, started.runId)
-    assert.ok(text.includes('first-ok'), '失败前那一步的输出保留在日志里')
+    assert.deepEqual(text.split('\n'), ['执行前置步骤 1/3：脚本 中途失败', 'first-ok', '执行前置步骤 2/3：脚本 中途失败'])
     assert.equal(text.includes('never'), false, '失败之后的步骤不执行')
     assert.equal(text.includes('main-never'), false, '主命令不启动')
   })
@@ -384,18 +417,20 @@ test('hooks:缺失引用在启动时拒绝,不产生记录,既有日志不截断
   })
 })
 
-test('hooks:空数组等于没有准备步骤且旧 build/beforeRun 被忽略;无 hooks 的旧字段按原序转换', async () => {
-  await withService(async ({ service, workspace }) => {
+test('hooks:拒绝旧字段；空数组直接启动；显式构建和脚本按列表执行', async () => {
+  await withService(async ({ service, workspace, outputOf }) => {
     const legacyBuild = { command: process.execPath, args: ['-e', "console.log('legacy-build')"] }
     const legacyBeforeRun = [scriptLine("console.log('legacy-br1')"), scriptLine("console.log('legacy-br2')")]
-    // hooks 存在(哪怕空数组)时旧字段一律忽略:build 与 beforeRun 都不许跑
+    for (const extra of [{build:legacyBuild},{beforeRun:legacyBeforeRun},{hooks:[],build:legacyBuild}]) {
+      const rejected = await saveConfig(service,workspace,{configId:'both',label:'旧输入',command:process.execPath,...extra})
+      assert.equal(rejected.reason, 'unsupported-field')
+      assert.equal(rejected.parameter, extra.build ? 'build' : 'beforeRun')
+    }
     const bothSaved = await saveConfig(service, workspace, {
       configId: 'both',
-      label: '空hooks带旧字段',
+      label: '空步骤',
       command: process.execPath,
       args: ['-e', "console.log('both-main')"],
-      build: legacyBuild,
-      beforeRun: legacyBeforeRun,
       hooks: [],
     })
     assert.equal(bothSaved.ok, true, JSON.stringify(bothSaved))
@@ -403,34 +438,32 @@ test('hooks:空数组等于没有准备步骤且旧 build/beforeRun 被忽略;�
     assert.equal(both.ok, true, JSON.stringify(both))
     assert.equal(await waitTerminal(service, both.runId), 'exited', '空 hooks 不产生准备步骤,主命令直接跑')
     const bothText = await readLogText(service, both.runId)
-    assert.equal(bothText.includes('legacy-build'), false, 'hooks 存在时旧 build 被忽略')
-    assert.equal(bothText.includes('legacy-br1'), false, 'hooks 存在时旧 beforeRun 被忽略')
+    assert.equal(service.recordOf(both.runId).runSeq, 1)
+    assert.equal(outputOf(both.runId).toString(), 'both-main\n')
+    assert.equal(bothText.includes('legacy-build'), false)
+    assert.equal(bothText.includes('legacy-br1'), false)
     assert.ok(bothText.includes('both-main'), `主命令照常: ${bothText.slice(0, 300)}`)
 
-    // 没有 hooks 键的旧配置:build 一步在前,beforeRun 每个字符串一条脚本步骤,主命令最后
+    // 构建一步在前，每个脚本一条，主命令最后。
     const legacySaved = await saveConfig(service, workspace, {
       configId: 'legacy',
       label: '旧字段',
       command: process.execPath,
       args: ['-e', "console.log('legacy-main')"],
-      build: legacyBuild,
-      beforeRun: legacyBeforeRun,
+      hooks: [{kind:'build',...legacyBuild}, ...legacyBeforeRun.map(command => ({kind:'script',command}))],
     })
     assert.equal(legacySaved.ok, true, JSON.stringify(legacySaved))
     const legacy = await service.runAction('start', { configId: 'legacy' }, { workspace })
     assert.equal(legacy.ok, true, JSON.stringify(legacy))
     assert.equal(await waitTerminal(service, legacy.runId), 'exited')
-    const legacyText = await readLogText(service, legacy.runId)
-    const order = ['legacy-build', 'legacy-br1', 'legacy-br2', 'legacy-main'].map((mark) => legacyText.indexOf(mark))
-    for (const [index, at] of order.entries()) {
-      assert.ok(at >= 0, `日志缺 ${['legacy-build', 'legacy-br1', 'legacy-br2', 'legacy-main'][index]}: ${legacyText.slice(0, 300)}`)
-    }
-    assert.ok(order[0] < order[1] && order[1] < order[2] && order[2] < order[3], '旧字段按 build → beforeRun → 主命令的原序转换')
+    const legacyText = outputOf(legacy.runId).toString()
+    assert.deepEqual(legacyText.match(/^legacy-\w+$/gm), ['legacy-build', 'legacy-br1', 'legacy-br2', 'legacy-main'])
+    await assertMainLog(service, legacy.runId, 'legacy-main')
   })
 })
 
 test('hooks:空字符串脚本步骤保留,按成功通过不中止', async () => {
-  await withService(async ({ service, workspace }) => {
+  await withService(async ({ service, workspace, outputOf }) => {
     const saved = await saveConfig(service, workspace, {
       configId: 'blank',
       label: '空白脚本',
@@ -442,8 +475,9 @@ test('hooks:空字符串脚本步骤保留,按成功通过不中止', async () =
     const started = await service.runAction('start', { configId: 'blank' }, { workspace })
     assert.equal(started.ok, true, JSON.stringify(started))
     assert.equal(await waitTerminal(service, started.runId), 'exited', '空脚本按成功退出,不落失败')
-    const text = await readLogText(service, started.runId)
-    assert.ok(text.indexOf('after-blank') >= 0, `空白步之后的脚本照常执行: ${text.slice(0, 300)}`)
-    assert.ok(text.indexOf('blank-main') > text.indexOf('after-blank'), '主命令最后')
+    assert.deepEqual(outputOf(started.runId).toString().split(/\r?\n/), [
+      '执行前置步骤 1/2：脚本 空白脚本', '执行前置步骤 2/2：脚本 空白脚本', 'after-blank', 'blank-main', '',
+    ])
+    await assertMainLog(service, started.runId, 'blank-main')
   })
 })

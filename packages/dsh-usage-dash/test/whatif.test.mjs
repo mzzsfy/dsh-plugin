@@ -64,14 +64,13 @@ test('Given 零 token 行 When 模拟 Then 视为无用量空态', () => {
   assert.ok(outcome.scenarios.every((scenario) => scenario.status === 'empty'))
 })
 
-test('Given 定价规则为空 When 模拟 Then 基线为零且三场景均为空态', () => {
+test('COST-02b 有用量但定价规则不可用，沙盘基线未知且三场景均不可用', () => {
   // Given 有用量但未配置任何规则
   const models = [makeModel('a/one', { inputTokens: TOKENS })]
   // When 模拟
   const outcome = simulateWhatIf({ models, rules: [], currency: '¥', now: TUESDAY_MORNING })
-  // Then 空规则不按零价冒充,直接空态
-  assert.equal(outcome.baseline, 0)
-  assert.ok(outcome.scenarios.every((scenario) => scenario.status === 'empty'))
+  assert.equal(outcome.baseline, null)
+  assert.ok(outcome.scenarios.every((scenario) => scenario.status === 'unavailable' && scenario.detail.code === 'unpricedModels'))
 })
 
 test('Given 目标模型有价 When 模型替换场景 Then 目标单价套全部四桶结构', () => {

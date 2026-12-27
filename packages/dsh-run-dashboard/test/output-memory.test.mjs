@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { setImmediate, setTimeout as delay } from 'node:timers/promises'
 import { createProcessManager } from '../src/lib/process.mjs'
+import { forwardOutput } from '../src/lib/process-output.mjs'
 import { runPrepare } from '../src/lib/prepare.mjs'
 
 const invocation = { kind: 'direct', argv: ['not-executed'], env: {} }
@@ -31,11 +32,36 @@ for (const [name, waitForExit] of [
   })
 }
 
+test('单条管道出错仍等待在途写入和另一条管道排空，收尾后解绑', { timeout: 5_000 }, async () => {
+  const stdout = new PassThrough()
+  const stderr = new PassThrough()
+  const gate = Promise.withResolvers()
+  const received = []
+  const output = forwardOutput({ stdout, stderr }, async (chunk, source) => {
+    if (source === 'stdout') await gate.promise
+    received.push(chunk.toString())
+  })
+  try {
+    stdout.write('pending')
+    stdout.emit('error', new Error('broken pipe'))
+    stderr.end('tail')
+    assert.equal(await Promise.race([output.done.then(() => 'done'), setImmediate('pending')]), 'pending')
+    gate.resolve()
+    await output.done
+    assert.deepEqual(received, ['tail', 'pending'])
+  } finally {
+    gate.resolve()
+    output.detach()
+  }
+  assert.equal(stdout.listenerCount('error'), 0)
+  assert.equal(stderr.listenerCount('error'), 0)
+})
+
 test('准备外壳已退、后代未退时不推进下一步', async () => {
   const gate = Promise.withResolvers()
   let starts = 0
   const result = runPrepare({
-    config: { beforeRun: ['a', 'b'] }, makeInvocation: () => invocation,
+    steps: [{ kind: 'script', command: 'a' }, { kind: 'script', command: 'b' }], makeInvocation: () => invocation,
     spawnProcess: () => {
       starts++
       return { done: Promise.resolve({ exitCode: 0 }), waitForExit: () => gate.promise }
@@ -81,7 +107,7 @@ test('准备命令写端阻塞时不读光管道，写完尾块才进入下一�
   const gate = Promise.withResolvers()
   const received = []
   const run = runPrepare({
-    config: { beforeRun: ['test'] }, makeInvocation: () => invocation,
+    steps: [{ kind: 'script', command: 'test' }], makeInvocation: () => invocation,
     spawnProcess: () => ({ stdout, done: Promise.resolve({ exitCode: 0 }) }),
     onOutput: async (chunk) => { received.push(chunk); await gate.promise },
   })
@@ -127,7 +153,7 @@ test('准备超时终止命令后，在杀树剩余时间内继续接收已产�
   const gate = Promise.withResolvers()
   const received = []
   const run = runPrepare({
-    config: { build: { command: 'test', timeoutMs: 10 } }, compose: () => 'test', makeInvocation: () => invocation,
+    steps: [{ kind: 'build', command: 'test', timeoutMs: 10 }], compose: () => 'test', makeInvocation: () => invocation,
     spawnProcess: () => ({ stdout, done: exit.promise }),
     killTree: () => { exit.resolve({ exitCode: 1 }); void delay(150).then(gate.resolve) },
     onOutput: async chunk => { received.push(chunk); await gate.promise },

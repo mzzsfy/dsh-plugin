@@ -5,9 +5,11 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import { once } from 'node:events'
 import { mock } from 'node:test'
+import { mkdirSync, renameSync, rmdirSync } from 'node:fs'
+import { join } from 'node:path'
 
 import { FakeHost, FUNCTION_FALLBACK, startTarget } from './support/fake-host.mjs'
-import { applyPlugin, createSettingsService, list, open, storeRows, tempDataDir } from './support/plugin.mjs'
+import { applyPlugin, close, createSettingsService, list, open, storeRows, tempDataDir, toolOf, update } from './support/plugin.mjs'
 import { DEFAULT_IDLE_STOP_MINUTES, IDLE_STOP_MAX, IDLE_SWEEP_MS, MS_PER_MINUTE } from '../src/idle-stop.mjs'
 
 const cleanup = []
@@ -205,18 +207,75 @@ test('Given 自动停用行 When 手动启用 Then 原因清除且重新计满�
   assert.equal((await list(plugin)).tunnels[0].enabled, false)
 }))
 
-test('Given 已建立的 WS 长连接 When 空闲超阈值 Then 停用并回收连接', async () => withMockClock(async () => {
+test('TUN-01 握手重置计时，收发 WS 帧不续期，到期仍回收', async () => withMockClock(async () => {
   const target = await startTarget((req, res) => { res.writeHead(200); res.end('ok') })
   cleanup.push(() => target.stop())
   const { host, plugin } = await scenario()
   assert.equal((await open(plugin, { name: 'ws', targetPort: target.port, entry: 'path' })).ok, true)
 
+  mock.timers.tick(9 * MS_PER_MINUTE)
   const socket = await openUpgrade(host, '/p/ws/socket')
   const closed = once(socket, 'close')
-  mock.timers.tick(11 * MS_PER_MINUTE)
+  mock.timers.tick(9 * MS_PER_MINUTE)
+  assert.equal((await list(plugin)).tunnels[0].enabled, true)
+  const echo = once(socket, 'data', { signal: AbortSignal.timeout(3000) })
+  socket.write(Buffer.from([0x89, 0x80, 1, 2, 3, 4]))
+  await echo
+  mock.timers.tick(2 * MS_PER_MINUTE)
   assert.equal((await list(plugin)).tunnels[0].enabled, false)
   await Promise.race([closed, new Promise((resolve) => setTimeout(() => resolve('hung'), 3000))])
   assert.equal(socket.destroyed, true)
+  assert.match(toolOf(plugin, 'tunnel').description, /握手.*帧.*不续期/)
+}))
+
+test('TUN-03 空闲后仅启用保留原目标与子域入口，同名 open 采用新参数', async () => withMockClock(async () => {
+  const { plugin } = await scenario()
+  const target = await startTarget((req, res) => res.end('ok'))
+  cleanup.push(() => target.stop())
+  const name = 'resume'
+  await open(plugin, { name, targetHost: '127.0.0.1', targetPort: target.port, entry: 'subdomain' })
+  mock.timers.tick(11 * MS_PER_MINUTE)
+  const restored = await update(plugin, { name, patch: { enabled: true } })
+  assert.equal(restored.entry, 'subdomain')
+  assert.equal(restored.targetHost, '127.0.0.1')
+  assert.equal(restored.targetPort, target.port)
+  assert.equal((await open(plugin, { name, targetPort: target.port })).ok, false)
+  mock.timers.tick(11 * MS_PER_MINUTE)
+  assert.equal((await open(plugin, { name, targetPort: target.port })).entry, 'path')
+  assert.equal((await list(plugin)).tunnels[0].targetHost, '')
+  assert.match(toolOf(plugin, 'tunnel').description, /update.*enabled.*true.*保留.*目标/)
+}))
+
+test('TUN-05 写盘故障期间自动停用、启用、停止全部、删除均告警，整表写成功才消除', async () => withMockClock(async () => {
+  const { host, plugin } = await scenario()
+  const name = 'dirty'
+  const target = await startTarget((req, res) => res.end('ok'))
+  cleanup.push(() => target.stop())
+  await open(plugin, { name, targetPort: target.port })
+  const store = join(plugin.dataDir, 'tunnels.json')
+  const before = store + '.before'
+  renameSync(store, before)
+  mkdirSync(store)
+  const warning = /写盘失败.*重启.*重新开放/
+  mock.timers.tick(11 * MS_PER_MINUTE)
+  const snapshot = await list(plugin)
+  assert.equal(snapshot.tunnels[0].active, false)
+  assert.match(snapshot.persistenceWarning, warning)
+  assert.match(JSON.parse((await request(host, '/api/tunnel/tunnels')).body).persistenceWarning, warning)
+  assert.match((await update(plugin, { name, patch: { enabled: true } })).persistenceWarning, warning)
+  const stop = await request(host, '/api/tunnel/stop', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
+  const stopped = JSON.parse(stop.body)
+  assert.equal(stopped.stopped, 1)
+  assert.match(stopped.persistenceWarning, warning)
+  assert.equal((await request(host, '/p/dirty/')).body, 'host-fallback')
+  assert.match((await close(plugin, name)).persistenceWarning, warning)
+  assert.match((await list(plugin)).persistenceWarning, warning)
+  rmdirSync(store)
+  renameSync(before, store)
+  assert.equal(storeRows(plugin.dataDir)[0].enabled, true)
+  await open(plugin, { name: 'new', targetPort: target.port })
+  assert.equal((await list(plugin)).persistenceWarning, undefined)
+  assert.deepEqual(storeRows(plugin.dataDir).map(row => row.name), ['new'])
 }))
 
 test('Given 客户端中途断开 When 连接收尾 Then 在途计数归零后才按空闲停用', async () => withMockClock(async () => {

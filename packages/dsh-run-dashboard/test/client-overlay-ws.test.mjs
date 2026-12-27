@@ -3,7 +3,7 @@
 //   ACC-WS-24 目标不可访问与全局设置损坏不改变行的显示规则
 //   ACC-WS-31 文件级损坏:记录级操作可用;写配置的操作置灰且悬停按细分原因
 //   ACC-WS-32 文件级损坏:选中的已确认终态记录照样临时显示
-//   ACC-WS-35 迁移失败:点运行返回带 migration-failed 的配置损坏(服务层)
+//   R-CFG 旧文件损坏不影响新工作区读取
 //   ACC-WS-37 目标不可访问:记录级操作全部可用;写配置全部置灰;提示含重载恢复指引
 //   ACC-WS-39 目标不可访问:恢复后下一次成功读取清除标记;重载换工作区清除标记;与无工作区同时成立按不可访问态
 //   ACC-WS-47 两者同时损坏按运行记录损坏显示
@@ -48,7 +48,6 @@ const CORRUPTED_FILE_SCAN = {
   workspace: '/work/a',
   tasksPath: '/work/a/.vscode/tasks.json',
   supplementPath: '/work/a/.vscode/dsh-tasks.json',
-  legacyPath: null,
 }
 const STORE_CORRUPTED_RUNS = {
   ok: false,
@@ -81,7 +80,7 @@ const rowOf = (document, configId) => document.querySelector(`.rd-list .rd-row[d
 const menuOf = (document) => document.querySelector('[data-role="row-menu"]')
 const menuItemOf = (document, id) => document.querySelector(`[data-role="row-menu"] [data-menu-item="${id}"]`)
 
-// 写配置的操作(需求 L72/L76/L78):五种不可写态共用一份
+// 写配置的操作在各不可写态共用一份清单。
 const CONFIG_LEVEL_IDS = ['hide', 'moveToNewGroup']
 
 const menuRowOf = (patch) => {
@@ -91,29 +90,22 @@ const menuRowOf = (patch) => {
 
 // ---------- ACC-WS-23 异常态叠加优先级 ----------
 
-test('ACC-WS-23 异常态叠加优先级:运行记录损坏 > 文件级损坏与迁移失败 > 目标不可访问 > 全局设置损坏,全局设置损坏与其他互不干涉', () => {
+test('ACC-WS-23 异常态叠加优先级:运行记录损坏 > 文件级损坏 > 目标不可访问 > 全局设置损坏,全局设置损坏与其他互不干涉', () => {
   const S = ANOMALY.STORE_CORRUPTED
   const F = ANOMALY.CONFIG_CORRUPTED
-  const M = ANOMALY.MIGRATION_FAILED
-  const C = ANOMALY.MIGRATION_COLLISION
   const T = ANOMALY.TARGET_UNREACHABLE
   const N = ANOMALY.NOT_WRITABLE
 
   // 全局运行记录损坏最高:与任何一档叠加都是它
   assert.equal(anomalyOf({ storeCorrupted: true }), S)
   assert.equal(anomalyOf({ storeCorrupted: true, loadFailure: 'syntax-error' }), S)
-  assert.equal(anomalyOf({ storeCorrupted: true, loadFailure: 'migration-failed' }), S)
-  assert.equal(anomalyOf({ storeCorrupted: true, loadFailure: 'migration-collision' }), S)
   assert.equal(anomalyOf({ storeCorrupted: true, targetUnreachable: true }), S)
   assert.equal(anomalyOf({ storeCorrupted: true, notWritable: true }), S)
-  assert.equal(anomalyOf({ storeCorrupted: true, loadFailure: 'migration-failed', targetUnreachable: true, notWritable: true }), S)
+  assert.equal(anomalyOf({ storeCorrupted: true, loadFailure: 'syntax-error', targetUnreachable: true, notWritable: true }), S)
 
-  // 文件级损坏与迁移失败高于目标不可访问、`.vscode` 不可写
+  // 文件级损坏高于目标不可访问、`.vscode` 不可写
   assert.equal(anomalyOf({ loadFailure: 'syntax-error', targetUnreachable: true }), F)
   assert.equal(anomalyOf({ loadFailure: 'shape-invalid', targetUnreachable: true, notWritable: true }), F)
-  assert.equal(anomalyOf({ loadFailure: 'migration-failed', targetUnreachable: true }), M)
-  assert.equal(anomalyOf({ loadFailure: 'migration-collision', targetUnreachable: true }), C)
-  assert.equal(anomalyOf({ loadFailure: 'migration-failed', notWritable: true }), M)
 
   // 目标不可访问高于 `.vscode` 不可写;目标不可访问自带 workspace/ 前缀的 loadFailure 不上升成文件级损坏
   assert.equal(anomalyOf({ targetUnreachable: true, loadFailure: 'workspace/unavailable', notWritable: true }), T)
@@ -295,11 +287,11 @@ test('ACC-LIST-50 在运行配置中复制隐藏的实例配置，关闭后默�
     routes: ({ path, method }) => {
       if (path === '/scan') return scanOf('/work/a', [...configs], [], [])
       if (path === '/runs') return { ok: true, runs: [record('r1', 'original', 'running')] }
-      if (path === '/editor') return { ...scanOf('/work/a', [...configs], [], []), base: { ledger: {}, tasks: [] } }
+      if (path === '/editor') return { ...scanOf('/work/a', [...configs], [], []), base: { ledger: { configs }, tasks: [] } }
       if (path === '/editor/duplicate' && method === 'POST') {
         const copy = { ...config('copy', 2000), label: '服务副本', hidden: false }
         configs.push(copy)
-        return { ok: true, config: copy, configId: copy.configId }
+        return { ok: true, config: copy, configId: copy.configId, revision: 2, base: { ledger: { configs }, tasks: [] } }
       }
       return { ok: true }
     },
@@ -318,7 +310,7 @@ test('ACC-LIST-50 在运行配置中复制隐藏的实例配置，关闭后默�
   assert.equal(source.hidden, true)
 })
 
-test('ACC-WS-66 文件损坏与迁移失败按各自规则显示，恢复后还原配置名', async t => {
+test('ACC-WS-66 文件损坏保留活动行和孤儿，恢复后还原配置名', async t => {
   let failure = null
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A, WS_B),
@@ -337,12 +329,6 @@ test('ACC-WS-66 文件损坏与迁移失败按各自规则显示，恢复后还�
   failure = CORRUPTED_FILE_SCAN
   await plugin.click(reloadButton(plugin.document))
   assert.deepEqual(rows(), ['live', 'orphan'])
-  failure = { ...failure, reason: 'migration-failed', legacyPath: '/work/a/legacy.json' }
-  await plugin.click(reloadButton(plugin.document))
-  assert.deepEqual(rows(), normal)
-  for (const id of ['a', 'b', 'c']) assert.ok(plugin.document.querySelector(`.rd-list .rd-row[data-run-id="${id}"]`))
-  assert.doesNotMatch(rowOf(plugin.document, 'live').textContent, /名称-/)
-  assert.match(rowOf(plugin.document, 'live').textContent, /live/)
   failure = null
   await plugin.click(reloadButton(plugin.document))
   assert.deepEqual(rows(), normal)
@@ -462,16 +448,13 @@ test('ACC-WS-32 文件级损坏:选中的已确认终态记录照样临时显示
   assert.equal(logIcon.disabled, false, '原始日志入口可用')
 })
 
-// ---------- ACC-WS-35 迁移失败:点运行返回带 migration-failed 的配置损坏 ----------
-
-test('ACC-WS-35 迁移失败:点运行返回带 migration-failed 的配置损坏,不启动(服务层)', async (t) => {
+test('R-CFG 旧文件无法解析不影响工作区读取，不存在的配置不能启动', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-rd-ws35-'))
   const workspace = join(dir, 'ws')
   const data = join(dir, 'data')
   await mkdir(join(workspace, '.vscode'), { recursive: true })
   await mkdir(join(workspace, '.dsh', 'run'), { recursive: true })
   await mkdir(data, { recursive: true })
-  // 旧配置无法解析 → 迁移失败(需求 L80)
   await writeFile(join(workspace, '.dsh', 'run', 'configs.json'), '{ "version": "1", "configurations": [ }', 'utf8')
   const store = createWorkspaceStore({ dataDir: data })
   const fake = createFakeSubprocess()
@@ -490,9 +473,9 @@ test('ACC-WS-35 迁移失败:点运行返回带 migration-failed 的配置损坏
   })
   await service.init().catch(() => {})
   const started = await service.start({ workspace, configId: 'c1' })
-  assert.equal(started.ok, false, '迁移失败时点运行不启动')
-  assert.equal(started.code, 'config/corrupted', '返回配置损坏')
-  assert.equal(started.reason, 'migration-failed', '带 migration-failed')
+  assert.equal((await store.read(workspace)).ok, true)
+  assert.equal(started.ok, false)
+  assert.equal(started.code, 'config/not-found')
   // 不产生记录
   const report = await service.listReport()
   const runs = report.runs ?? []
@@ -698,7 +681,8 @@ test('ACC-WS-93 右键表按六种行分别取值:record/config/orphan/other/临
   assert.equal(recordRow.byId.has('viewLog'), false)
   assert.equal(recordRow.byId.get('manageGroup').enabled, true)
   assert.equal(recordRow.byId.get('hide').enabled, true, '运行中隐藏可点')
-  for (const id of ['editConfig', 'duplicate', 'deleteConfig']) assert.equal(recordRow.byId.has(id), false)
+  assert.equal(recordRow.byId.get('editConfig').enabled, true)
+  for (const id of ['duplicate', 'deleteConfig']) assert.equal(recordRow.byId.has(id), false)
   assert.equal(recordRow.byId.get('copyConfigId').enabled, true)
   assert.equal(recordRow.byId.get('copyRunId').enabled, true)
   assert.equal(recordRow.byId.has('openLogDir'), false)
@@ -753,7 +737,7 @@ test('ACC-WS-93 右键表按六种行分别取值:record/config/orphan/other/临
 test('ACC-WS-93 隐藏不影响运行与重启:隐藏配置记录行上运行/重启按按钮表取值,隐藏不改运行结果', () => {
   const shown = menuRowOf({ kind: 'record', state: 'stopped', hidden: false })
   const hidden = menuRowOf({ kind: 'record', state: 'stopped', hidden: true })
-  for (const id of ['run', 'restart', 'stop', 'clear', 'manageGroup', 'copyRunId']) {
+  for (const id of ['run', 'restart', 'stop', 'clear', 'editConfig', 'manageGroup', 'copyRunId']) {
     assert.equal(hidden.byId.get(id)?.enabled, shown.byId.get(id)?.enabled, `隐藏不改变 ${id} 的取值`)
   }
   assert.equal(hidden.byId.get('run').enabled, true, '隐藏配置的已停止记录「运行」照常可点')

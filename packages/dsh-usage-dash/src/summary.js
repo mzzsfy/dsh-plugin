@@ -156,7 +156,8 @@ async function readPeriod(store, rules, window, sparkKeys = []) {
   return { today, cycle, todayRows, hourRows }
 }
 
-const spentOf = ({ today, cycle }) => ({ daily: today.cost ?? 0, monthly: cycle.cost ?? 0 })
+const spentOf = ({ today, cycle }) => today.cost === null || cycle.cost === null
+  ? null : { daily: today.cost, monthly: cycle.cost }
 
 // deps: { store, pricing, now, timeZone }
 export async function buildSummary(deps) {
@@ -185,6 +186,7 @@ export async function buildSummary(deps) {
 export async function readSpent(deps) {
   const nowMs = nowOf(deps)
   const rules = rulesOf(deps)
+  if (!rules.length) return null
   const window = cycleWindow(deps, nowMs)
   await flushStore(deps)
   return spentOf(await readPeriod(deps.store, rules, window))
@@ -198,10 +200,12 @@ export async function buildBudgetStatus(deps) {
   if (!config) return null
   const nowMs = nowOf(deps)
   const rules = rulesOf(deps)
+  if (!rules.length) return null
   const window = cycleWindow(deps, nowMs)
   const rateWindow = rateWindowOf(deps, nowMs)
   await flushStore(deps)
-  const period = await readPeriod(deps.store, rules, window)
+  const spent = spentOf(await readPeriod(deps.store, rules, window))
+  if (!spent) return null
   const minuteRows = await deps.store.rangeRows(GRANULARITY_MINUTE, rateWindow.from, rateWindow.to)
   const ratePerHour = ratePerHourOf(minuteRows, rules, rateWindow)
   // 顶层摊平评估结果:消费方读 budgets/eta/action 即可,不必再拆 evaluation 一层
@@ -209,6 +213,6 @@ export async function buildBudgetStatus(deps) {
     config,
     currency: currencyOf(rules),
     tokensPerHour: ratePerHour.perHourTokens,
-    ...evaluateBudget({ config, spent: spentOf(period), ratePerHour: ratePerHour.cost ?? 0, now: nowMs }),
+    ...evaluateBudget({ config, spent, ratePerHour: ratePerHour.cost ?? 0, now: nowMs }),
   }
 }

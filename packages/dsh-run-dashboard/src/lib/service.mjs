@@ -13,8 +13,9 @@
 import { createQueue } from './queue.mjs'
 import { createProcessManager, timingsFor } from './process.mjs'
 import { createOnceRunner } from './once.mjs'
+import { createOnceFiles } from './once-files.mjs'
 import { rangeCleared } from './process-output.mjs'
-import { createRunStore } from './run-store.mjs'
+import { createRunStore, newRunId } from './run-store.mjs'
 import { runsPathOf } from './runs-store.mjs'
 import { createSleepDetector, monotonicNow, raceMonotonic, wallNow } from './clock.mjs'
 // 墙钟取时统一别名(测试注入 Date.now 时与这里一致)
@@ -23,37 +24,37 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { isActiveOrUnconfirmed, isConfirmedTerminal, isPreparing, isUnconfirmed, promotedTerminalOf } from './state.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import { DEFAULT_FOLLOW_LINES, DEFAULT_LIMIT_LINES, DEFAULT_PAGE_LINES, MAX_LIMIT_LINES, readAfterByte, readBeforeLinePage, readTailPage } from './log-reader.mjs'
-import { emptyLedger, retiredIdsOf, writeSupplement, SUPPLEMENT_VERSION, validateConfigId, validateGroupName } from './ledger.mjs'
+import { validateConfigId, validateGroupName } from './ledger.mjs'
 import { resolveProfileRun, sdkCatalog, sdkProfileOf } from '../model/sdk-profile.js'
+import { configSearchTextOf, createListSearch } from '../model/list-search.js'
 import { normalizeDockerServer, dockerServerInvalidField, serverIdOf } from './docker-servers.mjs'
 import { probeDockerServer, spawnSshCommand, sshControl } from './ssh.mjs'
 import { sshHostProbe } from './ssh-host.mjs'
-import { localEnvironments } from './local-environments.mjs'
+import { localEnvironments, probeLocalEngine, probeRemotePage } from './local-environments.mjs'
+import { localEngineEnv } from './local-engine.mjs'
 import { executionPaths, projectRootOf } from './remote-project.mjs'
 import { createProjectMappings } from './project-mapping.mjs'
+import { createProjectPlans, goBuildSpec, projectLaunch, unavailablePlan, wslWorkspace } from './project-plan.mjs'
 import { projectSnapshot } from './project-snapshot.mjs'
-import { deliverProject } from './project-delivery.mjs'
+import { buildGoArtifact, deliverProject, linuxArchitecture } from './project-delivery.mjs'
 import { planHooks } from '../model/run-hooks.js'
-import { mergeEnv, posixQuote, validEnvironmentBin } from './targets.mjs'
+import { mergeEnv, posixQuote, requiresWindows, validEnvironmentBin, wslEnvironmentValid } from './targets.mjs'
 import { probeSdk, sdkProgramOf } from './sdk-runtime.mjs'
 import { detectLocalSdks as scanLocalSdks } from './sdk-detect.mjs'
 import { sdkInvocation } from './sdk-launcher.mjs'
 import { normalizeConfig } from './ledger.mjs'
-import { rewriteTasks } from './config-projection.mjs'
-import { taskLabelOf, taskOfConfig } from './config-task.mjs'
-import { legacyPathOf } from './migration.mjs'
+import { renameTaskLabels } from './config-projection.mjs'
+import { flatConfigOf, taskLabelOf } from './config-task.mjs'
 import { snapshotOf } from './workspace.mjs'
 import { applyOrderBatch, buildUnits, unitsAreSpaced } from './order.mjs'
 import { LIST_OMIT_FIELDS, recordForSummary, recordSummary } from './record.mjs'
-import { TASKS_FILE, VSCODE_DIR, detectFormat, parseTasksText } from './jsonc.mjs'
-import { appendTask, generateTasksFile, removeTaskByLabel, taskTextOf } from './tasks-writer.mjs'
-import { helpPayload, okResult, errorResult, validateArgs } from './toolface.mjs'
+import { okResult, errorResult, validateLogArgs } from './toolface.mjs'
 import { createConfigEditor } from './config-editor.mjs'
-import { reconcile } from './reconcile.mjs'
+import { AI_GROUP, createOnceTaskStore } from './agent-tasks.mjs'
 import { expandVars, expandVarsDeep } from './vars.mjs'
 import { createLogWriter } from './log-writer.mjs'
-import { carrierInspectArgv, containerNameOf, composeCommand, buildInvocation, CONTAINER_LOG_HOST_DIR, isContainerTargetType, newCarrierInstance, resolveConfigTarget, stopCarrierArgv, supportsWslHost } from './targets.mjs'
-import { DEFAULT_STEP_TIMEOUT_MS, KILL_TREE_TIMEOUT_MS, runPrepare, validateBuildShape } from './prepare.mjs'
+import { carrierInspectArgv, containerInspectState, containerNameOf, composeCommand, buildInvocation, CONTAINER_LOG_HOST_DIR, isContainerTargetType, newCarrierBinding, resolveConfigTarget, stopCarrierArgv, supportsWslHost } from './targets.mjs'
+import { DEFAULT_STEP_TIMEOUT_MS, ImagePreparationError, KILL_TREE_TIMEOUT_MS, prepareImage, runPrepare } from './prepare.mjs'
 import {
   LOG_MEMORY_DEFAULT_MIB,
   LOG_MEMORY_KEY,
@@ -69,14 +70,28 @@ import { createFrameHub, createFrameSource } from './frames.mjs'
 import { createLogWindows } from './log-windows.mjs'
 import { WINDOW_BYTES } from './frame-buffer.mjs'
 import { EventEmitter } from 'node:events'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { mkdir, rm, stat } from 'node:fs/promises'
+import { dirname, join, posix, resolve } from 'node:path'
 import { existsSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 
 const run = promisify(execFile)
 const CONNECTION_UNCONFIRMED = '无法连接目标，未能确认'
+
+// 说明只取步骤类型、配置名与镜像，不把展开后的命令、参数、环境或连接凭据拼入日志。
+const stepKinds = { build: '编译', script: '脚本', reference: '运行配置' }
+const logLabel = value => String(value ?? '').replace(/[\x00-\x1f\x7f]+/g, ' ').trim()
+function environmentHeading(target) {
+  if (target.type === 'docker-wsl') return `准备 WSL Docker（${logLabel(target.distro)}）中：${logLabel(target.image)}`
+  if (isContainerTargetType(target.type)) {
+    const name = target.type === 'wslc' ? 'WSLC' : target.type === 'docker-remote' ? '远程 Docker' : 'Docker'
+    return `准备 ${name} 中：${logLabel(target.image)}`
+  }
+  if (target.type === 'ssh') return '准备 SSH 环境中…'
+  if (target.type === 'wsl-bare') return `准备 WSL 中：${logLabel(target.distro)}`
+  return null
+}
 
 // 未确认记录一批探测的整批上界:墙钟 5 秒(第 6 节、第 12 节 list)
 export const PROBE_BATCH_BOUND_MS = 5 * 1000
@@ -91,6 +106,10 @@ const STOP_POLL_MS = 50
 
 // 落盘闸门失败时的原因码:终结帧与返回都用它
 export const WRITE_FAILED = 'write-failed'
+
+export function subprocessUnavailable() {
+  return { ok: false, code: ERR.INTERNAL, reason: 'subprocess-unavailable', message: '宿主没有可用的执行通道(subprocess.spawn)' }
+}
 
 // 准入失败的错误码(在第 6 节按钮表与第 12 节动作表里都是这些)
 export const ERR = Object.freeze({
@@ -158,15 +177,13 @@ function sdkItemsOf(settings) {
   })
 }
 
-// 记录被新的一次运行复用时,alreadyStopped 的 detail
-export const REUSED_DETAIL = '记录已被新的一次运行复用'
 // 放弃确认写进历史提示的那一段
 export const ABANDON_NOTE = '已放弃退出确认,进程可能仍存活,DSH 不再管理它'
+const ABANDON_DETAIL = '用户放弃确认，退出未被确认'
+const wasAbandoned = record => record?.state === 'failed-exit' && record.failureDetail === ABANDON_DETAIL
 
 // 工作区标识段取哈希前多少位十六进制:r24 L665 固定 32(128 位),与全局运行记录归属同源
 const WORKSPACE_DIR_HEX = 32
-// configId 的最大长度,与账本校验一致
-const CONFIG_ID_MAX = 64
 // 取消重启的提示
 const RESTART_CANCELLED_STOPPED_NOTE = '重启已取消,服务已停止'
 const RESTART_CANCELLED_WRITE_NOTE = '重启已取消,运行记录文件写入失败'
@@ -181,12 +198,12 @@ export function workspaceIdOf(workspace) {
 
 /**
  * 持有机上的日志文件位置:每个 configId 一个文件,按工作区标识分子目录。
- * 默认是宿主数据目录下的 logs/<标识>/;容器类目标绑定挂载到持有机的固定目录
- * /var/log/dsh-run,容器内路径与持有机路径同形(容器里 /var/log/dsh-run/<标识>/<configId>.log
- * 落到持有机 /var/log/dsh-run/<标识>/<configId>.log)。工作区是绝对路径,不能直接当目录名。
+ * Windows 宿主使用插件数据目录里的容器日志子目录，容器内路径仍固定为 /var/log/dsh-run。
+ * 工作区是绝对路径,不能直接当目录名。
  */
-export function logPathIn(dataDir, workspace, configId, { container = false, hostDir = CONTAINER_LOG_HOST_DIR } = {}) {
-  const root = container === true ? (hostDir ?? CONTAINER_LOG_HOST_DIR) : join(dataDir, 'logs')
+const containerLogsOf = dataDir => process.platform === 'win32' ? resolve(dataDir, 'container-logs') : CONTAINER_LOG_HOST_DIR
+export function logPathIn(dataDir, workspace, configId, { container = false, hostDir } = {}) {
+  const root = container === true ? (hostDir ?? containerLogsOf(dataDir)) : join(dataDir, 'logs')
   return join(root, workspaceIdOf(workspace), `${configId}.log`)
 }
 
@@ -220,7 +237,27 @@ function languageOfConfig(config) {
     : null
 }
 
-function scanPartResultOf({ full, snapshot, args }) {
+function configPageHint(full, args, page) {
+  if (full.corrupted || full.settingsCorrupted) return '先修复读取错误，不要把损坏当成缺少配置。'
+  if (page.nextOffset !== null) return `保留筛选条件，用 offset=${page.nextOffset} 续查；不要因本页未命中而新建。`
+  if (args.q || args.group || args.lang) return '无合适匹配时去掉筛选，从 part=configs 首页复查，再决定是否新建。'
+  return '核对命令、参数、cwd、目标和准备步骤。匹配则按 nextAction 复用；不可用先查 reason，确无匹配才新建。'
+}
+
+function recoveryReport(record, observationLost) {
+  const { runId, configId, state, startedAt, runSeq, cleared, interruptedFrom, exitCode } = recordSummary(record, { logPath: null })
+  const abandoned = wasAbandoned(record)
+  const outcome = abandoned || isUnconfirmed(state) ? 'unconfirmed'
+    : isConfirmedTerminal(state) ? 'settled' : observationLost ? 'unconfirmed' : 'tracked'
+  const hint = abandoned ? '已放弃管理，旧进程仍可能存活。请在原目标核实，不要重复启动。'
+    : '仍未确认，请在原目标核实进程和承载状态，不要重复启动或自动放弃确认。'
+  return okResult({ runId, configId, state, outcome, startedAt, runSeq, cleared, interruptedFrom, exitCode,
+    ephemeral: record.ephemeral === true,
+    ...(outcome === 'unconfirmed' ? { hint } : {}),
+  })
+}
+
+function scanPartResultOf({ full, snapshot, args, current }) {
   if (args.part === 'summary') {
     return okResult({
       part: 'summary',
@@ -228,14 +265,12 @@ function scanPartResultOf({ full, snapshot, args }) {
       reason: full.reason,
       corruptedReasons: full.corruptedReasons,
       revision: full.revision,
-      legacy: full.legacy,
       counts: {
         configs: full.configs.length,
         groups: full.groups.length,
         unownedTasks: full.unownedTasks.length,
         runs: full.runs.length,
       },
-      ...(full.legacyPath !== undefined ? { legacyPath: full.legacyPath } : {}),
       ...(full.settingsCorrupted === true ? { settingsCorrupted: true } : {}),
     })
   }
@@ -243,11 +278,20 @@ function scanPartResultOf({ full, snapshot, args }) {
     ? { corrupted: true, reason: full.reason, corruptedReasons: full.corruptedReasons }
     : { corrupted: false }
   if (args.part === 'configs') {
-    const legacyRows = new Map(full.configs.map((row) => [row.configId, row]))
+    const availability = new Map(full.configs.map((row) => [row.configId, row]))
+    const search = createListSearch(args.q)
     const rows = snapshot.ok === false
       ? []
       : (snapshot.configs ?? []).map((config) => {
-          const base = legacyRows.get(config.configId) ?? {}
+          const base = availability.get(config.configId) ?? {}
+          const run = config.onceRun ?? current.get(config.configId)
+          const abandoned = run?.abandoned === true
+          const unconfirmed = isUnconfirmed(run?.state)
+          const runnable = base.runnable === true && !abandoned && !unconfirmed
+          // 配置页只带挡住启动或在跟进的记录编号;已确认结束的记录由 list 查询
+          const followRun = run !== undefined && (config.ephemeral === true || isActiveOrUnconfirmed(run.state))
+          const nextAction = unconfirmed ? 'run.recover'
+            : followRun ? 'log' : runnable ? 'start' : null
           return {
             configId: config.configId,
             label: config.label ?? null,
@@ -255,20 +299,25 @@ function scanPartResultOf({ full, snapshot, args }) {
             lang: languageOfConfig(config),
             command: config.command ?? null,
             args: Array.isArray(config.args) ? [...config.args] : [],
+            cwd: config.options?.cwd ?? null,
+            hooks: config.hooks ?? [],
+            sdkId: config.sdkId ?? null,
+            sdkProfileId: config.sdkProfileId ?? null,
             targetId: base.targetId ?? null,
             hidden: base.hidden === true,
-            runnable: base.runnable === true,
-            reason: base.reason ?? null,
-            ...(base.runId !== undefined ? { runId: base.runId, state: base.state } : {}),
+            runnable,
+            reason: abandoned ? 'exit-unconfirmed' : base.reason ?? (unconfirmed ? run.state : null),
+            ...(followRun ? { runId: run.runId, state: run.state } : {}),
+            nextAction,
           }
         })
     const filtered = rows.filter((row) => {
       if (typeof args.group === 'string' && row.group !== args.group) return false
       if (typeof args.lang === 'string' && row.lang !== args.lang) return false
-      return true
+      return !search.active || search.matches(configSearchTextOf(row))
     })
     const page = agentPage(filtered, args.limit, args.offset)
-    return okResult({ part: 'configs', items: page.items, total: page.total, offset: page.offset, limit: page.limit, truncated: page.truncated, nextOffset: page.nextOffset, ...corruptedPartInfo })
+    return okResult({ part: 'configs', revision: full.revision, ...page, ...corruptedPartInfo, hint: configPageHint(full, args, page) })
   }
   if (args.part === 'groups') {
     const page = agentPage(full.groups, args.limit, args.offset)
@@ -287,18 +336,18 @@ function scanPartResultOf({ full, snapshot, args }) {
  *   spawnProcess     宿主提供的拉起函数
  *   resolveExecutable 命令存在性
  *   loadWorkspace    返回 { ok, configs, groups, corrupted } —— 读并对账一个工作区的配置
- *   inspectWorkspace 可选的工作区取证来源:返回 { tasksOk, tasksLabels, ledgerOk, migration, legacyExists }
  *   scanWorkspace    可选的 Agent 面读取来源:store.scan(不进锁、两组读取 + 双指纹)
  *   settingsOf       可选的全局设置来源;缺省读 dataDir 下的设置文件
  *   logger           日志
  *   timings          每种目标类型的停止时长
  *   stopBlockBoundMs Agent stop 阻塞上界,省略时使用 STOP_BLOCK_BOUND_MS
  */
-export function createService({ dataDir, spawnProcess, resolveExecutable, loadWorkspace, settingsStore: providedSettings, logger = console, timings, stopBlockBoundMs = STOP_BLOCK_BOUND_MS, deepSearch, windowBytes = WINDOW_BYTES, inspectWorkspace: providedInspect, scanWorkspace: providedScan, onSettingsSaved = null, workspaceStore = null, containerLogHostDir = CONTAINER_LOG_HOST_DIR, inspectCarrier = run }) {
+export function createService({ dataDir, spawnProcess, canSpawn = () => typeof spawnProcess === 'function', resolveExecutable, loadWorkspace, settingsStore: providedSettings, logger = console, timings, stopBlockBoundMs = STOP_BLOCK_BOUND_MS, deepSearch, windowBytes = WINDOW_BYTES, scanWorkspace: providedScan, onSettingsSaved = null, workspaceStore = null, containerLogHostDir = containerLogsOf(dataDir), inspectCarrier = run, inspectEnvironment = run, onceFiles = createOnceFiles({ dataDir, logger }) }) {
   const events = new EventEmitter()
   const queue = createQueue()
   const admittedDestinations = new Map()
   const projectMappings = createProjectMappings(dataDir)
+  const projectPlans = createProjectPlans(dataDir)
   const pendingDrops = new Set()
   // 单实例日志内存上限:装配方给函数时每次求值(设置页保存后下一次请求就生效),给数字时固定
   const capacityOf = typeof windowBytes === 'function' ? () => windowBytes() : () => windowBytes
@@ -311,7 +360,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       : async (workspace) => {
           const loaded = await loadWorkspace(workspace)
           if (loaded.ok === false) {
-            return { ok: false, corrupted: true, reason: loaded.reason ?? null, tasksOk: true, tasksLabels: [], ledgerOk: true, migration: null, legacyExists: false }
+            return { ok: false, corrupted: true, reason: loaded.reason ?? null, tasksOk: true, tasksLabels: [], ledgerOk: true }
           }
           return {
             ok: true,
@@ -329,32 +378,30 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
             }),
             groups: loaded.groups ?? [],
             unownedTasks: loaded.unownedTasks ?? [],
-            migration: loaded.migration ?? null,
-            legacyExists: loaded.legacyExists === true,
-            migrated: loaded.migrated === true,
           }
         }
 
-  // 工作区原始取证(任务与账本的解析结果、迁移记录)。装配方没接这个来源时,取证退回
-  // 「两样都当作解析得出、没有迁移记录」,legacy 就按未迁移如实给出
-  const inspectWorkspaceConfig =
-    typeof providedInspect === 'function'
-      ? (workspace) => providedInspect(workspace)
-      : async () => ({ tasksOk: true, tasksLabels: [], tasksReason: null, ledgerOk: true, ledgerReason: null, migration: null, legacyExists: false })
-
-  // 容器类目标这一代日志落在持有机固定目录:进程内按 runId 冻结(真值 = 容器类),
-  // 与承载实例标识同一套生命周期;宿主重启后由 recover() 按当前设置回灌。
-  // 日志路径不落盘:记录字段封闭清单(RECORD_FIELDS)不变,新旧盘面互认
-  const containerRunOfRunId = new Map()
+  // 每一代容器日志按 runId 冻结根目录，磁盘只记目录类别，不记实际路径。
+  const containerLogRoots = new Map()
   // 远端日志归属:运行在 docker-remote 持有机上的记录,日志不在本机可直达位置。
-  // 与容器冻结同一生命周期,宿主重启后由 recover() 按当前设置回灌;记录字段不变
+  // 与容器冻结同一生命周期，重启时优先使用写入时的归属。
   const REMOTE_LOG_TARGET_TYPE = 'docker-remote'
   const remoteLogRunIds = new Set()
-  const isContainerRun = (runId) => containerRunOfRunId.get(runId) === true
-  // 按记录求这一代的日志路径:冻结标志为真才走持有机固定目录,其余目标留在数据目录
+  const isContainerRun = runId => containerLogRoots.has(runId)
+  function restoreContainerLog(record) {
+    const oldRoot = process.platform === 'win32' && !record.containerLogInData
+    containerLogRoots.set(record.runId, oldRoot ? CONTAINER_LOG_HOST_DIR : containerLogHostDir)
+    if (record.containerLogType === REMOTE_LOG_TARGET_TYPE) remoteLogRunIds.add(record.runId)
+    // 原控制凭据已丢失，不能依据重绑后的配置放行或移除另一个实例。
+    if (record.state === 'stop-unconfirmed-cleanup' && !instances.has(record.runId)) {
+      store.update(record.runId, { state: 'stop-unconfirmed-live' })
+    }
+  }
+  // 按写入该代日志时的目录读取和清理，不接受盘上提供的任意路径。
   const logPathForRecord = (record) => {
-    const container = isContainerRun(record.runId)
-    return logPathIn(dataDir, record.workspace, record.configId, container ? { container: true, hostDir: containerLogHostDir } : {})
+    if (record.ephemeral) return record.logPath
+    const hostDir = containerLogRoots.get(record.runId)
+    return logPathIn(dataDir, record.workspace, record.configId, { container: hostDir !== undefined, hostDir })
   }
   const store = createRunStore({
     dataDir,
@@ -370,7 +417,9 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
   // READ 侧(log 与深搜)与帧通道共用同一份:窗口起点、DSH 写入位置只有一个来源
   const logWindows = createLogWindows({
     capacityOf,
+    currentRecord: runId => logRecords.byRunId(runId),
     pathOf: logPathForRecord,
+    onSettledRead: runId => frameHub.releaseIdle(runId),
     // 写失败进行中被外部截短:写入位置已重置到新文件末尾,把这件事落进记录并发一帧
     onShrink: (runId, { fileSize }) => {
       const current = store.byRunId(runId)
@@ -393,21 +442,22 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       // 深搜快照按代次失效:换代之后旧快照的坐标不再属于这一代
       deepSearch?.noteRunSeq?.(runId, nextSeq)
       frames?.noteReplace?.(runId, { ...info, newSeq: nextSeq, oldSeq: current.runSeq, fileSize: info.fileSize })
-      events.emit('record-changed', runId)
+      changed(runId)
       return store.persist().catch(() => {})
     },
   })
 
-  // 帧通道:三种帧的广播、保留窗口与订阅连接。记录摘要只从 store 读,窗口只服务续发
+  // 只有日志通道同时查询两类记录；常驻任务列表、名额、回灌只认持久库。
+  const logRecords = { byRunId: runId => store.byRunId(runId) ?? onceTasks.byRunId(runId) }
   const frames = createFrameSource({
-    records: () => store,
+    records: () => logRecords,
     capacityOf,
     windows: logWindows,
     logger,
   })
   const frameHub = createFrameHub({
     logger,
-    recordOf: (runId) => store.byRunId(runId),
+    recordOf: logRecords.byRunId,
     // 面板连接断开时回收它名下的深搜快照:页面刷新、插件重载之后是另一条连接
     onConnectionClosed: (clientId) => deepSearch?.releasePanel(clientId),
   }).attach(frames)
@@ -459,7 +509,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     // resolve 期间可能换代(清空点、外部替换):必须按**当下**的记录取窗口,
     // 拿调用方手里那份旧记录去查会落到死窗口上,给出上一代的位置。
     // 调用方可能刚用旧句柄量过内容,所以这里如实把「换代了」也交出去,让它把旧快照作废
-    const latest = store.byRunId(record.runId)
+    const latest = logRecords.byRunId(record.runId)
     if (latest === null) return { startByte: 0, writtenPos: 0 }
     const window = windowOfRecord(latest)
     return resolved.replaced === true ? { ...window, replaced: true, runSeq: latest.runSeq } : window
@@ -498,9 +548,10 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
 
   // 全局设置:目标与 SDK 条目。写入由它自己的锁串行。
   const settingsStore = providedSettings ?? createSettingsStore({ dataDir })
+  // 承载程序的运行目录在目标内；本机启动器仍要显式提供宿主目录。
   const launch = spec => spec.kind === 'ssh'
     ? spawnSshCommand(spec.server, spec.command, settingsStore.passwordOf)
-    : spawnProcess(spec)
+    : spawnProcess(spec.cwd === undefined ? { ...spec, cwd: process.cwd() } : spec)
 
   // 每个 runId 的动作代数:晚到的异步结果先比代数,记录已经不在发起时的状态就静默丢弃
   const generations = new Map()
@@ -508,13 +559,12 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
   // 排队中的新副本与仍在服务的旧副本有不同的所有者，只有相应一方确认结束才释放。
   function releaseProject(delivery, runId) {
     if (!delivery) return
-    const seq = store.byRunId(runId)?.runSeq
     const generation = generationOf(runId)
     const job = delivery.drop().then(async removed => {
       if (removed) return
       const text = '未能清理远程项目副本，请检查主机连接和临时目录。'
       logger?.warn?.(`[run-dashboard] ${text}`)
-      if (seq !== undefined && generationOf(runId) === generation && store.byRunId(runId)?.runSeq === seq) {
+      if (generationOf(runId) === generation && store.byRunId(runId)) {
         noteHistory(runId, text)
         await commit(runId)
       }
@@ -526,6 +576,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     admittedDestinations.delete(runId)
   }
   function releaseInstance(runId) {
+    prepareChildren.delete(runId)
     releaseProject(instances.get(runId)?.delivery, runId)
     instances.delete(runId)
   }
@@ -534,15 +585,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     generations.set(runId, generationOf(runId) + 1)
   }
 
-  // 用户点名停过的记录:forceStop 不经 stopGracefully,handle.stopRequested 不会被它置真,
-  // 记录还停在 running 时进程被强停就等于用户点了停止。exit 事件到来的归属表要看这个标记
-  const userStopRequested = new Set()
-  // 直接强停的发起点:命令结束不等于进程退出确认,这些记录的退出仍落未确认态
-  const directForceStop = new Set()
-  const markUserStopRequested = (runId) => userStopRequested.add(runId)
-  const clearUserStopRequested = (runId) => userStopRequested.delete(runId)
-
   let shuttingDown = false
+  let recovered = false
   const probeLifetime = new AbortController()
   const injectedTimings = timings
   const stopTimingsOf = (type) => injectedTimings === undefined ? timingsFor(type) : (injectedTimings(type)?.[type] ?? injectedTimings(type))
@@ -552,13 +596,89 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     return timing.gracefulMs + timing.forceMs
   }
   const hostAbsent = error => error.code === 3 && String(error.stderr).trim() === 'dsh-rd: absent'
-  async function sendRemoteStop(target, instance, force = true) {
-    const command = stopCarrierArgv({ target, instance, force }).at(-1)
-    try { await sshControl(target.server, command, settingsStore.passwordOf) }
-    catch (error) { if (target.type !== 'ssh' || !hostAbsent(error)) throw error }
+  async function inspectBinding(binding) {
+    const { target, instance } = binding
+    const argv = carrierInspectArgv(binding)
+    if (argv === null) return 'clean'
+    try {
+      const result = target.server?.auth === 'password'
+        ? await sshControl(target.server, argv[0], settingsStore.passwordOf)
+        : await inspectCarrier(argv[0], argv.slice(1), { timeout: PROBE_BATCH_BOUND_MS, windowsHide: true, env: localEngineEnv(target) })
+      return target.type === 'ssh' ? 'live' : containerInspectState(result, binding)
+    } catch (error) {
+      if (target.type === 'ssh') return hostAbsent(error) ? 'clean' : 'unknown'
+      // 只有引擎明确指出本实例不存在才是清理成功，连接失败不是退出回执。
+      const missing = /^(?:Error(?: response from daemon)?: )?No such (?:object|container): (\S+)$/i.exec(String(error?.stderr ?? '').trim())
+      return error?.code === 1 && !error.killed && missing?.[1] === containerNameOf(instance) ? 'clean' : 'unknown'
+    }
   }
+
+  async function stopCarrier(binding, force = true, handle) {
+    const { target, runId } = binding
+    const container = isContainerTargetType(target.type)
+    const state = container ? await inspectBinding(binding) : 'live'
+    if (state !== 'live' && state !== 'dirty') return false
+    if (runId && instances.get(runId) !== binding) return false
+    // 已退出的残留只尝试普通删除，不能强杀复活的进程，也不能补记停止证据。
+    const argv = stopCarrierArgv({ ...binding, force: container ? state === 'live' : force })
+    if (!argv) return false
+    // 查询期间主命令可能已退。此时仍可清理原承载，但不能追认已经发生的退出。
+    const stopping = state === 'live' && !handle?.commandExit
+    if (target.server) {
+      try { await sshControl(target.server, argv.at(-1), settingsStore.passwordOf) }
+      catch (error) {
+        if (target.type === 'ssh' && hostAbsent(error)) return false
+        throw error
+      }
+      return stopping
+    }
+    const output = { maxBytes: 4 * 1024 }
+    const child = launch({ argv, stdio: { stdin: 'ignore', stdout: output, stderr: output }, graceMs: PROBE_BATCH_BOUND_MS, env: localEngineEnv(target, process.env, { managed: true }) })
+    const result = await raceStop(wallNow() + PROBE_BATCH_BOUND_MS, child.done)
+    if (result === WALL) {
+      child.terminate?.({ force: true })
+      throw new Error('移除容器超时')
+    }
+    return stopping && result?.exitCode === 0
+  }
+
+  // 主命令与控制通道可乱序结束。只等同一实例的有界发信回执，不等待强停本身的退出确认。
+  function stopForBinding(binding) {
+    const container = isContainerTargetType(binding.target.type)
+    if (!container && binding.target.type !== 'ssh') return undefined
+    return (force, userStop, handle) => {
+      // 容器的优雅、强停均为同一个移除动作。SSH 则需要允许升级信号。
+      if (container && binding.removing) return binding.removing
+      // 发信前查到的消失不能越过本轮回执。并发控制任一受理就能结算，否则等全部返回。
+      if (userStop) delete binding.probe
+      let receipt
+      if (userStop && !binding.stopAccepted) {
+        binding.stopReceipt ??= { ...Promise.withResolvers(), pending: 0 }
+        receipt = binding.stopReceipt
+        receipt.pending++
+      }
+      const pending = stopCarrier(binding, force, handle).then(accepted => {
+        if (userStop && accepted) binding.stopAccepted = true
+        return accepted
+      }).finally(() => {
+        if (container) delete binding.removing
+        if (receipt && (--receipt.pending === 0 || binding.stopAccepted)) {
+          receipt.resolve()
+          delete binding.stopReceipt
+        }
+      })
+      if (container) binding.removing = pending
+      return pending
+    }
+  }
+
+  function exitFacts(runId, code) {
+    const binding = instances.get(runId)
+    return { stopAccepted: binding?.stopAccepted === true, exitCode: code ?? binding?.exitCode }
+  }
+
   const processes = createProcessManager({
-    hasInstance: runId => instances.has(runId),
+    hasInstance: runId => instances.get(runId)?.exitCode !== undefined,
     spawnProcess: spec => {
       // 打开 writer 与解析命令都可能跨过卸载，最后一次检查要紧贴 spawn。
       if (shuttingDown) throw new Error('服务正在卸载')
@@ -566,24 +686,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     },
     resolveExecutable,
     timings: stopTimingsOf,
-    // 终止发不出去时按「无法确认退出」处理:这一格不进 stopping、不等上界
-    signalFailedOf: () => signalFailures,
-    // 承载探针:容器类目标按名字查有没有残留
-    carrierProbe: async ({ target, instance }) => {
-      const argv = carrierInspectArgv({ target, instance })
-      if (argv === null) return 'clean'
-      try {
-        if (target.server?.auth === 'password') await sshControl(target.server, argv[0], settingsStore.passwordOf)
-        else await inspectCarrier(argv[0], argv.slice(1), { timeout: PROBE_BATCH_BOUND_MS, windowsHide: true })
-        // 主机端点有响应说明应用仍活着，不是允许重开的容器清理态。
-        return target.type === 'ssh' ? 'live' : 'dirty'
-      } catch (error) {
-        if (target.type === 'ssh') return hostAbsent(error) ? 'clean' : 'unknown'
-        // 只有引擎明确指出本实例不存在才是清理成功，连接失败不是退出回执。
-        const missing = /^(?:Error(?: response from daemon)?: )?No such (?:object|container): (\S+)$/i.exec(String(error?.stderr ?? '').trim())
-        return error?.code === 1 && !error.killed && missing?.[1] === containerNameOf(instance) ? 'clean' : 'unknown'
-      }
-    },
+    carrierProbe: inspectBinding,
     // 输出帧:成功写进文件的那一段字节。写失败丢掉的字节没有帧,由恢复帧交代。
     // 帧携带的就是落盘的那几个原始字节:从 text 重新编码会改写非法 UTF-8 与 BOM,字节区间就对不上了
     onOutput: (runId, chunk) => {
@@ -595,6 +698,12 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       events.emit('output', runId, chunk)
     },
     onExit: (runId, info) => finishRun(runId, info),
+    onAutoForceFailed: (runId, { handle, result }) => {
+      const record = store.byRunId(runId)
+      if (shuttingDown || record?.state !== 'stopping' || processes.handleOf(runId) !== handle) return
+      const message = result.reason === 'signal-failed' ? '强制停止信号发送失败,无法确认退出' : '强制停止已超时,进程可能仍在运行'
+      return unconfirmedLiveNow(runId, record.restartTransaction === 'stopping', message)
+    },
     // 写端先发现文件被换掉:立刻让读取侧解析一次,由它按新文件换代并广播出去。
     // 写端不自己换代——读与写必须从同一份登记里取代次,否则两边会各记一套
     onFileReplaced: (runId) => {
@@ -631,9 +740,17 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     },
   })
 
-  // 优雅信号发不出去的目标:记录 runId → 原因。停止路径看到它就当场落 live
-  const signalFailures = new Map()
+  const onceTasks = createOnceTaskStore({
+    files: onceFiles, frames, logger,
+    onRemove(runId, reason) {
+      deepSearch?.invalidateRun?.(runId)
+      gone(runId, reason)
+    },
+  })
   const onceRunner = createOnceRunner({
+    stopConfirmMs: timings?.onceStopConfirmMs,
+    tasks: onceTasks,
+    checkSpawn: () => canSpawn() ? null : subprocessUnavailable(),
     spawnProcess: spec => {
       if (shuttingDown) throw new Error('服务正在卸载')
       return launch(spec)
@@ -660,7 +777,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     removedReasons.set(runId, reason)
     while (removedReasons.size > REMOVED_REASONS_MAX) removedReasons.delete(removedReasons.keys().next().value)
     publishEnd(runId, reason, extra)
-    containerRunOfRunId.delete(runId)
+    containerLogRoots.delete(runId)
     remoteLogRunIds.delete(runId)
     frames.forget(runId)
     logWindows.forget(runId)
@@ -685,6 +802,23 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     return result.ok === true
   }
 
+  function retireInstance(runId, successor) {
+    if (containerLogRoots.has(runId)) containerLogRoots.set(successor, containerLogRoots.get(runId))
+    if (remoteLogRunIds.has(runId)) remoteLogRunIds.add(successor)
+    releaseInstance(runId)
+    deepSearch?.invalidateRun?.(runId)
+    gone(runId, 'cancelled')
+    generations.delete(runId)
+  }
+
+  function advanceLog(runId, file, first = false) {
+    const next = store.applyClearPoint(runId, first)
+    if (!next) return null
+    frames.clearPoint(runId, next.runSeq, file)
+    deepSearch?.noteRunSeq?.(runId, next.runSeq)
+    return next
+  }
+
   // 事务失败:记录删除、cancelled 终结帧。extra 只在拉起阶段终止不了时带实例标识
   function failTransaction(runId, extra) {
     queue.cancel(runId)
@@ -693,13 +827,16 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     gone(runId, 'cancelled', extra)
   }
 
-  // 进程退出:按四级优先级落终态
+  // 进程退出后仍需核实原实例；不能用客户端断开替代远端退出。
   async function finishRun(runId, { code, handle }) {
+    // 日志关闭可能晚于探测结算，旧句柄不能认领复用后的运行。
+    const binding = instances.get(runId)
+    if (!binding || binding.instance !== handle.instance) return
     // 卸载仍落中断态。只有本地托管范围已确认清空时，给下一宿主留下该代回执。
     if (shuttingDown) {
       const current = store.byRunId(runId)
       if (current?.state === 'stop-unconfirmed-live' && handle.targetType === 'local' && typeof handle.child.waitForExit === 'function') {
-        store.update(runId, { localExitSeq: current.runSeq })
+        store.update(runId, { localExitConfirmed: true })
         await store.persist()
       }
       return
@@ -707,11 +844,30 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     const generation = generationOf(runId)
     let record = store.byRunId(runId)
     if (record === null) return
-    // SSH 断线时没有远端退出事实；重启也必须等旧容器确实消失。
-    if (handle?.target?.server && (code === null || code === 255 || record.restartTransaction === 'stopping')) {
-      const carrier = await processes.carrierState(handle)
+    if (!['running', 'stopping'].includes(record.state)) return
+    if (binding.stopReceipt) await binding.stopReceipt.promise
+    if (generationOf(runId) !== generation || instances.get(runId) !== binding) return
+    if (handle.spawnError && record.state === 'running' && handle.targetType === 'local') {
+      const failed = store.update(runId, {
+        state: 'failed-spawn', failureMark: 'failed-spawn', failureStage: '拉起', failureDetail: handle.spawnError,
+      })
+      bumpGeneration(runId)
+      releaseInstance(runId)
+      await commit(runId)
+      events.emit('terminal', failed)
+      return
+    }
+    if (isContainerTargetType(handle.targetType) || record.state === 'stopping' || binding.stopAccepted ||
+      (handle.targetType === 'ssh' && (code === null || code === 255 || handle.forceSent))) {
+      const carrier = await processes.carrierState(binding).catch(() => 'unknown')
       record = store.byRunId(runId)
-      if (generationOf(runId) !== generation || !record) return
+      if (generationOf(runId) !== generation || instances.get(runId) !== binding || !['running', 'stopping'].includes(record?.state)) return
+      if (carrier === 'dirty') {
+        discardAdmission(runId)
+        store.toCarrierDirty(runId)
+        await commit(runId)
+        return
+      }
       if (carrier !== 'clean') {
         await unconfirmedLiveNow(runId, record.restartTransaction === 'stopping', CONNECTION_UNCONFIRMED)
         return
@@ -720,100 +876,26 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     // 重启的停止段:旧实例退出是为了拉起新实例,不落终态。
     // 旧实例确认退出后进入重启的准备段:全程 restarting,restartTransaction=preparing,
     // 排进 FIFO 等名额(L338:排进 FIFO 时还不占名额,轮到它时才占)
-    if (record.state === 'stopping' && record.restartTransaction === 'stopping') {
-      releaseInstance(runId)
-      const position = queue.enqueue(runId)
-      store.update(runId, { state: 'restarting', restartTransaction: 'preparing', queued: true, queuePosition: position })
+    const admission = admittedDestinations.get(runId)
+    if (record.state === 'stopping' && record.restartTransaction === 'stopping' && admission?.successor) {
+      const successor = admission.successor
+      admittedDestinations.delete(runId)
+      admittedDestinations.set(successor, admission)
+      store.replaceInstance(runId, successor)
+      const position = queue.enqueue(successor)
+      store.update(successor, { state: 'restarting', restartTransaction: 'preparing', queued: true, queuePosition: position })
+      retireInstance(runId, successor)
       refreshPositions()
-      changed(runId)
+      changed(successor)
       await store.persist()
       void pump()
       return
     }
-    const from = record.state
-    if (from !== 'running' && from !== 'stopping') return
-    // 直接强停:停止动作造成的退出按停止路径归属,不落失败终态
-    if (directForceStop.has(runId)) {
-      const instance = handle?.instance ?? instanceOf(runId)
-      const target = handle?.target ?? null
-      let carrier = 'clean'
-      if (instance !== null && target !== null) {
-        try { carrier = await processes.carrierState({ target, instance }) } catch { carrier = 'unknown' }
-      }
-      if (generationOf(runId) !== generation) return
-      const current = store.byRunId(runId)
-      if (current === null || current.state !== 'running' && current.state !== 'stopping') return
-      if (carrier === 'dirty') {
-        const dirty = store.toCarrierDirty(runId)
-        clearUserStopRequested(runId)
-        if (dirty !== null) { changed(runId); await store.persist() }
-        return
-      }
-      if (carrier !== 'clean') {
-        await unconfirmedLiveNow(runId, false, CONNECTION_UNCONFIRMED)
-        return
-      }
-      const confirmed = {
-        interrupted: false,
-        userStopRequested: true,
-        exitCode: code,
-      }
-      const next = store.toTerminal(runId, confirmed)
-      noteTerminalFailure(runId, next, { exitCode: Number.isInteger(code) ? code : null })
-      if (next !== null) noteInterrupted(next.runId, current.interruptedFrom)
-      signalFailures.delete(runId)
-      clearUserStopRequested(runId)
-      bumpGeneration(runId)
-      releaseInstance(runId)
-      await commit(runId)
-      events.emit('terminal', next)
-      void pump()
-      return
-    }
-    // 第 6 节归属的第 1 条:「当时」指停止结果被处理那一刻记录处于 stopping,
-    // 或者这次退出是用户点了停止(优雅/强制信号已经发出)造成的。
-    // forceStop 的返回可能比 exit 事件早,此刻记录还停在 running,但 handle.stopRequested
-    // 已经被 forceStop 置为真——这一条把「用户点名停的」与「进程自己退的」分开
-    const userStop =
-      from === 'stopping' || handle?.stopRequested === true || signalFailures.has(runId) || userStopRequested.has(runId)
-    if (userStop) {
-      // 客户端退出不能证明远端程序退出。
-      const instance = handle?.instance ?? instanceOf(runId)
-      const target = handle?.target ?? null
-      let carrier = 'clean'
-      if (instance !== null && target !== null) {
-        try {
-          carrier = await processes.carrierState({ target, instance })
-        } catch {
-          carrier = 'unknown'
-        }
-      }
-      if (generationOf(runId) !== generation) return
-      if (carrier !== 'clean' && carrier !== 'dirty') {
-        if (['running', 'stopping'].includes(store.byRunId(runId)?.state)) await unconfirmedLiveNow(runId, false, CONNECTION_UNCONFIRMED)
-        return
-      }
-      if (carrier === 'dirty') {
-        const dirty = store.toCarrierDirty(runId)
-        clearUserStopRequested(runId)
-        if (dirty !== null) {
-          changed(runId)
-          await commit(runId)
-        }
-        return
-      }
-    }
-    const next = store.toTerminal(runId, {
-      interrupted: false,
-      userStopRequested: userStop,
-      exitCode: code,
-    })
-    // 详情区第 3 项:失败阶段写「退出」,退出码记下来(拿不到时留 null,由详情写「不可得」)
-    noteTerminalFailure(runId, next, { exitCode: Number.isInteger(code) ? code : null })
+    const next = store.toTerminal(runId, exitFacts(runId, code))
+    // 详情区第 3 项:失败阶段写「退出」;退出码在落终态时已归一化
+    noteTerminalFailure(runId, next)
     // 落终态时把中断前状态写进历史提示(复用的记录不写,见 interruptedFrom 那一条)
     if (next !== null) noteInterrupted(next.runId, record.interruptedFrom)
-    signalFailures.delete(runId)
-    clearUserStopRequested(runId)
     bumpGeneration(runId)
     releaseInstance(runId)
     await commit(runId)
@@ -839,17 +921,13 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
   }
 
   // 详情区第 3 项:失败类终态才写失败阶段;阶段已经由失败来源写过时不覆盖。
-  // 退出码只有拿到整数才写,拿不到留 null(详情写「退出码不可得」)
-  function noteTerminalFailure(runId, next, { exitCode = null } = {}) {
+  // 退出码在落终态时统一归一化,未知值记为 UNKNOWN_EXIT_CODE
+  function noteTerminalFailure(runId, next) {
     if (next === null || next.state !== 'failed-exit') return
     const record = store.byRunId(runId)
     if (record === null || record.failureStage !== null) return
-    const known = Number.isInteger(exitCode)
     store.update(runId, {
       failureStage: '退出',
-      exitCode: known ? exitCode : null,
-      // 进程退出了但退出码拿不到(r24 L383):原因文本写明,不能当成正常退出
-      ...(known === false && record.failureDetail === null ? { failureDetail: '进程已退出，退出码不可得' } : {}),
     })
   }
 
@@ -882,30 +960,41 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       if (runId === null) return
       const admission = admittedDestinations.get(runId)
       admittedDestinations.delete(runId)
-      let outcome
-      try { outcome = await runTransaction(runId, admission) }
-      finally { releaseProject(admission?.delivery, runId) }
-      // 名额在事务里已经释放;队列还有人就接着推进下一个
-      if (outcome === 'done' && queue.isIdle() && queue.isEmpty() === false) continue
-      if (queue.isIdle() === false) return
-      if (queue.isEmpty()) return
+      try {
+        await runTransaction(runId, admission)
+      } catch (error) {
+        const current = store.byRunId(runId)
+        if (current && isPreparing(current.state)) {
+          const detail = String(error?.message ?? error)
+          const stopped = await stopPreparation(runId).catch(() => false)
+          if (!stopped || processes.handleOf(runId)) await retainPreparation(runId, admission, detail)
+          else {
+            store.update(runId, { state: 'failed-beforeRun', failureMark: 'failed-beforeRun', queued: false, queuePosition: null, failureStage: '准备', failureDetail: detail })
+            await commit(runId)
+          }
+        } else logger?.warn?.(`[run-dashboard] 运行事务异常: ${String(error?.message ?? error)}`)
+      } finally {
+        if (queue.activeRunId() === runId) queue.release()
+        preparing.delete(runId)
+        if (!processes.handleOf(runId)) {
+          await processes.closePrepareWriter(runId).catch(error => logger?.warn?.(String(error)))
+          if (isConfirmedTerminal(store.byRunId(runId)?.state)) releaseInstance(runId)
+        }
+        releaseProject(admission?.delivery, runId)
+      }
     }
   }
 
   /**
-   * 一次启动事务:清空点核对 → 截断 → 落盘 → build → beforeRun → 拉起。
-   * 返回 'done' 表示名额已释放、可以继续推进下一个。
+   * 一次启动事务:清空点核对 → 截断 → 落盘 → 有序步骤 → 拉起。
+   * 早退由调度器统一归还准备名额。
    * 拉起之前的每一步落盘都是闸门:写不进就删记录、发 cancelled 终结帧、不拉起。
    */
   async function runTransaction(runId, admission) {
     const generation = generationOf(runId)
     const canStart = () => !shuttingDown && generationOf(runId) === generation && store.byRunId(runId) !== null
     const record = store.byRunId(runId)
-    if (!canStart()) {
-      // 记录已被删掉(取消排队与推进撞在一起),名额还拿着,放掉继续推进
-      queue.release()
-      return 'done'
-    }
+    if (!canStart()) return
     const isRestart = record.restartTransaction === 'preparing'
     // 轮到它时占用名额:排队标记清掉,状态仍是 restarting(全程不转 building/starting)
     if (isRestart) {
@@ -915,34 +1004,27 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     // 清空点之前先核对配置与目标:不通过就停,文件一个字节不动。
     // 核对读的是磁盘上此刻的账本与全局设置,不读会话开始时的快照
     const loaded = await loadWorkspaceConfig(record.workspace)
+    if (!canStart()) return
     if (loaded.ok === false) {
       store.update(runId, { state: 'failed-beforeRun', failureMark: 'failed-beforeRun', queued: false, queuePosition: null, failureStage: '清空点', failureDetail: loaded.reason })
-      queue.release()
       await commit(runId)
-      return 'done'
+      return
     }
-    const check = await checkRunnable(loaded.configs.find((item) => item.configId === record.configId) ?? null, loaded.configs, admission, record.workspace)
+    const check = await checkRunnable(loaded, record.configId, admission, record.workspace)
     const config = check.config
-    if (!canStart()) {
-      queue.release()
-      return 'done'
-    }
+    if (!canStart()) return
     if (check.ok === false) {
       store.update(runId, { state: 'failed-beforeRun', failureMark: 'failed-beforeRun', queued: false, queuePosition: null, failureStage: '清空点', failureDetail: check.detail ? `${check.reason}: ${check.detail}` : check.reason })
-      queue.release()
       await commit(runId)
-      return 'done'
+      return
     }
     // 到清空点。顺序固定:先截断,再把 cleared 置真、runSeq 加一并一次落盘。
     // 反过来的话,标记落盘到截断完成之间有一次并发读取能以新一代的行号读到上一代的字节。
-    // 容器类目标在冻结点置位:这一代整轮的日志写进持有机固定目录;远端目标另记日志归属。
-    // 同一记录被复用到别的目标时,先清掉上一轮的旧归属再按本轮目标重判
-    containerRunOfRunId.delete(runId)
-    remoteLogRunIds.delete(runId)
-    if (isContainerTargetType(check.target.type) === true) containerRunOfRunId.set(runId, true)
-    if (check.target.type === REMOTE_LOG_TARGET_TYPE) remoteLogRunIds.add(runId)
-    const logFile = logPathForRecord(record)
-    const truncated = await truncateLog(logFile)
+    // 截断成功后才切换本代日志归属，失败时仍能查看上一代日志。
+    const container = isContainerTargetType(check.target.type)
+    const logFile = logPathIn(dataDir, record.workspace, record.configId, { container, hostDir: containerLogHostDir })
+    const truncated = await logWindows.serialize(() => canStart() ? truncateLog(logFile) : null)
+    if (!canStart() || !truncated) return
     if (truncated.ok === false) {
       // 「清空日志文件」这个动作失败也算检查不通过:文件保持上一代内容,cleared 不置真
       store.update(runId, {
@@ -953,26 +1035,16 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         failureStage: '清空点',
         failureDetail: `log-truncate-failed: ${truncated.reason}`,
       })
-      queue.release()
       await commit(runId)
-      return 'done'
+      return
     }
-    if (!canStart()) {
-      queue.release()
-      return 'done'
-    }
-    store.applyClearPoint(runId, true)
-    const cleared = store.byRunId(runId)
-    if (cleared === null) {
-      queue.release()
-      return 'done'
-    }
-    frames.clearPoint(runId, cleared.runSeq, logFile)
-    // 窗口随代次一起重建:新一代从 0 起算,上一代的窗口转死,只服务那一代遗留的游标
-    logWindows.renew(cleared, { runSeq: cleared.runSeq, writtenPos: 0, file: logFile, origin: 'fresh' })
-    // 换代就是快照失效点:在读清空点这一刻主动作废这条记录的全部深搜快照(含在途登记),
-    // 不等下一次 page 惰性发现
-    deepSearch?.noteRunSeq?.(runId, cleared.runSeq)
+    if (container) containerLogRoots.set(runId, containerLogHostDir)
+    else containerLogRoots.delete(runId)
+    if (check.target.type === REMOTE_LOG_TARGET_TYPE) remoteLogRunIds.add(runId)
+    else remoteLogRunIds.delete(runId)
+    store.update(runId, { containerLogType: container ? check.target.type : null, containerLogInData: container && process.platform === 'win32' })
+    const cleared = advanceLog(runId, logFile, true)
+    if (cleared === null) return
     // 截断已经做完、落盘却失败:文件已空,这是唯一一种「失败了文件却被清空」的情形。
     // 此时没过清空点的检查已经通过,记录落 failed-beforeRun,记录保留
     if ((await gateWrite(cleared.cleared ? undefined : runId)) === false) {
@@ -984,10 +1056,10 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         failureStage: '清空点',
         failureDetail: `log-cleared-but-persist-failed: ${WRITE_FAILED_DETAIL}`,
       })
-      queue.release()
       await commit(runId)
-      return 'done'
+      return
     }
+    if (!canStart()) return
     changed(runId)
 
     // 配置里的占位符在拉起前展开。ssh 交付后项目根是交付副本目录
@@ -1005,15 +1077,19 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     const hostEnv = process.env
     const platform = process.platform === 'win32' ? 'windows' : 'posix'
     // 承载实例标识:一次事务唯一生成一个,build / beforeRun / 主命令共用
-    const instance = newCarrierInstance()
+    const binding = { ...newCarrierBinding(check.target), runId, stepServers: check.steps.map(step => step.target.serverId).filter(Boolean) }
+    const { instance } = binding
+    const environment = environmentHeading(check.target)
+    const hasPrepare = check.steps.length > 0
+    const hasPreparationLog = hasPrepare || environment !== null
+    let readyMarker = null
     // 承载与启动时的目标一同释放，不能用修改后的配置定位旧进程。
-    const binding = { instance, target: check.target }
     instances.set(runId, binding)
     // 把一条命令行送进目标。Windows 本地目标要先落成临时脚本,所以是异步的。
-    const makeInvocation = async (composed, cwdOverride, slot, step) => {
+    const makeInvocation = async (composed, cwdOverride, slot, step, deadline) => {
       const target = step ? step.target : check.target
       const cwd = cwdOverride || record.workspace
-      const structured = step ? step.fileScript || step.sdkCommand : config.sdkProfileId
+      const structured = step ? step.fileScript || step.sdkCommand : check.structured || config.sdkProfileId
       if (structured) {
         const { command, args, env } = step ?? expanded
         // SDK 模板和文件脚本都是结构化参数，不能把可执行文件字段当成一段 shell 脚本。
@@ -1026,6 +1102,20 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         }
         composed = [command, ...args].map(posixQuote).join(' ')
       }
+      if (!step && hasPreparationLog) {
+        // 由目标 shell 自己报告执行边界。回执在两路管道各发一次，不依赖镜像拉取文案。
+        const token = `DSH_READY_${randomUUID().replaceAll('-', '')}`
+        const marker = `\x1e${token}\x1f`
+        if (target.type === 'local' && platform === 'windows') {
+          readyMarker = Buffer.from(`${marker}\r\n`)
+          composed = `echo ${marker}\r\n>&2 echo ${marker}\r\n${composed}`
+        } else {
+          readyMarker = Buffer.from(marker)
+          const signal = `printf '\\036${token}\\037'`
+          composed = `${signal}; ${signal} >&2; ${composed}`
+        }
+      }
+      if (step && target.type === 'docker-wsl' && !isContainerRun(runId)) await mkdir(containerLogHostDir, { recursive: true })
       const invocation = buildInvocation({
         target,
         sdk: step ? step.sdk : check.sdk,
@@ -1033,56 +1123,63 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         // 本地目标的 cwd 是宿主工作目录(相对记录的工作区解析);
         // 承载类目标的运行路径在目标内,宿主侧不依赖工作区目录本身
         cwd: target.type === 'local' ? resolve(record.workspace, cwd) : undefined,
-        hostWorkspace: target.type === 'local' ? undefined : record.workspace,
+        hostWorkspace: target.type === 'local' ? undefined : check.hostWorkspace ?? record.workspace,
+        containerLogHostDir,
         targetCwd: target.type === 'local' ? undefined : cwd,
         // 工作区/交付副本挂进容器时挂到项目根,子步骤只在根下切目录
-        mountRoot: target.type === 'local' ? undefined : projectRootOf(target, step?.rootCwd ?? config.options?.cwd),
+        mountRoot: target.type === 'local' ? undefined : check.mountRoot ?? projectRootOf(target, step?.rootCwd ?? config.options?.cwd),
         projectId: admission?.delivery?.id,
         envOverrides: step ? step.env : expanded.env,
         platform,
         hostEnv,
         instance,
+        containerTag: (step?.carrier ?? binding).containerTag,
         runId,
         slot,
       })
-      return processes.materializeInvocation(runId, invocation, slot)
-    }
-    // 容器类目标的承载销毁:按名字找回容器,连本地客户端一起清掉
-    const makeStopCarrier = (target, instance) => {
-      const argv = stopCarrierArgv({ target, instance })
-      if (argv === null) return undefined
-      if (target.server) return force => sendRemoteStop(target, instance, force)
-      return async () => {
+      if (isContainerTargetType(target.type)) {
+        // 环境标题写入期间可能已被取消，此后连引擎查询也不能再登记。
+        if (!canStart()) throw new Error('准备已中断')
         try {
-          spawnProcess({
-            argv,
-            // 宿主侧只负责调起容器客户端,不依赖工作区目录
-            stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
-            graceMs: 5000,
-            env: process.env,
+          await prepareImage({
+            target, container: invocation, resolveExecutable, deadline,
+            spawnProcess: spec => {
+              if (!canStart()) throw new Error('准备已中断')
+              return launch(spec)
+            },
+            onStarted: child => prepareChildren.set(runId, child),
+            onOutput: appendPreparation, heading,
           })
-        } catch {
-          // 销毁发不出去由停止阶梯的超时兜底
+        } catch (error) {
+          // 取消方仍在核实原步骤时，detach 只能结束本次等待，不能撤销重试所需的句柄。
+          if (!error.treeAlive && canStart()) prepareChildren.delete(runId)
+          throw error
         }
+        if (!canStart()) throw new Error('准备已中断')
+        prepareChildren.delete(runId)
+        if (check.checkMount) await check.checkMount()
       }
+      return processes.materializeInvocation(runId, invocation, slot)
     }
     const compose = (command, args, step) => composeCommand({ command, args, platform: (step?.target ?? check.target).type === 'local' ? platform : 'posix' })
 
     // 所有引用都在本事务的同一个队列名额内执行，不再等待二次入队。
     // 名额的取放与普通启动同一套时点:进 FIFO 时不占,轮到它时占用,build 与 beforeRun
     // 都跑完、拉起之前释放。所以这里不再另取名额
-    if (!canStart()) {
-      queue.release()
-      return 'done'
+    if (!canStart()) return
+    let lastByte = null
+    const appendPreparation = chunk => {
+      if (!canStart()) return
+      if (chunk.length) lastByte = chunk.at(-1)
+      return processes.appendOutput(runId, chunk)
     }
-    const hasPrepare = check.steps.length > 0
+    const heading = text => appendPreparation(Buffer.from(`${lastByte === null || lastByte === 10 ? '' : '\n'}${text}\n`))
     if (hasPrepare) {
       if (isRestart === false) {
         // 普通启动:queued→building 是拉起之前的一次落盘,失败就是事务失败
         store.update(runId, { state: 'building', queued: false, queuePosition: null })
         preparing.set(runId, { phase: 'build', startedAt: monotonicNow(), occupier: runId })
         if ((await gateWrite()) === false) {
-          queue.release()
           preparing.delete(runId)
           failTransaction(runId, { reason: WRITE_FAILED })
           noteHistory(runId, START_WRITE_FAILED_NOTE)
@@ -1098,28 +1195,33 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       // 准备阶段的输出先开一个 writer,主进程拉起时接管同一个
       await processes.openPrepareWriter({ runId, logFile })
       const prepared = await runPrepare({
-        steps: check.steps.map(({ target, sdk, ...step }) => {
-          const stepPaths = executionPaths(target, record.workspace, step.cwd, projectRootOf(target, step.rootCwd ?? config.options?.cwd))
-          return { ...expandVarsDeep({ ...step, cwd: stepPaths.cwd }, stepPaths), target, sdk }
+        steps: check.steps.map(({ target, sdk, label, ...step }) => {
+          const stepPaths = executionPaths(target, record.workspace, step.cwd, check.root ?? projectRootOf(target, step.rootCwd ?? config.options?.cwd))
+          const expandedStep = expandVarsDeep({ ...step, cwd: stepPaths.cwd }, stepPaths)
+          if (step.initializing) expandedStep.command = step.command
+          return { ...expandedStep, label, target, sdk, carrier: newCarrierBinding(target, instance) }
         }),
         makeInvocation,
-        spawnProcess: (spec, { target }) => {
+        spawnProcess: (spec, { target, carrier }) => {
           if (!canStart()) throw new Error('准备已中断')
           const child = launch(spec)
-          if (!target.server) return child
-          // 构建和引用项可能不在主命令的服务器。关 SSH 通道不能证明远端容器已停止。
-          const stop = makeStopCarrier(target, instance)
-          let cleanup
+          if (!target.server && !isContainerTargetType(target.type)) return child
+          // 构建和引用项可能不在主命令的服务器。关客户端不能证明容器已停止。
+          let cleanup, cleaning = false
           return {
             stdout: child.stdout, stderr: child.stderr, done: child.done,
             terminate() {
-              cleanup ??= stop().then(() => processes.carrierState({ target, instance })).then(state => state === 'clean', () => false)
+              if (!cleaning) {
+                cleaning = true
+                cleanup = stopCarrier(carrier).then(() => processes.carrierState(carrier)).then(state => state === 'clean', () => false)
+                  .then(clean => { cleaning = clean; return clean })
+              }
               child.terminate()
             },
             async waitForExit(signal) {
               const [exit, cleared] = await Promise.all([child.done, rangeCleared(child, signal)])
               if (cleanup) return cleared && cleanup
-              if (exit?.exitCode == null || exit.exitCode === 255) return cleared && await processes.carrierState({ target, instance }) === 'clean'
+              if (exit?.exitCode == null || exit.exitCode === 255) return cleared && await processes.carrierState(carrier) === 'clean'
               return cleared
             },
           }
@@ -1132,26 +1234,39 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
             // 终止发不出去也要落失败
           }
         },
-        onOutput: (chunk) => processes.appendOutput(runId, chunk),
+        onOutput: appendPreparation,
         compose,
-        onStep: (phase) => {
+        onStepComplete: async step => {
+          if (step.initializing && admission?.project?.request) {
+            try { await projectPlans.consume(record.workspace, record.configId, admission.project.request) }
+            catch { throw new Error('初始化完成，但无法保存结果，请检查运行文件计划和宿主存储。') }
+          }
+        },
+        onStep: async (phase, step, index) => {
+          if (!canStart()) throw new Error('准备已中断')
           preparing.set(runId, { phase, startedAt: monotonicNow(), occupier: runId })
           if (isRestart === false) changed(runId)
+          await heading(step.initializing ? '环境初始化' : `执行前置步骤 ${index + 1}/${check.steps.length}：${stepKinds[step.kind]} ${logLabel(step.label)}`)
+          const target = environmentHeading(step.target)
+          if (target && canStart()) await heading(target)
         },
       })
-      prepareChildren.delete(runId)
-      if (admission?.delivery && (prepared.treeAlive || !canStart()) && await processes.carrierState(binding) !== 'clean') {
-        // 无法证明远端准备进程已经结束时，不删除它正在读取的副本。
+      if (!prepared.treeAlive && canStart()) prepareChildren.delete(runId)
+      if (prepared.ok) binding.stepServers = []
+      if (admission?.delivery && instances.get(runId) === binding && (prepared.treeAlive || !canStart())) {
         binding.delivery = admission.delivery
         delete admission.delivery
       }
       if (!canStart()) {
         await processes.closePrepareWriter(runId)
-        queue.release()
         return 'done'
       }
       preparing.delete(runId)
       if (prepared.ok === false) {
+        if (prepared.treeAlive) {
+          await retainPreparation(runId, admission, prepared.detail ?? prepared.reason)
+          return 'done'
+        }
         const failedState = prepared.phase === 'build' ? 'failed-build' : 'failed-beforeRun'
         const stillThere = store.byRunId(runId) !== null
         if (stillThere) {
@@ -1163,19 +1278,18 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
             failureStage: prepared.phase === 'build' ? 'build' : 'beforeRun',
             failureDetail: prepared.detail ?? prepared.reason,
           })
-          if (prepared.treeAlive === true) noteHistory(runId, '进程树可能仍在目标内运行，请手动检查')
           if (isRestart) noteHistory(runId, '重启准备阶段配置或目标已不可用')
         }
         // 准备段失败:放进日志的输出到此为止,准备段那个 writer 也一起收掉
         await processes.closePrepareWriter(runId)
-        queue.release()
         if (stillThere) await commit(runId)
         return 'done'
       }
     }
 
-    // 准备已结束，写入 starting 时不再占用准备名额。
-    queue.release()
+    // 容器仍需准备镜像，期间重启和普通启动都必须能取消当前步骤。
+    const preparingImage = isContainerTargetType(check.target.type)
+    if (!preparingImage) queue.release()
     // 拉起主命令之前最后一次状态落盘:普通启动是 building→starting(或 queued→starting),
     // 重启的准备段只发状态帧、不落盘闸门——它的落盘闸门在清空点那一次已经过了
     if (isRestart === false) {
@@ -1183,6 +1297,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       preparing.set(runId, { phase: 'starting', startedAt: monotonicNow(), occupier: runId })
       if ((await gateWrite()) === false) {
         preparing.delete(runId)
+        await processes.closePrepareWriter(runId)
         failTransaction(runId, { reason: WRITE_FAILED })
         noteHistory(runId, START_WRITE_FAILED_NOTE)
         await store.persist()
@@ -1196,15 +1311,43 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       return 'done'
     }
     let started
+    const registered = hasPreparationLog ? Promise.withResolvers() : null
+    const switchToMain = async (writer, recoverable = false) => {
+      // 即便子进程在 start 返回前就有输出，也要等当前句柄办完登记。
+      if (!await registered.promise) return
+      const current = () => canStart() && instances.get(runId) === binding && processes.writerOf(runId) === writer
+      await logWindows.serialize(async () => {
+        if (!current() || writer.stale() || processes.isStoppingByForce(runId) || store.byRunId(runId).state !== 'running') return
+        try {
+          await writer.truncate({ recoverable })
+        } catch {
+          if (current()) await processes.appendOutput(runId, Buffer.from('\n未能清空准备日志，主命令输出将继续追加。\n'))
+          return
+        }
+        if (!current()) return
+        advanceLog(runId, logFile)
+      })
+      if (!current()) return
+      store.update(runId, { environmentPending: false })
+      await commit(runId)
+    }
     try {
+      if (environment) {
+        await processes.openPrepareWriter({ runId, logFile })
+        await heading(environment)
+      }
       const invocation = await makeInvocation(compose(expanded.command, expanded.args), expanded.cwd, 'main')
+      if (preparingImage) queue.release()
       started = await processes.start({
         runId, logFile, canStart, invocation, targetType: check.target.type, target: check.target,
-        carrierInstance: isContainerTargetType(check.target.type) || check.target.type === 'ssh' ? instance : null,
-        stopCarrier: makeStopCarrier(check.target, instance),
+        carrierInstance: instance,
+        binding,
+        readyMarker,
+        onMain: hasPreparationLog ? switchToMain : null,
+        stopCarrier: stopForBinding(binding),
       })
     } catch (error) {
-      started = { ok: false, reason: 'spawn-failed', detail: String(error?.message ?? error) }
+      started = { ok: false, treeAlive: error.treeAlive, reason: error instanceof ImagePreparationError ? 'image-failed' : 'spawn-failed', detail: String(error?.message ?? error) }
     }
     if (started.ok && admission?.delivery) {
       binding.delivery = admission.delivery
@@ -1214,19 +1357,30 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     // 准备期间记录可能已被删掉(取消与推进撞在一起):进程已经起来了就成了孤儿,
     // 立刻收掉,不给调用方留一个看不见的进程
     if (!canStart()) {
+      registered?.resolve(false)
       if (!shuttingDown && started.ok === true) {
         await processes.forceStop(runId)
+      } else if (!started.ok) {
+        await processes.closePrepareWriter(runId)
       }
       return 'done'
     }
     if (started.ok === false) {
-      store.update(runId, { state: 'failed-spawn', failureMark: 'failed-spawn', queued: false, queuePosition: null, failureStage: '拉起', failureDetail: started.detail ?? started.reason })
+      registered?.resolve(false)
+      if (started.treeAlive) {
+        await retainPreparation(runId, admission, started.detail)
+        return 'done'
+      }
+      const imageFailed = started.reason === 'image-failed'
+      const state = imageFailed ? 'failed-beforeRun' : 'failed-spawn'
+      store.update(runId, { state, failureMark: state, queued: false, queuePosition: null, restartTransaction: null, failureStage: imageFailed ? '准备镜像' : '拉起', failureDetail: started.detail ?? started.reason })
       await processes.dropScriptFile(runId)
       await processes.releaseWriter(runId)
       await commit(runId)
       return 'done'
     }
-    const running = store.update(runId, { state: 'running', restartTransaction: null, stopDeadline: null })
+    const running = store.update(runId, { state: 'running', environmentPending: hasPreparationLog, restartTransaction: null, stopDeadline: null })
+    registered?.resolve(running !== null)
     if (running === null) {
       // 拉起期间记录被删:收掉进程,不落一条指向已消失记录的运行态
       await processes.forceStop(runId)
@@ -1234,7 +1388,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     }
     // 主命令被确认进入 running 之后的落盘失败不回滚进程:
     // 进程照常跑、照常退出,内存里的记录继续往前推,盘上停在最后一次写成功的那一版
-    await commit(runId)
+    if (started.opened) await started.opened
+    else await commit(runId)
     return 'done'
   }
 
@@ -1253,6 +1408,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
   // 清空点之前的核对:配置可运行(目标与 SDK 可用)与 build 形状可信。
   // 三件事(配置还在、配置可信、配置可运行)的另外两件由调用方先判
   function preparePlan(config, configs, settings, main, root) {
+    const invalidEnv = (binding, item) => binding.target.type === 'wsl-bare' && !wslEnvironmentValid({ ...binding.sdk?.env, ...item.options?.env })
+    if (invalidEnv(main, config)) return { ok: false, reason: 'invalid-environment', field: 'options.env' }
     if (!executionPaths(main.target, '', config.options?.cwd, root ?? projectRootOf(main.target, config.options?.cwd))) return { ok: false, reason: 'invalid-remote-directory', field: 'options.cwd' }
     const command = sdkProgramOf(main, sdkProfileOf(settings, config.sdkProfileId)?.run, config.command)
     if (command === null) return { ok: false, reason: 'sdk-unavailable', detail: config.command }
@@ -1265,15 +1422,16 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       if (!bindings.has(owner.configId)) bindings.set(owner.configId, resolveConfigTarget(settings, owner))
       const bound = bindings.get(owner.configId)
       if (!bound.ok) return { ok: false, reason: bound.reason, detail: owner.configId }
+      if (invalidEnv(bound, owner)) return { ok: false, reason: 'invalid-environment', field: 'hooks', detail: owner.configId }
       if (!executionPaths(bound.target, '', step.cwd, root ?? projectRootOf(bound.target, owner.options?.cwd))) return { ok: false, reason: 'invalid-remote-directory', field: 'hooks', detail: owner.configId }
-      const sdkCommand = !!owner.sdkProfileId && (step.kind === 'reference' || (step.kind === 'build' && !owner.build))
+      const sdkCommand = !!owner.sdkProfileId && (step.kind === 'reference' || (step.kind === 'build' && !step.explicitBuild))
       if (sdkCommand) {
         const stage = step.kind === 'reference' ? 'run' : 'build'
         const program = sdkProgramOf(bound, sdkProfileOf(settings, owner.sdkProfileId)?.[stage], step.command)
         if (program === null) return { ok: false, reason: 'sdk-unavailable', detail: step.command }
         step.command = program
       }
-      steps.push({ ...step, sdkCommand, target: bound.target, sdk: bound.sdk, env: owner.options?.env ?? {}, rootCwd: owner.options?.cwd })
+      steps.push({ ...step, label: owner.label ?? owner.configId, sdkCommand, target: bound.target, sdk: bound.sdk, env: owner.options?.env ?? {}, rootCwd: owner.options?.cwd })
     }
     return { ok: true, steps, config: { ...config, command } }
   }
@@ -1295,28 +1453,14 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     return { destination: entries.length ? JSON.stringify(entries) : null, servers }
   }
 
-  async function checkRunnable(config, configs, admission, workspace) {
-    if (config === null) return { ok: false, reason: 'config-missing' }
-    if (typeof config.command !== 'string' || config.command.trim() === '') {
-      return { ok: false, reason: 'command-missing' }
-    }
-    const buildShape = validateBuildShape(config.build)
-    if (buildShape.ok === false) return { ok: false, reason: 'shape-invalid', field: buildShape.field }
-    const loaded = await settingsStore.read()
-    if (loaded.ok === false) return { ok: false, reason: 'settings-corrupted' }
-    const resolved = resolveConfigTarget(loaded.settings, config)
-    if (resolved.ok === false) return { ok: false, reason: resolved.reason }
-    const run = resolveProfileRun(config, loaded.settings)
-    if (!run.ok) return run
-    // ssh 的项目映射交付后,项目根是交付副本目录;启动 cwd 相对它展开
-    const root = resolved.target.type === 'ssh' && admission?.delivery ? admission.delivery.root : undefined
-    const plan = preparePlan(run.config, configs, loaded.settings, resolved, root)
-    if (!plan.ok) return plan
-    // 稳定标识不随交付副本变化:和受理时(还没有交付)保持同一口径
-    const { destination } = remoteDestinations(resolved.target, plan)
-    if (destination !== (admission?.destination ?? null)) return { ok: false, reason: '排队期间运行环境已变化，请核对后重新运行' }
-    let target = resolved.target
-    if (destination) {
+  async function checkRunnable(loaded, configId, admission, workspace) {
+    const context = await resolveRun(workspace, loaded, configId, admission)
+    if (!context.ok) return { ...context, reason: context.reason ?? 'config-missing' }
+    const { target, plan, destination, root } = context
+    const prepared = admission?.project
+    if (!await projectPlans.current(workspace, context, prepared).catch(() => false)) return { ok: false, reason: '排队期间运行文件计划已变化，请重新运行' }
+    if (prepared && prepared.plan.strategy !== 'shared' && !admission.delivery) return { ok: false, reason: '项目未交付' }
+    if (destination && !prepared) {
       const project = await projectMappings.plan(workspace, target, plan, root)
       if (!project.ok || project.mapping?.revision !== admission.revision) return { ok: false, reason: '排队期间文件清单已变化，请核对后重新运行' }
       if (project.mapping) {
@@ -1327,7 +1471,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       const result = await checkConnections(remoteDestinations(target, plan, root).servers)
       if (!result.ok) return result
     }
-    return { ...plan, target, sdk: resolved.sdk, root }
+    try { return projectLaunch(workspace, context, prepared?.plan, root) }
+    catch (error) { return { ok: false, reason: '初始化计划无效', detail: error.message } }
   }
 
   // 读一个工作区的配置账本:成功给出 { ok:true, configs } 或 { ok:false, reason }
@@ -1335,7 +1480,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
   async function loadWorkspaceConfig(workspace) {
     const loaded = await loadWorkspace(workspace)
     if (loaded.ok === false) return { ok: false, reason: loaded.reason ?? 'config/corrupted', corrupted: loaded.corrupted }
-    return { ok: true, configs: loaded.configs ?? [] }
+    return { ...loaded, configs: loaded.configs ?? [] }
   }
 
   async function configOf(workspace, configId) {
@@ -1352,14 +1497,15 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       if (loaded.corrupted === true) return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: loaded.reason }
       return { ok: false, code: ERR.WORKSPACE_UNAVAILABLE, reason: loaded.reason }
     }
+    return resolveRun(workspace, loaded, configId, null)
+  }
+
+  // 受理与出队共用同一次快照内的配置、目标和步骤判定。
+  async function resolveRun(workspace, loaded, configId, admission) {
     const config = loaded.configs.find((item) => item.configId === configId)
     if (config === undefined) return { ok: false, code: ERR.CONFIG_NOT_FOUND }
     if (typeof config.command !== 'string' || config.command.trim() === '') {
       return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: 'command-missing' }
-    }
-    const buildShape = validateBuildShape(config.build)
-    if (buildShape.ok === false) {
-      return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: 'shape-invalid', field: buildShape.field }
     }
     const settingsLoaded = await settingsStore.read()
     if (settingsLoaded.ok === false) {
@@ -1368,15 +1514,84 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     const resolvedTarget = resolveConfigTarget(settingsLoaded.settings, config)
     if (resolvedTarget.ok === false) return { ok: false, code: ERR.TARGET_UNAVAILABLE, reason: resolvedTarget.reason }
     // r24 L130:用户给 DSH 任务手工加了 dependsOn 这类 DSH 字段时配置不可运行
-    if (loaded.configs?.some((item) => item.configId === configId && item.reason === 'task-field-conflict') === true || loaded.fieldConflicts?.has?.(configId) === true) {
+    if (config.reason === 'task-field-conflict' || loaded.fieldConflicts?.has?.(configId) === true) {
       return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: 'task-field-conflict' }
     }
+    if (config.runnable === false) return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: config.reason ?? 'not-runnable' }
     const run = resolveProfileRun(config, settingsLoaded.settings)
     if (!run.ok) return { ...run, code: ERR.CONFIG_INVALID, parameter: run.field }
-    const plan = preparePlan(run.config, loaded.configs, settingsLoaded.settings, resolvedTarget)
+    const root = resolvedTarget.target.type === 'ssh' && admission?.delivery ? admission.delivery.root : admission?.wslRoot
+    const plan = preparePlan(run.config, loaded.configs, settingsLoaded.settings, resolvedTarget, root)
     if (!plan.ok && plan.reason === 'sdk-unavailable') return { ...plan, code: ERR.TARGET_UNAVAILABLE }
     if (!plan.ok) return { ...plan, code: ERR.CONFIG_INVALID, parameter: plan.field ?? 'hooks' }
-    return { ok: true, config: run.config, target: resolvedTarget.target, sdk: resolvedTarget.sdk, plan, ...remoteDestinations(resolvedTarget.target, plan) }
+    const remote = remoteDestinations(resolvedTarget.target, plan)
+    if (admission !== null && remote.destination !== (admission?.destination ?? null)) {
+      return { ok: false, reason: '排队期间运行环境已变化，请核对后重新运行' }
+    }
+    const checked = new Set()
+    for (const [index, {target, cwd}] of [{target:resolvedTarget.target, cwd:config.options?.cwd}, ...plan.steps].entries()) {
+      if (target.type !== 'local' || !cwd) continue
+      const dir = resolve(workspace, expandVars(cwd, {workspace}))
+      if (checked.has(dir)) continue
+      if (!await stat(dir).then(info => info.isDirectory(), () => false)) {
+        return { ok: false, code: ERR.CONFIG_INVALID, parameter: index ? 'hooks' : 'options.cwd', reason: 'invalid-local-directory', detail: dir }
+      }
+      checked.add(dir)
+    }
+    const profile = sdkProfileOf(settingsLoaded.settings, config.sdkProfileId)
+    return { ok: true, config: run.config, target: resolvedTarget.target, sdk: resolvedTarget.sdk, profile, plan, root, ...remote }
+  }
+
+  // 构建和交付在生成运行记录之前进行，避免重启失败时先停掉旧实例。
+  const pendingProjects = new Set()
+  async function prepareFiles(workspace, admitted, cancellation) {
+    const signal = cancellation ? AbortSignal.any([probeLifetime.signal, cancellation]) : probeLifetime.signal
+    const cancelled = () => unavailablePlan('运行文件准备已取消。')
+    let reservation
+    try {
+      if (signal.aborted) return cancelled()
+      const prepared = await projectPlans.prepare(workspace, admitted)
+      if (signal.aborted) return cancelled()
+      if (!prepared) return admitted.servers.size ? prepareRemote(workspace, admitted) : { ok: true }
+      const { snapshot, ...project } = prepared
+      const { target, config, profile } = admitted
+      if (project.plan.strategy === 'shared') {
+        if (admitted.servers.size) return unavailablePlan('共享目录计划不支持额外的远程步骤。')
+        const wslRoot = target.type === 'wsl-bare' ? await wslWorkspace(workspace, target, inspectEnvironment) : undefined
+        if (wslRoot && [config.options?.cwd, ...admitted.plan.steps.map(step => step.cwd)].some(cwd => !executionPaths(target, workspace, cwd, wslRoot))) {
+          return unavailablePlan('主命令和准备步骤的工作目录必须位于 WSL 共享项目内。')
+        }
+        return signal.aborted ? cancelled() : { ok: true, project, wslRoot }
+      }
+      const key = JSON.stringify([workspace, config.configId])
+      if (pendingProjects.has(key)) return unavailablePlan('该配置正在准备运行文件，请勿重复启动。')
+      pendingProjects.add(key)
+      reservation = key
+      const verify = async () => {
+        if (shuttingDown || signal.aborted) return false
+        const fresh = await admitConfig({ workspace, configId: config.configId })
+        return fresh.ok && fresh.destination === admitted.destination && await projectPlans.current(workspace, fresh, project) && !signal.aborted
+      }
+      const ready = await checkConnections(new Map([[target.targetId, { ...target, cwd: '/tmp' }]]))
+      if (signal.aborted) return cancelled()
+      if (!ready.ok) return ready
+      if (project.plan.strategy === 'local') {
+        const arch = await linuxArchitecture(target.server, settingsStore.passwordOf)
+        const base = projectRootOf(target, config.options?.cwd)
+        const dir = posix.relative(base, executionPaths(target, '', config.options?.cwd, base).cwd)
+        if (!await verify()) return signal.aborted ? cancelled() : unavailablePlan('构建前配置已变化。')
+        snapshot.files.push(await buildGoArtifact({ workspace, dir, path: project.plan.artifact, build: goBuildSpec(config, profile), arch, spawnProcess: launch, signal }))
+      }
+      if (!await verify()) return signal.aborted ? cancelled() : unavailablePlan('交付前配置已变化。')
+      const delivery = await deliverProject(target.server, settingsStore.passwordOf, snapshot, project.directories)
+      if (!delivery.ok) return delivery
+      if (!await verify().catch(() => false)) {
+        releaseProject(delivery)
+        return signal.aborted ? cancelled() : unavailablePlan('交付期间配置已变化。')
+      }
+      return { ok: true, delivery, project }
+    } catch (error) { return signal.aborted ? cancelled() : unavailablePlan(error.code ? '无法读取运行文件，请核对目录、权限和本机工具。' : error.message) }
+    finally { if (reservation) pendingProjects.delete(reservation) }
   }
 
   async function prepareRemote(workspace, admitted) {
@@ -1419,45 +1634,71 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
   }
 
   // 记录状态那一关(准入第 2 条)
-  function admitRecordForStart(existing) {
-    if (existing === null) return { ok: true }
-    if (isConfirmedTerminal(existing.state) || existing.state === 'stop-unconfirmed-cleanup') return { ok: true }
+  function admitRecordForStart(workspace, configId, evidence) {
+    const pending = clearing.get(clearingKey(workspace, configId))
+    const existing = pending ?? store.byConfigId(configId, workspace)
+    if (existing === null || !pending && isConfirmedTerminal(existing.state)) return { ok: true }
+    const cleanup = existing.state === 'stop-unconfirmed-cleanup'
+    if (!pending && cleanup && (!isContainerRun(existing.runId) || evidence?.current())) {
+      return { ok: true }
+    }
     return {
       ok: false,
       code: ERR.RUN_CONFLICT,
       runId: existing.runId,
       state: existing.state,
-      reason: existing.state === 'stop-unconfirmed-live' ? 'stop-unconfirmed-live' : 'active-run',
+      reason: isUnconfirmed(existing.state) ? 'stop-unconfirmed-live' : 'active-run',
     }
   }
 
   // 未确认记录探测:一次触发只探一批,同一批并行,整批上界 5 秒(墙钟)。
   // 四种结果与去向见 state.mjs;探测失败保持原类别,只把原因记进历史提示
-  // 面板只查一个工作区，Agent 查全部。只共享同一记录同一代的探测。
+  // 调用方先限定工作区。只共享同一记录同一代的探测。
+  // 手动重试和唤醒也会刷新容器状态。只有同一实例最后发起的探测能提交回执或放行复用。
+  function beginProbe({ runId }) {
+    const generation = generationOf(runId)
+    const binding = instances.get(runId)
+    const probe = {
+      current: () => generationOf(runId) === generation && store.byRunId(runId) !== null &&
+        instances.get(runId) === binding && (!binding || binding.probe === probe),
+    }
+    if (binding) binding.probe = probe
+    return probe
+  }
+
   const probing = new Map()
   async function probeRecords(records) {
     const targets = records.filter((record) => isUnconfirmed(record.state))
-    if (targets.length === 0) return
+    if (targets.length === 0) return []
     const deadline = wallNow() + PROBE_BATCH_BOUND_MS
-    await Promise.all(targets.map(record => {
+    const results = await Promise.all(targets.map(record => {
       const { runId, runSeq } = record
       const generation = generationOf(runId)
       const key = `${runId}:${runSeq}:${generation}`
       if (probing.has(key)) return probing.get(key)
+      const probe = beginProbe(record)
       const pending = raceStop(deadline, probeOne(record, deadline - wallNow())).then(result => {
-        if (generationOf(runId) !== generation || store.byRunId(runId)?.runSeq !== runSeq) return
-        applyProbe(runId, result === WALL ? { result: 'probe-failed', reason: 'probe-timeout' } : result)
+        if (!probe.current()) return
+        const observed = result === WALL ? { result: 'probe-failed', reason: 'probe-timeout' } : result
+        applyProbe(runId, observed)
+        if (observed.result === 'exited-carrier-dirty') return probe
       }).finally(() => probing.delete(key))
       probing.set(key, pending)
       return pending
     }))
     await store.persist()
+    return results
   }
 
   // 探一条未确认记录。processes.probeExit 给出「进程退没退」,carrierState 给出承载
   async function probeOne(record, timeoutMs) {
     if (timeoutMs <= 0) return { result: 'probe-failed', reason: 'probe-timeout' }
-    if (record.state === 'stop-unconfirmed-live' && record.localExitSeq === record.runSeq) {
+    const step = prepareChildren.get(record.runId)
+    if (step?.child) {
+      const receipt = await raceMonotonic(timeoutMs, preparationExited(step))
+      return receipt.settled && receipt.value ? { result: 'exited-carrier-clean', code: null } : { result: 'probe-failed', reason: '准备进程退出未确认' }
+    }
+    if (record.state === 'stop-unconfirmed-live' && record.localExitConfirmed === true && !isContainerRun(record.runId)) {
       return { result: 'exited-carrier-clean', code: null }
     }
     try {
@@ -1465,25 +1706,29 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       if (exit.state === 'running') return { result: 'running' }
       if (exit.state === 'unknown') return { result: 'probe-failed', reason: exit.reason ?? 'probe-timeout' }
       const binding = instances.get(record.runId)
+      if (binding?.stopReceipt) await binding.stopReceipt.promise
       const carrier = binding ? await processes.carrierState(binding) : 'clean'
       if (carrier === 'live') return { result: 'running' }
-      if (carrier === 'dirty') return { result: 'exited-carrier-dirty', code: exit.code }
+      const code = exit.code ?? binding?.exitCode
+      if (carrier === 'dirty') return { result: 'exited-carrier-dirty', code }
       if (carrier !== 'clean') return { result: 'probe-failed', reason: CONNECTION_UNCONFIRMED }
-      return { result: 'exited-carrier-clean', code: exit.code }
+      return { result: 'exited-carrier-clean', code }
     } catch (error) {
       return { result: 'probe-failed', reason: String(error?.message ?? error) }
     }
   }
 
   // 探测结果落到记录上。只允许单向推进:live→cleanup、任一未确认→已确认终态
-  function applyProbe(runId, { result, reason }) {
+  function applyProbe(runId, { result, reason, code }) {
     const record = store.byRunId(runId)
     if (record === null) return
     if (isUnconfirmed(record.state) === false) return
     if (result === 'running') return
     if (result === 'probe-failed') {
-      const message = `探测失败:${reason ?? '无法连接目标,未能确认'}`
-      if (!record.history?.endsWith(message)) noteHistory(runId, message)
+      const detail = reason ?? CONNECTION_UNCONFIRMED
+      const message = `探测失败:${detail}`
+      const entries = record.history?.split(';') ?? []
+      if (!entries.includes(detail) && !entries.includes(message)) noteHistory(runId, message)
       return
     }
     if (result === 'exited-carrier-dirty') {
@@ -1491,15 +1736,11 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       if (next !== null && next.state !== record.state) changed(runId)
       return
     }
-    // 已退出且承载已清理(含崩溃/重启后承载句柄不存在、承载层状态未知的情形):
-    // 未确认记录按归属表推进到已确认终态(r24 §13 回灌)
-    const next = store.promote(runId)
+    const next = store.promote(runId, exitFacts(runId, code))
     if (next === null) return
     if (next.state !== record.state) {
       noteInterrupted(runId, record.interruptedFrom)
-      noteTerminalFailure(runId, next, { exitCode: null })
-      signalFailures.delete(runId)
-      clearUserStopRequested(runId)
+      noteTerminalFailure(runId, next)
       releaseInstance(runId)
       changed(runId)
       events.emit('terminal', next)
@@ -1522,13 +1763,12 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       const results = await Promise.all(
         targets.map(async (record) => {
           const remaining = Math.max(0, PROBE_BATCH_BOUND_MS - (wallNow() - startedAt))
-          const { runId, runSeq } = record
-          return { runId, runSeq, generation: generationOf(runId), ...(await probeOne(record, remaining)) }
+          return { runId: record.runId, probe: beginProbe(record), ...(await probeOne(record, remaining)) }
         }),
       )
       for (const item of results) {
+        if (!item.probe.current()) continue
         const record = store.byRunId(item.runId)
-        if (record === null || record.runSeq !== item.runSeq || generationOf(item.runId) !== item.generation) continue
         if (isUnconfirmed(record.state)) applyProbe(item.runId, item)
         else await applyWakeProbe(item.runId, item)
       }
@@ -1543,10 +1783,9 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     const record = store.byRunId(runId)
     if (record === null) return
     if (item.result === 'probe-failed' || item.result === 'running') return
+    // 重启停止段由原实例的退出通知接续，唤醒不抢先终结重启事务。
+    if (record.restartTransaction === 'stopping') return
     if (item.result === 'exited-carrier-dirty') {
-      // 进程已退出、承载没清理完:未确认态的直接落 cleanup;运行中的记录先落 live 再落 cleanup,
-      // 中间态不发帧——记录此刻已经不是进程还在跑的那个状态
-      if (isUnconfirmed(record.state) === false) store.update(runId, { state: 'stop-unconfirmed-live', interruptedFrom: record.state === 'stopping' ? 'stopping' : null })
       store.toCarrierDirty(runId)
       changed(runId)
       return
@@ -1555,128 +1794,13 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       applyProbe(runId, item)
       return
     }
-    const from = record.state
-    const next = store.toTerminal(runId, {
-      interrupted: false,
-      userStopRequested: from === 'stopping',
-      // 探测看到进程没了但没拿到退出码:不能当 0 正常退出,按「退出码不可得」落 failed-exit
-      exitCode: item.code ?? null,
-    })
-    signalFailures.delete(runId)
-    clearUserStopRequested(runId)
+    const next = store.toTerminal(runId, exitFacts(runId, item.code))
     bumpGeneration(runId)
     releaseInstance(runId)
-    noteTerminalFailure(runId, next, { exitCode: Number.isInteger(item.code) ? item.code : null })
+    noteTerminalFailure(runId, next)
     if (next !== null) changed(runId)
     events.emit('terminal', next)
   }
-
-  // 写一个工作区的配置改动:账本与 tasks.json 一起写。
-  // 顺序固定:先写 tasks.json(用户的文件,失败即整体放弃),再写账本。
-  async function writeWorkspace({ workspace, ledger, configs, changed: changedConfigs, removed }) {
-    const vscodeDir = join(workspace, VSCODE_DIR)
-    const tasksPath = join(vscodeDir, TASKS_FILE)
-    let tasksText = null
-    try {
-      tasksText = await readFile(tasksPath, 'utf8')
-    } catch (error) {
-      if (error?.code !== 'ENOENT') {
-        return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: 'tasks-unreadable' }
-      }
-    }
-
-    let nextTasksText = tasksText
-    if (removed.length > 0) {
-      for (const config of removed) {
-        if (nextTasksText === null) continue
-        const after = removeTaskByLabel(nextTasksText, config.label)
-        if (after === null) {
-          return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: 'syntax-error' }
-        }
-        nextTasksText = after
-      }
-    }
-    for (const config of changedConfigs) {
-      // 改名前先把旧 label 的任务删掉,避免留下孤儿任务块
-      const previous = ledger.configs.find((item) => item.configId === config.configId)
-      if (previous !== undefined && previous.label !== config.label && nextTasksText !== null) {
-        const trimmed = removeTaskByLabel(nextTasksText, previous.label)
-        if (trimmed === null) return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: 'syntax-error' }
-        nextTasksText = trimmed
-      }
-      // 同名任务已经存在就先删掉再写:保存是「让磁盘上这条任务变成现在这样」,
-      // 不是「再追加一条」。不删的话重复保存会堆出重复任务,改命令也同步不了。
-      if (nextTasksText !== null) {
-        const existing = parseTasksText(nextTasksText)
-        const hasSameLabel = existing.ok === true && Array.isArray(existing.value?.tasks) && existing.value.tasks.some((task) => task?.label === config.label)
-        if (hasSameLabel) {
-          const trimmed = removeTaskByLabel(nextTasksText, config.label)
-          if (trimmed === null) return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: 'syntax-error' }
-          nextTasksText = trimmed
-        }
-      }
-      if (nextTasksText === null) {
-        // 没有 tasks.json:整份新建
-        nextTasksText = generateTasksFile(configs)
-        break
-      }
-      const indent = detectFormat(nextTasksText, parseTasksText(nextTasksText).ast ?? { members: [] }).indent
-      const appended = appendTask(nextTasksText, taskTextOf(config, indent))
-      if (appended === null) {
-        return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: 'syntax-error' }
-      }
-      nextTasksText = appended
-    }
-
-    const revision = (ledger.revision ?? 0) + 1
-    if (nextTasksText !== null) {
-      await mkdir(vscodeDir, { recursive: true })
-      await writeFile(tasksPath, nextTasksText, 'utf8')
-    }
-    // 删掉的 configId 进退役集:新配置不得复用这个名字
-    const retired = new Set(retiredIdsOf(ledger))
-    for (const config of removed) retired.add(config.configId)
-    const ledgerNext = {
-      ...emptyLedger(),
-      version: SUPPLEMENT_VERSION,
-      // txn 是一次事务的记录,seq 就是这次保存后的 revision
-      txn: { seq: revision, tasksDigest: null, configsDigest: null },
-      groups: ledger.groups ?? [],
-      retiredIds: [...retired],
-      configs,
-    }
-    await writeSupplement(workspace, ledgerNext)
-    return { ok: true, revision }
-  }
-
-  // 从名字派生一个合法的 configId:小写、非字母数字折成连字符,
-  // 撞上已有 id 就在后面加序号。
-  function nextConfigIdOf(label, configs) {
-    const base =
-      label
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-+|-+$/g, '')
-        .slice(0, CONFIG_ID_MAX) || 'config'
-    const taken = new Set(configs.map((item) => item.configId))
-    if (!taken.has(base) && validateConfigId(base).ok) return base
-    let serial = 2
-    for (;;) {
-      const candidate = `${base.slice(0, CONFIG_ID_MAX - String(serial).length - 1)}-${serial}`
-      if (!taken.has(candidate) && validateConfigId(candidate).ok) return candidate
-      serial += 1
-    }
-  }
-
-  const summaryConfigOf = (config) => ({
-    configId: config.configId,
-    label: config.label,
-    command: config.command,
-    args: config.args ?? [],
-    order: config.order ?? 0,
-    group: config.group ?? null,
-    hidden: config.hidden === true,
-  })
 
   // 配置动作返回的「配置摘要」:第 12 节的 configuration 结构同一份形态
   const summaryDetailOf = (config) => ({
@@ -1689,8 +1813,10 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     group: config.group ?? null,
     order: config.order ?? 0,
     hidden: config.hidden === true,
-    build: config.build ?? null,
-    beforeRun: config.beforeRun ?? [],
+    hooks: config.hooks ?? [],
+    sdkId: config.sdkId ?? null,
+    sdkProfileId: config.sdkProfileId ?? null,
+    sdkValues: config.sdkValues ?? {},
   })
 
   // 重排 queuePosition:队列变化后每条排队记录的位置。queued 为假的位置固定为 null
@@ -1708,13 +1834,13 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
 
   // 配置适配器:工作区由调用方显式给(面板请求头解出或 Agent 会话解出)
   // 编辑器与面板、Agent 共用同一把工作区锁与同一份 txn epoch(r24 L698),
-  // 并且「打开配置编辑器」是首次访问之一,迁移就在这一把锁内完成(r24 L251)
   const editor = createConfigEditor({
     settings: () => settingsStore.read(),
     projectMappings,
-    orphanIds: () => new Set(store.all().map((record) => record.configId)),
+    orphanIds: workspace => new Set(store.byWorkspace(workspace).map(record => record.configId)),
     // 使用删除事务实际移除的配置，避免锁外预读与最终提交不一致。
     onDeleted: async (workspace, config) => {
+      await projectPlans.remove(workspace, config.configId).catch(() => logger?.warn?.('[run-dashboard] 配置已删除，运行文件计划未清理，请检查宿主数据目录权限。'))
       const record = store.byWorkspace(workspace).find(item => item.configId === config.configId)
       if (!record) return
       store.update(record.runId, {
@@ -1724,7 +1850,6 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       })
       await store.persist()
     },
-    reconcileFor: (args) => reconcile(args),
     store: workspaceStore,
   })
 
@@ -1833,21 +1958,25 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         const taskClash = (snapshot.tasks?.tasks ?? []).some((task) => task?.label === label && task.label !== taskLabelOf(before))
         if (labelClash || taskClash) return { ok: false, code: ERR.CONFIG_INVALID, reason: 'label-collision', parameter: 'label' }
         next.label = label
-        next.task = { ...(before.task ?? {}), taskLabel: label }
       }
       // 改名才投影任务文件;隐藏/排序/移动分组只动账本,任务文件一个字节都不碰
       const renamed = patch.label !== undefined && patch.label.trim() !== before.label
+      let tasks = snapshot.tasks
       let tasksText = null
       if (renamed) {
-        const rewritten = rewriteTasks(snapshot.tasksText ?? '', {
-          remove: new Set([taskLabelOf(before)]),
-          newBlocks: new Map([[next.label, taskOfConfig(next)]]),
-          pending: [{ label: next.label, task: taskOfConfig(next) }],
-        })
-        if (rewritten.ok === false) return { ok: false, code: rewritten.code ?? ERR.INTERNAL, reason: rewritten.reason }
-        tasksText = rewritten.text
+        const label = taskLabelOf(before)
+        const matches = task => task?.label === label
+        const index = tasks.tasks.findIndex(matches)
+        if (index < 0 || index !== tasks.tasks.findLastIndex(matches)) {
+          return { ok: false, code: ERR.CONFIG_CONFLICT, reason: 'taskLabel-mismatch', revision: snapshot.revision }
+        }
+        // 任务文件可独立于账本变化。只替换该名字，副本和响应都从本次写入的任务生成。
+        const current = tasks.tasks[index]
+        next.task = { ...current, taskLabel: next.label }
+        tasksText = renameTaskLabels(snapshot.tasksText, [{ index, renameTo: next.label }])
+        tasks = { ...tasks, tasks: tasks.tasks.with(index, { ...current, label: next.label }) }
       }
-      const nextConfigs = configs.map((item, i) => (i === index ? normalizeConfig(next) : item))
+      const nextConfigs = configs.with(index, { ...next, ...flatConfigOf(normalizeConfig(next)) })
       const commitPatch = { ledger: { ...snapshot.ledger, configs: nextConfigs } }
       if (renamed) commitPatch.exempt = { [configId]: { kind: 'renamed', label: next.task.taskLabel } }
       const committed = await commit({ ...commitPatch, ...(renamed ? { tasksText } : {}) })
@@ -1855,8 +1984,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       const view = snapshotOf({
         workspace,
         supplement: { ledger: { ...snapshot.ledger, configs: nextConfigs }, revision: committed.revision ?? snapshot.revision },
-        // 用同一版本的投影对账，不能把改名前的任务误认成外部改名。
-        tasks: renamed ? { ...snapshot.tasks, tasks: snapshot.tasks.tasks.map(task => task.label === taskLabelOf(before) ? { ...task, label: next.label } : task) } : snapshot.tasks,
+        tasks,
         settings: snapshot.settings,
         notes: [],
       })
@@ -1958,35 +2086,10 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     })
   }
 
-  // 迁移档的固定顺序:迁移失败 > 迁移撞名。文件级损坏档排在它们之前,由读取命中的那一个给出
-  const MIGRATION_REASONS = Object.freeze(['migration-failed', 'migration-collision'])
-
-  // 此刻成立的全部异常态原因,按固定顺序排列:文件级损坏档在最前,其后是两个迁移档
   // 挡住 start 的那条记录(已有活动态,或未确认 live):命中即该配置此刻会被 run/conflict 拒绝。
   // stop-unconfirmed-cleanup 不阻止 start,所以它不算(r24 L899)
-  function blockingRecordOf(workspace, configId) {
-    const record = store.byWorkspace(workspace).find((item) =>
-      item.configId === configId && item.state !== 'stop-unconfirmed-cleanup' && isActiveOrUnconfirmed(item.state))
-    return record ?? null
-  }
-
-  // 此刻成立的全部损坏原因,按第 3 节的固定顺序:文件级损坏 > 迁移失败 > 迁移撞名。
-  // 文件级那一路读不出来时,末尾两路是否成立无从判断,只列能确认的那些,不猜
-  function allCorruptedReasons(detail) {
-    const reason = typeof detail.reason === 'string' && detail.reason !== '' ? detail.reason : null
-    if (reason === null) return []
-    if (MIGRATION_REASONS.includes(reason) === false) return [reason]
-    // 迁移类原因:排在文件级之后,且同一份磁盘可能两路都成立
-    return MIGRATION_REASONS.filter((item) => item === reason || detail.migrationAlsoFailed === true)
-  }
-
-  // 旧配置文件是否还在、是否已迁移。判据是账本里那条迁移记录本身,不看旧文件此刻在不在。
-  // 已迁移时源指纹可以是 null(那时旧文件早已不存在),所以不能拿「指纹非空」当已迁移(r24 L896)
-  function legacyStateOf(inspected) {
-    return {
-      exists: inspected?.legacyExists === true,
-      migrated: inspected?.migrated === true,
-    }
+  function blockingRecordOf(record) {
+    return record && record.state !== 'stop-unconfirmed-cleanup' && isActiveOrUnconfirmed(record.state) ? record : null
   }
 
   // ---- stop 的三分与阻塞 ----
@@ -1996,21 +2099,20 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
   // processStop 回来时记录已经被 stopGracefully 推进到终态,拿旧快照判会把这次调用错判成 alreadyStopped
   async function stopVerdict(runId, record, { code = null } = {}) {
     const generation = generationOf(runId)
-    const seq = record?.runSeq
     if (record === null) return { outcome: STOP_OUTCOME.ALREADY_STOPPED, reason: 'not-found' }
     if (isConfirmedTerminal(record.state)) return { outcome: STOP_OUTCOME.ALREADY_STOPPED, reason: record.state }
     if (record.state === 'stop-unconfirmed-cleanup') {
       return { outcome: STOP_OUTCOME.STOP_UNCONFIRMED_CLEANUP, reason: null }
     }
     const binding = instances.get(runId)
+    if (binding?.stopReceipt) await binding.stopReceipt.promise
     const carrier = binding ? await processes.carrierState(binding) : 'clean'
-    if (generationOf(runId) !== generation) {
+    if (generationOf(runId) !== generation || instances.get(runId) !== binding) {
       const current = store.byRunId(runId)
-      if (current?.state === 'stopped' && current.runSeq === record.runSeq) return { outcome: STOP_OUTCOME.STOPPED, reason: null }
+      if (current?.state === 'stopped') return { outcome: STOP_OUTCOME.STOPPED, reason: null }
       return reusedVerdict(current)
     }
-    // 承载清了但记录已被新一代复用:不把别人的运行判成超时
-    if (store.byRunId(runId)?.runSeq !== seq) return reusedVerdict(store.byRunId(runId))
+    if (!store.byRunId(runId)) return reusedVerdict(null)
     if (carrier !== 'clean' && carrier !== 'dirty') {
       if (store.byRunId(runId)?.state === 'stop-unconfirmed-cleanup') return { outcome: STOP_OUTCOME.STOP_UNCONFIRMED_CLEANUP, reason: null }
       return unconfirmedLiveNow(runId, false, CONNECTION_UNCONFIRMED)
@@ -2021,11 +2123,10 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       return { outcome: STOP_OUTCOME.STOP_UNCONFIRMED_CLEANUP, reason: null }
     }
     // 承载已清理:按归属表落终态
-    const next = store.toTerminal(runId, { interrupted: false, userStopRequested: true, exitCode: code ?? 0 })
+    const next = store.toTerminal(runId, exitFacts(runId, code))
+    noteTerminalFailure(runId, next)
     if (next !== null) {
       noteInterrupted(runId, record.interruptedFrom)
-      signalFailures.delete(runId)
-      clearUserStopRequested(runId)
       bumpGeneration(runId)
       releaseInstance(runId)
       await commit(runId)
@@ -2033,10 +2134,6 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     }
     return { outcome: STOP_OUTCOME.STOPPED, reason: null }
   }
-
-  // 强制停止返回「已退出」之后只做有限复核:退出事件把记录推进到终态是另一条链路,
-  // 可能比 forceStop 的返回晚一格;复核用剩余墙钟预算,不再另加独立收尾窗口
-  const FORCE_SETTLE_MS = 50
 
   // 等已入队的落盘写完成,不产生新写
   const drainWrites = async () => {
@@ -2057,7 +2154,6 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
   }
 
   // 墙钟先到的内部信号:不进入对外结果
-  class WallExpiredError extends Error {}
   const WALL = Symbol('wall-expired')
 
   // 让操作与墙钟截止时刻赛跑:每次定时到期都复核墙钟,未到则按剩余时间重排;
@@ -2084,18 +2180,6 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     arm()
     work.then((value) => finish(resolve, value), (error) => finish(reject, error))
   })
-
-  // 等到记录不再处于活动态,返回此刻的记录;记录消失或被移出 running/stopping 都算落定
-  async function waitForTerminal(runId, boundMs) {
-    const until = wallNow() + boundMs
-    for (;;) {
-      const record = store.byRunId(runId)
-      if (record === null) return null
-      if (record.state !== 'running' && record.state !== 'stopping') return record
-      if (wallNow() >= until) return record
-      await delay(STOP_POLL_MS)
-    }
-  }
 
   // 到期落 live:落 live 与返回是同一时刻,这次调用不再追加触发清理重试
   async function settleLive(runId) {
@@ -2134,6 +2218,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         if (record.state !== 'running' && record.state !== 'stopping') return reusedVerdict(record)
         // 到期这一刻再看一眼进程:可能刚刚退出
         const exit = await processes.probeExit(runId, 0)
+        const current = store.byRunId(runId)
+        if (generationOf(runId) !== generation || !current) return reusedVerdict(current)
         if (exit.state === 'exited') return stopVerdict(runId, store.byRunId(runId), { code: exit.code })
         return wallClockLive(runId, generation)
       }
@@ -2154,9 +2240,9 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     }
   }
 
-  // alreadyStopped 的 reason 取记录此刻实际状态;被新的运行复用时带 detail
+  // 只报告原实例的状态，绝不把后继者的信息混入旧回执。
   function reusedVerdict(record) {
-    if (isPreparing(record.state)) return { outcome: STOP_OUTCOME.ALREADY_STOPPED, reason: record.state, detail: REUSED_DETAIL }
+    if (!record) return { outcome: STOP_OUTCOME.ALREADY_STOPPED, reason: 'not-found' }
     return { outcome: STOP_OUTCOME.ALREADY_STOPPED, reason: record.state }
   }
 
@@ -2174,34 +2260,110 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     return false
   }
 
-  // ---- run.clear 的两步:先删文件、再删记录 ----
+  // 日志按工作区和配置复用。记录移出内存后仍须阻止同一配置抢先启动，直到落盘完成。
+  const clearing = new Map()
+  const clearingKey = (workspace, configId) => JSON.stringify([workspace, configId])
 
   async function clearRecord(runId) {
     if (store.isCorrupted()) return { ok: false, code: ERR.STORE_CORRUPTED, store: 'runs', path: runsPathOf(dataDir) }
     const record = store.byRunId(runId)
     if (record === null) return { ok: false, code: ERR.RUN_NOT_FOUND }
-    if (isConfirmedTerminal(record.state) === false) {
+    const key = clearingKey(record.workspace, record.configId)
+    if (!isConfirmedTerminal(record.state) || clearing.has(key)) {
       return { ok: false, code: ERR.RUN_CLEAR_REJECTED, reason: 'not-clearable', state: record.state }
     }
-    const file = logPathForRecord(record)
-    // 日志文件删不掉时返回 internal,记录与文件都保持原样:先删文件,再删记录
+    clearing.set(key, record)
     try {
-      await rm(file, { force: true })
-    } catch (error) {
-      return { ok: false, code: ERR.INTERNAL, reason: 'log-remove-failed', detail: String(error?.message ?? error) }
+      try {
+        await rm(logPathForRecord(record), { force: true })
+      } catch (error) {
+        return { ok: false, code: ERR.INTERNAL, reason: 'log-remove-failed', detail: String(error?.message ?? error) }
+      }
+      store.remove(runId, 'cleared')
+      if (!await gateWrite()) {
+        // 日志已删，不虚报清理成功；保留记录供重试。重复删除缺失文件是安全的。
+        store.replace(record)
+        return { ok: false, code: ERR.INTERNAL, reason: WRITE_FAILED }
+      }
+      workspaceStore?.deferRetirement?.(record.workspace, record.configId)
+      bumpGeneration(runId)
+      gone(runId, 'cleared')
+      return { ok: true, runId }
+    } finally {
+      clearing.delete(key)
     }
-    // 全局清理不访问配置文件。下次工作区加锁读取时才判断配置是否仍在。
-    workspaceStore?.deferRetirement?.(record.workspace, record.configId)
-    store.remove(runId, 'cleared')
-    bumpGeneration(runId)
-    await commit(runId)
-    gone(runId, 'cleared')
-    return { ok: true, runId }
+  }
+
+  // 配置删除后的任务收尾:已确认终态的任务随配置一起移除,活动态与未确认态保留为孤儿
+  async function clearFinishedTasksOfConfig(workspace, configId, deleted) {
+    const cleanupFailures = []
+    for (const record of store.byWorkspace(workspace)) {
+      if (record.configId !== configId || isConfirmedTerminal(record.state) === false) continue
+      const result = await clearRecord(record.runId)
+      if (!result.ok) cleanupFailures.push({ runId: record.runId, code: result.code, reason: result.reason })
+    }
+    return cleanupFailures.length ? { ...deleted, cleanupFailures } : deleted
+  }
+
+  async function recoverRun({ runId, configId }, workspace) {
+    const target = runId ?? configId
+    if ((runId === undefined) === (configId === undefined) || typeof target !== 'string' || !target.trim()) {
+      return errorResult(ERR.RUN_INVALID, { parameter: 'id', reason: 'invalid-target' })
+    }
+    const missing = () => errorResult(ERR.RUN_NOT_FOUND, { hint: '用 scan（part=configs）和 list 核对当前记录。记录缺失不代表进程已退出，不要直接重跑。' })
+    let original = runId !== undefined ? logRecords.byRunId(runId) : store.byConfigId(configId, workspace)
+    if (original && original.workspace !== workspace) return errorResult(ERR.WORKSPACE_UNAVAILABLE, { reason: 'workspace-mismatch' })
+    const needsReceipt = original?.state === 'stop-unconfirmed-live' && !instances.has(original.runId) && !original.localExitConfirmed
+    if (!original?.ephemeral && (!original || store.isCorrupted() || needsReceipt)) {
+      const loaded = await store.restoreOne({ workspace, runId: original?.runId ?? runId, configId })
+      if (!loaded.ok) return loaded
+      original = loaded.record
+      if (!original) return missing()
+      if (loaded.needsReload) {
+        await service.recoverIfReadable({ deferProbes: true })
+        if (store.isCorrupted()) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs' })
+      }
+      const current = store.byRunId(original.runId)
+      if (!current || current.workspace !== workspace || current.configId !== original.configId) return missing()
+      if (loaded.localExitConfirmed && current === original && !instances.has(current.runId) && current.state === 'stop-unconfirmed-live') {
+        store.update(current.runId, { localExitConfirmed: true })
+      }
+      original = store.byRunId(current.runId)
+      if (loaded.restored) {
+        if (original.containerLogType) restoreContainerLog(original)
+        changed(original.runId)
+      }
+    }
+    // 固定第一次查到的身份，等待期间不得跟随同配置的新进程。
+    const id = original.runId
+    let observationLost = false
+    if (original.ephemeral) {
+      observationLost = await onceRunner.recover(id)
+    } else {
+      const handle = processes.handleOf(id)
+      processes.retryObservation(id)
+      if (isUnconfirmed(original.state)) {
+        await probeRecords([original])
+      } else if (handle?.commandExit) {
+        const deadline = wallNow() + PROBE_BATCH_BOUND_MS
+        const exit = await processes.probeExit(id, PROBE_BATCH_BOUND_MS)
+        observationLost = exit.state === 'unknown'
+        // 普通退出由原回调收尾，不能抢先结算或打断重启事务。
+        if (handle.finishing) observationLost = await raceStop(deadline, handle.finishing) === WALL
+      }
+      observationLost ||= handle?.probeResult?.reason === 'probe-error' || (!handle && !instances.has(id) && !isPreparing(original.state))
+      if (store.isCorrupted()) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs' })
+      if (store.isStale()) return errorResult(ERR.INTERNAL, { reason: WRITE_FAILED })
+    }
+    const current = logRecords.byRunId(id)
+    if (!current || current.workspace !== workspace || current.configId !== original.configId) return missing()
+    return recoveryReport(current, observationLost)
   }
 
   const service = {
     events,
     store,
+    removedAsCleared,
     queue,
     processes,
     frames,
@@ -2212,6 +2374,9 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     logWindows,
     // 这一轮记录的日志路径:容器类目标按冻结标志给持有机固定目录(深搜等外部读取口共用)
     logPathOf: logPathForRecord,
+    withAgentTasks(workspace, configs, groups) {
+      return onceTasks.overlay(workspace, configs, groups)
+    },
 
     // ---- 配置编辑器(第 3 节,面板内部的调用) ----
     listDockerServers: () => settingsStore.listDockerServers(),
@@ -2226,11 +2391,18 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       return probeDockerServer(server, item => draft.password ?? settingsStore.passwordOf(item), { direct })
     },
     saveDockerServer: (server, options) => settingsStore.saveDockerServer(server, options),
-    removeDockerServer: serverId => settingsStore.removeDockerServer(serverId),
+    // 编辑环境不会转移旧进程，停止和复核旧实例仍需要原服务器的凭据。
+    removeDockerServer: serverId => settingsStore.removeDockerServer(serverId, () => {
+      for (const [runId, binding] of instances) {
+        if (isConfirmedTerminal(store.byRunId(runId)?.state)) continue
+        if (binding.target.serverId === serverId || binding.stepServers?.includes(serverId)) return true
+      }
+      return false
+    }),
     async testSdk({ sdkId } = {}) {
       const result = await settingsStore.read()
       if (!result.ok) return { ok: false, reason: 'settings-corrupted' }
-      return probeSdk({ settings: result.settings, sdkId, launch, processes, passwordOf: settingsStore.passwordOf, signal: probeLifetime.signal })
+      return probeSdk({ settings: result.settings, sdkId, launch, processes, stopCarrier, signal: probeLifetime.signal })
     },
     // 本机探测某类型 SDK 的候选安装目录:只读文件系统并试跑版本命令,不改设置
     async detectLocalSdks({ type } = {}) {
@@ -2256,6 +2428,13 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     },
     openConfigEditor: (args = {}) => editor.openEditor({ workspace: args.workspace ?? null }),
     async projectMapping(args) {
+      if (args.configId !== undefined) {
+        if (!args.workspace || !validateConfigId(args.configId).ok) return unavailablePlan('请先保存运行配置。')
+        const context = await admitConfig(args)
+        if (!context.ok) return unavailablePlan(`运行配置不可用：${context.reason ?? context.code}`)
+        if (args.targetId !== context.target.targetId) return unavailablePlan('目标已变化，请保存并重新打开运行配置。')
+        return projectPlans.edit(args.workspace, context, args)
+      }
       const loaded = await settingsStore.read()
       if (!loaded.ok) return { ok: false, code: ERR.STORE_CORRUPTED, detail: '请先修复运行环境设置。' }
       return projectMappings.edit(loaded.settings, args)
@@ -2271,44 +2450,45 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     createGroup: (args) => createGroup(args),
     removeGroup: (args) => removeGroup(args),
     reorderConfigs: (args) => reorderConfigs(args),
-    saveConfigEditor: ({ workspace, configuration, mode, base, overwrite, expectedRevision, orders }) =>
-      editor.saveConfiguration({ workspace, configuration, mode, base, overwrite, expectedRevision, orders }),
+    saveConfigEditor: args => editor.saveConfiguration(args),
     scanConfigProjects: ({ workspace, options } = {}) => editor.scanProjects({ workspace, options }),
     importConfigSuggestions: ({ workspace, keys } = {}) => editor.importScan({ workspace, keys }),
-    duplicateConfigEditor: ({ workspace, configId, label, expectedRevision }) =>
-      editor.duplicateConfiguration({ workspace, configId, label, expectedRevision }),
-    deleteConfigEditor: ({ workspace, configId, expectedRevision, base }) =>
-      editor.deleteConfiguration({ workspace, configId, expectedRevision, base }),
+    duplicateConfigEditor: ({ workspace, configId, label, expectedRevision, base }) =>
+      editor.duplicateConfiguration({ workspace, configId, label, expectedRevision, base }),
+    async deleteConfigEditor({ workspace, configId, expectedRevision, base }) {
+      const result = await editor.deleteConfiguration({ workspace, configId, expectedRevision, base })
+      if (result.ok === false) return result
+      return clearFinishedTasksOfConfig(workspace, configId, result)
+    },
     rebuildTasksFile: ({ workspace, confirm }) => editor.rebuildTasks({ workspace, confirm }),
 
     // 初始化:读盘 → 两步回灌(落盘态改成 live / 准备中的删除 → 一次 5 秒探测)→ 落盘。
     // 两步在同一流程里完成,中间态不发状态帧
     async init() {
+      await onceFiles.init()
       const loaded = await store.load()
       if (loaded.ok === false) return { ok: false, reason: ERR.STORE_CORRUPTED }
       await this.recover()
-      sleepDetector.start()
       return { ok: true }
     },
 
     // 运行记录恢复可读之后的第一次读取做内存对磁盘的校正(需求 r24 L82:面板重新加载的同一规则,
-    // Agent 没有「重新加载」动作,由 list 第一次调用承担)。链式串行,避免两次并发校正互相覆盖;
+    // Agent 的 list 和 run.recover 都可触发)。链式串行,避免两次并发校正互相覆盖;
     // 校正内部任何异常都吞成「这次没校正」,不往调用方抛——list 的返回形状不因它变化。
     // 校正是「修好之后按内存追认」:被内存覆盖或新追加的记录逐条补发状态帧,被抹掉的删除不发帧;
-    // 随后立即落盘。不跑 recover 的宿主重启回灌——本进程没重启,排队与持有中的记录不许被删或转 live;
-    // 磁盘回灌带来的未确认记录由 listReport 的常规探测推进
+    // 只有从磁盘新发现的实例需要恢复归属。绝不重置本进程持有的队列和活动记录。
     recoverChain: null,
-    recoverIfReadable() {
+    recoverIfReadable({ deferProbes = false } = {}) {
       const step = async () => {
         try {
           if (store.isCorrupted() === false) return { ok: false, skipped: true }
-          const snapshot = store.snapshotForReconcile()
-          const reloaded = await store.reload({ memoryRecords: snapshot.records, tombstonedIds: snapshot.tombstonedIds })
+          const reloaded = await store.reload()
           if (reloaded.ok === false) return { ok: false, skipped: false }
+          const result = await this.recover(reloaded.owned, { deferProbes })
+          if (!result.ok) return { ok: false, skipped: false, reason: result.reason }
           for (const runId of reloaded.changed) {
             if (store.byRunId(runId) !== null) publishState(runId)
           }
-          await store.persist()
           return { ok: true, changed: reloaded.changed.length, erased: reloaded.erased.length }
         } catch {
           return { ok: false, skipped: false }
@@ -2318,12 +2498,14 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       return this.recoverChain
     },
 
-    // 回灌。回灌以磁盘上的运行记录为准,内存里的旧值丢弃
-    async recover() {
-      const changes = store.restoreAfterHostRestart()
-      // 活动态与未确认态的记录:这一代日志可能已在持有机固定目录,按当前设置回灌容器冻结标志。
-      // 判断错了只是读旧日志时会指错文件;正确值由下一次启动的冻结点重写
+    async recover(owned = new Set(), { deferProbes = false } = {}) {
+      store.restoreAfterHostRestart(owned)
       for (const record of store.all()) {
+        if (owned.has(record.runId)) continue
+        if (record.containerLogType) {
+          restoreContainerLog(record)
+          continue
+        }
         if (isConfirmedTerminal(record.state) === true) continue
         try {
           const config = await configOf(record.workspace, record.configId)
@@ -2331,17 +2513,19 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           const target = loaded.ok && config
             ? resolveConfigTarget(loaded.settings, config).target ?? null
             : null
-          if (target !== null && isContainerTargetType(target.type) === true) containerRunOfRunId.set(record.runId, true)
+          if (target !== null && isContainerTargetType(target.type)) containerLogRoots.set(record.runId, containerLogHostDir)
           if (target !== null && target.type === REMOTE_LOG_TARGET_TYPE) remoteLogRunIds.add(record.runId)
         } catch {
           // 设置读不出来时保持非容器形态,与回灌前一致
         }
       }
       // 崩溃时刚转成 live 与卸载时已落盘的未确认记录只探测一次。
-      const unconfirmed = store.unconfirmed()
-      if (unconfirmed.length > 0) await probeRecords(unconfirmed)
-      await store.persist()
-      return changes
+      const unconfirmed = store.unconfirmed().filter(row => !owned.has(row.runId))
+      if (!deferProbes && unconfirmed.length > 0) await probeRecords(unconfirmed)
+      const result = await store.persist()
+      if (!recovered) sleepDetector.start()
+      recovered = true
+      return result
     },
 
     // Agent `list` 每项恰好十八个字段 + 派生 logPath(r24 L760);只落盘、只在面板详情区展示的
@@ -2349,6 +2533,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     listEntries(workspace = null) {
       return store.summaries()
         .filter((summary) => workspace === null || summary.workspace === workspace)
+        .concat(workspace === null ? [] : onceTasks.unconfirmed(workspace))
         .map((summary) => {
           const out = { ...summary }
           for (const field of LIST_OMIT_FIELDS) delete out[field]
@@ -2390,42 +2575,32 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       return this.listEntries()
     },
 
-    recordOf(runId) {
-      return store.byRunId(runId)
-    },
+    recordOf: logRecords.byRunId,
 
     // start:准入 → 前探测 → 新建/复用记录 → 排队
-    async start({ configId, workspace }) {
+    async start({ configId, workspace, onAccepted, waitForLaunch = true, signal }) {
       if (shuttingDown) return { ok: false, code: ERR.INTERNAL, reason: '服务正在卸载' }
+      if (!canSpawn()) return subprocessUnavailable()
       const admitted = await admitConfig({ workspace, configId })
       if (admitted.ok === false) return admitted
       // 记录状态那一关:已确认终态与 cleanup 复用,否则新建。
       // 一条 configId 在同一工作区只能有一条记录;别的工作区同名配置的记录是另一条配置的事,
       // 不参与这里的准入(跨工作区只看当前工作区的记录,§12 L755)
       const own = store.byConfigId(configId, workspace)
-      // 对这条配置自己的记录先探一次:探测失败不改变类别,start 照样按现行类别判冲突
-      if (own !== null && isUnconfirmed(own.state)) {
-        await probeRecords([own])
-        const after = store.byConfigId(configId, workspace)
-        const conflict = admitRecordForStart(after)
-        if (conflict.ok === false) return { ok: false, code: ERR.RUN_CONFLICT, runId: after?.runId ?? null, state: after?.state ?? null, reason: conflict.reason }
-      } else {
-        const conflict = admitRecordForStart(own)
-        if (conflict.ok === false) return { ok: false, code: ERR.RUN_CONFLICT, runId: conflict.runId, state: conflict.state, reason: conflict.reason }
+      // 复核和远端交付都可能跨代。退出证据只属于探测时这一个承载实例。
+      const [evidence] = own && isUnconfirmed(own.state) ? await probeRecords([own]) : []
+      const admission = admitRecordForStart(workspace, configId, evidence)
+      if (!admission.ok) return admission
+      const ready = await prepareFiles(workspace, admitted, signal)
+      if (!ready.ok) return ready
+      const conflict = admitRecordForStart(workspace, configId, evidence)
+      if (!conflict.ok) {
+        releaseProject(ready.delivery)
+        return conflict
       }
-      let ready
-      if (admitted.servers.size) {
-        ready = await prepareRemote(workspace, admitted)
-        if (!ready.ok) return ready
-        const conflict = admitRecordForStart(store.byConfigId(configId, workspace))
-        if (!conflict.ok) {
-          releaseProject(ready.delivery)
-          return { ...conflict, code: ERR.RUN_CONFLICT }
-        }
-      }
-      if (shuttingDown) {
+      if (shuttingDown || !canSpawn()) {
         releaseProject(ready?.delivery)
-        return { ok: false, code: ERR.INTERNAL, reason: '服务正在卸载' }
+        return shuttingDown ? { ok: false, code: ERR.INTERNAL, reason: '服务正在卸载' } : subprocessUnavailable()
       }
       const existing = store.byConfigId(configId, workspace)
       // 受理之前先记下原状态:cleanup 记录被受理运行时,历史提示要整体覆盖为
@@ -2433,28 +2608,35 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       const admittedFromCleanup = existing !== null && existing.state === 'stop-unconfirmed-cleanup'
       const admittedInstance = existing !== null ? instanceOf(existing.runId) : null
       const record = existing !== null
-        ? store.reuse(existing.runId, { queuePosition: null })
+        ? store.replaceInstance(existing.runId)
         : store.create({ configId, workspace })
       bumpGeneration(record.runId)
       if (admittedFromCleanup === true) {
         // 整体覆盖:reuse 已把 history 清空,这里按这一轮的残留写入
         store.update(record.runId, { history: `清理未确认,实例标识 ${admittedInstance ?? '未知'}` })
       }
-      signalFailures.delete(record.runId)
-      clearUserStopRequested(record.runId)
       // 创建记录是一次落盘:写不进就不启动,记录删除、cancelled 终结帧、start 返回 internal
       const created = await gateWrite()
       if (created === false) {
         releaseProject(ready?.delivery)
         failTransaction(record.runId, { reason: WRITE_FAILED })
-        noteHistory(record.runId, START_WRITE_FAILED_NOTE)
+        if (existing) store.replace(existing)
+        noteHistory(existing?.runId ?? record.runId, START_WRITE_FAILED_NOTE)
         return { ok: false, code: ERR.INTERNAL, reason: WRITE_FAILED_DETAIL }
       }
       if (shuttingDown || store.byRunId(record.runId) === null) {
         releaseProject(ready?.delivery)
         return { ok: false, code: ERR.INTERNAL, reason: WRITE_FAILED_DETAIL }
       }
-      if (admitted.destination) admittedDestinations.set(record.runId, { ...ready, destination: admitted.destination, recheck: !queue.isIdle() || !queue.isEmpty() })
+      if (signal?.aborted || !canSpawn()) {
+        releaseProject(ready?.delivery)
+        store.remove(record.runId, 'cancelled')
+        if (existing) store.replace(existing)
+        await store.persist()
+        return signal?.aborted ? unavailablePlan('启动已取消。') : subprocessUnavailable()
+      }
+      if (existing) retireInstance(existing.runId, record.runId)
+      if (admitted.destination || ready.project) admittedDestinations.set(record.runId, { ...ready, destination: admitted.destination, recheck: !queue.isIdle() || !queue.isEmpty() })
       const position = queue.enqueue(record.runId)
       const queued = store.update(record.runId, { queued: true, queuePosition: position })
       refreshPositions()
@@ -2473,8 +2655,10 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       // 再次受理运行:上一轮留下的终结标记作废,帧流从这一帧起恢复
       frames.resume(record.runId)
       changed(record.runId)
-      // 队列空闲时受理即开始执行,调用方要立刻看到真实状态,所以这里等这一轮推进
-      await pump()
+      onAccepted?.()
+      // 面板收到受理结果即可操作停止；不能等一段可能耗时很久的构建跑完才回包。
+      const launching = pump()
+      if (waitForLaunch) await launching
       return { ok: true, ...accepted }
     },
 
@@ -2483,17 +2667,25 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
      * 阻塞上界 60 秒,与强制停止自己的上界谁先到期谁生效。
      */
     async stop({ runId, force = false }) {
+      if (onceTasks.byRunId(runId)) return onceRunner.stop({ runId, force })
       if (store.isCorrupted()) return { ok: false, code: ERR.STORE_CORRUPTED, store: 'runs', path: runsPathOf(dataDir) }
       // 调用级墙钟从入口起算:任何目标的单次停止都不越过 60 秒或更短的单调阶梯
       const deadline = nowWall() + stopBlockBoundMs
-      const remainingWall = () => {
-        const ms = deadline - nowWall()
-        if (ms <= 0 || nowWall() >= deadline) throw new WallExpiredError()
-        return ms
+      const generation = generationOf(runId)
+      const original = store.byRunId(runId)
+      const superseded = () => generationOf(runId) !== generation || !store.byRunId(runId)
+      const restartStopping = original?.state === 'stopping' && original.restartTransaction === 'stopping'
+      const finish = (verdict) => {
+        const current = store.byRunId(runId)
+        if (superseded()) {
+          const sameExit = generationOf(runId) === generation + 1 && current && isConfirmedTerminal(current.state)
+          if (!sameExit) return { ok: true, ...reusedVerdict(current), state: current?.state ?? null }
+          verdict = { outcome: STOP_OUTCOME.STOPPED, reason: null }
+        }
+        return { ok: true, ...finalizeStopVerdict(runId, verdict, restartStopping) }
       }
-      let generation = generationOf(runId)
-      try {
-        const record = store.byRunId(runId)
+      {
+        const record = original
         if (record === null) return { ok: false, code: ERR.RUN_NOT_FOUND }
         if (isConfirmedTerminal(record.state)) {
           return { ok: true, ...reusedVerdict(record) }
@@ -2505,6 +2697,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           if (before === 'restarting' && queue.activeRunId() === runId) {
             // 正在执行准备步骤:按取消准备处理(先终止当前步骤再删记录),名额随事务释放
             const cancelled = await interruptPreparing(runId)
+            if (!cancelled.terminated) return cancelled.result
             return { ok: true, outcome: STOP_OUTCOME.CANCELLED, reason: cancelled.wasRestart ? RESTART_CANCELLED : null, state: before }
           }
           queue.cancel(runId)
@@ -2521,9 +2714,10 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           }
         }
         // 准备中(正在执行 build / beforeRun / 正在拉起):中断当前步骤、取消事务。
-        // 先终止、等结果、再删记录;终止不了才在终结帧里注明并附实例标识
+        // 终止未确认时保留记录和重试入口。
         if (record.state === 'building' || record.state === 'starting') {
           const cancelled = await interruptPreparing(runId)
+          if (!cancelled.terminated) return cancelled.result
           return { ok: true, outcome: STOP_OUTCOME.CANCELLED, reason: cancelled.wasRestart ? RESTART_CANCELLED : null, state: record.state }
         }
         if (record.state === 'running' && force === false && processes.isStoppingByForce?.(runId) === true) {
@@ -2534,8 +2728,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           // 先发优雅信号:发不出去的目标当场落 live,不进 stopping、不等上界
           store.update(runId, { state: 'stopping', stopDeadline: monotonicNow() })
           changed(runId)
-          generation = generationOf(runId)
           const graceful = await raceStop(deadline, processes.stopGracefully(runId))
+          if (superseded()) return finish()
           // 墙钟先到或已落未确认态:按此刻记录三分并返回
           if (graceful === WALL || store.byRunId(runId)?.state === 'stop-unconfirmed-live') {
             return { ok: true, ...(await wallClockLive(runId, generation)), state: store.byRunId(runId)?.state ?? null }
@@ -2543,12 +2737,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           if (graceful.ok === false && graceful.reason === 'signal-failed') {
             return { ok: true, ...(await unconfirmedLiveNow(runId, false)) }
           }
-          if (store.byRunId(runId)?.restartTransaction === 'stopping') {
-            await cancelRestartIntent(runId)
-            return { ok: true, reason: RESTART_CANCELLED, state: store.byRunId(runId)?.state }
-          }
           const verdict = await waitStopSettled(runId, stopBudget(runId), { generation, deadline })
-          return { ok: true, ...finalizeStopVerdict(runId, verdict, false) }
+          return finish(verdict)
         }
         if (record.state === 'stop-unconfirmed-live') {
           // 立即返回 live,同时触发一次「强制停止(重试)」,不阻塞。
@@ -2559,11 +2749,9 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         }
         if (record.state === 'stop-unconfirmed-cleanup') {
           // 立即返回 cleanup,同时触发一次清理重试,不阻塞
-          const cleanupGeneration = generationOf(runId)
-          void retryCleanup(runId, cleanupGeneration)
+          void retryCleanup(runId)
           return { ok: true, outcome: STOP_OUTCOME.STOP_UNCONFIRMED_CLEANUP, reason: null, state: record.state }
         }
-        const restartStopping = record.state === 'stopping' && record.restartTransaction === 'stopping'
         if (record.state === 'stopping') {
           // 强制停止已经在执行:立即返回 alreadyStopping,不阻塞
           if (processes.isStoppingByForce?.(runId) === true) {
@@ -2573,80 +2761,36 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           // 还在优雅停止中:先取消重启意图,再升级为强制停止并阻塞到停止有结果
           if (restartStopping) {
             await cancelRestartIntent(runId)
-            generation = generationOf(runId)
+            if (superseded()) return finish()
           }
           const upgraded = await raceStop(deadline, processes.stopGracefully(runId))
+          if (superseded()) return finish()
           if (upgraded === WALL || store.byRunId(runId)?.state === 'stop-unconfirmed-live') {
-            return { ok: true, ...(await wallClockLive(runId, generation)), state: store.byRunId(runId)?.state ?? null }
+            return finish(await wallClockLive(runId, generation))
           }
           if (upgraded.ok === false && upgraded.reason === 'signal-failed') {
-            return { ok: true, ...(await unconfirmedLiveNow(runId, false)) }
+            return finish(await unconfirmedLiveNow(runId, restartStopping))
           }
           // 优雅停止仍在进行(already-stopping 或升级失败):转入直接强停路径,不再把预算耗在优雅等待上
         }
-        // 取消重启意图会清空 restartTransaction,所以先记住它
-        if (restartStopping) await cancelRestartIntent(runId)
         if (record.state === 'running' || record.state === 'stopping') {
           // force:直接强制停止,不经过优雅停止;stopping 且强制尚未发出:升级为强制停止
-          // 信号发出前就打上标记:forceStop 的返回可能比 exit 事件早,
-          // exit 事件到达时 finishRun 要靠这个标记把这次退出判成用户停的
-          markUserStopRequested(runId)
-          directForceStop.add(runId)
-          const signalSeq = store.byRunId(runId)?.runSeq
-          const forced = await raceStop(deadline, processes.forceStop(runId))
-          if (forced === WALL) return { ok: true, ...(await wallClockLive(runId, generation)), state: store.byRunId(runId)?.state ?? null }
-          // 回执返回时记录已换代:本代停止的后续延误不得推进新一代
-          if (store.byRunId(runId)?.runSeq !== signalSeq) {
-            const current = store.byRunId(runId)
-            return { ok: true, ...(current === null ? { outcome: STOP_OUTCOME.ALREADY_STOPPED, reason: null } : reusedVerdict(current)), state: current?.state ?? null }
-          }
+          const forced = await raceStop(deadline, processes.forceStop(runId, { userStop: true }))
+          if (superseded()) return finish()
+          if (forced === WALL) return finish(await wallClockLive(runId, generation))
           if (forced.ok === true) {
             // 直接强停的命令回执不等于退出确认:以此刻记录的实际状态给出结论
-            const current = store.byRunId(runId)
-            if (current === null) return { ok: true, outcome: STOP_OUTCOME.ALREADY_STOPPED, reason: null, state: null }
-            // 回执期间记录已被新一代复用(运行序号变化):不把别人的运行判成本次停止的结果
-            if (current.runSeq !== signalSeq) {
-              return { ok: true, ...reusedVerdict(current), state: current.state }
-            }
-            if (isConfirmedTerminal(current.state)) {
-              const cancelledNote = restartStopping && current.state === 'stopped' ? RESTART_CANCELLED_STOPPED_NOTE : null
-              if (cancelledNote !== null) noteHistory(runId, cancelledNote)
-              return { ok: true, outcome: STOP_OUTCOME.STOPPED, reason: restartStopping ? RESTART_CANCELLED : null, state: current.state }
-            }
-            if (current.state === 'stop-unconfirmed-cleanup') {
-              return { ok: true, outcome: STOP_OUTCOME.STOP_UNCONFIRMED_CLEANUP, reason: null, state: current.state }
-            }
-            if (current.state === 'stop-unconfirmed-live') {
-              return { ok: true, outcome: STOP_OUTCOME.STOP_UNCONFIRMED_LIVE, reason: restartStopping ? RESTART_CANCELLED : null, state: current.state }
-            }
-            if (current.state !== 'running' && current.state !== 'stopping') {
-              return { ok: true, ...reusedVerdict(current), state: current.state }
-            }
-            // 进程可能仍在运行:记入未确认态并移出配额,等退出或下一次重试再确认
-            await settleLive(runId)
-            clearUserStopRequested(runId)
-            releaseInstance(runId)
-            return { ok: true, outcome: STOP_OUTCOME.STOP_UNCONFIRMED_LIVE, reason: restartStopping ? RESTART_CANCELLED : null, state: 'stop-unconfirmed-live' }
+            return finish(await wallClockLive(runId, generation))
           }
           if (forced.reason === 'signal-failed') {
-            return { ok: true, ...(await unconfirmedLiveNow(runId, restartStopping)) }
+            return finish(await unconfirmedLiveNow(runId, restartStopping))
           }
           // 强制停止没确认退出:本次 forceStop 已经消耗完强停上界，复核必须从到期点开始，不能再等一轮。
           const verdict = await waitStopSettled(runId, 0, { generation, deadline })
-          return { ok: true, ...finalizeStopVerdict(runId, verdict, restartStopping) }
+          return finish(verdict)
         }
         const verdict = await waitStopSettled(runId, stopBudget(runId), { generation, deadline })
-        return { ok: true, ...finalizeStopVerdict(runId, verdict, restartStopping) }
-      } catch (error) {
-        if (!(error instanceof WallExpiredError)) throw error
-        // 墙钟先到:按此刻记录三分并落 live,迟到的信号回执不再推进任何东西
-        const current = store.byRunId(runId)
-        if (current === null) return { ok: true, outcome: STOP_OUTCOME.ALREADY_STOPPED, reason: null }
-        const verdict = await wallClockLive(runId, generation)
-        return { ok: true, ...verdict }
-      }
-      finally {
-        directForceStop.delete(runId)
+        return finish(verdict)
       }
     },
 
@@ -2660,16 +2804,15 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       }
       // 立即停止收集输出并解除退出监听:此后进程的任何输出与退出事件都不改这条记录
       processes.abandon(runId)
+      prepareChildren.delete(runId)
       // 先发 abandoned 终结帧(这一代的输出到此为止),落 failed-exit 后再发状态帧
       publishEnd(runId, 'abandoned')
       noteHistory(runId, `${ABANDON_NOTE};实例标识 ${instanceOf(runId) ?? '未知'}`)
       const next = store.abandon(runId)
       if (next !== null) {
-        store.update(runId, { failureStage: '退出', failureDetail: '用户放弃确认，退出未被确认', exitCode: null })
+        store.update(runId, { failureStage: '退出', failureDetail: ABANDON_DETAIL })
       }
       bumpGeneration(runId)
-      signalFailures.delete(runId)
-      clearUserStopRequested(runId)
       instances.delete(runId)
       if (next !== null) changed(runId)
       await store.persist()
@@ -2678,6 +2821,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
 
     // 清理记录(已确认终态):只发终结帧,不发状态帧
     async clear(runId) {
+      if (onceTasks.byRunId(runId)) return onceTasks.clear(runId)
       return clearRecord(runId)
     },
 
@@ -2685,21 +2829,21 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     async retryCleanupNow(runId) {
       const record = store.byRunId(runId)
       if (record === null || record.state !== 'stop-unconfirmed-cleanup') return null
-      const generation = generationOf(runId)
-      await retryCleanup(runId, generation)
+      await retryCleanup(runId)
       return store.byRunId(runId)
     },
 
     // restart:只接受 running。停止段 → 旧实例退出 → 准备段(全程 restarting)
     // workspace 由 Agent 面传入:这个 runId 的记录不属于当前会话工作区时按 workspace-mismatch 拒绝
-    async restart(runId, { workspace = null, panelCancel = false } = {}) {
+    async restart(runId, { workspace = null, panelCancel = false, onAccepted, signal } = {}) {
       if (store.isCorrupted()) return { ok: false, code: ERR.STORE_CORRUPTED, store: 'runs', path: runsPathOf(dataDir) }
       const record = store.byRunId(runId)
       if (record === null) return { ok: false, code: ERR.RUN_NOT_FOUND }
       if (workspace !== null && record.workspace !== workspace) {
         return { ok: false, code: ERR.WORKSPACE_UNAVAILABLE, reason: 'workspace-mismatch' }
       }
-      if (panelCancel === true && record.state === 'stopping' && record.restartTransaction === 'stopping') {
+      if (panelCancel === true) {
+        if (record.restartTransaction !== 'stopping') return { ok: false, code: ERR.RUN_NOT_RESTARTABLE, state: record.state, reason: 'run-changed' }
         await cancelRestartIntent(runId)
         return { ok: true, runId, state: store.byRunId(runId)?.state ?? record.state, reason: RESTART_CANCELLED }
       }
@@ -2710,43 +2854,58 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         }
         return { ok: false, code: ERR.RUN_NOT_RESTARTABLE, state: record.state, reason: 'not-running' }
       }
+      if (!canSpawn()) return subprocessUnavailable()
+      const handle = processes.handleOf(runId)
+      const generation = generationOf(runId)
+      const sameInstance = () => !shuttingDown && handle && !handle.commandExit && processes.handleOf(runId) === handle &&
+        generationOf(runId) === generation && store.byRunId(runId)?.state === 'running' && !processes.isStoppingByForce(runId)
+      const changedRun = () => ({ ok: false, code: ERR.RUN_NOT_RESTARTABLE, state: store.byRunId(runId)?.state ?? null, reason: 'run-changed' })
+      if (handle?.commandExit) return changedRun()
       const admitted = await admitConfig({ workspace: record.workspace, configId: record.configId })
       if (admitted.ok === false) return admitted
-      let ready
-      if (admitted.servers.size) {
-        ready = await prepareRemote(record.workspace, admitted)
-        if (!ready.ok) return ready
-        const current = store.byRunId(runId)
-        if (shuttingDown || current?.state !== 'running' || current.runSeq !== record.runSeq) {
-          releaseProject(ready.delivery)
-          return { ok: false, code: ERR.RUN_NOT_RESTARTABLE, state: current?.state ?? null, reason: 'run-changed' }
-        }
+      if (!sameInstance()) return changedRun()
+      const ready = await prepareFiles(record.workspace, admitted, signal)
+      if (!ready.ok) return ready
+      if (!sameInstance()) {
+        releaseProject(ready?.delivery)
+        return changedRun()
+      }
+      if (!canSpawn()) {
+        releaseProject(ready?.delivery)
+        return subprocessUnavailable()
       }
       // 受理那一刻的落盘:写不进就返回 internal,旧实例不动
-      store.update(runId, { state: 'stopping', restartTransaction: 'stopping', stopDeadline: monotonicNow() })
-      if ((await gateWrite()) === false) {
+      const patch = { state: 'stopping', restartTransaction: 'stopping', stopDeadline: monotonicNow() }
+      const saved = await store.persist(undefined, { runId, patch })
+      if (!saved.ok) {
         releaseProject(ready?.delivery)
-        store.update(runId, { state: 'running', restartTransaction: null, stopDeadline: null })
         return { ok: false, code: ERR.INTERNAL, reason: WRITE_FAILED_DETAIL }
       }
-      if (shuttingDown || store.byRunId(runId)?.restartTransaction !== 'stopping') {
+      if (signal?.aborted || !sameInstance() || !canSpawn()) {
+        const rejected = signal?.aborted ? unavailablePlan('重启已取消。') : sameInstance() ? subprocessUnavailable() : changedRun()
         releaseProject(ready?.delivery)
-        return { ok: false, code: ERR.RUN_NOT_RESTARTABLE, state: store.byRunId(runId)?.state ?? null, reason: 'run-changed' }
+        await store.persist()
+        return rejected
       }
+      store.update(runId, patch)
       bumpGeneration(runId)
-      if (admitted.destination) admittedDestinations.set(runId, { ...ready, destination: admitted.destination, recheck: true })
+      const successor = newRunId()
+      admittedDestinations.set(runId, { ...ready, successor, destination: admitted.destination, recheck: true })
       changed(runId)
+      onAccepted?.()
       // 停止段:与普通停止走同一套状态机,只是面板按钮的含义不同
       const accepted = store.byRunId(runId) ?? record
       const graceful = await processes.stopGracefully(runId)
-      if (graceful.ok === false && graceful.reason === 'signal-failed') {
+      if (!graceful.ok && processes.handleOf(runId) === handle && store.byRunId(runId)?.restartTransaction === 'stopping') {
         // 优雅停止发不出去:当场落 live,重启意图随事务作废
         await unconfirmedLiveNow(runId, true)
+        return { ok: false, code: ERR.RUN_NOT_RESTARTABLE, state: 'stop-unconfirmed-live', reason: 'stop-unconfirmed' }
       }
       // 停止段不阻塞调用方:旧实例退出后由 finishRun 把记录推进到准备段并排进 FIFO
       return {
         ok: true,
-        runId,
+        runId: successor,
+        previousRunId: runId,
         configId: accepted.configId,
         state: accepted.state,
         queued: accepted.queued,
@@ -2758,9 +2917,9 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     },
 
     // 复制一条配置:新 configId 由适配器生成,新 label 按「原名 副本」系列取同文件内唯一
-    async duplicateConfig({ workspace, configId, label, expectedRevision }) {
+    async duplicateConfig({ workspace, configId, label, expectedRevision, group, ensureGroup = null }) {
       if (store.isCorrupted()) return { ok: false, code: ERR.STORE_CORRUPTED, store: 'runs', path: runsPathOf(dataDir) }
-      const result = await editor.duplicateConfiguration({ workspace, configId, label, expectedRevision })
+      const result = await editor.duplicateConfiguration({ workspace, configId, label, expectedRevision, group, ensureGroup })
       if (result.ok === false) return withCode(result, ERR.CONFIG_CORRUPTED)
       return { ok: true, config: summaryDetailOf(result.config), revision: result.revision }
     },
@@ -2807,7 +2966,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     },
 
     // 保存一条配置:写账本 + 更新 tasks.json 的任务块。校验顺序按第 12 节那条链路
-    async saveConfig({ workspace, configuration, expectedRevision }) {
+    async saveConfig({ workspace, configuration, expectedRevision, defaultGroupForCreate = null }) {
       if (store.isCorrupted()) return { ok: false, code: ERR.STORE_CORRUPTED, store: 'runs', path: runsPathOf(dataDir) }
       const idOf = configuration?.configId
       const current = await loadWorkspace(workspace)
@@ -2816,23 +2975,28 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         return { ok: false, code: ERR.WORKSPACE_UNAVAILABLE, reason: current.reason ?? 'directory-unreadable' }
       }
       const exists = current.ok === true && typeof idOf === 'string' && current.configs.some((item) => item.configId === idOf)
+      const plainConfiguration = configuration !== null && typeof configuration === 'object' && Array.isArray(configuration) === false
+      const defaulted = exists === false && plainConfiguration && configuration.group === undefined
+        && typeof defaultGroupForCreate === 'string'
+      const nextConfiguration = defaulted ? { ...configuration, group: defaultGroupForCreate } : configuration
       const result = await editor.saveConfiguration({
         workspace,
-        configuration,
+        configuration: nextConfiguration,
         mode: exists ? 'update' : 'create',
         expectedRevision,
+        ensureGroup: defaulted ? defaultGroupForCreate : null,
       })
       if (result.ok === false) return withCode(result, ERR.CONFIG_CORRUPTED)
       return { ok: true, config: summaryDetailOf(result.config), revision: result.revision }
     },
 
-    // 删除一条配置:写账本 + 从 tasks.json 删掉任务块。
-    // 同一时刻把配置显示名冻结进该配置每一条现存记录(r24 L113),孤儿行与日志标题都靠它
+    // 删除一条配置:写账本 + 从 tasks.json 删掉任务块;已确认终态的运行记录随配置清理,活动与未确认记录保留为孤儿。
+    // 删除事务先把配置显示名冻结进现存记录,保留下的孤儿行与日志标题都靠它
     async deleteConfig({ workspace, configId, expectedRevision }) {
       if (store.isCorrupted()) return { ok: false, code: ERR.STORE_CORRUPTED, store: 'runs', path: runsPathOf(dataDir) }
       const result = await editor.deleteConfiguration({ workspace, configId, expectedRevision })
       if (result.ok === false) return withCode(result, ERR.CONFIG_CORRUPTED)
-      return result
+      return clearFinishedTasksOfConfig(workspace, configId, result)
     },
 
     // 重建任务文件:任务文件缺失且用户确认之后,按账本重建全部 DSH 任务
@@ -2844,7 +3008,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     // 判定顺序固定:参数校验 → 运行记录损坏 → 记录不存在 → runSeq → cleared → 游标范围 → 可读性 → 读。
     // 数据来源一律是落盘文件;保留窗口只决定 lossy 与窗口起点。
     //
-    // 参数的类型、下限与组合错误归第 0 步(toolface.validateArgs),这里复用它而不是另写一份:
+    // 参数的类型、下限与组合错误在两个入口共享校验。
     // Agent 面在 tool.mjs 已经过一遍,HTTP 面(面板读日志)直接调进来,必须自己再判一次。
     async readRunDisplay(runId) {
       if (store.isCorrupted()) return { ok: false, code: ERR.STORE_CORRUPTED, store: 'runs', path: runsPathOf(dataDir) }
@@ -2858,14 +3022,14 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
 
     async readLog(args = {}) {
       const { runId, afterByte, beforeLine, runSeq } = args
-      const invalid = validateArgs('log', args)
+      const invalid = validateLogArgs(args)
       if (invalid !== null) return { ok: false, code: invalid.code, parameter: invalid.parameter }
       const hasBefore = 'beforeLine' in args && args.beforeLine !== undefined
       const hasAfter = 'afterByte' in args && args.afterByte !== undefined
-      // 1. 全局运行记录损坏排在记录不存在之前:记录本身查不了
-      if (store.isCorrupted()) return { ok: false, code: ERR.STORE_CORRUPTED, store: 'runs', path: runsPathOf(dataDir) }
+      // 一次性命令不依赖持久运行库，损坏期间仍能读日志和清理。
+      if (store.isCorrupted() && !onceTasks.byRunId(runId)) return { ok: false, code: ERR.STORE_CORRUPTED, store: 'runs', path: runsPathOf(dataDir) }
       // 2. 记录不存在:被清理返回 log/deleted,因取消或中断被删除返回 run/not-found
-      const record = store.byRunId(runId)
+      const record = logRecords.byRunId(runId)
       if (record === null) {
         return { ok: false, code: removedAsCleared(runId) ? 'log/deleted' : ERR.RUN_NOT_FOUND }
       }
@@ -2892,15 +3056,17 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
               beforeLine,
               limitLines,
               at: info.total,
+              knownLines: info.totalLines,
               windowStart: info.windowStartByte,
               windowLine: info.windowStartLine,
               handle,
             })
           : hasAfter
-            ? await readAfterByte(info.file, { afterByte, limitLines, at: info.total, windowStart: info.windowStartByte, handle })
-            : await readTailPage(info.file, { limitLines, at: info.total, handle })
+            ? await readAfterByte(info.file, { afterByte, limitLines, at: info.total, knownLines: info.totalLines, windowStart: info.windowStartByte, handle })
+            : await readTailPage(info.file, { limitLines, at: info.total, knownLines: info.totalLines, handle })
         return info
       })
+      if (!logRecords.byRunId(runId)) return {ok:false, code:removedAsCleared(runId) ? 'log/deleted' : ERR.RUN_NOT_FOUND}
       if (resolved.clean === false) {
         return { ok: false, code: 'log/unreadable', reason: resolved.detail ?? 'file-missing' }
       }
@@ -2975,16 +3141,25 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
             store.update(record.runId, { state: 'stop-unconfirmed-live', interruptedFrom: current.state, restartTransaction: null, queued: false, queuePosition: null })
           }
         } else {
-          pending.push(stopPreparation(record.runId))
-          if (!store.byRunId(record.runId)) continue
-          store.remove(record.runId, 'host-interrupted')
-          gone(record.runId, 'interrupted')
+          const { runId } = record
+          if (prepareChildren.has(runId) || processes.handleOf(runId)) {
+            store.update(runId, { state: 'stop-unconfirmed-live', restartTransaction: null, queued: false, queuePosition: null })
+            pending.push(stopPreparation(runId).then(async stopped => {
+              if (!stopped || processes.handleOf(runId)) return
+              store.remove(runId, 'host-interrupted')
+              gone(runId, 'interrupted')
+              await store.persist()
+            }))
+          } else {
+            store.remove(runId, 'host-interrupted')
+            gone(runId, 'interrupted')
+          }
         }
       }
       queue.clear()
       for (const runId of admittedDestinations.keys()) discardAdmission(runId)
       // 冻结中断态即开始落盘，不让慢进程拖住它。停机结果不能改判这批记录。
-      await Promise.all([processes.stopAll(), ...pending, this.closeFrames(), store.persist()])
+      await Promise.all([processes.stopAll(), ...pending, this.closeFrames(), onceTasks.close(), store.persist()])
       await Promise.allSettled(pendingDrops)
     },
 
@@ -2997,6 +3172,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     },
 
     // ---- 深度搜索(第 7 节):面板前端与服务端之间的四个调用,不是 Agent 动作 ----
+    searchRunId: snapshotId => deepSearch?.runIdOf?.(snapshotId),
     startDeepSearch(args) {
       if (deepSearch === undefined) return errorResult(ERR.INTERNAL, { reason: 'deep-search-unavailable' })
       return deepSearch.start(args)
@@ -3032,15 +3208,19 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
         if (!workspaceScoped) return null
         const workspace = workspaceOf()
         if (workspace === null) return workspaceError()
-        const record = store.byRunId(runId)
+        const record = logRecords.byRunId(runId)
         if (record !== null && record.workspace !== workspace) {
           return errorResult(ERR.WORKSPACE_UNAVAILABLE, { reason: 'workspace-mismatch' })
         }
         return null
       }
       switch (action) {
-        case 'help':
-          return okResult(helpPayload())
+        case 'run.recover': {
+          const workspace = workspaceOf()
+          if (workspace === null) return workspaceError()
+          if (shuttingDown) return errorResult(ERR.INTERNAL, { reason: 'shutting-down' })
+          return recoverRun(args, workspace)
+        }
         case 'list': {
           // 损坏期间磁盘可能已被用户修好:list 先做一次恢复校正,仍损坏才返回结构化错误
           // (需求 r24 L82:恢复可读之后的第一次调用做校正,返回形状不告诉调用方有没有校正)
@@ -3098,13 +3278,19 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
             })
           }
           // Agent 面的读取不进锁:由宿主注入的 scanWorkspace 做「两组读取 + 双指纹」(
-          // 第 8 节 L698),一次拿齐配置、分组、未归属任务、迁移状态与损坏原因。
+          // 第 8 节 L698),一次拿齐配置、分组、未归属任务与损坏原因。
           // 装配方没接这个来源时,退回锁内读取,形状与 Agent 面一致
-          const snapshot = await scanWorkspace(workspace)
-          const runs = store.byWorkspace(workspace).map((record) => {
+          const scanned = await scanWorkspace(workspace)
+          const snapshot = scanned?.ok === true
+            ? { ...scanned, ...onceTasks.overlay(workspace, scanned.configs ?? [], scanned.groups ?? []) }
+            : scanned
+          const records = store.byWorkspace(workspace)
+          const current = new Map()
+          const runs = records.map((record) => {
             // scan.runs 与 list 的单条记录同构,但不含 interruptedFrom(它只在 list 里给),
             // 也不带只属于 list 的派生字段 logPath(r24 L760、L900)
             const full = recordForSummary(record, { logPath: logPathForRecord(record) })
+            current.set(record.configId, { runId: record.runId, state: full.state, abandoned: wasAbandoned(record) })
             const { logPath, interruptedFrom, ...rest } = full
             void logPath
             void interruptedFrom
@@ -3114,25 +3300,18 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           if (snapshot.ok === false && snapshot.code === 'internal') {
             return errorResult(ERR.INTERNAL, { reason: snapshot.reason ?? 'workspace-busy' })
           }
-          // corruptedReasons 按第 3 节的固定顺序列出此刻成立的全部原因。
-          // 只有一路读不出来(另一路解析得出)时,快照里缺的是那一路的东西:如实补上
-          const corruptedReasons = snapshot.ok === false ? allCorruptedReasons(snapshot) : []
-          const hasMigrationReason =
-            corruptedReasons.includes('migration-failed') || corruptedReasons.includes('migration-collision')
           if (snapshot.ok === false) {
+            const corruptedReasons = snapshot.reason ? [snapshot.reason] : []
             const full = {
               corrupted: true,
               reason: corruptedReasons[0] ?? snapshot.reason ?? null,
               corruptedReasons,
               revision: null,
-              legacy: legacyStateOf({ migrated: snapshot.migrated === true, legacyExists: snapshot.legacyExists === true }),
               // 任务文件解析得出时照常给未归属任务,解析不了时给空数组
               unownedTasks: snapshot.tasksOk === true ? [...(snapshot.tasksLabels ?? [])] : [],
               groups: [],
               configs: [],
               runs,
-              // 旧文件路径只在迁移失败/撞名时出现,不要求 reason 本身是它们
-              ...(hasMigrationReason ? { legacyPath: legacyPathOf(workspace) } : {}),
               // 设置损坏与文件级损坏可以同时成立:它是附加信息,不替换 reason
               ...(snapshot.settingsCorrupted === true ? { settingsCorrupted: true } : {}),
             }
@@ -3147,12 +3326,11 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
             reason: null,
             corruptedReasons: [],
             revision: snapshot.revision,
-            legacy: legacyStateOf({ migrated: snapshot.migrated === true, legacyExists: snapshot.legacyExists }),
             unownedTasks: unowned,
             groups: snapshot.groups ?? [],
             configs: (snapshot.configs ?? []).map((config) => {
               // configs 每条只有这五个键(r24 L860):其余字段由调用方按 configId 去别处取
-              const blocked = blockingRecordOf(workspace, config.configId)
+              const blocked = blockingRecordOf(current.get(config.configId))
               const available = config.runnable === true && snapshot.settingsCorrupted !== true && blocked === null
               const reason = available
                 ? null
@@ -3165,6 +3343,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
                 hidden: config.hidden === true,
                 runnable: available,
                 reason: reason ?? null,
+                ...(config.ephemeral ? { runId: config.onceRun.runId, state: config.onceRun.state } : {}),
                 // run-active 时附上挡住 start 的那条记录:面板据此指到具体一次运行
                 ...(reason === 'run-active' ? { runId: blocked.runId, state: blocked.state } : {}),
               }
@@ -3174,16 +3353,18 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           }
           return args.part === undefined
             ? okResult(full)
-            : scanPartResultOf({ full, snapshot, args })
+            : scanPartResultOf({ full, snapshot, args, current })
         }
         case 'start': {
           const workspace = workspaceOf()
           if (store.isCorrupted()) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
           if (workspace === null) return workspaceError()
-          const result = await this.start({ configId: args.configId, workspace })
+          const result = await this.start({ configId: args.configId, workspace, onAccepted: context.onAccepted, waitForLaunch: context.waitForLaunch, signal: context.signal })
           if (result.ok === false) {
+            if (result.reason === 'subprocess-unavailable') return result
             return errorResult(result.code, {
               ...deleteUndefined({ reason: result.reason, runId: result.runId, state: result.state, store: result.store }),
+              ...(result.reason === 'project-unavailable' ? { detail: result.detail } : {}),
             })
           }
           return okResult({
@@ -3200,15 +3381,16 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           const workspace = workspaceOf()
           if (workspace === null) return workspaceError()
           if (shuttingDown) return errorResult(ERR.INTERNAL, { reason: 'shutting-down' })
-          return onceRunner.run({ workspace, configuration: args.configuration })
+          if (!canSpawn()) return subprocessUnavailable()
+          return onceRunner.run({ workspace, configuration: args.configuration, onStarted: context.onAccepted, signal: context.signal })
         }
         case 'stop': {
-          if (store.isCorrupted()) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
+          if (store.isCorrupted() && !onceTasks.byRunId(args.runId)) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
           const scopedError = scopedRunIdError(args.runId)
           if (scopedError !== null) return scopedError
           const result = await this.stop({ runId: args.runId, force: args.force === true })
           if (result.ok === false) return errorResult(result.code)
-          const record = store.byRunId(args.runId)
+          const record = logRecords.byRunId(args.runId)
           return okResult({
             runId: args.runId,
             state: result.state ?? record?.state ?? null,
@@ -3222,25 +3404,16 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           if (store.isCorrupted()) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
           const workspace = workspaceOf()
           if (workspace === null) return workspaceError()
-          const result = await this.restart(args.runId, { workspace })
+          const result = await this.restart(args.runId, { workspace, onAccepted: context.onAccepted, signal: context.signal })
           if (result.ok === false) {
-            return errorResult(result.code, { state: result.state, reason: result.reason })
+            if (result.reason === 'subprocess-unavailable') return result
+            return errorResult(result.code, { state: result.state, reason: result.reason, ...(result.reason === 'project-unavailable' ? { detail: result.detail } : {}) })
           }
-          const record = store.byRunId(args.runId)
-          return okResult({
-            runId: args.runId,
-            configId: record?.configId ?? null,
-            state: record?.state ?? null,
-            queued: record?.queued ?? false,
-            queuePosition: record?.queuePosition ?? null,
-            runSeq: record?.runSeq ?? 1,
-            cleared: record?.cleared ?? false,
-            restartTransaction: record?.restartTransaction ?? null,
-          })
+          return result
         }
         case 'log': {
           if (workspaceScoped) {
-            if (store.isCorrupted()) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
+            if (store.isCorrupted() && !onceTasks.byRunId(args.runId)) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
             const scopedError = scopedRunIdError(args.runId)
             if (scopedError !== null) return scopedError
           }
@@ -3253,7 +3426,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           })
         }
         case 'run.clear': {
-          if (store.isCorrupted()) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
+          if (store.isCorrupted() && !onceTasks.byRunId(args.runId)) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
           const scopedError = scopedRunIdError(args.runId)
           if (scopedError !== null) return scopedError
           if (args.confirm !== true) {
@@ -3276,6 +3449,17 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           if (result.ok === false) return errorResult(result.code, { reason: result.reason, state: result.state })
           return okResult({ runId: result.runId, state: result.state, failureMark: result.failureMark })
         }
+        case 'config.plan':
+        case 'config.reinit': {
+          const workspace = workspaceOf()
+          if (!workspace) return workspaceError()
+          const context = await admitConfig({ workspace, configId: args.configId })
+          if (!context.ok) return errorResult(context.code, { reason: context.reason })
+          const result = await projectPlans.edit(workspace, context, { action: action === 'config.plan' ? 'read' : 'reinit' })
+          if (!result.ok || !result.plan) return result
+          const { strategy, root, paths, artifact, init, bytes, stale, force } = result.plan
+          return okResult({ plan: deleteUndefined({ strategy, root, paths, artifact, bytes, stale, force, init: deleteUndefined({ policy: init.policy, watch: init.watch }) }) })
+        }
         case 'config.save': {
           const workspace = workspaceOf()
           if (store.isCorrupted()) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs', path: runsPathOf(dataDir) })
@@ -3284,6 +3468,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
             workspace,
             configuration: args.configuration,
             expectedRevision: args.expectedRevision,
+            defaultGroupForCreate: AI_GROUP,
           })
           if (result.ok === false) {
             const extra = {
@@ -3312,7 +3497,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           if (result.ok === false) {
             return errorResult(result.code, deleteUndefined({ revision: result.revision, reason: result.reason, store: result.store }))
           }
-          return okResult({ configId: result.configId, revision: result.revision })
+          return okResult(deleteUndefined({ configId: result.configId, revision: result.revision, cleanupFailures: result.cleanupFailures }))
         }
         case 'config.duplicate': {
           const workspace = workspaceOf()
@@ -3323,6 +3508,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
             configId: args.configId,
             label: args.label,
             expectedRevision: args.expectedRevision,
+            group: AI_GROUP,
+            ensureGroup: AI_GROUP,
           })
           if (result.ok === false) {
             const extra = {
@@ -3389,29 +3576,27 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           return okResult({ items: page.items, total: page.total, offset: page.offset, limit: page.limit, truncated: page.truncated, nextOffset: page.nextOffset })
         }
         case 'environments': {
+          if (args.localOnly && args.engine !== undefined) {
+            const engine = await probeLocalEngine({ run: inspectEnvironment, engine: args.engine, distro: args.distro })
+            return okResult({ engine })
+          }
           const loaded = await settingsStore.read()
           if (loaded.ok === false) return errorResult(ERR.STORE_CORRUPTED, { store: 'settings', reason: loaded.reason, path: settingsPathOf(dataDir) })
 
           const remoteTargets = args.localOnly ? [] : environmentTargetsOf(loaded.settings).filter(item => ['docker-remote', 'ssh'].includes(item.type))
-          const probeRemote = async () => Promise.all(
-            remoteTargets.map(async (target) => {
-              const bound = resolveConfigTarget(loaded.settings, target)
-              const probe = bound.ok ? await probeDockerServer(bound.target.server ?? target, settingsStore.passwordOf, { direct: target.type === 'ssh' }) : { ok: false }
-              const reason = probe.ok ? null : probe.reason === 'docker-missing' ? 'docker-missing'
-                : ['ssh-auth-failed', 'credentials-unavailable', 'identity-file-unreadable', 'certificate-file-unreadable', 'ssh-agent-unavailable'].includes(probe.reason)
-                  ? 'ssh-auth-failed' : 'ssh-unreachable'
-              return { targetId: target.targetId, targetLabel: target.name, available: probe.ok, reason }
-            }),
-          )
+          const probeRemote = page => probeRemotePage(page, target => {
+            const bound = resolveConfigTarget(loaded.settings, target)
+            return bound.ok ? probeDockerServer(bound.target.server ?? target, settingsStore.passwordOf, { direct: target.type === 'ssh' }) : { ok: false }
+          })
           if (args.section === undefined) {
-            const local = await localEnvironments({ run })
-            const remote = await probeRemote()
+            const local = await localEnvironments({ run: inspectEnvironment })
+            const { items: remote } = await probeRemote({ items: remoteTargets })
             return okResult({ ...local, remote })
           }
 
           const section = args.section
           if (section === 'summary') {
-            const local = await localEnvironments({ run })
+            const local = await localEnvironments({ run: inspectEnvironment })
             return okResult({
               section: 'summary',
               summary: {
@@ -3422,12 +3607,11 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
             })
           }
           if (section === 'wsl' || section === 'docker') {
-            const local = await localEnvironments({ run })
+            const local = await localEnvironments({ run: inspectEnvironment, section })
             return okResult({ section, [section]: local[section] })
           }
           if (section === 'remote') {
-            const remote = await probeRemote()
-            const page = agentPage(remote, args.limit, args.offset)
+            const page = await probeRemote(agentPage(remoteTargets, args.limit, args.offset))
             return okResult({ section: 'remote', items: page.items, total: page.total, offset: page.offset, limit: page.limit, truncated: page.truncated, nextOffset: page.nextOffset })
           }
           return errorResult(ERR.CONFIG_INVALID, { parameter: 'section', reason: 'unsupported-section' })
@@ -3438,12 +3622,14 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           return okResult({ targets: environmentTargetsOf(loaded.settings) })
         }
         case 'target.save': {
-          if (!supportsWslHost() && (['wsl-bare', 'wslc'].includes(args.target?.type) || args.target?.serverId === 'wslc')) {
+          if (!supportsWslHost() && (requiresWindows(args.target?.type) || requiresWindows(args.base?.type) || args.target?.serverId === 'wslc')) {
             return errorResult(ERR.CONFIG_INVALID, { parameter: 'type', reason: 'platform-unsupported' })
           }
           const loaded = await settingsStore.read()
           if (loaded.ok === false) return errorResult(ERR.STORE_CORRUPTED, { store: 'settings', reason: loaded.reason, path: settingsPathOf(dataDir) })
-          const written = await settingsStore.upsertTargets([args.target])
+          const written = Object.hasOwn(args, 'base')
+            ? await settingsStore.editTarget(args.base, args.target)
+            : await settingsStore.upsertTargets([args.target])
           if (!written.ok && written.field && written.field !== 'settings') {
             return errorResult(ERR.CONFIG_INVALID, { parameter: written.field, field: written.field, reason: written.reason })
           }
@@ -3451,7 +3637,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           return okResult({ targetIds: written.targetIds, targets: written.targets })
         }
         case 'target.delete': {
-          const written = await settingsStore.removeTarget(args.targetId)
+          const written = await settingsStore.removeTarget(args.targetId, args.base)
+          if (written.reason === 'target-conflict') return errorResult(ERR.CONFIG_INVALID, { parameter: 'base', reason: written.reason })
           if (written.ok === false) return errorResult(ERR.STORE_CORRUPTED, { store: 'settings', reason: written.reason, path: settingsPathOf(dataDir) })
           return okResult({ targetId: args.targetId })
         }
@@ -3463,7 +3650,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           if (candidate.binDir.trim() === '') return errorResult(ERR.CONFIG_INVALID, { reason: 'sdk-bin-missing' })
           const target = candidate.targetId ? environmentTargetsOf(loaded.settings).find(item => item.targetId === candidate.targetId) : { type: 'local' }
           if (!target) return errorResult(ERR.CONFIG_INVALID, { reason: 'target-not-found', parameter: 'targetId' })
-          if (!supportsWslHost() && ['wsl-bare', 'wslc'].includes(target.type)) {
+          if (!supportsWslHost() && requiresWindows(target.type)) {
             return errorResult(ERR.CONFIG_INVALID, { reason: 'platform-unsupported', parameter: 'targetId' })
           }
           if (target.type === 'local') candidate.binDir = resolve(candidate.binDir)
@@ -3484,8 +3671,8 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
           const references = (loaded.settings.targets ?? [])
             .filter((item) => item.type === 'local' && item.sdkId === args.sdkId)
             .map((item) => ({ targetId: item.targetId, name: item.name }))
-          if (args.force !== true && references.length > 0) {
-            return errorResult(ERR.CONFIG_INVALID, { reason: 'sdk-in-use', references, detail: `该 SDK 条目被 ${references.length} 个目标引用，确认删除后这些目标立即变为不可运行；请传 force:true 以确认` })
+          if (args.force !== true) {
+            return errorResult(ERR.CONFIG_INVALID, { reason: 'sdk-in-use', references, detail: '删除后，所有工作区中使用此 SDK 的配置将无法运行，未打开的工作区也会受影响。请确认删除。' })
           }
           const written = await settingsStore.removeSdk(args.sdkId)
           if (written.ok === false) return errorResult(ERR.STORE_CORRUPTED, { store: 'settings', reason: written.reason, path: settingsPathOf(dataDir) })
@@ -3513,7 +3700,7 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     const record = store.byRunId(runId)
     const state = record?.state ?? null
     if (verdict.outcome === STOP_OUTCOME.STOPPED && restartStopped) {
-      if (record !== null) noteHistory(runId, RESTART_CANCELLED_STOPPED_NOTE)
+      if (state === 'stopped') noteHistory(runId, RESTART_CANCELLED_STOPPED_NOTE)
       return { ...verdict, reason: RESTART_CANCELLED, state }
     }
     if ((verdict.outcome === STOP_OUTCOME.STOP_UNCONFIRMED_CLEANUP || verdict.outcome === STOP_OUTCOME.STOP_UNCONFIRMED_LIVE) && restartStopped) {
@@ -3528,11 +3715,24 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
     const record = store.byRunId(runId)
     if (record === null || record.state !== 'stop-unconfirmed-live') return
     const binding = instances.get(runId)
-    let forced = await processes.forceStop(runId)
-    if (generationOf(runId) !== generation) return
-    // SSH 客户端退出后没有本地句柄，仍需凭启动时的身份向原实例重发停止。
-    if (forced.reason === 'not-running' && binding?.target.type === 'ssh' && instances.get(runId) === binding) {
-      try { await sendRemoteStop(binding.target, binding.instance) }
+    // 无句柄时 forceStop 也会让出执行权，重试入口就要废弃已在途的旧探测。
+    if (binding) delete binding.probe
+    const step = prepareChildren.get(runId)
+    if (step?.child) {
+      try { step.child.terminate() } catch { /* 仍按退出证据判断 */ }
+      const probe = beginProbe(record)
+      const result = await probeOne(record, PROBE_BATCH_BOUND_MS)
+      if (probe.current()) {
+        applyProbe(runId, result)
+        await store.persist()
+      }
+      return
+    }
+    let forced = await processes.forceStop(runId, { userStop: true })
+    if (generationOf(runId) !== generation || instances.get(runId) !== binding) return
+    // 客户端退出后没有本地句柄，仍需凭启动时的身份向原实例重发停止。
+    if (forced.reason === 'not-running' && binding && instances.get(runId) === binding) {
+      try { await stopForBinding(binding)?.(true, true) }
       catch { forced = { ok: false, reason: 'signal-failed' } }
       if (generationOf(runId) !== generation || instances.get(runId) !== binding) return
     }
@@ -3541,14 +3741,15 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       await store.persist()
       return
     }
+    const probe = beginProbe(record)
     const result = await probeOne(record, PROBE_BATCH_BOUND_MS)
-    if (generationOf(runId) !== generation) return
+    if (!probe.current()) return
     applyProbe(runId, result)
     await store.persist()
   }
 
   // 「重试清理」:cleanup 记录的推进路径。成功按归属表落终态,失败保持 cleanup 并更新原因
-  async function retryCleanup(runId, generation) {
+  async function retryCleanup(runId) {
     const record = store.byRunId(runId)
     if (record === null || record.state !== 'stop-unconfirmed-cleanup') return
     const binding = instances.get(runId)
@@ -3557,19 +3758,35 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       await store.persist()
       return
     }
+    const probe = beginProbe(record)
     const carrier = await processes.carrierState(binding)
-    if (generationOf(runId) !== generation || store.byRunId(runId)?.state !== 'stop-unconfirmed-cleanup') return
+    if (!probe.current() || store.byRunId(runId)?.state !== 'stop-unconfirmed-cleanup') return
     if (carrier !== 'clean') {
       noteHistory(runId, carrier === 'dirty' ? '承载仍未清理,未能确认' : CONNECTION_UNCONFIRMED)
       await store.persist()
       return
     }
-    applyProbe(runId, { result: 'exited-carrier-clean' })
+    applyProbe(runId, { result: 'exited-carrier-clean', code: binding.exitCode })
     await store.persist()
   }
 
-  // 准备中取消:先终止当前步骤、等它的结果,再删记录、发终结帧。
-  // 终止不了才在终结帧里注明「拉起阶段被取消，进程可能仍在运行」并附实例标识
+  // 准备命令可能和主命令不在同一台机器，复核必须指向原步骤的子进程。
+  async function preparationExited(step) {
+    const signal = AbortSignal.any([probeLifetime.signal, AbortSignal.timeout(PROBE_BATCH_BOUND_MS)])
+    const [, empty] = await Promise.all([step.child.done.catch(() => null), rangeCleared(step.child, signal)])
+    return empty
+  }
+
+  async function retainPreparation(runId, admission, message) {
+    const binding = instances.get(runId)
+    if (binding && admission?.delivery) {
+      binding.delivery = admission.delivery
+      delete admission.delivery
+    }
+    const result = await unconfirmedLiveNow(runId, false, message)
+    return { ok: true, ...result, state: 'stop-unconfirmed-live' }
+  }
+
   async function interruptPreparing(runId) {
     const record = store.byRunId(runId)
     const wasRestart = record?.restartTransaction === 'preparing'
@@ -3583,33 +3800,37 @@ export function createService({ dataDir, spawnProcess, resolveExecutable, loadWo
       const forced = await raceMonotonic(CANCEL_KILL_BOUND_MS, processes.forceStop(runId))
       terminated = forced.settled && forced.value?.ok === true
     }
+    if (!terminated) {
+      const result = await retainPreparation(runId, null, '准备阶段已取消，但进程退出未确认')
+      return { wasRestart, terminated, result }
+    }
     await processes.releaseWriter(runId)
-    const instance = instanceOf(runId)
-    instances.delete(runId)
+    releaseInstance(runId)
     store.remove(runId, 'cancelled')
     refreshPositions()
     await store.persist()
-    // 终止成功:不写提示、不带实例标识;终止不了:注明并附实例标识
-    if (terminated === false) {
-      gone(runId, 'cancelled', { notice: '拉起阶段被取消，进程可能仍在运行', instanceKey: instance })
-    } else {
-      gone(runId, 'cancelled')
-    }
-    return { wasRestart }
+    gone(runId, 'cancelled')
+    return { wasRestart, terminated }
   }
 
   async function stopPreparation(runId) {
     const step = prepareChildren.get(runId)
     if (!step) return true
     try {
+      if (step.cancelLookup) {
+        step.cancelLookup()
+        if (prepareChildren.get(runId) === step) prepareChildren.delete(runId)
+        return true
+      }
       step.child.terminate()
       const stopped = await raceMonotonic(CANCEL_KILL_BOUND_MS, step.completed)
-      return stopped.settled && stopped.value === true
+      if (!stopped.settled || stopped.value !== true) return false
+      if (prepareChildren.get(runId) === step) prepareChildren.delete(runId)
+      return true
     } catch {
       return false
     } finally {
-      step.detach()
-      prepareChildren.delete(runId)
+      step.detach?.()
       await processes.closePrepareWriter(runId)
     }
   }

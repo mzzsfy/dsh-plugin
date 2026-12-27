@@ -14,7 +14,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
-import { buildInvocation, composeCommand, containerNameOf, resolveTarget, stopCarrierArgv, windowsScriptOf } from '../src/lib/targets.mjs'
+import { localDockerPrefix } from './helpers/local-docker.mjs'
+import { buildInvocation, carrierInspectArgv, composeCommand, containerNameOf, resolveTarget, stopCarrierArgv, windowsScriptOf } from '../src/lib/targets.mjs'
 import { normalizeSdk, normalizeTarget } from '../src/lib/settings.mjs'
 
 // 把 invocation 物化成可执行的形式。Windows 本地目标是一段临时 .cmd 脚本,
@@ -131,16 +132,22 @@ test('承载类:必须保留宿主 PATH,否则连 wslc / docker / ssh 都找不�
   }
 })
 
-test('容器停止:按名字销毁承载,不能只杀本地客户端', () => {
-  // 承载实例标识由启动时生成,不是 runId;停止要按它算出容器名
+test('RUN-02 容器停止:必须按完整引擎 ID 销毁，已退出残留不用强制标志', () => {
   const dockerLocal = normalizeTarget({ type: 'docker-local', image: 'alpine', cwd: '/w' })
-  const argv = stopCarrierArgv({ target: dockerLocal, instance: 'a-b-c' })
-  assert.deepEqual(argv, ['docker', 'rm', '-f', containerNameOf('a-b-c')])
+  const containerId = 'a'.repeat(64)
+  for (const target of [dockerLocal, { type: 'wslc' }]) {
+    const prefix = target.type === 'wslc' ? ['wslc'] : localDockerPrefix
+    const options = { target, instance: 'a-b-c', containerId }
+    assert.deepEqual(carrierInspectArgv(options), [...prefix, 'inspect', 'dsh-rd-abc'])
+    assert.deepEqual(stopCarrierArgv(options), [...prefix, 'rm', '-f', containerId])
+    assert.deepEqual(stopCarrierArgv({ ...options, force: false }), [...prefix, 'rm', containerId])
+    for (const bad of [undefined, '', 'a', 'x'.repeat(64), containerId + 'a']) assert.equal(stopCarrierArgv({ ...options, containerId: bad }), null)
+  }
 
   const remote = normalizeTarget({ type: 'docker-remote', sshHost: 'dev17', image: 'alpine', cwd: '/w' })
-  const remoteArgv = stopCarrierArgv({ target: remote, instance: 'x' })
+  const remoteArgv = stopCarrierArgv({ target: remote, instance: 'x', containerId })
   assert.equal(remoteArgv[0], 'ssh')
-  assert.ok(remoteArgv[remoteArgv.length - 1].includes('docker rm -f'), remoteArgv.join(' '))
+  assert.equal(remoteArgv.at(-1), `docker rm -f '${containerId}'`)
 
   // local 与 wsl-bare 没有承载要销毁
   assert.equal(stopCarrierArgv({ target: { type: 'local' }, instance: 'x' }), null)
@@ -164,6 +171,7 @@ test('容器目标:启动时带上名字,停止才找得回来', () => {
     hostEnv: { PATH: '/bin' },
     runId: 'run-1',
   })
+  assert.deepEqual(invocation.argv.slice(0, 4), ['docker', '--host', 'unix:///var/run/docker.sock', 'run'])
   const nameIndex = invocation.argv.indexOf('--name')
   assert.ok(nameIndex > 0, invocation.argv.join(' '))
   assert.equal(invocation.argv[nameIndex + 1], containerNameOf('run-1'))

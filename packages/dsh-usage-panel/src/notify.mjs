@@ -243,6 +243,9 @@ function evaluateQuotaSlope({ account, label, rule, samples, ts, slopeArmed, eve
 // 窗口评估顺序:重置检测(重建基线并 re-arm)-> 峰值更新 -> 阈值判断。
 // 基线以旧状态为底合并:上游偶发少返回某窗口时保留其基线,重现不误判新窗口。
 function evaluateQuota({ account, rule, state, reading, events, next, ts }) {
+  // 阈值仅接受有限数值;显式 null 表示该账号关闭用量阈值检查
+  const quotaThreshold = finiteNumber(rule.quotaThresholdPct)
+  const thresholdEnabled = Number.isFinite(quotaThreshold)
   next.windows = { ...state.windows }
   for (const window of reading.windows || []) {
     const label = String(window.label || '')
@@ -279,15 +282,15 @@ function evaluateQuota({ account, rule, state, reading, events, next, ts }) {
     }
     if (Number.isFinite(utilization)) {
       peak = peak === null ? utilization : Math.max(peak, utilization)
-      if (utilization >= rule.quotaThresholdPct && armed) {
+      if (thresholdEnabled && utilization >= quotaThreshold && armed) {
         armed = false
         events.push({
           kind: KIND_QUOTA,
           accountId: account.id,
           accountName: account.name,
           label,
-          detail: { value: utilization, threshold: rule.quotaThresholdPct },
-          text: '[dsh] ' + account.name + ' ' + label + '窗口用量达 ' + Math.round(utilization) + '%(阈值 ' + rule.quotaThresholdPct + '%)',
+          detail: { value: utilization, threshold: quotaThreshold },
+          text: '[dsh] ' + account.name + ' ' + label + '窗口用量达 ' + Math.round(utilization) + '%(阈值 ' + quotaThreshold + '%)',
         })
       }
       samples = appendSlopeSample(samples, ts, utilization)
@@ -554,7 +557,7 @@ export function normalizeAccountNotify(raw) {
   const result = {}
   if ('quotaThresholdPct' in source) {
     const pct = source.quotaThresholdPct
-    if (typeof pct === 'number' && Number.isFinite(pct) && pct > 0 && pct <= PERCENT_BASE) result.quotaThresholdPct = pct
+    if (pct === null || (typeof pct === 'number' && Number.isFinite(pct) && pct > 0 && pct <= PERCENT_BASE)) result.quotaThresholdPct = pct
   }
   if ('balanceThreshold' in source) {
     const value = source.balanceThreshold

@@ -7,7 +7,8 @@
 //                    由 holeStartByte(写失败前最后一个成功写入字节的结束位置)
 //                    与 holeEndByte(恢复后第一个成功写入字节的起点)描述。
 
-import { open, mkdir, stat } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { open, mkdir, stat, unlink } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
 // 写失败原因按 errno 归类;归不出来的统一 write-error。
@@ -33,7 +34,7 @@ export function reasonOfError(error) {
 }
 
 /**
- * 一条记录的日志写入器。每个实例只服务一代(代次切换时丢弃重建)。
+ * 一次启动共用一个写入器。准备输出排空后，主命令沿用句柄并重置位置。
  *
  * 状态:
  *   writtenPos   当前 DSH 写入位置(文件内绝对字节)
@@ -89,9 +90,38 @@ export function createLogWriter({ file, onFailure, onRecovery, onReplace, writeI
     return writtenPos
   }
 
+  // 直接启动 SDK 没有外壳回执。先保留可回放的匿名文件，既不缓存整段日志，
+  // 也不把前置输出长期留在目录下；主进程有输出或正常退出时立即释放。
+  let preparation = null
+  async function preservePreparation() {
+    const path = `${file}.${randomUUID()}.preparing`
+    const snapshot = await open(path, 'wx+', 0o600)
+    try {
+      await unlink(path)
+      await snapshot.writeFile(handle.createReadStream({ start: 0, end: writtenPos - 1, autoClose: false }))
+      preparation = snapshot
+    } catch (error) {
+      await snapshot.close()
+      throw error
+    }
+  }
+
+  async function finishStartup(restore) {
+    const snapshot = preparation
+    preparation = null
+    if (!snapshot) return
+    try {
+      if (restore && !closed && !replacedNotified && writtenPos === 0) {
+        for await (const bytes of snapshot.createReadStream({ start: 0, autoClose: false })) await restore(bytes)
+      }
+    } finally { await snapshot.close() }
+  }
+
   // 清空:截断到 0,写入位置归零,空洞清掉(新一代从 0 开始数)。
   // 用句柄自身的 ftruncate,不用路径级的截断:Windows 上以 a+ 打开的文件按路径截断会 EPERM。
-  async function truncate() {
+  async function truncate({ recoverable = false } = {}) {
+    // 两路回执可能合流到一边，另一边先到的拉取输出也必须写完再截断。
+    await writeChain
     let target = handle
     if (target === null) {
       // 没有句柄时用 'w' 打开,本身就是截断
@@ -101,24 +131,9 @@ export function createLogWriter({ file, onFailure, onRecovery, onReplace, writeI
       resetCounters()
       return true
     }
-    try {
-      await target.truncate(0)
-    } catch (error) {
-      // 句柄截断失败时退回「关掉再以 w 打开」这条等价路径
-      const current = handle
-      handle = null
-      try {
-        await current.close()
-      } catch {
-        // 忽略
-      }
-      await mkdir(dirname(file), { recursive: true })
-      const reopened = await open(file, 'w')
-      await reopened.close()
-      handle = await open(file, 'r+')
-      resetCounters()
-      return true
-    }
+    // 已打开的文件可能被外部轮转。失败时保留旧位置继续追加，不按路径重开截断。
+    if (recoverable && writtenPos > 0) await preservePreparation()
+    await target.truncate(0)
     resetCounters()
     return true
   }
@@ -228,6 +243,7 @@ export function createLogWriter({ file, onFailure, onRecovery, onReplace, writeI
       // 写入失败已经在 writeOnce 里记过账
     }
     closed = true
+    await finishStartup()
     if (handle !== null) {
       const current = handle
       handle = null
@@ -266,6 +282,7 @@ export function createLogWriter({ file, onFailure, onRecovery, onReplace, writeI
     // 这个句柄背后的文件已经被换掉:之后的写入落在没人读的旧文件上,不该再推进当前代
     stale: () => replacedNotified === true,
     truncate,
+    finishStartup,
     write,
     resetPosition,
     freeze,

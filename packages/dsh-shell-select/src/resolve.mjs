@@ -3,6 +3,7 @@
 // 存在性判定与官方 lstat 语义一致(isFile || isSymbolicLink),由构造方注入。
 
 import { lstatSync } from 'node:fs'
+import { normalizeWin32Path } from './config.mjs'
 
 // POSIX pwsh 探测锚点:发行版包管理器与官方 tarball/Microsoft 源的固定落点
 const POSIX_PWSH_ANCHORS = [
@@ -105,6 +106,21 @@ export function resolveEntryPath(entry, exists, env = process.env, platform = pr
     if (exists(candidate)) return candidate
   }
   return undefined
+}
+
+// 显式路径存在性与实际执行一致；不可用时仍保留配置值供用户修复。
+export function listShellsOf(section) {
+  return {
+    default: section.default,
+    shells: section.shells.map((entry) => {
+      const path = normalizeWin32Path(resolveEntryPath(entry, candidateExists))
+      return {
+        id: entry.id, kind: entry.kind, args: entry.args, path,
+        available: path !== undefined && candidateExists(path),
+        login: entry.login === true, distro: entry.distro ?? '', env: entry.env ?? {},
+      }
+    }),
+  }
 }
 
 /**

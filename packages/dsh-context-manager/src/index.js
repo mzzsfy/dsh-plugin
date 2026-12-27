@@ -1,8 +1,7 @@
 // dsh-context-manager Host 半区:历史输入工作区缓存对齐 + 启停/数据路由
 // (inputs / prompts/toggle 与各功能启停、扩写配置及模型信息)。
 // 浮层请求直接读缓存文件立即返回;对齐在后台解压范围内会话产物与缓存合并写回,
-// 运行中会话也参与(实时追加其新输入)。fork 分叉动作走 client 服务面,
-// host 侧只有其启停路由。
+// 运行中会话也参与(实时追加其新输入)。
 // 插话撤回启停与历史浮层启停读走 settings(原生设置页与本分区开关同一存储)。
 
 import { stat, readdir } from 'node:fs/promises'
@@ -107,18 +106,14 @@ const SETTINGS_SCHEMA = schemastery.object({
     .description('输入框工具排的历史输入按钮,点击开关浮层,与 Alt+↑ 等效;关闭仅隐藏按钮,快捷键与浮层不受影响;变更刷新页面生效'),
   steerRecallEnabled: schemastery.boolean().default(true)
     .description('插话撤回图标,低频功能,关闭后撤回图标整体不渲染;变更刷新页面生效'),
-  forkEnabled: schemastery.boolean().default(true)
-    .description('消息气泡操作排的分叉按钮,关闭后按钮整体不渲染;变更刷新页面生效'),
-  forkAutoResendEnabled: schemastery.boolean().default(false)
-    .description('分叉成功后自动把该轮原输入发送到子会话(重生成语义);关闭时仅回填子会话输入框供编辑重发'),
-  copySidEnabled: schemastery.boolean().default(true)
-    .description('会话标题栏的复制 sessionId 按钮,平时隐藏,鼠标悬停标题栏时显示,点击复制当前会话 id;关闭后按钮整体不渲染;变更刷新页面生效'),
   cloneEnabled: schemastery.boolean().default(true)
-    .description('官方「添加工作区」浏览目录弹窗内的「克隆仓库」按钮,输入远程仓库地址克隆到所选目录并自动打开为新工作区;关闭后按钮不再注入,刷新页面生效'),
+    .description('在「添加工作区」的目录选择窗口或工作区列表显示克隆入口。输入远程 Git 地址和宿主上的完整目标路径。父目录须已存在，目标目录须为空或尚不存在。克隆成功后自动打开新工作区。开关变更刷新页面后生效。'),
   expandEnabled: schemastery.boolean().default(true)
     .description('输入框工具栏的提示词扩写按钮,默认开启;关闭后快捷键与按钮整体停用,变更刷新页面生效'),
   expandButtonEnabled: schemastery.boolean().default(true)
     .description('输入框工具排历史按钮旁的提示词扩写图标,默认开启;关闭仅隐藏图标,快捷键与悬浮窗不受影响,变更刷新页面生效'),
+  expandAutoSendEnabled: schemastery.boolean().default(true)
+    .description('扩写完成后倒计时自动发送，关闭会撤销未提交任务的自动发送'),
   expandPrompt: schemastery.string().default(DEFAULT_EXPAND_PROMPT)
     .description('扩写提示词:作为系统提示词发给模型,控制扩写风格与输出约束'),
   expandProvider: schemastery.string().default('')
@@ -164,12 +159,10 @@ function readSettings(ctx, config) {
     historyEnabled: !value || value.historyEnabled !== false,
     historyButtonEnabled: !value || value.historyButtonEnabled !== false,
     steerRecallEnabled: !value || value.steerRecallEnabled !== false,
-    forkEnabled: !value || value.forkEnabled !== false,
-    forkAutoResendEnabled: Boolean(value && value.forkAutoResendEnabled === true),
-    copySidEnabled: !value || value.copySidEnabled !== false,
     cloneEnabled: !value || value.cloneEnabled !== false,
     expandEnabled: !value || value.expandEnabled !== false,
     expandButtonEnabled: !value || value.expandButtonEnabled !== false,
+    expandAutoSendEnabled: !value || value.expandAutoSendEnabled !== false,
     expandPrompt: value && typeof value.expandPrompt === 'string' && value.expandPrompt.trim() !== ''
       ? value.expandPrompt
       : DEFAULT_EXPAND_PROMPT,
@@ -257,7 +250,7 @@ function requestAbortedError() {
 }
 
 // 请求体读取:data/end 正常路径之外监听 aborted/close/error 与总时限;超限不销毁
-// socket(销毁会让 413 响应送不出),暂停读取后由路由回错误响应。
+// socket(销毁会让 413 响应送不出),丢弃剩余请求体后由路由回错误响应。
 export function readBody(req) {
   return new Promise((resolve, reject) => {
     let settled = false
@@ -281,8 +274,10 @@ export function readBody(req) {
         chunks.length = 0
         const error = new Error('请求体超过上限')
         error.statusCode = 413
-        req.pause?.()
         finish(reject, error)
+        // 剩余字节必须继续读掉,否则 keep-alive 下一请求会被未读完的请求体挡住
+        req.on?.('error', () => {})
+        req.resume?.()
         return
       }
       chunks.push(chunk)
@@ -768,6 +763,24 @@ export function apply(ctx, config) {
   // 扩写任务:生成不受 HTTP 连接存活影响,刷新/切会话后按任务 id 重新接入。
   // 只保留文本与状态,不落盘;宿主进程重启后由客户端重新发起。
   const expandJobs = new Map()
+  let disablingAutoSend = 0
+
+  function autoSendEnabled() {
+    const settings = readSettings(ctx, config)
+    return disablingAutoSend === 0 && settings.expandEnabled && settings.expandAutoSendEnabled
+  }
+
+  async function saveExpandSettings(patch) {
+    if (patch.expandAutoSendEnabled !== false && patch.expandEnabled !== false) return persistToggle(ctx, patch)
+    // 先撤销本次，写配置失败也不能复活旧计时器。等待写入时新请求同样不授权。
+    disablingAutoSend += 1
+    try {
+      for (const job of expandJobs.values()) void cancelExpandAutoSend(job)
+      await persistToggle(ctx, patch)
+    } finally {
+      disablingAutoSend -= 1
+    }
+  }
 
   function beginExpandStream(res) {
     res.writeHead(200, {
@@ -802,8 +815,14 @@ export function apply(ctx, config) {
   async function cancelExpandAutoSend(job) {
     const autoSend = job && job.autoSend
     if (!autoSend) return 'missing'
-    if (autoSend.state === 'sent' || autoSend.state === 'client'
-      || autoSend.state === 'failed' || autoSend.state === 'canceled') {
+    if (autoSend.state === 'sent' || autoSend.state === 'client' || autoSend.state === 'canceled') {
+      return autoSend.state
+    }
+    if (autoSend.state === 'failed') {
+      autoSend.canceled = true
+      const recorded = await historyHasExpandAutoSend(job.sessionId, job.id)
+      if (recorded === null) return 'unknown'
+      autoSend.state = recorded ? 'sent' : 'canceled'
       return autoSend.state
     }
     if (autoSend.state === 'sending') {
@@ -812,7 +831,9 @@ export function apply(ctx, config) {
         try { autoSend.abort.abort(new Error('扩写自动发送已取消')) } catch { /* 提交已结算 */ }
       }
       if (autoSend.promise !== null) await autoSend.promise
-      return autoSend.state === 'sent' ? 'sent' : 'canceled'
+      if (autoSend.state === 'sent') return 'sent'
+      autoSend.state = 'unknown'
+      return 'unknown'
     }
     autoSend.canceled = true
     clearExpandAutoSendTimer(job)
@@ -823,7 +844,7 @@ export function apply(ctx, config) {
   async function runExpandAutoSend(job) {
     const autoSend = job.autoSend
     if (!autoSend || job.status !== 'done') return
-    if (autoSend.canceled) {
+    if (autoSend.canceled || !autoSendEnabled()) {
       autoSend.state = 'canceled'
       return
     }
@@ -864,7 +885,8 @@ export function apply(ctx, config) {
       })
       .catch((error) => {
         if (autoSend.canceled) {
-          autoSend.state = 'canceled'
+          // 提交已开始又被中止,无法确认消息是否入库
+          autoSend.state = 'unknown'
           return
         }
         if (autoSend.state === 'sending') {
@@ -917,22 +939,47 @@ export function apply(ctx, config) {
     }
   }
 
-  async function claimExpandAutoSend(jobId, sessionId) {
+  function claimAutoSendOwner(autoSend, clientId) {
+    if (autoSend.claimOwner !== null) return autoSend.claimOwner === clientId
+    autoSend.claimOwner = clientId
+    return true
+  }
+
+  async function claimExpandAutoSend(jobId, sessionId, options = {}) {
+    const manual = options.manual === true
+    const clientId = typeof options.clientId === 'string' ? options.clientId : ''
     const job = expandJobs.get(jobId)
     if (job === undefined) {
       const recorded = await historyHasExpandAutoSend(sessionId, jobId)
       if (recorded === null) return { owner: 'none', state: 'unknown' }
-      return recorded
-        ? { owner: 'host', state: 'sent' }
-        : { owner: 'client', state: 'missing' }
+      return recorded ? { owner: 'host', state: 'sent' } : { owner: 'none', state: 'missing' }
     }
     const autoSend = job.autoSend
     if (autoSend.state === 'sending' && autoSend.promise !== null) await autoSend.promise
     if (autoSend.state === 'sent') return { owner: 'host', state: 'sent' }
-    if (autoSend.state === 'client') return { owner: 'none', state: 'client' }
-    if (autoSend.canceled || autoSend.state === 'canceled') return { owner: 'none', state: 'canceled' }
-    if (!autoSend.allowed) return { owner: 'client', state: 'disabled' }
-    if (autoSend.state === 'unsupported') return { owner: 'client', state: 'unsupported' }
+    if (autoSend.state === 'unknown') return { owner: 'none', state: 'unknown' }
+    if (manual) {
+      if (!claimAutoSendOwner(autoSend, clientId)) return { owner: 'none', state: autoSend.state }
+      clearExpandAutoSendTimer(job)
+      autoSend.state = 'client'
+      return { owner: 'client', state: 'client' }
+    }
+    if (autoSend.state === 'client') {
+      return claimAutoSendOwner(autoSend, clientId)
+        ? { owner: 'client', state: 'client' }
+        : { owner: 'none', state: 'client' }
+    }
+    if (autoSend.canceled || autoSend.state === 'canceled' || !autoSendEnabled()) return { owner: 'none', state: 'canceled' }
+    if (!autoSend.allowed) {
+      if (!claimAutoSendOwner(autoSend, clientId)) return { owner: 'none', state: 'client' }
+      autoSend.state = 'client'
+      return { owner: 'client', state: 'disabled' }
+    }
+    if (autoSend.state === 'unsupported') {
+      if (!claimAutoSendOwner(autoSend, clientId)) return { owner: 'none', state: 'client' }
+      autoSend.state = 'client'
+      return { owner: 'client', state: 'unsupported' }
+    }
     if (autoSend.state === 'failed') {
       const recorded = await historyHasExpandAutoSend(sessionId, jobId)
       if (recorded === null) return { owner: 'none', state: 'unknown' }
@@ -940,6 +987,10 @@ export function apply(ctx, config) {
         autoSend.state = 'sent'
         return { owner: 'host', state: 'sent' }
       }
+      if (autoSend.canceled || autoSend.state !== 'failed' || !autoSendEnabled()) {
+        return { owner: 'none', state: autoSend.state }
+      }
+      if (!claimAutoSendOwner(autoSend, clientId)) return { owner: 'none', state: 'client' }
       autoSend.state = 'client'
       return { owner: 'client', state: 'failed' }
     }
@@ -948,10 +999,12 @@ export function apply(ctx, config) {
     }
     if (autoSend.state === 'pending') {
       clearExpandAutoSendTimer(job)
+      if (!claimAutoSendOwner(autoSend, clientId)) return { owner: 'none', state: 'client' }
       autoSend.state = 'client'
       return { owner: 'client', state: 'client' }
     }
     if (autoSend.state === 'idle') autoSend.canceled = true
+    if (!claimAutoSendOwner(autoSend, clientId)) return { owner: 'none', state: autoSend.state }
     autoSend.state = 'client'
     return { owner: 'client', state: 'client' }
   }
@@ -962,14 +1015,13 @@ export function apply(ctx, config) {
     if (job === undefined) {
       const recorded = await historyHasExpandAutoSend(sessionId, jobId)
       if (recorded === null) return { owner: 'none', state: 'unknown' }
-      return recorded
-        ? { owner: 'host', state: 'sent' }
-        : { owner: 'client', state: 'missing' }
+      return recorded ? { owner: 'host', state: 'sent' } : { owner: 'none', state: 'missing' }
     }
     const autoSend = job.autoSend
     if (autoSend.state === 'sending' && autoSend.promise !== null) await autoSend.promise
     if (autoSend.state === 'sent') return { owner: 'host', state: 'sent' }
     if (autoSend.state === 'sending') return { owner: 'host', state: 'sending' }
+    if (autoSend.state === 'unknown') return { owner: 'none', state: 'unknown' }
     if (autoSend.state === 'client') return { owner: 'none', state: 'client' }
     if (autoSend.canceled || autoSend.state === 'canceled') return { owner: 'none', state: 'canceled' }
     if (!autoSend.allowed) return { owner: 'client', state: 'disabled' }
@@ -1072,6 +1124,42 @@ export function apply(ctx, config) {
         : { type: 'error', error: job.error }
     writeExpandJobEvent(res, terminal)
     if (!res.writableEnded) res.end()
+  }
+
+  async function prepareExpandJob(job, original, style) {
+    const { sessionId, abort } = job
+    try {
+      const header = await findHeader(ctx, sessionId, headerCache)
+      if (header === undefined) throw new Error(MESSAGES.unknownSession)
+      if (isDerivedSessionHeader(header)) throw new Error('子会话不支持扩写')
+      const events = await readSessionEvents(sessionId)
+      if (expandAutoSendRecorded(events, job.id)) {
+        job.autoSend.state = 'sent'
+        expandJobs.delete(job.id)
+        return
+      }
+      abort.signal.throwIfAborted()
+      const settings = readSettings(ctx, config)
+      const agents = ctx.get('agents')
+      const input = buildExpandInput(formatExpandContext(selectExpandContext(events)), original)
+      const route = resolveExpandModel({ settings, agents, sessionId, events })
+      if (route === undefined) throw new Error('无法确定扩写模型,请在扩写悬浮窗选择模型')
+      const llm = ctx.get('llm')
+      if (!llm || typeof llm.prepareCall !== 'function') throw new Error('模型服务不可用')
+      const prepared = await llm.prepareCall({ provider: route.provider, model: route.model }, abort.signal)
+      abort.signal.throwIfAborted()
+      void runExpandJob(job, prepared, {
+        system: buildExpandSystemPrompt(settings.expandPrompt, style),
+        messages: [{ role: 'user', content: [{ type: 'text', text: input }] }],
+      })
+    } catch (error) {
+      if (job.cancelRequested) {
+        finishExpandJob(job, 'stopped', job.text)
+        return
+      }
+      expandJobs.delete(job.id)
+      throw error
+    }
   }
 
   async function runExpandJob(job, prepared, options) {
@@ -1418,60 +1506,6 @@ export function apply(ctx, config) {
       },
     },
     {
-      // 对话 fork 启停:与历史浮层开关同构,读走 settings,写经 configEditor
-      path: '/api/context/fork-enabled',
-      handler: async (req, res) => {
-        try {
-          if (req.method === 'GET') {
-            sendJson(res, 200, { enabled: readSettings(ctx, config).forkEnabled })
-            return
-          }
-          if (!rejectMethod(req, res, 'POST')) return
-          const body = await readJsonBody(req)
-          await persistToggle(ctx, { forkEnabled: Boolean(body && body.enabled) })
-          sendJson(res, 200, { enabled: readSettings(ctx, config).forkEnabled })
-        } catch (error) {
-          respondError(ctx, res, error)
-        }
-      },
-    },
-    {
-      // 分叉后自动重发启停:默认关(仅回填供编辑);读走 settings,写经 configEditor
-      path: '/api/context/fork-auto-resend-enabled',
-      handler: async (req, res) => {
-        try {
-          if (req.method === 'GET') {
-            sendJson(res, 200, { enabled: readSettings(ctx, config).forkAutoResendEnabled })
-            return
-          }
-          if (!rejectMethod(req, res, 'POST')) return
-          const body = await readJsonBody(req)
-          await persistToggle(ctx, { forkAutoResendEnabled: Boolean(body && body.enabled) })
-          sendJson(res, 200, { enabled: readSettings(ctx, config).forkAutoResendEnabled })
-        } catch (error) {
-          respondError(ctx, res, error)
-        }
-      },
-    },
-    {
-      // 标题栏复制 sessionId 启停:与历史浮层开关同构,读走 settings,写经 configEditor
-      path: '/api/context/copy-sid-enabled',
-      handler: async (req, res) => {
-        try {
-          if (req.method === 'GET') {
-            sendJson(res, 200, { enabled: readSettings(ctx, config).copySidEnabled })
-            return
-          }
-          if (!rejectMethod(req, res, 'POST')) return
-          const body = await readJsonBody(req)
-          await persistToggle(ctx, { copySidEnabled: Boolean(body && body.enabled) })
-          sendJson(res, 200, { enabled: readSettings(ctx, config).copySidEnabled })
-        } catch (error) {
-          respondError(ctx, res, error)
-        }
-      },
-    },
-    {
       // 扩写配置:总开关、图标开关、扩写提示词与可选模型路由,读走 settings,写经 configEditor
       path: '/api/context/expand-config',
       handler: async (req, res) => {
@@ -1480,6 +1514,7 @@ export function apply(ctx, config) {
           return {
             enabled: settings.expandEnabled,
             buttonEnabled: settings.expandButtonEnabled,
+            autoSendEnabled: settings.expandAutoSendEnabled,
             prompt: settings.expandPrompt,
             provider: settings.expandProvider,
             model: settings.expandModel,
@@ -1495,11 +1530,12 @@ export function apply(ctx, config) {
           const patch = {}
           if (typeof body.enabled === 'boolean') patch.expandEnabled = body.enabled
           if (typeof body.buttonEnabled === 'boolean') patch.expandButtonEnabled = body.buttonEnabled
+          if (typeof body.autoSendEnabled === 'boolean') patch.expandAutoSendEnabled = body.autoSendEnabled
           if (typeof body.prompt === 'string') patch.expandPrompt = body.prompt.slice(0, EXPAND_PROMPT_MAX_CHARS)
           if (typeof body.provider === 'string') patch.expandProvider = body.provider.trim().slice(0, EXPAND_MODEL_FIELD_MAX_CHARS)
           if (typeof body.model === 'string') patch.expandModel = body.model.trim().slice(0, EXPAND_MODEL_FIELD_MAX_CHARS)
           if (Object.keys(patch).length === 0) throw new Error('没有可保存的配置')
-          await persistToggle(ctx, patch)
+          await saveExpandSettings(patch)
           sendJson(res, 200, current())
         } catch (error) {
           respondError(ctx, res, error)
@@ -1550,31 +1586,12 @@ export function apply(ctx, config) {
           const existing = requestedJobId === '' ? undefined : expandJobs.get(requestedJobId)
           if (existing !== undefined) {
             if (existing.sessionId !== sessionId) throw new Error('扩写任务不存在')
+            await existing.preparing
             headersSent = true
             await attachExpandJob(res, existing)
             return
           }
-          const header = await findHeader(ctx, sessionId, headerCache)
-          if (header === undefined) throw new Error(MESSAGES.unknownSession)
-          if (isDerivedSessionHeader(header)) throw new Error('子会话不支持扩写')
-          const events = await readSessionEvents(sessionId)
-          if (requestedJobId !== '' && expandAutoSendRecorded(events, requestedJobId)) {
-            headersSent = true
-            beginExpandStream(res)
-            writeExpandJobEvent(res, { type: 'auto-sent' })
-            if (!res.writableEnded) res.end()
-            return
-          }
-          const settings = readSettings(ctx, config)
-          const agents = ctx.get('agents')
-          const items = selectExpandContext(events)
-          const input = buildExpandInput(formatExpandContext(items), original)
-          const route = resolveExpandModel({ settings, agents, sessionId, events })
-          if (route === undefined) throw new Error('无法确定扩写模型,请在扩写悬浮窗选择模型')
-          const llm = ctx.get('llm')
-          if (!llm || typeof llm.prepareCall !== 'function') throw new Error('模型服务不可用')
           const abort = new AbortController()
-          const prepared = await llm.prepareCall({ provider: route.provider, model: route.model }, abort.signal)
           const jobId = requestedJobId === '' ? randomUUID() : requestedJobId
           let resolveFinished
           const finished = new Promise((resolvePromise) => { resolveFinished = resolvePromise })
@@ -1593,24 +1610,23 @@ export function apply(ctx, config) {
             resolveFinished,
             autoSend: {
               allowed: hostAutoSend,
-              canceled: false,
+              canceled: !autoSendEnabled(),
               state: hostAutoSend ? 'idle' : 'disabled',
               error: '',
               references: autoSendReferences,
+              claimOwner: null,
               timer: null,
               abortTimer: null,
               abort: null,
               promise: null,
             },
           }
+          // 先登记再准备，重接与取消从查会话开始就能定位同一任务。
           expandJobs.set(jobId, job)
+          job.preparing = prepareExpandJob(job, original, style)
+          await job.preparing
           headersSent = true
-          const streamDone = attachExpandJob(res, job)
-          void runExpandJob(job, prepared, {
-            system: buildExpandSystemPrompt(settings.expandPrompt, style),
-            messages: [{ role: 'user', content: [{ type: 'text', text: input }] }],
-          })
-          await streamDone
+          await attachExpandJob(res, job)
         } catch (error) {
           if (!headersSent) respondError(ctx, res, error)
         }
@@ -1654,7 +1670,10 @@ export function apply(ctx, config) {
             sendJson(res, 200, await peekExpandAutoSend(jobId, sessionId))
             return
           }
-          sendJson(res, 200, await claimExpandAutoSend(jobId, sessionId))
+          sendJson(res, 200, await claimExpandAutoSend(jobId, sessionId, {
+            manual: body.manual === true,
+            clientId: typeof body.clientId === 'string' ? body.clientId : '',
+          }))
         } catch (error) {
           respondError(ctx, res, error)
         }
@@ -1708,7 +1727,7 @@ const HEADER_CACHE_MAX = 500
 // (普通 fork 的 depth 为 0,不算)
 function isDerivedSessionHeader(header) {
   if (!header) return false
-  if (header.origin === 'subagent') return true
+  if (header.origin != null) return header.origin === 'subagent'
   return header.parentSession !== undefined && (header.delegationDepth ?? 0) >= 1
 }
 

@@ -28,19 +28,33 @@ const SSH_SERVER = { serverId: 'ssh-dev', name: '研发引擎', transport: 'ssh'
 function routesOf(state) {
   return (path, method, body, search) => {
     if (path === '/targets' && method === 'POST') {
-      const target = JSON.parse(String(body)).target
-      state.targets.push(target)
+      const { target, base } = JSON.parse(String(body))
+      if (state.targetWriteReply) return state.targetWriteReply
+      if (base) {
+        if (state.editFailure) return { ok: false, code: 'settings/invalid', reason: state.editFailure }
+        state.targets = state.targets.map(item => item.targetId === base.targetId ? { ...target, targetId: base.targetId } : item)
+        return { ok: true, targetIds: [base.targetId], targets: state.targets }
+      }
+      state.targets = [...state.targets, { ...target, targetId: `t-${state.targets.length + 1}` }]
       return { ok: true, targetIds: [`t-${state.targets.length}`], targets: state.targets }
     }
     if (path === '/targets' && method === 'DELETE') {
+      if (state.targetDeleteReply) return state.targetDeleteReply
       const id = new URLSearchParams(search).get('targetId')
+      if (state.deletedBases) {
+        state.deletedBases.push(JSON.parse(String(body)).base)
+        return { ok: false, reason: 'target-conflict' }
+      }
       state.targets = state.targets.filter(item => item.targetId !== id)
       return { ok: true }
     }
-    if (path === '/targets') return { ok: true, hostPlatform: state.hostPlatform ?? 'win32', targets: state.targets }
-    if (path === '/sdks') return { ok: true, items: [] }
+    if (path === '/targets') return state.targetReadReply ?? { ok: true, hostPlatform: state.hostPlatform ?? 'win32', targets: state.targets }
+    if (path === '/sdks') return state.sdkRead?.() ?? { ok: true, items: [] }
     if (path === '/settings') return { ok: true, settings: { logMemoryLimitMiB: 16, min: 1, max: 256, default: 16 } }
-    if (path === '/environments') return { wsl: { available: true, distros: ['Ubuntu'] }, docker: { available: false }, remote: [] }
+    if (path === '/environments') {
+      if (new URLSearchParams(search).has('engine')) return state.probe?.(search)
+      return { ok: true, wsl: { available: true, distros: state.distros ?? ['Ubuntu'] } }
+    }
     if (path === '/docker-servers/test' && method === 'POST') {
       const server = JSON.parse(String(body)).server
       state.testWrites.push(server)
@@ -164,6 +178,473 @@ const baseState = () => ({
 const PASSWORD_OK = { name: 'p', sshHost: '10.0.0.2', auth: 'password', username: 'ops', port: 22 }
 const KEY_OK = { name: 'k', sshHost: '10.0.0.2', auth: 'key', username: 'ops', port: 22, identityFile: '/home/ops/.ssh/id_ed25519' }
 
+async function openGroup(t, state, group) {
+  const view = await mount(state)
+  t.after(() => view.dispose())
+  await view.click(view.button('执行目标'))
+  await view.click(view.field(`target-tab-${group}`))
+  return view
+}
+
+async function openContainer(t, state) {
+  const view = await openGroup(t, state, 'container')
+  await view.click(view.field('target-new'))
+  return view
+}
+
+const targetWrites = view => view.calls.filter(call => call.path === '/targets' && call.method === 'POST').map(call => JSON.parse(call.body))
+const editTarget = (view, name) => view.click([...view.field('target-list').querySelectorAll('.rd-server-name')].find(node => node.textContent === name))
+
+test('执行目标三个页签都只有整行入口，点行聚焦名称，取消返回原行，不写入', async t => {
+  const view = await openGroup(t, { ...baseState(), targets: [
+    { targetId: 'c', type: 'wslc', name: '构建', image: 'node' },
+    { targetId: 'w', type: 'wsl-bare', name: '开发', distro: 'Ubuntu' },
+  ] }, 'remote')
+  for (const [group, prefix, name] of [['remote', 'docker-server', '研发引擎'], ['container', 'target', '构建'], ['wsl', 'target', '开发']]) {
+    await view.click(view.field(`target-tab-${group}`))
+    const list = view.field(`target-group-${group}`).querySelector('ul')
+    assert.equal(list.querySelectorAll('button').length, 1, '每行仅一个可点击区域')
+    const row = list.querySelector('li > button.rd-server-row')
+    assert.equal(row.querySelector('.rd-server-name').textContent, name)
+    assert.equal(row.getAttribute('aria-expanded'), 'false')
+    const editor = view.field(`${prefix}-editor`)
+    assert.equal(row.getAttribute('aria-controls'), editor.id)
+    await view.click(row.querySelector('.rd-settings-tag'))
+    assert.equal(editor.hidden, false)
+    assert.equal(row.getAttribute('aria-current'), 'true')
+    assert.equal(row.getAttribute('aria-expanded'), 'true')
+    assert.equal(view.field(`${prefix}-new`).getAttribute('aria-expanded'), 'false')
+    assert.equal(view.dom.document.activeElement, view.field(`${prefix}-name`))
+    assert.equal(editor.contains(view.field(`${prefix}-remove`)), true)
+    await view.click(view.field(`target-tab-${group}`))
+    assert.equal(editor.hidden, false, '重复点击当前页签不丢失编辑状态')
+    await view.click(view.field(group === 'remote' ? 'docker-server-close' : 'target-cancel'))
+    assert.equal(editor.hidden, true)
+    assert.equal(view.dom.document.activeElement, row)
+    assert.equal(row.getAttribute('aria-current'), null)
+    await view.click(view.field(`${prefix}-new`))
+    assert.equal(view.field(`${prefix}-new`).getAttribute('aria-expanded'), 'true')
+    assert.ok(!view.field(`${prefix}-remove`) || view.field(`${prefix}-remove`).hidden, '新增时不显示删除')
+    await view.click(view.field(`${prefix}-editor-close`))
+  }
+  assert.ok(view.calls.every(call => call.method === 'GET'))
+})
+
+test('目标删除只在编辑区确认，Esc、换行和切页签均撤销确认，不能跨目标删除', async t => {
+  const first = { targetId: 'a', type: 'wslc', name: '构建', image: 'node' }
+  const second = { targetId: 'b', type: 'wslc', name: '调试', image: 'alpine' }
+  const view = await openGroup(t, { ...baseState(), targets: [first, second] }, 'container')
+  await editTarget(view, first.name)
+  await view.type(view.field('target-name'), '尚未保存')
+  await view.click(view.field('target-remove'))
+  assert.match(view.field('target-editor').querySelector('[role="alertdialog"]').textContent, /构建/)
+  await view.React.act(async () => view.field('target-cancel-remove').dispatchEvent(new view.dom.window.KeyboardEvent('keydown', { bubbles: true, key: 'Escape' })))
+  assert.equal(view.field('target-confirm-remove'), null)
+  assert.equal(view.dom.document.activeElement, view.field('target-remove'))
+  assert.equal(view.field('target-name').value, '尚未保存')
+  await view.click(view.field('target-remove'))
+  await editTarget(view, second.name)
+  assert.equal(view.field('target-confirm-remove'), null)
+  await view.click(view.field('target-remove'))
+  await view.click(view.field('target-tab-wsl'))
+  await view.click(view.field('target-tab-container'))
+  await editTarget(view, first.name)
+  assert.equal(view.field('target-confirm-remove'), null)
+  assert.ok(view.calls.every(call => call.method === 'GET'))
+  await view.click(view.field('target-remove'))
+  await view.click(view.field('target-confirm-remove'))
+  const deletes = view.calls.filter(call => call.method === 'DELETE')
+  assert.deepEqual(deletes.map(call => JSON.parse(call.body).base), [first])
+  assert.equal(view.field('target-editor').hidden, true)
+  assert.deepEqual([...view.host.querySelectorAll('[data-target-id]')].map(row => row.dataset.targetId), ['b'])
+})
+
+test('旧页面删除带原快照，冲突时重读而不是删除刚编辑的目标', async t => {
+  const base = { type: 'wslc', image: 'node', targetId: 't', name: '旧环境' }
+  const state = { ...baseState(), targets: [base], deletedBases: [] }
+  const view = await openGroup(t, state, 'container')
+  await editTarget(view, '旧环境')
+  state.targets = [{ ...base, name: '新环境' }]
+  await view.click(view.field('target-remove'))
+  await view.click(view.field('target-confirm-remove'))
+  assert.deepEqual(state.deletedBases, [base])
+  assert.match(view.host.textContent, /目标已变更，未删除/)
+  assert.match(view.field('target-list').textContent, /新环境/)
+})
+
+test('编辑容器可切换引擎，保存后保留选中行，连续编辑使用最新快照', async t => {
+  const base = { type: 'docker-local', targetId: 'd', name: '构建', image: 'node' }
+  const view = await openGroup(t, { ...baseState(), targets: [base] }, 'container')
+  await editTarget(view, '构建')
+  assert.equal(view.field('target-editor').getAttribute('aria-label'), '编辑容器')
+  assert.equal(view.field('target-name').value, '构建')
+  assert.equal(view.field('target-image').value, 'node')
+  assert.equal(view.field('target-serverId').value, 'local')
+  await view.select(view.field('target-serverId'), 'docker-wsl')
+  await view.select(view.field('target-distro'), 'Ubuntu')
+  await view.type(view.field('target-image'), 'node:22')
+  await view.type(view.field('target-name'), '新构建')
+  await view.click(view.button('保存目标'))
+  assert.deepEqual(targetWrites(view), [{ base, target: { type: 'docker-wsl', name: '新构建', distro: 'Ubuntu', image: 'node:22' } }])
+  assert.equal(view.field('target-editor').hidden, false)
+  assert.equal(view.calls.filter(call => call.path === '/targets' && call.method === 'GET').length, 2)
+  assert.match(view.host.querySelector('[data-target-id="d"]').textContent, /新构建.*WSL Docker.*Ubuntu.*node:22/)
+  assert.equal(view.field('target-form-error'), null)
+  assert.equal(view.host.querySelector('[data-target-id="d"]').getAttribute('aria-current'), 'true')
+  await view.type(view.field('target-image'), 'node:24')
+  await view.click(view.button('保存目标'))
+  assert.deepEqual(targetWrites(view)[1].base, { ...targetWrites(view)[0].target, targetId: 'd' })
+})
+
+test('容器保存期间从管理器选择连接，保留新选择，下一次编辑用已保存快照', async t => {
+  const base = { type: 'docker-local', targetId: 'd', name: '构建', image: 'node' }
+  const state = { ...baseState(), targets: [base] }
+  const view = await openGroup(t, state, 'container')
+  await editTarget(view, base.name)
+  await view.click(view.field('docker-servers-manage'))
+  await view.type(view.field('target-image'), 'node:22')
+  const pending = Promise.withResolvers()
+  state.targetWriteReply = pending.promise
+  await view.click(view.button('保存目标'))
+  await view.click(view.field('docker-server-ssh-dev'))
+  const saved = { ...base, image: 'node:22' }
+  state.targets = [saved]
+  await view.React.act(async () => pending.resolve({ ok: true, targetIds: ['d'], targets: state.targets }))
+  assert.equal(view.field('target-serverId').value, 'ssh-dev')
+  state.targetWriteReply = null
+  await view.click(view.button('保存目标'))
+  assert.deepEqual(targetWrites(view)[1].base, saved)
+})
+
+test('创建回执立即更新列表和选中行，SDK 重读失败或上一次目录刷新迟到都不回退', async t => {
+  const ssh = { type: 'ssh', targetId: 'ssh-dev', name: '开发机', sshHost: 'dev-alias' }
+  const state = { ...baseState(), targets: [ssh] }
+  const view = await openContainer(t, state)
+  const pending = Promise.withResolvers()
+  state.targetReadReply = pending.promise
+  await view.click(view.field('docker-servers-manage'))
+  await view.click(view.field('docker-server-local'))
+  state.targetReadReply = { ok: false }
+  const created = { type: 'docker-local', targetId: 'd', name: '构建', image: 'node:22' }
+  state.targetWriteReply = { ok: true, targetIds: ['d'], targets: [created] }
+  state.sdkRead = () => { throw new Error('暂时无法重读 SDK') }
+  await view.type(view.field('target-name'), created.name)
+  await view.type(view.field('target-image'), created.image)
+  await view.click(view.button('新建目标'))
+  const selected = () => view.host.querySelector('[data-target-id="d"][aria-current="true"]')
+  assert.ok(selected(), '不等无关请求成功即可选中已写入的条目')
+  assert.match(view.text(), /暂时无法重读 SDK/)
+  await view.React.act(async () => pending.resolve({ ok: true, hostPlatform: 'win32', targets: [ssh] }))
+  assert.ok(selected(), '旧请求不能撤销刚保存的行')
+  assert.deepEqual([...view.field('sdk-targetId').options].slice(1).map(item => item.value).sort(), ['d', 'ssh-dev'])
+})
+
+test('首载 SDK 未返回时保存 SSH 连接，最新目标列表仍按 Windows 宿主展示 WSL', async t => {
+  const pending = Promise.withResolvers()
+  const state = { ...baseState(), sdkRead: () => pending.promise, targets: [
+    { targetId: 'c', type: 'wslc', name: '构建', image: 'node' },
+    { targetId: 'w', type: 'wsl-bare', name: '开发', distro: 'Ubuntu' },
+  ] }
+  const view = await openGroup(t, state, 'remote')
+  state.serverEditSelector = () => SSH_SERVER.serverId
+  await view.click(view.field('docker-server-ssh-dev'))
+  await view.type(view.field('docker-server-name'), '改名')
+  await view.click(view.field('docker-server-save'))
+  assert.equal(state.serverWrites.length, 1)
+  await view.React.act(async () => pending.resolve({ ok: true, items: [] }))
+  await view.click(view.field('target-tab-wsl'))
+  assert.match(view.field('target-list').textContent, /开发.*Ubuntu/)
+  await view.click(view.field('target-tab-container'))
+  assert.match(view.field('target-list').textContent, /构建.*WSLC/)
+})
+
+test('切组后迟到的删除结果不会把 WSL 组切回容器表单', async t => {
+  const state = { ...baseState(), targets: [{ type: 'docker-local', targetId: 'd', name: '构建', image: 'node' }] }
+  const view = await openGroup(t, state, 'container')
+  await editTarget(view, '构建')
+  await view.click(view.field('target-remove'))
+  const pending = Promise.withResolvers()
+  state.targetDeleteReply = pending.promise
+  await view.click(view.field('target-confirm-remove'))
+  await view.click(view.field('target-tab-wsl'))
+  state.targets = []
+  await view.React.act(async () => pending.resolve({ ok: true }))
+  assert.equal(view.field('target-editor').hidden, true)
+  assert.ok(view.field('target-distro'))
+  assert.equal(view.field('target-serverId'), null)
+})
+
+test('编辑 WSL 直连保留不在列表中的发行版，取消还原，重选后提交原始用户信息作为基准', async t => {
+  const base = { type: 'wsl-bare', targetId: 'w', name: '开发', distro: 'Debian', user: 'dev' }
+  const view = await openGroup(t, { ...baseState(), targets: [base] }, 'wsl')
+  await editTarget(view, '开发')
+  assert.equal(view.field('target-editor').getAttribute('aria-label'), '编辑WSL 发行版')
+  assert.equal(view.field('target-distro').value, 'Debian')
+  assert.equal(view.field('target-serverId'), null)
+  await view.type(view.field('target-name'), '不保存')
+  await view.select(view.field('target-distro'), 'Ubuntu')
+  await view.click(view.field('target-cancel'))
+  assert.deepEqual(targetWrites(view), [])
+  assert.equal(view.dom.document.activeElement, view.host.querySelector('[data-target-id="w"]'))
+  await editTarget(view, '开发')
+  assert.equal(view.field('target-name').value, '开发')
+  assert.equal(view.field('target-distro').value, 'Debian')
+  await view.select(view.field('target-distro'), 'Ubuntu')
+  await view.click(view.button('保存目标'))
+  assert.deepEqual(targetWrites(view), [{ base, target: { type: 'wsl-bare', name: '开发', distro: 'Ubuntu' } }])
+  assert.equal(view.field('target-editor').hidden, false)
+  assert.equal(view.field('target-distro').value, 'Ubuntu')
+})
+
+test('编辑 WSL Docker 显示已移除的发行版，编辑 WSL 直连空值时不跳到首项', async t => {
+  const view = await openGroup(t, { ...baseState(), targets: [
+    { type: 'docker-wsl', targetId: 'd', name: '开发容器', image: 'node', distro: '已移除' },
+    { type: 'wsl-bare', targetId: 'w', name: '待补齐' },
+  ] }, 'container')
+  await editTarget(view, '开发容器')
+  assert.equal(view.field('target-serverId').value, 'docker-wsl')
+  assert.equal(view.field('target-distro').selectedOptions[0].label, '已移除')
+  await view.click(view.field('target-tab-wsl'))
+  await editTarget(view, '待补齐')
+  assert.equal(view.field('target-distro').value, '')
+  await view.click(view.button('保存目标'))
+  assert.match(view.field('target-form-error').textContent, /发行版/)
+  assert.deepEqual(targetWrites(view), [])
+})
+
+test('编辑远程容器按连接 ID 回填，旧目标只匹配无认证参数的同主机连接', async t => {
+  const server = { ...SSH_SERVER, serverId: 'ssh-key', auth: 'key', username: 'dev', port: 22 }
+  const legacy = { type: 'docker-remote', targetId: 'a', sshHost: 'dev-alias', name: '旧容器', image: 'alpine' }
+  const current = { ...legacy, targetId: 'b', name: '新容器', serverId: 'ssh-key' }
+  const view = await openGroup(t, { ...baseState(), servers: [LOCAL_SERVER, server, SSH_SERVER], targets: [legacy, current] }, 'container')
+  await editTarget(view, '新容器')
+  assert.equal(view.field('target-serverId').value, 'ssh-key')
+  await editTarget(view, '旧容器')
+  assert.equal(view.field('target-serverId').value, 'ssh-dev')
+  await view.click(view.button('保存目标'))
+  assert.deepEqual(targetWrites(view), [{ base: legacy, target: { type: 'docker', serverId: 'ssh-dev', image: 'alpine', name: '旧容器' } }])
+})
+
+test('编辑丢失连接的远程容器不改用本机、同主机认证连接或其他连接，必须重选', async t => {
+  const legacy = { type: 'docker-remote', targetId: 'a', sshHost: 'other', image: 'node', name: '旧连接已删' }
+  const current = { ...legacy, targetId: 'b', sshHost: 'dev-alias', serverId: 'gone', name: '新连接已删' }
+  const state = { ...baseState(), targets: [legacy, current] }
+  state.servers.push({ ...SSH_SERVER, serverId: 'ssh-key', auth: 'key', sshHost: 'other' })
+  const view = await openGroup(t, state, 'container')
+  for (const name of ['旧连接已删', '新连接已删']) {
+    await editTarget(view, name)
+    assert.equal(view.field('target-serverId').value, '')
+    assert.match(view.field('target-serverId').selectedOptions[0].label, /连接.*不可用/)
+    await view.click(view.button('保存目标'))
+    assert.match(view.field('target-form-error').textContent, /容器引擎/)
+    assert.deepEqual(targetWrites(view), [])
+  }
+  await view.select(view.field('target-serverId'), 'wslc')
+  await view.click(view.button('保存目标'))
+  assert.deepEqual(targetWrites(view), [{ base: current, target: { type: 'wslc', image: 'node', name: '新连接已删' } }])
+})
+
+test('编辑远程容器等待目录时不误报连接丢失，目录迟到不得覆盖手选引擎', async t => {
+  const pending = Promise.withResolvers()
+  const base = { type: 'docker-remote', targetId: 'd', name: '构建', image: 'node', sshHost: SSH_SERVER.sshHost }
+  const view = await openGroup(t, { ...baseState(), targets: [base], serverReply: pending.promise }, 'container')
+  await editTarget(view, '构建')
+  const select = view.field('target-serverId')
+  assert.equal(select.value, '')
+  assert.doesNotMatch(select.selectedOptions[0].label, /不可用/)
+  await view.select(select, 'wslc')
+  await view.React.act(async () => pending.resolve({ ok: true, servers: [LOCAL_SERVER, SSH_SERVER] }))
+  assert.equal(select.value, 'wslc')
+  await editTarget(view, '构建')
+  assert.equal(select.value, 'ssh-dev')
+})
+
+test('编辑目标与新建有独立的展开状态及连接反馈，切换主标签清空编辑基准', async t => {
+  const base = { type: 'docker-local', targetId: 'd', name: '构建', image: 'node' }
+  const state = { ...baseState(), targets: [base], probe: () => ({ ok: true, engine: { available: true, version: '28.0', reason: null } }) }
+  const view = await openGroup(t, state, 'container')
+  await editTarget(view, '构建')
+  assert.equal(view.field('target-new').getAttribute('aria-expanded'), 'false')
+  await view.click(view.button('测试连接'))
+  assert.match(view.field('target-editor').textContent, /连接成功/)
+  await view.click(view.field('target-new'))
+  assert.doesNotMatch(view.field('target-editor').textContent, /连接成功/)
+  await editTarget(view, '构建')
+  await view.click(view.button('SDK'))
+  await view.click(view.button('执行目标'))
+  assert.equal(view.field('target-editor').hidden, true)
+  assert.equal(view.button('保存目标'), undefined)
+})
+
+test('编辑被拒绝显示原因并保留输入与原基准，切组或新建后不再提交旧基准', async t => {
+  const base = { type: 'wslc', targetId: 'c', name: '构建', image: 'node' }
+  const state = { ...baseState(), targets: [base] }
+  const view = await openGroup(t, state, 'container')
+  await editTarget(view, '构建')
+  assert.equal(view.field('target-serverId').value, 'wslc')
+  await view.type(view.field('target-image'), 'node:22')
+  for (const [reason, message] of [
+    ['target-conflict', /已变更|已删除/], ['target-duplicate', /已存在|重复/],
+    ['target-options-incompatible', /高级|挂载|端口/], ['invalid', /参数/],
+  ]) {
+    state.editFailure = reason
+    await view.click(view.button('保存目标'))
+    assert.match(view.field('target-form-error').textContent, message)
+    assert.equal(view.field('target-image').value, 'node:22')
+    assert.deepEqual(targetWrites(view).at(-1).base, base)
+    assert.equal(view.field('target-editor').hidden, false)
+  }
+  await view.click(view.field('target-tab-wsl'))
+  assert.equal(view.field('target-editor').hidden, true)
+  assert.equal(view.field('target-form-error'), null)
+  assert.equal(view.button('保存目标'), undefined)
+  await view.click(view.field('target-new'))
+  await view.click(view.button('新建目标'))
+  assert.deepEqual(targetWrites(view).at(-1), { target: { type: 'wsl-bare', distro: 'Ubuntu' } })
+  await view.click(view.field('target-tab-container'))
+  await editTarget(view, '构建')
+  await view.click(view.field('target-new'))
+  assert.equal(view.field('target-image').value, '')
+  await view.type(view.field('target-image'), 'alpine')
+  await view.click(view.button('新建目标'))
+  assert.deepEqual(targetWrites(view).at(-1), { target: { type: 'docker', serverId: 'local', image: 'alpine' } })
+})
+
+test('Windows 本机引擎不依赖 SSH 目录，Docker Desktop 仍用 local 提交', async t => {
+  const view = await openContainer(t, { ...baseState(), serverReply: { ok: false, reason: 'server-not-found' } })
+  const select = view.field('target-serverId')
+  assert.deepEqual([...select.options].slice(1).map(option => [option.value, option.label]), [
+    ['wslc', 'WSLC'], ['local', 'Docker Desktop'], ['docker-wsl', 'WSL Docker'],
+  ])
+  await view.select(select, 'local')
+  await view.type(view.field('target-image'), 'alpine')
+  await view.click(view.button('新建目标'))
+  const saved = view.calls.find(call => call.path === '/targets' && call.method === 'POST')
+  assert.deepEqual(JSON.parse(saved.body).target, { type: 'docker', serverId: 'local', image: 'alpine' })
+  assert.equal(view.calls.some(call => call.path === '/environments'), false)
+})
+
+test('Windows 容器列表与 SDK 环境按引擎和发行版区分同名镜像', async t => {
+  const state = { ...baseState(), targets: [
+    { type: 'wslc', targetId: 'c', image: 'node' },
+    { type: 'docker-local', targetId: 'd', image: 'node' },
+    { type: 'docker-wsl', targetId: 'u', distro: 'Ubuntu', image: 'node' },
+    { type: 'docker-wsl', targetId: 'b', distro: 'Debian', image: 'node' },
+  ] }
+  const view = await openContainer(t, state)
+  const labels = ['运行容器 · WSLC · node', '运行容器 · Docker Desktop · node',
+    '运行容器 · WSL Docker · Ubuntu · node', '运行容器 · WSL Docker · Debian · node']
+  assert.deepEqual([...view.field('target-list').querySelectorAll('[data-target-id]')].map(node => node.textContent), labels)
+  await view.click(view.button('SDK'))
+  const options = [...view.field('sdk-targetId').options].slice(1)
+  assert.deepEqual(options.map(item => item.label), labels)
+  assert.deepEqual(options.map(item => item.value), ['c', 'd', 'u', 'b'])
+})
+
+test('WSL Docker 单独枚举发行版，必须明确选择，保存不带服务器或其他引擎的字段', async t => {
+  const view = await openContainer(t, { ...baseState(), distros: ['Ubuntu', 'Debian'] })
+  const queries = () => view.calls.filter(call => call.path === '/environments').map(call => call.search)
+  assert.deepEqual(queries(), [])
+  await view.select(view.field('target-serverId'), 'docker-wsl')
+  assert.deepEqual(queries(), ['?localOnly=true&section=wsl'])
+  assert.equal(view.field('docker-servers-manage').hidden, true)
+  const distro = view.field('target-distro')
+  assert.equal(distro.tagName, 'SELECT')
+  assert.equal(distro.required, true)
+  assert.equal(distro.value, '')
+  assert.deepEqual([...distro.options].map(item => item.value), ['', 'Ubuntu', 'Debian'])
+  await view.type(view.field('target-name'), ' 构建 ')
+  await view.type(view.field('target-image'), ' alpine ')
+  await view.click(view.button('新建目标'))
+  assert.match(view.field('target-form-error').textContent, /发行版/)
+  assert.equal(view.calls.some(call => call.path === '/targets' && call.method === 'POST'), false)
+  await view.select(distro, 'Debian')
+  await view.click(view.button('新建目标'))
+  const saved = view.calls.find(call => call.path === '/targets' && call.method === 'POST')
+  assert.deepEqual(JSON.parse(saved.body).target, { type: 'docker-wsl', distro: 'Debian', image: 'alpine', name: '构建' })
+  assert.equal(view.field('target-serverId').value, 'docker-wsl')
+  assert.deepEqual(queries(), ['?localOnly=true&section=wsl'])
+})
+
+test('WSL Docker 没有发行版时不可手填或保存，可重读发行版列表', async t => {
+  const state = { ...baseState(), distros: [] }
+  const view = await openContainer(t, state)
+  await view.select(view.field('target-serverId'), 'docker-wsl')
+  assert.equal(view.field('target-distro')?.tagName, 'SELECT')
+  assert.match(view.field('target-distro').textContent, /没有可用发行版/)
+  await view.type(view.field('target-image'), 'alpine')
+  await view.click(view.button('新建目标'))
+  assert.equal(view.calls.some(call => call.path === '/targets' && call.method === 'POST'), false)
+  state.distros = ['Ubuntu']
+  await view.click(view.button('重新读取发行版'))
+  assert.equal(view.field('target-distro').options[1].value, 'Ubuntu')
+  assert.equal(view.field('target-distro').value, '')
+})
+
+test('仅点击才测试当前本机引擎，失败不切换，SSH 不显示本机测试按钮', async t => {
+  const state = { ...baseState(), probe: () => ({ ok: true, engine: { available: false, reason: '服务未启动', version: null } }) }
+  const view = await openContainer(t, state)
+  const select = view.field('target-serverId')
+  const probes = () => view.calls.filter(call => call.path === '/environments' && call.method === 'GET').map(call => call.search)
+  assert.deepEqual(probes(), [])
+  await view.click(view.button('测试连接'))
+  assert.deepEqual(probes(), ['?localOnly=true&engine=docker-local'])
+  assert.match(view.field('target-editor').textContent, /服务未启动/)
+  assert.equal(select.value, 'local')
+  await view.select(select, 'wslc')
+  assert.doesNotMatch(view.field('target-editor').textContent, /服务未启动/)
+  state.probe = () => ({ ok: true, engine: { available: true, reason: null, version: '3.2.1' } })
+  await view.click(view.button('测试连接'))
+  assert.match(view.field('target-editor').textContent, /连接成功.*3\.2\.1/)
+  await view.select(select, 'ssh-dev')
+  assert.equal(view.button('测试连接'), undefined)
+  assert.doesNotMatch(view.field('target-editor').textContent, /连接成功/)
+  assert.deepEqual(probes(), ['?localOnly=true&engine=docker-local', '?localOnly=true&engine=wslc'])
+  assert.deepEqual(state.testWrites, [], '本机引擎不走 SSH 测试')
+})
+
+test('WSL Docker 测试绑定所选发行版，重复点击不重发，旧结果不覆盖新选择', async t => {
+  const old = Promise.withResolvers()
+  const state = { ...baseState(), distros: ['Dev & QA', 'Debian'], probe: () => old.promise }
+  const view = await openContainer(t, state)
+  await view.select(view.field('target-serverId'), 'docker-wsl')
+  const distro = view.field('target-distro')
+  assert.equal(view.button('测试连接')?.disabled, true)
+  await view.select(distro, 'Dev & QA')
+  const first = view.button('测试连接')
+  await view.click(first)
+  assert.equal(first.disabled, true)
+  await view.click(first)
+  await view.select(distro, 'Debian')
+  state.probe = () => ({ ok: true, engine: { available: true, version: '28.0', reason: null } })
+  await view.click(view.button('测试连接'))
+  await view.React.act(async () => old.resolve({ ok: true, engine: { available: false, version: null, reason: '旧版不可达' } }))
+  const queries = view.calls.filter(call => call.path === '/environments').map(call => Object.fromEntries(new URLSearchParams(call.search)))
+  assert.deepEqual(queries, [
+    { localOnly: 'true', section: 'wsl' },
+    { localOnly: 'true', engine: 'docker-wsl', distro: 'Dev & QA' },
+    { localOnly: 'true', engine: 'docker-wsl', distro: 'Debian' },
+  ])
+  assert.match(view.field('target-editor').textContent, /连接成功.*28\.0/)
+  assert.doesNotMatch(view.field('target-editor').textContent, /旧版不可达/)
+  assert.equal(distro.value, 'Debian')
+})
+
+test('连接请求异常时可原地重试，切换引擎后迟到的结果不显示', async t => {
+  const state = { ...baseState(), probe: () => { throw new Error('HTTP 500') } }
+  const view = await openContainer(t, state)
+  await view.click(view.button('测试连接'))
+  assert.match(view.field('target-editor').textContent, /失败.*重试/)
+  const old = Promise.withResolvers()
+  state.probe = () => old.promise
+  await view.click(view.button('测试连接'))
+  await view.select(view.field('target-serverId'), 'wslc')
+  await view.React.act(async () => old.resolve({ ok: true, engine: { available: true, version: '28.0', reason: null } }))
+  assert.doesNotMatch(view.field('target-editor').textContent, /连接成功|失败|测试中/)
+  assert.equal(view.button('测试连接').disabled, false)
+  assert.equal(view.calls.filter(call => call.path === '/environments').length, 2)
+})
+
 test('Windows 将 WSLC 并入运行容器，保留原执行协议', async t => {
   const state = baseState()
   const view = await mount(state)
@@ -183,13 +664,17 @@ test('Windows 将 WSLC 并入运行容器，保留原执行协议', async t => {
 })
 
 for (const hostPlatform of ['linux', 'darwin']) test(`${hostPlatform} 宿主即便探测返回发行版也不显示 WSL`, async t => {
-  const state = { ...baseState(), hostPlatform, targets: [{ type: 'wslc', name: '旧容器', targetId: 'old' }] }
+  const state = { ...baseState(), hostPlatform, targets: [
+    { type: 'wslc', name: '旧容器', targetId: 'old' },
+    { type: 'docker-wsl', name: '旧目标', targetId: 'old-wsl', distro: 'Ubuntu', image: 'node' },
+  ] }
   const view = await mount(state)
   t.after(() => view.dispose())
   assert.equal(view.field('target-tab-wsl'), null, '非 Windows 不显示 WSL 分组页签')
   await view.click(view.field('target-tab-container'))
   assert.deepEqual([...view.field('target-serverId').options].map(item => item.value), ['', 'local', 'ssh-dev'])
-  assert.doesNotMatch(view.text(), /WSL|旧容器/i)
+  assert.equal(view.field('target-serverId').selectedOptions[0].label, '本机 Docker')
+  assert.doesNotMatch(view.text(), /WSL|旧容器|旧目标|Docker Desktop/i)
 })
 
 test('容器组复用 SSH 连接，目标不含运行路径', async t => {
@@ -197,7 +682,7 @@ test('容器组复用 SSH 连接，目标不含运行路径', async t => {
   t.after(() => view.dispose())
   await view.click(view.field('target-tab-container'))
   assert.equal(view.field('target-cwd'), null, '运行路径由运行命令指定，目标表单没有工作目录')
-  assert.deepEqual([...view.field('target-serverId').options].map(item => item.value), ['', 'wslc', 'local', 'ssh-dev'])
+  assert.deepEqual([...view.field('target-serverId').options].map(item => item.value), ['', 'wslc', 'local', 'docker-wsl', 'ssh-dev'])
   await view.select(view.field('target-serverId'), 'ssh-dev')
   await view.click(view.field('target-tab-container'))
   assert.equal(view.field('target-serverId').value, 'ssh-dev')
@@ -215,8 +700,8 @@ test('Docker 服务器按需 GET,下拉显示本机与 SSH 主机,目标提交 s
   await view.click(view.field('target-tab-container'))
   const select = view.field('target-serverId')
   assert.equal(select.tagName, 'SELECT')
-  assert.deepEqual([...select.querySelectorAll('option')].map(option => option.value), ['', 'wslc', 'local', 'ssh-dev'])
-  assert.deepEqual([...select.querySelectorAll('option')].slice(1).map(option => option.textContent), ['WSLC', '本机 Docker', '研发引擎 · SSH dev-alias'])
+  assert.deepEqual([...select.querySelectorAll('option')].map(option => option.value), ['', 'wslc', 'local', 'docker-wsl', 'ssh-dev'])
+  assert.deepEqual([...select.querySelectorAll('option')].slice(1).map(option => option.textContent), ['WSLC', 'Docker Desktop', 'WSL Docker', '研发引擎 · SSH dev-alias'])
   assert.equal(select.value, 'local')
   await view.select(select, 'ssh-dev')
   await view.type(view.field('target-name'), '构建容器')
@@ -363,7 +848,7 @@ test('服务器管理可新增、改名 SSH 主机与删除,且不新增顶层�
   state.serverDeleteReply = null
 
   const firstOptions = [...view.field('target-serverId').querySelectorAll('option')].map(option => option.value)
-  assert.deepEqual(firstOptions, ['', 'wslc', 'local', 'ssh-dev'])
+  assert.deepEqual(firstOptions, ['', 'wslc', 'local', 'docker-wsl', 'ssh-dev'])
 })
 
 test('SSH 连接管理:勾选作为运行目标随保存提交,未勾选不勾,已有环境回显勾选', async t => {

@@ -24,10 +24,18 @@ export function createClientHarness(options = {}) {
     if (url === '/api/tunnel/stop') {
       if (state.stopFailure !== undefined) return { ok: false, status: 400, json: async () => ({ error: state.stopFailure }) }
       payload = { ok: true, ...state.stopResult }
-    } else if (url.startsWith('/api/tunnel/tunnels')) payload = { items: state.rows }
-    else if (url === '/api/tunnel/status') payload = { ui: { aiTools: true, ...state.ui }, total: state.rows.length, lanOrigin: state.lanOrigin }
-    else if (url === '/api/tunnel/ui-settings') payload = { ok: true, ui: { aiTools: true, ...state.ui, ...(init.body === undefined ? {} : JSON.parse(init.body)) } }
-    else if (url.startsWith('/api/tunnel/logs/clear')) payload = { ok: true, cleared: (state.logItems ?? []).length }
+    } else if (url.startsWith('/api/tunnel/tunnels')) {
+      if (init.method === 'GET' && options.listFailure) return { ok: false, status: 503, json: async () => ({ error: options.listFailure }) }
+      payload = { items: state.rows, persistenceWarning: options.persistenceWarning }
+    } else if (url === '/api/tunnel/status') {
+      if (options.statusFailure) return { ok: false, status: 503, json: async () => ({ error: options.statusFailure }) }
+      payload = { ui: { aiTools: true, ...state.ui }, total: state.rows.length, lanOrigin: state.lanOrigin }
+      if (options.statusBarrier) await options.statusBarrier
+    } else if (url === '/api/tunnel/ui-settings') {
+      if (options.saveFailure) return { ok: false, status: 400, json: async () => ({ error: options.saveFailure }) }
+      state.ui = { ...state.ui, ...JSON.parse(init.body) }
+      payload = { ok: true, ui: { aiTools: true, ...state.ui } }
+    } else if (url.startsWith('/api/tunnel/logs/clear')) payload = { ok: true, cleared: (state.logItems ?? []).length }
     else if (url.startsWith('/api/tunnel/logs/')) {
       const id = Number(url.slice('/api/tunnel/logs/'.length))
       const item = (state.logItems ?? []).find((row) => row.id === id)
@@ -123,7 +131,7 @@ export function createClientHarness(options = {}) {
   }
 
   const tools = {
-    createSnapshotRefresh: (refresh) => ({ refresh, dispose() {} }),
+    createSnapshotRefresh: options.createSnapshotRefresh ?? ((refresh) => ({ refresh, dispose() {} })),
     toast: {
       show(text, opts = {}) {
         state.toasts.push({ text, ...opts })

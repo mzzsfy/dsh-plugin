@@ -18,6 +18,7 @@ function loadClient(React, fetchImpl) {
     React,
     document: globalThis.document,
     MutationObserver: globalThis.MutationObserver,
+    AbortSignal,
     fetch: fetchImpl ?? (() => { throw new Error('unexpected fetch') }),
     setTimeout, clearTimeout, setInterval, clearInterval,
     TextDecoder: globalThis.TextDecoder,
@@ -137,7 +138,7 @@ test('单模型识别:每模型单独 POST provider/model/stream,无 targets;res
     send('echo-openai/m1', 'result', { key: 'echo-openai/m1', decision: 'scored', predictionName: 'glm-x', probability: 0.8, top: [], samples: [] })
     await settleOnce(React)
     assert.match(cardOf(container, 'echo-openai/m1').textContent, /最像：glm-x/)
-    assert.equal(rowButton(container, 'm1').textContent, '识别', 'result 到达即解锁')
+    assert.equal(rowButton(container, 'm1').textContent, '重新识别', 'result 到达即解锁')
     assert.equal(container.querySelector('[role="dialog"]').getAttribute('aria-busy'), 'false')
     assert.equal(rowButton(container, 'm1').disabled, false)
     assert.match(rowOf(container, 'm1').textContent, /glm-x \(80%\)/, '上次识别列反显结论')
@@ -158,6 +159,26 @@ test('单模型识别:每模型单独 POST provider/model/stream,无 targets;res
     dom.restore()
     disableAct()
   }
+})
+
+test('在途清空选择后完成不重新选中；空样本进度不标为收到回答', async () => {
+  enableAct()
+  const React = loadReact(), dom = installDom(), calls = [], feeds = new Map()
+  const { fetchImpl, send } = makeFetch({ calls, feeds })
+  try {
+    const { container, root } = await mountModal(React, loadReactDom(), dom, loadClient(React, fetchImpl), fetchImpl)
+    await React.act(async () => { container.querySelector('input[aria-label^="全选"]').click() })
+    await React.act(async () => { rowButton(container, 'm1').click() })
+    send('echo-openai/m1', 'sample', { index: 0, numbers: 0, stopReason: 'error' })
+    await settleOnce(React)
+    assert.match(rowOf(container, 'm1').textContent, /已完成 1\/3 项测试/)
+    await React.act(async () => { [...container.querySelectorAll('button')].find(b => b.textContent === '清空选择').click() })
+    send('echo-openai/m1', 'result', { decision: 'unscorable', samples: [] })
+    await settleOnce(React)
+    assert.equal(container.querySelectorAll('input:checked').length, 0)
+    assert.equal(identifyCalls(calls).length, 1)
+    await teardown(React, root, feeds)
+  } finally { dom.restore(); disableAct() }
 })
 
 test('批次登记互斥:一次点击登记全部所选,勾选与按钮禁用;单流失败只失败该行', async () => {
@@ -193,14 +214,20 @@ test('批次登记互斥:一次点击登记全部所选,勾选与按钮禁用;�
     assert.equal(rowButton(container, 'm2').textContent, '识别中…')
     assert.equal(rowButton(container, 'm2').disabled, true)
     assert.equal(rowOf(container, 'm1').querySelector('input[type="checkbox"]').disabled, true, '检查中行勾选禁用')
-    const batchButton = [...container.querySelectorAll('button')].find((button) => button.textContent.startsWith('识别所选'))
-    assert.equal(batchButton.textContent, '识别所选（0）')
-    assert.equal(batchButton.disabled, true, '全部检查中时批次按钮禁用')
-    assert.equal(container.querySelector('thead input[type="checkbox"]').disabled, true, '可选项为空时全选禁用')
+    const batchAction = () => [...container.querySelectorAll('button')].find(button => /识别所选|补测/.test(button.textContent) && !button.disabled)
+    assert.ok(!batchAction(), '全部检查中时没有可用的付费批量动作')
+    assert.equal(container.querySelector('input[aria-label^="全选 echo-openai"]').disabled, true, '可选项为空时全选禁用')
 
     send('echo-openai/m1', 'result', { key: 'echo-openai/m1', decision: 'scored', predictionName: 'glm-x', probability: 0.5, top: [], samples: [] })
     send('echo-openai/m2', 'challenge', { index: 0, prompt: 'p2', expected: 300 })
     await settleOnce(React)
+    const all = container.querySelector('input[aria-label^="全选 echo-openai"]')
+    assert.equal(all.disabled, false)
+    await React.act(async () => { all.click() })
+    assert.equal(rowOf(container, 'm1').querySelector('input[type="checkbox"]').checked, false)
+    assert.equal(rowOf(container, 'm2').querySelector('input[type="checkbox"]').checked, true, '取消全选不动仍在识别的行')
+    await React.act(async () => { all.click() })
+    assert.ok(!batchAction(), '另一项尚在途，不能让已完成项成为默认付费目标')
     const m2Feed = feeds.get('echo-openai/m2').at(-1)
     m2Feed.error(new Error('boom'))
     await settleOnce(React)
@@ -309,7 +336,7 @@ test('全部终态后下次点击才清旧卡:done 无结果仅该行失败;批�
     assert.equal(remaining.length, 1, '全部终态后下次点击清掉全部旧卡,只留新卡')
     assert.ok(remaining[0].textContent.includes('echo-openai/m1'))
     assert.match(remaining[0].textContent, /生成中/)
-    assert.equal(rowButton(container, 'm2').textContent, '识别', '未参与的模型行不受影响')
+    assert.equal(rowButton(container, 'm2').textContent, '重新识别', '未参与的模型行不受影响')
     await teardown(React, root, feeds)
   } finally {
     dom.restore()

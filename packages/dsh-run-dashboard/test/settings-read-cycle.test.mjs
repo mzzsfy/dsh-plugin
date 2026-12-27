@@ -35,8 +35,7 @@ const baseConfig = () => config('c1', 1000, {
   targetId: 't1',
   options: { cwd: null, env: {} },
   hidden: false,
-  build: null,
-  beforeRun: [],
+  hooks: [],
 })
 
 // /scan 投影的 configs:字段形状与 routes.mjs 透出的 snapshotOf 产物一致,

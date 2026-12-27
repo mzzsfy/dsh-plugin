@@ -1,4 +1,4 @@
-// 拖动排序的纯函数层(需求 §2「拖动的落点取值」L40-L49、可拖动行清单 L412、拖动阈值 L397)。
+// 拖动排序的纯函数层(需求 §2「拖动的落点取值」L40-L49、可拖动行清单 L412)。
 // 只算「这次松手会写出什么」,不碰 DOM、不发请求、不改入参;
 // 分组归属、配置排序和零成员分组键随 /configs/order 在同一次事务里提交。
 //
@@ -18,21 +18,6 @@ import {
   spreadInsideGroup,
   unitsAreSpaced,
 } from '../lib/order.mjs'
-
-// 拖动阈值(L397:离开按下点超过一个位移量即进入拖动,数值这里固定为 4px)。
-// 只认位移,不认按住时长;跨过之后 dragging 置 true,不再因位移回落到阈值以内而退回点击。
-export const DRAG_THRESHOLD_PX = 4
-
-// 指针累计位移(只认位移,不认按住时长);跨过阈值后 dragging 置 true,不再退回。
-export function dragTravelOf({ last, current, distance = 0 }) {
-  return distance + Math.hypot((current?.x ?? 0) - (last?.x ?? 0), (current?.y ?? 0) - (last?.y ?? 0))
-}
-
-// 是否进入拖动:累计位移超过阈值才进入;已进入则保持。
-export function dragEnteredOf({ distance = 0, dragging = false, threshold = DRAG_THRESHOLD_PX }) {
-  if (dragging === true) return true
-  return distance > threshold
-}
 
 // 可拖动行判定(需求 L412 封闭清单):
 //   可拖:无记录的配置行、有记录的配置行(含运行中)、隐藏配置的行;

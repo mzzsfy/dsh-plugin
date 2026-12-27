@@ -9,9 +9,17 @@ const TREND_QUOTE_MAX_AGE_MS = 60 * 1000
 // 适配器未声明延迟但带报价时间时, 按时差派生 delayKind; 缺时间戳保持 unknown 不编造。
 // 非交易时段(休市/午休/未开盘)报价停在最后成交那一刻, 时差是"多久没新数据"而不是"数据延迟", 单独标 closed 交给界面报时间点。
 export function deriveDelay(quote, now, trading = true) {
-  if (quote.delayKind !== 'unknown' || !quote.quoteAt) return quote
-  const lagSeconds = Math.max(0, Math.round((now() - Date.parse(quote.quoteAt)) / 1000))
-  if (!Number.isFinite(lagSeconds)) return quote
+  if (!quote.quoteAt) return quote
+  const lag = now() - Date.parse(quote.quoteAt)
+  // 未来时刻不能作为防倒序基准，更不能在本地时钟追上后自动变成实时价。
+  if (!Number.isFinite(lag) || lag < 0) {
+    quote.quoteAt = null
+    quote.delayKind = 'unknown'
+    quote.delaySeconds = null
+    return quote
+  }
+  if (quote.delayKind !== 'unknown') return quote
+  const lagSeconds = Math.round(lag / 1000)
   if (lagSeconds <= REALTIME_WINDOW_SECONDS) { quote.delayKind = 'realtime'; return quote }
   if (!trading) { quote.delayKind = 'closed'; quote.delaySeconds = null; return quote }
   quote.delayKind = 'delayed'; quote.delaySeconds = lagSeconds

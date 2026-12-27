@@ -6,8 +6,8 @@
 // HTTP 形态(具名 exact 路由 + 跨源守卫 + 业务异常归一 400)照 dsh-maintain。
 
 import { homedir, tmpdir } from 'node:os'
-import { KINDS, resolveConfig, coerceServiceable, assertServiceableConfig, normalizeConfigPaths, normalizeWin32Path } from './config.mjs'
-import { candidateExists, detectCandidates, resolveEntryPath } from './resolve.mjs'
+import { KINDS, resolveConfig, coerceServiceable, assertServiceableConfig, normalizeConfigPaths } from './config.mjs'
+import { candidateExists, detectCandidates, listShellsOf } from './resolve.mjs'
 import { requestShellRefresh } from './executor.mjs'
 import { mountRoutes } from './api.mjs'
 
@@ -32,26 +32,6 @@ function assertWritablePatch(patch) {
   if (!Array.isArray(patch.deny)) throw new Error('deny 必须是字符串数组')
   const badRule = patch.deny.find((rule) => typeof rule !== 'string')
   if (badRule !== undefined) throw new Error(`deny 必须是字符串数组,非法条目类型: ${typeof badRule}`)
-}
-
-/** 会话可见清单:条目 + 解析后的真实路径与可用性(与主行 listShells 同构)。 */
-function listShellsOf(section) {
-  return {
-    default: section.default,
-    shells: section.shells.map((entry) => {
-      const resolved = normalizeWin32Path(resolveEntryPath(entry, candidateExists))
-      return {
-        id: entry.id,
-        kind: entry.kind,
-        args: entry.args,
-        path: resolved,
-        available: resolved !== undefined,
-        login: entry.login === true,
-        distro: entry.distro ?? '',
-        env: entry.env ?? {},
-      }
-    }),
-  }
 }
 
 /**

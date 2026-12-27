@@ -82,7 +82,7 @@ test('ACC-HOST-02 卸载时准备中的记录也删除(building)', async (t) => 
   await mkdir(dataDir, { recursive: true })
   // 带一个不会退出的 build 准备步骤(账本形态与 life09 夹具一致),让记录停在 building
   const configs = [
-    { configId: 'c-build', label: 'build', command: process.execPath, args: ['-e', 'setInterval(()=>{},1000)'], build: { command: process.execPath, args: ['-e', 'setInterval(()=>{},1000)'] }, options: { cwd: workspace, env: {} }, order: 0, group: null, hidden: false },
+    { configId: 'c-build', label: 'build', command: process.execPath, args: ['-e', 'setInterval(()=>{},1000)'], hooks: [{ kind:'build', command: process.execPath, args: ['-e', 'setInterval(()=>{},1000)'] }], options: { cwd: workspace, env: {} }, order: 0, group: null, hidden: false },
   ]
   const childExit = Promise.withResolvers()
   const child = { stdin: undefined, stdout: undefined, stderr: undefined, done: childExit.promise, terminate() { childExit.resolve({ exitCode: 0, signal: null }) }, waitForExit: async () => childExit.promise.then(() => true) }

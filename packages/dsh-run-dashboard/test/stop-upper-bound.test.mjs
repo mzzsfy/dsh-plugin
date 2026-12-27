@@ -17,7 +17,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
-import { ERR, REUSED_DETAIL, STOP_BLOCK_BOUND_MS, STOP_OUTCOME, createService } from '../src/lib/service.mjs'
+import { ERR, STOP_BLOCK_BOUND_MS, STOP_OUTCOME, createService } from '../src/lib/service.mjs'
 import { createSettingsStore } from '../src/lib/settings.mjs'
 import { createWorkspaceStore } from '../src/lib/workspace.mjs'
 
@@ -227,23 +227,21 @@ test('阻塞期间记录被别的路径推进成已确认终态:返回 stopped �
   }
 })
 
-test('到期那一刻记录正被新的运行复用(准备态):返回 alreadyStopped,reason 取复用态并带 detail', async () => {
+test('到期前配置已开始新一轮准备，旧停止回执不携带新记录信息', async () => {
   const fx = await makeService()
   try {
     const runId = await startStuck(fx.service, fx.workspace)
     const pending = fx.service.stop({ runId })
     await waitStopping(fx.service, runId)
-    // 被新的一次运行复用的样子:记录停在准备态四值之一。这里取重启准备段 restarting,
-    // 顺带守住「restartTransaction 只认 restarting+preparing 这一种组合」的契约
-    fx.service.store.update(runId, { state: 'restarting', queued: true, restartTransaction: 'preparing' })
+    fx.service.store.replaceInstance(runId, 'successor')
+    fx.service.store.update('successor', { state: 'restarting', queued: true, restartTransaction: 'preparing' })
     const verdict = await pending
     assertVerdict(verdict, {
       outcome: STOP_OUTCOME.ALREADY_STOPPED,
-      reason: 'restarting',
-      state: 'restarting',
-      detail: REUSED_DETAIL,
+      reason: 'not-found',
+      state: null,
     })
-    assert.equal(verdict.detail, '记录已被新的一次运行复用')
+    assert.equal(fx.service.recordOf('successor').restartTransaction, 'preparing')
   } finally {
     fx.stuck.release()
     await fx.service.shutdown()

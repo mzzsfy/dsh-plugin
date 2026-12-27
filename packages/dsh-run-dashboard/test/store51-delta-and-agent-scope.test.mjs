@@ -12,11 +12,10 @@ import { createConfigEditor } from '../src/lib/config-editor.mjs'
 import { createWorkspaceStore } from '../src/lib/workspace.mjs'
 import { createService } from '../src/lib/service.mjs'
 
-const MIGRATED = { sourceFingerprint: null, completedAt: '2026-01-01T00:00:00.000Z', globalIds: [] }
 const ledgerOf = (configs) => ({
   version: 1,
   txn: { seq: 1, state: 'committed', tasksDigest: 'd', configsDigest: 'd' },
-  migration: MIGRATED, retiredIds: [], groups: [], configs,
+  retiredIds: [], groups: [], configs,
 })
 const diskConfig = (configId, label, args = []) => ({
   configId, label, task: { taskLabel: label, command: 'echo', args }, order: 0,

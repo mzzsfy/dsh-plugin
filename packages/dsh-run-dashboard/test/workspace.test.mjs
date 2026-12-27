@@ -17,7 +17,6 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { createWorkspaceStore } from '../src/lib/workspace.mjs'
 import { createSettingsStore } from '../src/lib/settings.mjs'
 
-const settingsOk = () => ({ ok: true, settings: { targets: [{ targetId: 't1', type: 'local', sdkId: 's1', name: '本机' }], sdks: [{ sdkId: 's1', type: 'node' }] } })
 
 // 每个用例自带超时:挂起要变成一条失败,不能把整个测试进程拖住
 const withTimeout = (promise, ms = 5000) =>
@@ -27,9 +26,6 @@ const withTimeout = (promise, ms = 5000) =>
       throw new Error(`超时 ${ms}ms`)
     }),
   ])
-
-// 已迁移的账本:带可信迁移记录(sourceFingerprint 非 null、globalIds 为空),读写都不触发迁移
-const migratedRecord = { sourceFingerprint: null, completedAt: '2026-01-01T00:00:00.000Z', globalIds: [] }
 
 // 磁盘上的 r24 形态账本(r24 L126:任务字段只在 configs[].task 副本里)
 const supplementText = (configs, extra = {}) =>
@@ -57,19 +53,14 @@ const diskConfig = (over = {}) => ({
   ...over,
 })
 
-const withWorkspace = async (fn, { tasks, supplement, legacy } = {}) => {
+const withWorkspace = async (fn, { tasks, supplement } = {}) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-ws-'))
   const workspace = join(dir, 'ws')
   await mkdir(join(workspace, '.vscode'), { recursive: true })
   if (tasks !== undefined) await writeFile(join(workspace, '.vscode', 'tasks.json'), tasks, 'utf8')
   if (supplement !== undefined) await writeFile(join(workspace, '.vscode', 'dsh-tasks.json'), supplement, 'utf8')
-  if (legacy !== undefined) {
-    await mkdir(join(workspace, '.dsh', 'run'), { recursive: true })
-    await writeFile(join(workspace, '.dsh', 'run', 'configs.json'), legacy, 'utf8')
-  }
-  // 与生产同形:全局设置用真实存储实例(迁移的第三步靠它补建目标与 SDK,且与设置页共享同一把写锁)
   const settingsStore = createSettingsStore({ dataDir: join(dir, 'data') })
-  const store = createWorkspaceStore({ dataDir: join(dir, 'data'), settingsStore, settings: async () => settingsOk(), orphanIds: () => new Set() })
+  const store = createWorkspaceStore({ settingsStore })
   try {
     return await fn({ store, workspace, dir })
   } finally {
@@ -87,7 +78,7 @@ test('读取:普通读取给出平铺配置、任务副本与 revision,不做任
       assert.equal(config.command, 'node')
       assert.deepEqual(config.args, ['server.js'])
       assert.equal(config.taskLabel, '服务')
-      // 配置已在账本里,读取既不迁移也不改任务文件
+      // 读取不改任务文件。
       assert.equal(await readFile(join(workspace, '.vscode', 'tasks.json'), 'utf8'), tasksText([{ label: '服务', type: 'process', command: 'node', args: ['server.js'] }]))
     },
     { tasks: tasksText([{ label: '服务', type: 'process', command: 'node', args: ['server.js'] }]), supplement: supplementText([diskConfig()]) },
@@ -173,9 +164,8 @@ test('写锁:不同工作区的写入互不阻塞', async () => {
     return workspace
   }
   const [wsA, wsB] = [await mk('a'), await mk('b')]
-  // 与生产同形:全局设置用真实存储实例(迁移的第三步靠它补建目标与 SDK,且与设置页共享同一把写锁)
   const settingsStore = createSettingsStore({ dataDir: join(dir, 'data') })
-  const store = createWorkspaceStore({ dataDir: join(dir, 'data'), settingsStore, settings: async () => settingsOk(), orphanIds: () => new Set() })
+  const store = createWorkspaceStore({ settingsStore })
   try {
     // 两个写回调都拿到锁才放行；超时仅用于在错误地串行化时解除死锁。
     const entered = new Set()
@@ -392,40 +382,16 @@ test('scan 严格两组读取:每次尝试恰好读两次补充文件与两次�
   )
 })
 
-test('迁移:旧文件在而账本为空时,首次读访问即完成迁移(r24 L251)', async () => {
-  const legacy = `{"version":"1","configurations":[{"id":"api","label":"API","name":"API","run":{"shellCommand":"node server.js"}}]}`
+test('已有配置首次读不补写，提交时事务序号只增长一次', async () => {
   await withWorkspace(
     async ({ store, workspace }) => {
       const read = await withTimeout(store.read(workspace))
       assert.equal(read.ok, true, JSON.stringify(read))
-      assert.equal(read.migrated, true, '首次读访问就把迁移做完')
-      assert.deepEqual(read.configs.map((item) => item.configId), ['api'], '旧配置变成了账本里的配置')
-      assert.equal(read.configs[0].command, 'node server.js', 'shellCommand 原样作为命令行')
-      const disk = JSON.parse(await readFile(join(workspace, '.vscode', 'dsh-tasks.json'), 'utf8'))
-      assert.equal(typeof disk.migration.sourceFingerprint, 'string', '留下了源指纹')
-      assert.deepEqual(disk.migration.globalIds, [])
-    },
-    { tasks: tasksText([]), supplement: supplementText([]), legacy },
-  )
-})
-
-test('迁移:旧文件不存在而账本已有配置时,首次读访问补一条 sourceFingerprint:null 的记录并填 txn', async () => {
-  await withWorkspace(
-    async ({ store, workspace }) => {
-      const read = await withTimeout(store.read(workspace))
-      assert.equal(read.ok, true, JSON.stringify(read))
-      // 账本非空 + 旧文件不在 + 没有记录:迁移走「补一条 sourceFingerprint:null 的记录」
-      assert.equal(read.migrated, true, '首次读访问补记录并填 txn')
-      assert.equal(read.needsMigrationRecord, false, '补完之后不再是待补状态')
-      // 补记录是一次账本事务,锁内完成;之后的写入不再重复增长
+      assert.equal(read.revision, 4)
       const written = await store.write(workspace, async (loaded) => ({ ok: true, ledger: loaded.ledger }))
       assert.equal(written.ok, true, JSON.stringify(written))
       const disk = JSON.parse(await readFile(join(workspace, '.vscode', 'dsh-tasks.json'), 'utf8'))
-      assert.equal(disk.migration.sourceFingerprint, null)
-      assert.equal(typeof disk.migration.completedAt, 'string')
-      assert.deepEqual(disk.migration.globalIds, [])
-      // 补迁移记录是一次账本事务:seq 只增长一次,四键齐全
-      assert.ok(disk.txn.seq >= 5, 'seq 递增')
+      assert.equal(disk.txn.seq, 5)
       assert.equal(disk.txn.state, 'committed')
       assert.equal(typeof disk.txn.tasksDigest, 'string')
       assert.equal(typeof disk.txn.configsDigest, 'string')
@@ -433,12 +399,7 @@ test('迁移:旧文件不存在而账本已有配置时,首次读访问补一条
     },
     {
       tasks: tasksText([{ label: '服务', type: 'process', command: 'node', args: ['server.js'] }]),
-      supplement: (() => {
-        const text = supplementText([diskConfig()])
-        const value = JSON.parse(text)
-        delete value.migration
-        return `${JSON.stringify(value, null, 2)}\n`
-      })(),
+      supplement: supplementText([diskConfig()]),
     },
   )
 })

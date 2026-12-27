@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { setupCommonTools, __test } from '../src/host.js'
 
-function context(name = '@mzzsfy/a', connection = undefined, options = {}) {
+function context(name = '@mzzsfy/a', options = {}) {
   const cleanups = [], upgrades = new Map()
   return {
     fiber: { entry: { options: { name } } },
@@ -15,7 +15,6 @@ function context(name = '@mzzsfy/a', connection = undefined, options = {}) {
       },
     },
     upgrades,
-    get(service) { return service === 'connection' ? connection : undefined },
     effect(fn) {
       if (options.failEffect) throw new Error('planned effect failure')
       cleanups.push(fn())
@@ -27,7 +26,7 @@ function isolate(t) {
   delete globalThis.__dshCommonTools
   const contexts = []
   t.after(() => { for (const ctx of contexts) ctx.dispose(); delete globalThis.__dshCommonTools })
-  return (name, connection, options) => { const ctx = context(name, connection, options); contexts.push(ctx); return ctx }
+  return (name, options) => { const ctx = context(name, options); contexts.push(ctx); return ctx }
 }
 
 test('Given 同插件多实例 When 一个卸载 Then 另一实例仍可发布且最后卸载清路由', t => {
@@ -100,45 +99,6 @@ test('Given 缺失身份或非法listener When setup或订阅 Then 明确拒绝'
   assert.throws(() => tools.onPresence(null), /listener/)
 })
 
-function fakeSocket() {
-  const socket = { written: '', destroyed: false, write(text) { socket.written += text }, destroy() { socket.destroyed = true } }
-  return socket
-}
-
-test('Given 宿主拒绝升级 When 连总线 Then 直接断开不建连', t => {
-  const ctx = isolate(t)
-  const host = ctx('@mzzsfy/a', { requestRejection: () => 401 })
-  setupCommonTools(host)
-  const route = [...host.upgrades.values()].find((item) => item.path === '/api/bus/ws')
-  const socket = fakeSocket()
-  route.handler({ headers: {} }, socket, {})
-  assert.equal(socket.destroyed, true)
-  assert.match(socket.written, /^HTTP\/1\.1 401/)
-})
-
-test('Given 闸门抛错 When 连总线 Then 按拒绝处理', t => {
-  const ctx = isolate(t)
-  const host = ctx('@mzzsfy/a', { requestRejection: () => { throw new Error('boom') } })
-  setupCommonTools(host)
-  const route = [...host.upgrades.values()].find((item) => item.path === '/api/bus/ws')
-  const socket = fakeSocket()
-  route.handler({ headers: {} }, socket, {})
-  assert.equal(socket.destroyed, true)
-  assert.match(socket.written, /^HTTP\/1\.1 403/)
-})
-
-test('Given 宿主放行 When 连总线 Then 交给 websocket 升级而不断开', t => {
-  const ctx = isolate(t)
-  const host = ctx('@mzzsfy/a', { requestRejection: () => undefined })
-  setupCommonTools(host)
-  const route = [...host.upgrades.values()].find((item) => item.path === '/api/bus/ws')
-  const socket = fakeSocket()
-  // 非真实 socket:ws 在升级握手处抛错,只要没被闸门提前 destroy 即算放行
-  try { route.handler({ headers: {} }, socket, {}) } catch { /* 交给 ws 后必然失败 */ }
-  assert.equal(socket.destroyed, false)
-  assert.equal(socket.written, '')
-})
-
 test('Given Origin 与 Host 仅大小写不同 When 判定发布资格 Then 同源放行', () => {
   const cases = [
     ['http://EXAMPLE.com', 'example.com'],
@@ -158,7 +118,7 @@ test('Given 跨源、非法 Origin 或 Host 缺失 When 判定发布资格 Then 
 })
 
 test('Given 生命周期 effect 抛错 When setup Then 清理本调用并拆除新建传输', t => {
-  const ctx = isolate(t), host = ctx('@mzzsfy/a', undefined, { failEffect: true })
+  const ctx = isolate(t), host = ctx('@mzzsfy/a', { failEffect: true })
   assert.throws(() => setupCommonTools(host), /planned effect failure/)
   const reg = globalThis.__dshCommonTools
   assert.equal(reg.callers.size, 0, '失败调用者 token 已回滚')
@@ -169,7 +129,7 @@ test('Given 生命周期 effect 抛错 When setup Then 清理本调用并拆除�
 test('Given 高版本接管创建传输失败 When 同版本再装 Then 回滚死传输且可重建', t => {
   const ctx = isolate(t)
   const oldCtx = ctx()
-  const failedCtx = ctx('@mzzsfy/b', undefined, { failUpgrade: true })
+  const failedCtx = ctx('@mzzsfy/b', { failUpgrade: true })
   const retryCtx = ctx('@mzzsfy/c')
   const old = __test.install(oldCtx, '1.0.0')
   old.publish('before')

@@ -358,12 +358,6 @@ export async function lineNumberOfByte(file, byte) {
 
 const unreadable = (detail) => ({ ok: false, reason: 'log/unreadable', detail: detail ?? 'file-missing' })
 
-// 窗口起点那一格:windowStart 恰好落在行首时行号按它自己算
-async function windowStartOf(handle, windowStart) {
-  const line = windowStart <= 0 ? 1 : (await countNewlines(handle, 0, windowStart)) + 1
-  return { byte: windowStart, line }
-}
-
 // 源字节数不超过解码后的文本字节数,另留每行一个 LF 和切口处的完整码点。
 const pageSpan = (limitBytes, limitLines) => limitBytes + limitLines + MAX_CODE_POINT_BYTES
 
@@ -411,12 +405,11 @@ async function tailPageFrom(handle, at, { limitLines, limitBytes, lastLine, floo
 }
 
 // 从行首或末行的续读切口往后取。满页时不为后续换行建行对象。
-async function headPageFrom(handle, fromAbs, at, { limitLines, limitBytes, fragmentEnd }) {
+async function headPageFrom(handle, fromAbs, at, { limitLines, limitBytes, fragmentEnd, firstLine }) {
   const end = Math.min(at, fromAbs + pageSpan(limitBytes, limitLines))
   const read = await readExact(handle, fromAbs, end)
   if (read.ok === false) return unreadable('read-failed')
   const buffer = read.buffer
-  const firstLine = await lineNumberOfByteAt(handle, fromAbs)
   const lines = []
   const truncated = []
   let used = 0
@@ -459,17 +452,17 @@ async function isPageCut(handle, from, end, limitBytes) {
 }
 
 // 向后跟随:从 afterByte 起往后取一页。第 12 节第 3 组,判定见下面的注释。
-export async function readAfterByte(file, { afterByte, limitLines = DEFAULT_FOLLOW_LINES, at, windowStart = 0, limitBytes = PAGE_BYTE_BUDGET, handle: given } = {}) {
+export async function readAfterByte(file, { afterByte, limitLines = DEFAULT_FOLLOW_LINES, at, knownLines, windowStart = 0, limitBytes = PAGE_BYTE_BUDGET, handle: given } = {}) {
   const opened = await acquireLog(file, given)
   if (opened.ok === false) return unreadable(opened.detail)
   const { handle, owned } = opened
   try {
     const lossy = afterByte < windowStart
     const from = lossy ? Math.max(0, windowStart) : Math.max(0, afterByte)
-    const gap = lossy ? await windowStartOf(handle, from) : null
+    const gap = lossy ? { byte: from, line: await lineNumberOfByteAt(handle, from, at, knownLines) } : null
     // 起点恰在文件末尾或末尾之后:空页。firstLine 取末行行号加一,空文件取 1
     if (from >= at) {
-      const { totalLines } = await measureLog(handle, at)
+      const totalLines = knownLines ?? (await measureLog(handle, at)).totalLines
       return { ok: true, lines: [], firstLine: totalLines + 1, firstLineByte: at, nextByte: at, atEnd: true, lossy, truncated: [], windowStart: gap }
     }
     // 普通半行顺延到下一行首;后面没有真实行首时直接从切口续读。
@@ -481,7 +474,9 @@ export async function readAfterByte(file, { afterByte, limitLines = DEFAULT_FOLL
       if (end + 1 < at && (lossy || !(await isPageCut(handle, from, end, limitBytes)))) start = end + 1
       else fragmentEnd = end
     }
-    const page = await headPageFrom(handle, start, at, { limitLines: Math.min(limitLines, MAX_LIMIT_LINES), limitBytes, fragmentEnd })
+    // 有缺口时已知窗口起点行，至多顺延一行。
+    const firstLine = gap ? gap.line + Number(start !== from) : await lineNumberOfByteAt(handle, start, at, knownLines)
+    const page = await headPageFrom(handle, start, at, { limitLines: Math.min(limitLines, MAX_LIMIT_LINES), limitBytes, fragmentEnd, firstLine })
     if (page.ok === false) return page
     return { ...page, atEnd: page.nextByte >= at, lossy, windowStart: gap }
   } finally {
@@ -494,12 +489,12 @@ export async function readAfterByte(file, { afterByte, limitLines = DEFAULT_FOLL
  * 恒读磁盘、不受保留窗口影响。行数不足 limitLines 是正常的(atEnd 仍为真,只是更早没有行了);
  * 末尾那一行自己被预算截短时 atEnd 为假,带 afterByte 续读能把这一行读完。
  */
-export async function readTailPage(file, { limitLines = DEFAULT_LIMIT_LINES, at, limitBytes = PAGE_BYTE_BUDGET, handle: given } = {}) {
+export async function readTailPage(file, { limitLines = DEFAULT_LIMIT_LINES, at, knownLines, limitBytes = PAGE_BYTE_BUDGET, handle: given } = {}) {
   const opened = await acquireLog(file, given)
   if (opened.ok === false) return unreadable(opened.detail)
   const { handle, owned } = opened
   try {
-    const { totalLines } = await measureLog(handle, at)
+    const totalLines = knownLines ?? (await measureLog(handle, at)).totalLines
     if (at === 0) {
       return { ok: true, lines: [], firstLine: 1, firstLineByte: 0, nextByte: 0, atEnd: true, lossy: false, truncated: [], windowStart: null, totalLines: 0, totalBytes: 0 }
     }
@@ -563,7 +558,7 @@ async function isLineStart(handle, byte) {
  *   - 本页有行被单页字节预算截短:atEnd 为假,要续读这一行。
  * 其余情况 atEnd 为假,调用方按本页首行行号继续往前翻。
  */
-export async function readBeforeLinePage(file, { beforeLine, limitLines = DEFAULT_PAGE_LINES, at, windowStart = 0, windowLine = 1, limitBytes = PAGE_BYTE_BUDGET, handle: given } = {}) {
+export async function readBeforeLinePage(file, { beforeLine, limitLines = DEFAULT_PAGE_LINES, at, knownLines, windowStart = 0, windowLine = 1, limitBytes = PAGE_BYTE_BUDGET, handle: given } = {}) {
   if (limitLines < 1) return unreadable('bad-limit')
   const lossyOf = (on) => (on && windowStart > 0 ? { byte: windowStart, line: windowLine } : null)
   if (beforeLine <= 1) {
@@ -591,7 +586,7 @@ export async function readBeforeLinePage(file, { beforeLine, limitLines = DEFAUL
   try {
     // 块尾是第 beforeLine 行的行首:本页取它之前最多 limitLines 行。
     // 游标指向「末行之后」或更远时块尾就是文件末尾;越界那部分不产生额外行
-    const totalLinesHere = (await measureLog(handle, at)).totalLines
+    const totalLinesHere = knownLines ?? (await measureLog(handle, at)).totalLines
     const endStart = beforeLine > totalLinesHere ? at : await lineStartAt(handle, at, beforeLine, totalLinesHere)
     if (windowStart > 0 && endStart <= windowStart) {
       // 整页都早于窗口起点:空页 + 缺口
@@ -615,7 +610,12 @@ export async function readBeforeLinePage(file, { beforeLine, limitLines = DEFAUL
   }
 }
 
-async function lineNumberOfByteAt(handle, byte) {
+async function lineNumberOfByteAt(handle, byte, at, knownLines) {
   if (byte <= 0) return 1
+  // 已量过同一写入上界时从较近的一端数。末字节即使是 LF，也只终结末行，不另起一行。
+  if (knownLines != null && byte > at - byte) {
+    if (byte >= at) return knownLines + Number(await isLineStart(handle, at))
+    return knownLines - await countNewlines(handle, byte, at - 1)
+  }
   return (await countNewlines(handle, 0, byte)) + 1
 }

@@ -126,6 +126,16 @@ test('Given 两条隧道运行中 When 点击底部停止 Then 调 POST /api/tun
   assert.equal(harness.renderBottom(), null, '全部停用后底部条必须消失')
 })
 
+test('TUN-05 运行期停止但未持久化，底栏提示重启风险', async () => {
+  const h = createClientHarness({
+    rows: [{ name: 'app', targetPort: 8090, entry: 'path', enabled: true }],
+    stopResult: { stopped: 1, total: 1, persistenceWarning: '写盘失败，重启可能重新开放' },
+  })
+  await findByClass(await renderedBottom(h), 'tu-bottom__stop').props.onClick()
+  assert.match(h.state.toasts[0].text, /已停止.*写盘失败.*重启/)
+  assert.notEqual(h.state.toasts[0].kind, 'ok')
+})
+
 test('Given 停止全部失败 When 点击底部停止 Then 提示错误且按钮回到可重试', async () => {
   const harness = createClientHarness({
     rows: [{ name: 'app', targetPort: 8090, entry: 'path', enabled: true }],

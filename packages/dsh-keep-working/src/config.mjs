@@ -17,8 +17,8 @@ const fields = {
   freshMs: { default: HOUR_MS, max: 7 * 24 * HOUR_MS, panel: true },
   resumeGoals: { default: true },
   resumePausedGoals: { default: true, panel: true },
-  /** 连续零产出上限:所有会话连续零产出到顶后停止自动继续投递。 */
-  maxGoalFailures: { default: 3, min: 1, integer: true, panel: true },
+  /** 限制连续自动恢复次数，不计首次请求。 */
+  maxGoalFailures: { default: 4, min: 1, max: Number.MAX_SAFE_INTEGER, integer: true, panel: true },
   resumeSilentTurns: { default: true, panel: true },
   pauseWhenOffline: { default: true, panel: true },
   offlineCheckMs: { default: 15_000, min: 1_000, max: 2 ** 31 - 1 },
@@ -74,7 +74,7 @@ function unwrap(entry) {
   return out
 }
 
-/** 读取时容错:负值回落默认,非负值按范围截断,不改变旧配置的小数。 */
+/** 读取时容错:负值回落默认,非负值按范围截断。 */
 export function resolveConfig(input, overrides) {
   const values = { ...unwrap(input), ...unwrap(overrides) }
   const resolved = { ...DEFAULTS }
@@ -83,7 +83,9 @@ export function resolveConfig(input, overrides) {
     if (typeof value !== typeof field.default) continue
     if (typeof value === 'number') {
       if (!Number.isFinite(value) || value < 0) continue
-      resolved[key] = Math.min(field.max ?? Infinity, Math.max(field.min ?? 0, value))
+      // 旧条目可能写入小数，恢复上限按实际允许的整次投递数下发。
+      const bounded = Math.min(field.max ?? Infinity, Math.max(field.min ?? 0, value))
+      resolved[key] = key === 'maxGoalFailures' ? Math.ceil(bounded) : bounded
     } else if (typeof value === 'string') {
       if (value.trim()) resolved[key] = key === 'retryableErrorPatterns' ? value.trim() : value
     } else {

@@ -6,7 +6,7 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, readFileSync, readdirSync, existsSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync, readdirSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -566,4 +566,91 @@ test('打开空目录得到空存储,不报错', async () => {
   const storage = await openUsageStorage(root)
   assert.equal(storage.buckets.size, 0)
   assert.equal(storage.cursor.get(), undefined)
+})
+
+test('分片落盘失败:内存行保留、不重放增量,下轮重试落盘', async () => {
+  const root = freshRoot()
+  const store = makeStore({ root })
+  await store.readyPromise()
+  const errors = []
+  store.onFlushError = (error) => errors.push(error)
+  const buckets = store.storage.buckets
+  const realFlush = buckets.flush.bind(buckets)
+  let failing = true
+  buckets.flush = async () => {
+    if (failing) throw new Error('simulated flush failure')
+    return realFlush()
+  }
+  await store.record(tokenSample(local(2026, 8, 2, 14, 37)))
+  const key = rowKey(GRANULARITY_DAILY, WORKSPACE_UNKNOWN, '2026-08-02', 'deepseek', 'deepseek/deepseek-chat')
+  await store.flushNow()
+  assert.equal(errors.length, 1, '失败经 onFlushError 上报')
+  assert.equal(store.pending.size, 0, '已应用到内存的增量不能重复入队')
+  assert.equal(buckets.get(key).inputTokens, 10, '失败后内存行仍在')
+  assert.equal(readTable(root, 'buckets')[key], undefined, '本轮未落盘')
+  failing = false
+  await store.flushNow()
+  assert.equal(readTable(root, 'buckets')[key].inputTokens, 10, '下轮补写成功,未丢也未加倍')
+  assert.equal(buckets.dirty.size, 0, '补写成功后清脏')
+})
+
+test('跨天并块目标写失败:内存不变、源日文件不删,重启可恢复;成功后删除源并去重', async () => {
+  const root = freshRoot()
+  let clock = local(2026, 8, 2, 12)
+  const store = makeStore({ root, now: () => clock })
+  await store.readyPromise()
+  await store.record(tokenSample(local(2026, 8, 2, 14, 37)))
+  await store.flushNow()
+  const dayFile = join(root, 'buckets', 'day-2026-08-02.json')
+  const key = rowKey(GRANULARITY_DAILY, WORKSPACE_UNKNOWN, '2026-08-02', 'deepseek', 'deepseek/deepseek-chat')
+  assert.ok(existsSync(dayFile), '当天数据先落日文件')
+  const dayText = readFileSync(dayFile, 'utf8')
+  clock = local(2026, 8, 3)
+  const blockPath = join(root, 'buckets', 'd240.json')
+  // 用同名目录占住目标块路径,让写块在 rename 阶段确定失败
+  mkdirSync(blockPath, { recursive: true })
+  await assert.rejects(() => store.storage.buckets.flush())
+  assert.ok(existsSync(dayFile), '目标块未落盘前不得删除源日文件')
+  assert.equal(store.storage.buckets.get(key).inputTokens, 10, '内存行仍可读')
+  assert.equal(store.storage.buckets.dirty.has('d240'), true, '块仍为脏,可重试')
+  // 重启(块从未写成)仍能从日文件读回历史;先撤掉占位目录才能正常载入
+  rmSync(blockPath, { recursive: true, force: true })
+  const survived = await openUsageStorage(root, () => clock)
+  assert.equal(survived.buckets.get(key).inputTokens, 10, '重启后历史不丢')
+  // 重试成功,块落盘并清掉源日文件
+  await store.storage.buckets.flush()
+  assert.ok(existsSync(blockPath), '目标块已落盘')
+  assert.equal(existsSync(dayFile), false, '目标块落盘后才删源日文件')
+  assert.equal(store.storage.buckets.get(key).inputTokens, 10)
+  // 模拟块已写成但源日文件未删的崩溃窗口:重新载入时按块去重,不双计
+  writeFileSync(dayFile, dayText, 'utf8')
+  const reopened = await openUsageStorage(root, () => clock)
+  assert.equal(reopened.buckets.shards.size, 1, '同一逻辑键只保留在目标块一处')
+  assert.equal(reopened.buckets.get(key).inputTokens, 10)
+  assert.equal(existsSync(dayFile), false, '已由目标块承载的残留日文件被回收')
+})
+
+test('实时写入未确认落盘时留下崩溃恢复标记,落盘成功后清除', async () => {
+  const root = freshRoot()
+  const marker = join(root, '.live-dirty')
+  const crashed = makeStore({ root })
+  await crashed.readyPromise()
+  await crashed.record(tokenSample(FIXED_NOW), { live: true })
+  assert.equal(existsSync(marker), true, '实时写入待落盘时标记存在')
+  clearTimeout(crashed.flushTimer)
+  // 模拟进程崩溃:未 flush 直接在同一目录重启
+  const restarted = makeStore({ root })
+  await restarted.readyPromise()
+  assert.equal(restarted.liveRecoveryNeeded(), true, '重启感知上次实时增量未确认落盘')
+  await restarted.finishLiveRecovery()
+  assert.equal(existsSync(marker), false, '重建完成清掉恢复标记')
+
+  const clean = makeStore({ root })
+  await clean.readyPromise()
+  assert.equal(clean.liveRecoveryNeeded(), false, '正常启动不需要恢复')
+  await clean.record(tokenSample(FIXED_NOW), { live: true })
+  assert.equal(existsSync(marker), true)
+  await clean.flushNow()
+  clearTimeout(clean.flushTimer)
+  assert.equal(existsSync(marker), false, '实时增量确认落盘后标记清除')
 })

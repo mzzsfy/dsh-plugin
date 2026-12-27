@@ -29,14 +29,14 @@ const tick = () => new Promise((resolve) => setImmediate(resolve))
 
 // 采集器依赖的 store 面:record/recordSession/seenSessions/liveSequences/
 // markSeenSessions/markLiveSequences/reset/readyPromise,内存态 + 可注入失败
-function fakeStore({ failRecord = false, failMarkLive = false, hasBuckets = false, hasSessions = false, orphanResetPending = false } = {}) {
+function fakeStore({ failRecord = false, failMarkLive = false, hasBuckets = false, hasSessions = false, orphanResetPending = false, liveRecovery = false } = {}) {
   const samples = []
   const liveSamples = []
   const workspaceIds = []
   const sessionIndex = []
   const liveSessionIndex = []
-  const state = { backfilledSessions: new Set(), liveFirstSeq: new Map(), hasBuckets, hasSessions, orphanResetPending, subagentIndexVersion: 0 }
-  const stats = { markLiveCalls: 0, markSeenCalls: 0, resets: 0, lastBoundaries: null, orphanClears: 0, order: [] }
+  const state = { backfilledSessions: new Set(), liveFirstSeq: new Map(), hasBuckets, hasSessions, orphanResetPending, subagentIndexVersion: 0, liveRecovery }
+  const stats = { markLiveCalls: 0, markSeenCalls: 0, resets: 0, lastBoundaries: null, orphanClears: 0, finishRecoveryCalls: 0, order: [] }
   return {
     samples,
     liveSamples,
@@ -114,6 +114,13 @@ function fakeStore({ failRecord = false, failMarkLive = false, hasBuckets = fals
       sessionIndex.length = 0
     },
     async readyPromise() {},
+    liveRecoveryNeeded() {
+      return state.liveRecovery
+    },
+    async finishLiveRecovery() {
+      stats.finishRecoveryCalls += 1
+      state.liveRecovery = false
+    },
   }
 }
 
@@ -396,6 +403,34 @@ test('D1 assistant/message 无顶层 usage 时回落到 stream 最后一个 usag
   assert.equal(tokenSamples[0].inputTokens, 200)
   assert.equal(tokenSamples[0].outputTokens, 20)
 })
+
+for (const mode of ['实时', '回放', '投影']) {
+  test(`COST-05 ${mode} 同一步最终消息更正跨时段模型，即使四桶不变也归最终型号`, async () => {
+    const t = local(2026, 8, 2, 10, 59)
+    const end = local(2026, 8, 2, 11)
+    const events = [
+      ev('request/context', 0, t, { provider: 'p', model: 'old' }),
+      attempt(1, t, 1, 1, [rawChunk(t, { type: 'usage', usage: usage() })]),
+      ev('assistant/message', 2, end, { turn: 1, step: 1, usage: usage(), message: { source: { provider: 'p', model: 'new' } } }),
+    ]
+    if (mode === '投影') {
+      const projection = modelUsageProjectionDefinition
+      const state = events.reduce((state, event) => projection.apply(state, event), projection.init())
+      assert.deepEqual(projection.wire.view(state).hours, [{ time: end, model: 'p/new', uncachedInputTokens: 10, outputTokens: 20, cacheReadTokens: 3, cacheWriteTokens: 4 }])
+      return
+    }
+    const { ctx, store, collector } = liveCollector()
+    if (mode === '实时') {
+      for (const event of events) ctx.emit('session/event', session('s1'), event)
+      await tick()
+    } else await collector.backfill(fakePersistence([{ id: 's1', events }]), fakeSessions())
+    for (const [field, expected] of Object.entries(usage())) {
+      const sum = (time, model) => store.samples.filter(row => row.time === time && row.model === model).reduce((sum, row) => sum + row[field], 0)
+      assert.equal(sum(t, 'p/old'), 0)
+      assert.equal(sum(end, 'p/new'), expected)
+    }
+  })
+}
 
 test('D1 attempt 流式部分值后续被 message 权威值替换', async () => {
   const { ctx, store } = liveCollector()
@@ -1382,6 +1417,36 @@ test('resetAndRescan 以本 boot 实时起点为重放上界,无实时增量的�
   assert.equal(store.stats.lastBoundaries.get('live-c'), -1, 'seq 读不出按 -1 哨兵')
   assert.equal(store.samples.length, 3, '只重放 [0,3)')
   assert.deepEqual([...store.state.backfilledSessions], ['live-a'])
+})
+
+test('rescanForBoot:上次实时增量未确认落盘时整库重建并清恢复标记', async () => {
+  const t = local(2026, 8, 2, 9, 0)
+  const persistence = fakeHostPersistence([{
+    id: 's1',
+    events: [ev('assistant/message', 0, t, { turn: 0, step: 0, usage: usage({ inputTokens: 1 }), message: {} })],
+  }])
+  const store = fakeStore({ liveRecovery: true })
+  const collector = new UsageCollector(fakeCtx({ persistence, sessions: fakeSessions() }), store)
+  await collector.rescanForBoot()
+  assert.equal(store.stats.resets, 1, '有未确认实时增量时先清库重建')
+  assert.equal(store.stats.finishRecoveryCalls, 1, '重建成功后清掉恢复标记')
+  assert.equal(store.samples.length, 1)
+  assert.deepEqual([...store.state.backfilledSessions], ['s1'])
+})
+
+test('rescanForBoot:正常启动只走增量回扫,不重建', async () => {
+  const t = local(2026, 8, 2, 9, 0)
+  const persistence = fakeHostPersistence([{
+    id: 's1',
+    events: [ev('assistant/message', 0, t, { turn: 0, step: 0, usage: usage({ inputTokens: 1 }), message: {} })],
+  }])
+  const store = fakeStore()
+  const collector = new UsageCollector(fakeCtx({ persistence, sessions: fakeSessions() }), store)
+  await collector.rescanForBoot()
+  assert.equal(store.stats.resets, 0)
+  assert.equal(store.stats.finishRecoveryCalls, 0)
+  assert.equal(store.samples.length, 1)
+  assert.deepEqual([...store.state.backfilledSessions], ['s1'])
 })
 
 test('并发 resetAndRescan 合并为一次重建', async () => {

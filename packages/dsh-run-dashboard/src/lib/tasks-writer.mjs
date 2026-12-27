@@ -4,7 +4,7 @@
 // 因此不做「解析成对象再整体序列化」——那会把注释、键序、缩进全部洗掉。
 // 这里只在需要的位置切字节:追加新任务块、删除某个任务的区间、在记录位置还原覆盖。
 
-import { detectFormat, parseTasksText, taskSpans } from './jsonc.mjs'
+import { parseTasksText, taskSpans } from './jsonc.mjs'
 
 // BOM 是布尔标记,拼回文本时要换成字符
 const BOM_CHAR = '\uFEFF'
@@ -132,35 +132,24 @@ export function removeTaskByLabel(text, label) {
   if (parsed.ok === false) return null
   const spans = taskSpans(parsed.ast)
   if (spans === null) return text
-  const target = spans.spans.find((span) => span.node.members.some((m) => m.key === 'label' && m.value.value === label))
-  if (target === undefined) return text
-  const body = parsed.body
-  // 连同前面的逗号与空白、或后面的逗号一起删,保证 JSON 仍然合法
-  let start = target.start
-  let end = target.end
-  const items = spans.spans
-  const index = items.indexOf(target)
-  if (index > 0) {
-    // 优先删「前一个逗号 + 换行 + 缩进」
-    let cursor = start - 1
-    while (cursor >= 0 && /\s/.test(body[cursor])) cursor -= 1
-    if (body[cursor] === ',') start = cursor
-  } else if (items.length > 1) {
-    // 第一个元素:删后面的逗号
-    let cursor = end
-    while (cursor < body.length && /\s/.test(body[cursor])) cursor += 1
-    if (body[cursor] === ',') end = cursor + 1
+  const index = parsed.value.tasks.findIndex(task => task?.label === label)
+  if (index < 0) return text
+  let body = parsed.body
+  for (const { start, end } of taskRemovalEdits(spans.spans, new Set([index]))) {
+    body = body.slice(0, start) + body.slice(end)
   }
-  return bomPrefix(parsed) + body.slice(0, start) + body.slice(end)
+  return bomPrefix(parsed) + body
 }
 
-/**
- * 生成一份全新的 tasks.json(工作区里还没有这个文件时用)。
- * 格式由适配器选,内容只有账本里的配置。
- */
-export function generateTasksFile(configs) {
-  const format = detectFormat('', { members: [] })
-  const items = configs.map((config) => indentBlock(taskTextOf(config, format.indent), format.indent))
-  const body = items.length === 0 ? '[]' : `[\n${items.join(',\n')}\n  ]`
-  return `${format.bom ? '' : ''}{\n  "version": "2.0.0",\n  "tasks": ${body}\n}\n`
+// 只删值和解析器标记的逗号，倒序处理保留所有间隙中的注释及原数组的尾逗号风格。
+export function taskRemovalEdits(items, removed) {
+  const edits = []
+  let needComma = items.at(-1)?.node.comma != null
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const { start, end, node: { comma } } = items[index]
+    if (comma != null && (!needComma || removed.has(index))) edits.push({ start: comma, end: comma + 1, text: '' })
+    if (removed.has(index)) edits.push({ start, end, text: '' })
+    else needComma = true
+  }
+  return edits
 }

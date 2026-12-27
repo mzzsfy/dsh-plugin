@@ -387,7 +387,7 @@ test('原生停轮：换代引擎读到已消费的续步通知，末步仍沉�
 })
 
 test('原生停轮：续步后全轮仍零产出，下一非真人轮按连续上限停手', async () => {
-  const h = createHarness({ config: { maxGoalFailures: 2 } })
+  const h = createHarness({ config: { maxGoalFailures: 1 } })
   openTurn(h, TURN, { text: '' })
   await h.stopping()
   claim(h)
@@ -422,8 +422,20 @@ test('原生停轮：自投递后被撤回，即使提交时曾抛错也不再�
   assert.equal(h.sent.length, 0)
 })
 
-test('原生停轮：零产出到顶、离线、关闭对应开关时不提前发送', async () => {
-  for (const options of [{ config: { maxGoalFailures: 1 } }, { probe: async () => false }, { config: { resumeSilentTurns: false } }]) {
+for (const text of ['', '未结案的进展']) {
+  test(`原生停轮：${text || '空回答'}用完最后一次续步后报错，不再另开回合`, async () => {
+    const h = createHarness({ config: { maxGoalFailures: 1 } })
+    openTurn(h, TURN, { text })
+    await h.stopping()
+    claim(h)
+    await h.end('error')
+    assert.equal(h.steered.length, 1)
+    assert.equal(h.sent.length, 0)
+  })
+}
+
+test('原生停轮：离线、关闭对应开关时不提前发送', async () => {
+  for (const options of [{ probe: async () => false }, { config: { resumeSilentTurns: false } }]) {
     const h = createHarness(options)
     openTurn(h, TURN, { text: '' })
     await h.stopping()
@@ -505,7 +517,7 @@ test('原生停轮：目标读取失败或联网检查期间转 active，不能�
 })
 
 test('原生停轮：整轮仅早先尝试有产出，仍给下一轮保留额度', async () => {
-  const h = createHarness({ config: { maxGoalFailures: 2 } })
+  const h = createHarness({ config: { maxGoalFailures: 1 } })
   openTurn(h, TURN, { text: '' })
   await h.stopping()
   claim(h)
@@ -522,7 +534,7 @@ test('原生停轮：整轮仅早先尝试有产出，仍给下一轮保留额�
 })
 
 test('原生停轮：仅空思考与空尝试不会重置连续零产出次数', async () => {
-  const h = createHarness({ config: { maxGoalFailures: 2 } })
+  const h = createHarness({ config: { maxGoalFailures: 1 } })
   for (const turn of [TURN, TURN + 1]) {
     h.emit(turnStart(h.session.seq, turn))
     h.emit(stepStart(h.session.seq, turn))

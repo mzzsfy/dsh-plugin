@@ -40,7 +40,7 @@ export function createSessionState() {
     loadFailure: null,
     // 读取失败的原因详情(出错位置与原因,由读取失败提示上的「列出出错的位置和原因」用)
     loadDetail: null,
-    // 读取失败时恢复入口要打开的文件路径 { workspace, tasks, supplement, legacy } | null
+    // 读取失败时恢复入口要打开的文件路径 { workspace, tasks, supplement } | null
     loadPaths: null,
     // 读取失败、已加载工作区仍是旧的那个:列表原样保留
     staleError: null,
@@ -139,10 +139,11 @@ export function applyReadResult(state, { target, scan, runs }) {
     next.notice = null
     return next
   }
-  // 读取失败:已加载工作区不动
+  // 读取失败:列表继续属于已加载工作区，修复动作只属于本次实际读取的目标。
+  next.target = target ?? null
   next.staleError = scan.reason ?? 'config/corrupted'
   if (scan.corrupted === true) {
-    // 文件级损坏 / 迁移失败:配置不可信,原因与详情留着给读取失败提示与恢复入口
+    // 文件级损坏:配置不可信,原因与详情留着给读取失败提示与恢复入口
     next.loadState = 'config-corrupted'
     next.loadFailure = scan.reason ?? 'config/corrupted'
     next.loadDetail = scan.detail ?? null
@@ -160,7 +161,6 @@ export function applyReadResult(state, { target, scan, runs }) {
   }
   if (next.loaded === null) {
     // 从未读取成功:没有当前工作区,列表为空
-    next.target = target ?? null
     next.configs = []
     next.groups = []
   }

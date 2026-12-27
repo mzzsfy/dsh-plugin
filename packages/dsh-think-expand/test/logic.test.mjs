@@ -409,6 +409,33 @@ function defineScenarios(prefix, L) {
   const toolRow = (expanded = false, expandable = true, plugged = false, uid = undefined, bodyText = '内容') =>
     ({ uid, expandable, expanded, plugged, bodyText })
 
+  test(prefix + 'THINK-04 首扫和常规扫描只收回手动收起的重建行，不阻塞新目标', () => {
+    for (const suppressManual of [false, true]) {
+      const reg = createToolsRegistry()
+      const rebuilt = { ...toolRow(true, true, false, 5, ''), manuallyCollapsed: true }
+      const next = toolRow(false, true, false, 6)
+      const result = planTools(reg, [rebuilt, next], { suppressManual })
+      assert.deepEqual(result.actions, [{ index: 0, kind: 'collapse' }, { index: 1, kind: 'expand' }])
+      assert.equal(reg.current.uid, 6)
+      assert.equal(reg.manual.size, 0)
+    }
+  })
+
+  test(prefix + 'THINK-02 重建已读行收回准确目标，常规扫描仍可展开新行', () => {
+    const reg = createToolsRegistry()
+    putSeen(reg.read, undefined, '已读')
+    const result = planTools(reg, [toolRow(false, false), toolRow(true, true, false, 8, '已读工具'), toolRow(false, true, false, 9)])
+    assert.deepEqual(result.actions, [{ index: 1, kind: 'collapse' }, { index: 2, kind: 'expand' }])
+  })
+
+  test(prefix + 'THINK-02 同文的两条已读行保留各自意图，不挡住第三条工具', () => {
+    const reg = createToolsRegistry()
+    putSeen(reg.read, 1, '内容')
+    putSeen(reg.read, 2, '内容')
+    for (const uid of [1, 2]) assert.deepEqual(planTools(reg, [toolRow(false, true, false, uid)]).actions, [])
+    assert.equal(expandOf(planTools(reg, [toolRow(false, true, false, 3)]), 0), 1)
+  })
+
   test(prefix + '工具机:最后一个可展开行产生展开动作', () => {
     const reg = createToolsRegistry()
     const result = planTools(reg, [toolRow(), toolRow(true), toolRow()])

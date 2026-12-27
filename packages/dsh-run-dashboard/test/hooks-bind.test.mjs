@@ -1,15 +1,16 @@
-// UI-03 启动前任务接入编辑器：三种选择、旧字段编辑、显式 hooks:[] 往返与语义保留。
+// UI-03 启动前任务接入编辑器：三种选择、显式构建、步骤往返与语义保留。
 import { test } from 'node:test'
 import assert from './helpers/dom-assert.mjs'
 import { disableAct, enableAct, installDom, loadReact, loadReactDom, settleOnce } from './helpers/real-dom.mjs'
 import { createEditorView } from '../src/client-editor-view.js'
-import { applyEdit, draftOf, openedState, payloadOfDraft } from '../src/editor-page.js'
+import { SAVE_ACTION, applyEdit, draftOf, openedState, payloadOfDraft } from '../src/editor-page.js'
+import { submitSave } from '../src/client-editor.js'
 import { diffSnapshot, ledgerSemantics } from '../src/editor-util.js'
 
 let shared = null
 function rig() {
+  enableAct()
   if (shared === null) {
-    enableAct()
     shared = { dom: installDom(), React: loadReact(), ReactDOM: loadReactDom() }
   }
   return shared
@@ -70,7 +71,7 @@ async function mount(config, draftPatch = {}) {
 test('hooks 接入编辑器：三类手工添加并从列表选中项编辑，旧字段不展示重复入口', async () => {
   const view = await mount({
     configId: 'cfg-a', label: '订单服务', command: 'npm start', order: 0,
-    hooks: [{ kind: 'script', command: 'echo old' }], build: { command: 'legacy-build' },
+    hooks: [{ kind: 'script', command: 'echo old' }],
   })
   try {
     assert.ok(view.host.querySelector('[data-run-hooks]'))
@@ -89,19 +90,17 @@ test('hooks 接入编辑器：三类手工添加并从列表选中项编辑，�
   }
 })
 
-test('旧配置已有 build/beforeRun 可在 RunHooks 编辑并转为显式 hooks；SDK 编译无覆盖时保持默认', async () => {
-  const legacy = await mount({ configId: 'cfg-a', label: '旧配置', command: 'npm start', order: 0, build: { command: 'make' }, beforeRun: ['echo hi'] })
+test('显式构建和脚本可在同一列表编辑，未选择构建步骤不额外生成', async () => {
+  const view = await mount({ configId: 'cfg-a', label: '应用', command: 'npm start', order: 0,
+    hooks: [{ kind: 'build', command: 'make' }, { kind: 'script', command: 'echo hi' }] })
   try {
-    assert.equal(legacy.host.querySelector('[data-hook-row="0"]').getAttribute('data-hook-kind'), 'build')
-    assert.equal(legacy.host.querySelector('[data-hook-row="1"]').getAttribute('data-hook-kind'), 'script')
-    await legacy.click(legacy.host.querySelector('[data-hook-row="0"]'))
-    await legacy.click(legacy.host.querySelector('[data-hook-action="edit"]'))
-    assert.equal(legacy.host.querySelector('[data-hook-action="edit"]').disabled, false)
-    await legacy.click(legacy.host.querySelector('[data-hook-action="edit"]'))
-    await legacy.click(legacy.host.querySelector('[data-hook-action="add"]'))
-    assert.equal(legacy.host.querySelector('[data-hook-kind="build"]').disabled, true, '已有构建时不能重复添加')
+    assert.equal(view.host.querySelector('[data-hook-row="0"]').getAttribute('data-hook-kind'), 'build')
+    assert.equal(view.host.querySelector('[data-hook-row="1"]').getAttribute('data-hook-kind'), 'script')
+    await view.click(view.host.querySelector('[data-hook-row="0"]'))
+    await view.click(view.host.querySelector('[data-hook-action="edit"]'))
+    assert.equal(view.host.querySelector('[data-hook-editor="build"] [data-hook-field="command"]').value, 'make')
   } finally {
-    await legacy.dispose()
+    await view.dispose()
   }
 
   const sdk = await mount({ configId: 'cfg-sdk', label: 'SDK', command: 'go run .', order: 0, sdkProfileId: 'go', sdkValues: {} })
@@ -111,6 +110,21 @@ test('旧配置已有 build/beforeRun 可在 RunHooks 编辑并转为显式 hook
   } finally {
     await sdk.dispose()
   }
+})
+
+test('编辑器解除实例和模板绑定时显式清空两个引用，保留目标和通用命令', async () => {
+  const config = { configId: 'app', label: '应用', sdkId: 'node', sdkProfileId: 'node', command: 'node' }
+  const draft = applyEdit(draftOf(config), { sdkId: null, sdkProfileId: null, targetId: 'remote', command: 'echo' })
+  const state = { selectedId: 'app', configs: [config], drafts: new Map([['app', draft]]) }
+  let payload
+  await submitSave({ state, action: SAVE_ACTION.UPDATE, request: async (_path, init) => {
+    payload = JSON.parse(init.body).configuration
+    return { ok: true, configId: 'app' }
+  } })
+  assert.equal(payload.sdkId, null)
+  assert.equal(payload.sdkProfileId, null)
+  assert.equal(payload.targetId, 'remote')
+  assert.equal(payload.command, 'echo')
 })
 
 test('草稿与保存载荷保留显式 hooks:[]，缺省配置不长出 hooks 键', () => {

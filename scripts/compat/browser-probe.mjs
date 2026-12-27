@@ -5,27 +5,14 @@
 import { writeFileSync } from 'node:fs'
 import { WORKSPACE_TEXT, FAIL_BANNER } from './compat-criteria.mjs'
 import { judgeProbeText } from './compat-judges.mjs'
+import { launchBrowser } from './probe-browser.mjs'
 
 const RENDER_TIMEOUT_MS = 25 * 1000
 const SETTLE_MS = 2 * 1000
 
-async function launchBrowser(playwright) {
-  const attempts = [{}, { channel: 'chrome' }, { channel: 'msedge' }]
-  const errors = []
-  for (const options of attempts) {
-    try {
-      return await playwright.chromium.launch({ headless: true, ...options })
-    } catch (error) {
-      errors.push(String(error.message).split('\n')[0])
-    }
-  }
-  throw new Error(`chromium 启动失败(已尝试 内置/chrome/msedge):\n${errors.join('\n')}`)
-}
-
 async function main() {
   const { url, pngPath } = JSON.parse(process.argv[2])
-  const playwright = await import('playwright')
-  const browser = await launchBrowser(playwright)
+  const browser = await launchBrowser()
   try {
     const context = await browser.newContext({ locale: 'zh-CN', viewport: { width: 1280, height: 800 } })
     const page = await context.newPage()

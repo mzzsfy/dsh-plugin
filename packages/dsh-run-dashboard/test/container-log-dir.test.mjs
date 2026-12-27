@@ -1,13 +1,14 @@
 // 容器类目标的日志目录(r24 L665):容器内 /var/log/dsh-run/<工作区标识>/,
-// 绑定挂载到持有机固定目录 /var/log/dsh-run;默认目标留在数据目录 logs/ 下。
+// Windows 绑定到数据目录的 container-logs，其余持有机用固定目录;默认目标留在数据目录 logs/ 下。
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 
 import { buildInvocation, CONTAINER_LOG_HOST_DIR, CONTAINER_LOG_ROOT } from '../src/lib/targets.mjs'
 import { normalizeTarget } from '../src/lib/settings.mjs'
-import { logPathIn, workspaceIdOf } from '../src/lib/service.mjs'
+import { createService, logPathIn, workspaceIdOf } from '../src/lib/service.mjs'
+import { writeRuns } from '../src/lib/runs-store.mjs'
 
 // 这三条走 wslc 目标(产品在非 Windows 宿主判 platform-unsupported), win32 上照跑
 const WSL_ONLY_SKIP = process.platform === 'win32' ? false : 'wsl 目标只在 Windows 宿主可用'
@@ -15,9 +16,10 @@ test('容器类目标日志路径:持有机固定目录 + 工作区标识 + 文�
   const workspace = 'C:/work/demo'
   const path = logPathIn('/data', workspace, 'svc', { container: true })
   const id = workspaceIdOf(workspace)
-  assert.equal(path, join(CONTAINER_LOG_HOST_DIR, id, 'svc.log'))
+  const root = process.platform === 'win32' ? resolve('/data', 'container-logs') : CONTAINER_LOG_HOST_DIR
+  assert.equal(path, join(root, id, 'svc.log'))
   const parts = path.split(/[\\/]/)
-  assert.equal(parts.includes(CONTAINER_LOG_ROOT.split('/').pop()), true, path)
+  assert.equal(parts.includes(root.split(/[\\/]/).pop()), true, path)
   assert.equal(parts.includes(id), true, path)
   assert.match(id, /^[0-9a-f]{32}$/)
 })
@@ -59,6 +61,23 @@ import { setTimeout as delay } from 'node:timers/promises'
 
 const HOST_DIR = join(tmpdir(), `dsh-ct-log-${process.pid}`)
 
+test('Windows 回灌：旧容器记录保留原日志目录，新记录使用数据目录，不从配置推测', { skip: WSL_ONLY_SKIP }, async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'rd-log-host-'))
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
+  const workspace = join(dataDir, 'workspace')
+  const record = { workspace, runSeq: 1, startedAt: null, containerLogType: 'docker-local', state: 'exited', cleared: false }
+  await writeRuns(dataDir, [
+    { ...record, runId: 'old', configId: 'prior' },
+    { ...record, runId: 'new', configId: 'current', containerLogInData: true },
+  ])
+  const service = createService({ dataDir })
+  t.after(() => service.shutdown())
+  await service.init()
+  const paths = new Map(service.runsState().runs.map(item => [item.runId, item.logPath]))
+  assert.equal(paths.get('old'), join(CONTAINER_LOG_HOST_DIR, workspaceIdOf(workspace), 'prior.log'))
+  assert.equal(paths.get('new'), join(dataDir, 'container-logs', workspaceIdOf(workspace), 'current.log'))
+})
+
 const waitRunning = async (service, runId) => {
   for (let i = 0; i < 250; i += 1) {
     const state = service.recordOf(runId)?.state
@@ -96,7 +115,10 @@ const withRunner = async (fn) => {
   const fake = createFakeSubprocess({
     transform: (spec) => {
       if (spec.argv[0] !== 'wslc') return spec
-      if (spec.argv[1] === 'run') return { ...spec, argv: [process.execPath, '-e', 'console.log("ct-out"); setInterval(() => {}, 1000)'] }
+      if (spec.argv[1] === 'run') {
+        assert.ok(spec.argv.includes(`${HOST_DIR}:${CONTAINER_LOG_ROOT}`))
+        return { ...spec, argv: [process.execPath, '-e', 'console.log("ct-out"); setInterval(() => {}, 1000)'] }
+      }
       return { ...spec, argv: [process.execPath, '-e', 'process.exit(0)'] }
     },
   })

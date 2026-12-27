@@ -131,7 +131,34 @@ async function mountAndOpen(loaded) {
   }
 }
 
-test('设置页:九个开关按四组排列,扩写配置入口不再留在设置页', async () => {
+test('EXP-04 读取中和失败不伪装开启；重试后按实际值显示，写失败时不报成功', async () => {
+  const loaded = loadSettingsWithDom()
+  const originalFetch = globalThis.fetch
+  const read = Promise.withResolvers()
+  let attempts = 0
+  globalThis.fetch = async (url, options) => {
+    if (!url.endsWith('history-button-enabled')) return originalFetch(url, options)
+    if (options.method === 'POST') return jsonResponse({ enabled: false })
+    return ++attempts === 1 ? read.promise : jsonResponse({ enabled: false })
+  }
+  const mounted = await mountAndOpen(loaded)
+  try {
+    const group = mounted.document.querySelector('.cx-group__children')
+    assert.equal(group.querySelectorAll('input:enabled').length, 0)
+    assert.match(group.textContent, /读取/)
+    await act(async () => { read.reject(new Error('离线')) })
+    assert.equal(group.querySelectorAll('input:checked').length, 0)
+    assert.match(group.textContent, /失败/)
+    await act(async () => { group.querySelector('button').click() })
+    const control = group.querySelector('input:enabled')
+    assert.equal(control.checked, false)
+    await act(async () => { control.click() })
+    assert.equal(group.querySelector('input:enabled').checked, false)
+    assert.equal(loaded.toasts.at(-1)[1].kind, 'error')
+  } finally { await mounted.restore() }
+})
+
+test('设置页:保留历史、撤回、克隆和扩写，不再请求已删除的开关', async () => {
   const loaded = loadSettingsWithDom()
   let mounted
   try {
@@ -142,19 +169,32 @@ test('设置页:九个开关按四组排列,扩写配置入口不再留在设置
     assert.equal(document.querySelector('.cx-panel__hint')?.textContent, '开关变更刷新页面后生效。')
 
     const groupTitles = [...document.querySelectorAll('.cx-group__title')].map((el) => el.textContent)
-    assert.deepEqual(groupTitles, ['历史输入', '对话操作', '会话与工作区', '提示词扩写'])
+    assert.deepEqual(groupTitles, ['历史输入', '对话操作', '工作区', '提示词扩写'])
+    assert.ok(!loaded.requests.some(({ url }) => /\/(fork|copy-sid)-/.test(url)))
     const switchLabels = [...document.querySelectorAll('.cx-switch__label')].map((el) => el.textContent)
     assert.deepEqual(switchLabels, [
       '历史输入浮层(Alt+↑)',
       '输入框历史按钮',
       '插话撤回',
-      '对话 fork',
-      '分叉后自动重发',
-      '标题栏复制 sessionId',
       '克隆仓库按钮',
       '提示词扩写(Alt+:)',
       '输入框扩写图标',
     ])
+    const helpPatterns = [
+      /搜索.*常用提示词.*草稿/,
+      /历史按钮.*关闭.*Alt\+↑/,
+      /未应用.*撤回.*草稿.*附件/,
+      /克隆仓库.*远程 Git 地址/,
+      /Alt\+:.*Alt\+Enter.*自动发送.*修改/,
+      /扩写图标.*关闭.*Alt\+:/,
+    ]
+    const rows = [...document.querySelectorAll('.cx-card .cx-switch')]
+    assert.equal(rows.length, helpPatterns.length)
+    for (const [index, row] of rows.entries()) {
+      const help = document.getElementById(row.querySelector('input').getAttribute('aria-describedby'))
+      assert.ok(help && help === row.nextElementSibling, `${switchLabels[index]} 应关联紧随开关的说明`)
+      assert.match(help.textContent, helpPatterns[index])
+    }
     const directSwitchLabels = (group, containerClass) => {
       const container = [...group.children].find((child) => child.classList.contains(containerClass))
       if (!container) return []
@@ -169,8 +209,8 @@ test('设置页:九个开关按四组排列,扩写配置入口不再留在设置
     }))
     assert.deepEqual(groups, [
       { title: '历史输入', rows: ['历史输入浮层(Alt+↑)'], children: ['输入框历史按钮'] },
-      { title: '对话操作', rows: ['插话撤回', '对话 fork'], children: ['分叉后自动重发'] },
-      { title: '会话与工作区', rows: ['标题栏复制 sessionId', '克隆仓库按钮'], children: [] },
+      { title: '对话操作', rows: ['插话撤回'], children: [] },
+      { title: '工作区', rows: ['克隆仓库按钮'], children: [] },
       { title: '提示词扩写', rows: ['提示词扩写(Alt+:)'], children: ['输入框扩写图标'] },
     ])
 
@@ -200,13 +240,43 @@ test('设置页:九个开关按四组排列,扩写配置入口不再留在设置
       '提示词扩写组不得再出现非开关输入')
     assert.equal(
       document.querySelector('.cx-card__description')?.textContent,
-      '历史输入、对话操作、会话与工作区、提示词扩写的启停',
+      '历史输入、插话撤回、克隆仓库和提示词扩写',
     )
   } finally {
     if (mounted) await mounted.restore()
     else loaded.restore()
   }
 })
+
+for (const enabled of [false, true]) {
+  test(`设置页:克隆入口${enabled ? '开启' : '关闭'}时常显两种入口与目标路径说明`, async () => {
+    const loaded = loadSettingsWithDom()
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = async (url, options) => url === '/api/context/clone-enabled'
+      ? jsonResponse({ enabled }) : originalFetch(url, options)
+    let mounted
+    try {
+      mounted = await mountAndOpen(loaded)
+      const { document } = mounted
+      const row = [...document.querySelectorAll('.cx-switch')].find(el => el.textContent === '克隆仓库按钮')
+      const input = row.querySelector('input')
+      assert.equal(input.checked, enabled)
+      const help = document.getElementById(input.getAttribute('aria-describedby'))
+      assert.ok(help && row.closest('.cx-group').contains(help), '说明应在开关所在的工作区分组内')
+      assert.ok(!help.closest('[hidden], [aria-hidden="true"]'))
+      assert.match(help.textContent, /添加工作区.*克隆仓库/)
+      assert.match(help.textContent, /工作区列表.*克隆图标/)
+      assert.match(help.textContent, /远程 Git 地址/)
+      assert.match(help.textContent, /完整路径.*父目录.*存在/)
+      assert.match(help.textContent, /目标目录.*空.*不存在/)
+      assert.match(help.textContent, /浅克隆.*最新提交/)
+      assert.match(help.textContent, /自动打开.*工作区/)
+    } finally {
+      if (mounted) await mounted.restore()
+      else loaded.restore()
+    }
+  })
+}
 
 test('设置页:扩写开关默认勾选,切换只提交开关字段', async () => {
   const loaded = loadSettingsWithDom()

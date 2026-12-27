@@ -2,33 +2,21 @@
  * 恢复闸门:所有会话连续零产出到顶即停止继续投递的唯一口径。
  *
  * 有输入排队时不投递；active 目标仍影响恢复资格,
- * 目标相位另行决定发送成功后是否恢复暂停目标。
+ * 目标恢复只由新回合首步处理，不消费补发额度。
  */
 
-/** 连续零产出状态:仅存当前进程内存,重载后从零开始。 */
-export function createGoalGate() {
-  return { failureStreak: 0 }
+export function createGoalGate(recoveries = 0) {
+  return { recoveries: Number.isSafeInteger(recoveries) && recoveries > 0 ? recoveries : 0 }
 }
 
-/**
- * 这次恢复允许发出时返回 undefined,否则返回停手原因。
- *
- * 上限按"连续零产出"计:有输出的回合会清零,所以长任务不会
- * 因为总量多而被挡。只有拿不到产出的回合才停。
- */
+/** 只比较已经受理的恢复次数，首个请求和等待中的决定不占额度。 */
 export function goalGateBlock(gate, config) {
-  if (gate.failureStreak >= config.maxGoalFailures) return '连续零产出'
+  if (gate.recoveries >= config.maxGoalFailures) return '连续零产出'
   return undefined
 }
 
-/** 目标确实推进了一轮:连续零产出清零。 */
-export function markGoalProgress(gate) {
-  gate.failureStreak = 0
-}
-
-/** 失败回合没换来目标推进:算一次零产出。 */
-export function markGoalFailure(gate) {
-  gate.failureStreak += 1
+export function markRecovery(gate) {
+  gate.recoveries += 1
 }
 
 const nonBlank = value => typeof value === 'string' && value.trim() !== ''

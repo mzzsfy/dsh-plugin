@@ -74,15 +74,13 @@ test('状态机:失败标记只在四个 failed-* 终态', () => {
   }
 })
 
-test('状态机:终态归属四级优先级', () => {
-  // 1 宿主中断最高:即便用户也停过、退出码为 0,也落 failed-exit
-  assert.equal(terminalStateOf({ interrupted: true, userStopRequested: true, exitCode: 0 }), 'failed-exit')
-  // 2 用户主动停:落 stopped 不带标记
-  assert.equal(terminalStateOf({ userStopRequested: true, exitCode: 1 }), 'stopped')
-  // 3 进程自己失败退出
-  assert.equal(terminalStateOf({ exitCode: 2 }), 'failed-exit')
-  // 4 进程自己正常退出
-  assert.equal(terminalStateOf({ exitCode: 0 }), 'exited')
+test('RUN-01 终态归属：宿主中断优先，只有本轮有效停止不受退出码影响', () => {
+  for (const [exitCode, natural] of [[0, 'exited'], [2, 'failed-exit'], [null, 'failed-exit'], [undefined, 'failed-exit']]) {
+    assert.equal(terminalStateOf({ interrupted: true, stopAccepted: true, exitCode }), 'failed-exit')
+    assert.equal(terminalStateOf({ stopAccepted: true, exitCode }), 'stopped')
+    assert.equal(terminalStateOf({ exitCode }), natural)
+    assert.equal(terminalStateOf({ userStopRequested: true, exitCode }), natural, '仅有意图不足以追认用户停止')
+  }
 })
 
 test('状态机:活动态或未确认态 = 非终态全体', () => {

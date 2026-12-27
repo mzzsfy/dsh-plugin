@@ -19,7 +19,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
 import { createService } from '../src/lib/service.mjs'
-import { createTool } from '../src/tool.mjs'
+import { createActionTools } from '../src/tool.mjs'
 import { loadPlugin, sessionsState, workspacesState, WS_A, SESSION_A } from './helpers/panel-harness.mjs'
 
 // 此处测用户主动取消，不与真实渲染、文件写入期间的自动升级赛跑。
@@ -230,7 +230,7 @@ const clickNode = async (pump, plugin, node) => {
 }
 
 const waitTerminal = (service, runId) =>
-  waitUntil(() => (['stopped', 'exited'].includes(service.recordOf(runId)?.state) ? true : null), { label: '放行后落终态' })
+  waitUntil(() => (['stopped', 'exited', 'failed-exit'].includes(service.recordOf(runId)?.state) ? true : null), { label: '放行后落终态' })
 
 // 公共前段:挂载 → 展开 → 启动 → 运行中 → 重启 → 停止段
 const driveToRestartStopping = async (t, child) => {
@@ -285,8 +285,8 @@ test('ACC-LIST-41 已展开的面板收到 Agent 启动帧便显示隐藏配置�
   assert.equal(plugin.pageSession.list.showHidden, false)
   assert.ok(!rowOf(plugin, CONFIG_ID))
   const baseline = plugin.calls.length
-  const agent = createTool({ call: (action, args) => service.runAction(action, args, { workspace }) })
-  const started = await agent.execute({ action: 'start', configId: CONFIG_ID }, {})
+  const [agent] = createActionTools({ call: (action, args) => service.runAction(action, args, { workspace }) })
+  const started = await agent.execute({ action: 'start', id: CONFIG_ID }, {})
   assert.ok(started.runId, JSON.stringify(started))
   const { runId } = started
   await waitUntil(() => service.recordOf(runId)?.state === 'running', { label: '工具启动的实例正在运行' })
@@ -304,7 +304,7 @@ test('ACC-LIST-41 已展开的面板收到 Agent 启动帧便显示隐藏配置�
   assert.match(plugin.document.querySelector('[data-role="end-notice"]')?.textContent ?? '', /常驻服务/)
 })
 
-test('ACC-LIFE-16 重启停止段:按钮文案「取消重启」,点击后意图立即作废、按钮回落「强制停止」,退出落 stopped 且不进准备段', async (t) => {
+test('ACC-LIFE-16 重启停止段:按钮文案「取消重启」,点击后意图立即作废、按钮回落「强制停止」,强停超时后确认退出保留未知码且不进准备段', async (t) => {
   const child = makeHangingChild()
   const { fixture, plugin, pump, runId, child: runningChild } = await driveToRestartStopping(t, child)
 
@@ -358,13 +358,15 @@ test('ACC-LIFE-16 重启停止段:按钮文案「取消重启」,点击后意图
   assert.equal(fixture.stopCalls[1].force, true, '再次点击升级强制停止')
   assert.ok(fixture.service.processes.handleOf(runId)?.forceSent === true || ['stopped', 'stop-unconfirmed-live', 'stop-unconfirmed-cleanup'].includes(fixture.service.recordOf(runId)?.state), '再次点击后强停已经发出')
 
-  // 放行退出:取消之后旧实例退出不进准备段,落 stopped 且不带失败标记
-  runningChild.release({ code: 0 })
+  // 放行退出:强停回执仍有效，不进准备段。
+  runningChild.release({ code: null })
   await waitTerminal(fixture.service, runId)
   await pump.flush()
   const record = fixture.service.recordOf(runId)
   assert.equal(record.restartTransaction, null)
-  assert.equal(record.failureMark, null, '用户主动停止不带失败标记')
+  assert.equal(record.state, 'stopped')
+  assert.equal(record.failureMark, null)
+  assert.equal(record.exitCode, -1, '未知退出码统一为 -1')
   const stateHistory = pump.statesOf(runId)
   assert.ok(stateHistory.includes('restarting') === false, `取消后不得进入准备段,实测 ${JSON.stringify(stateHistory)}`)
   const badgeAfter = rowOf(plugin, runId)?.querySelector('.rd-badge__text')?.textContent ?? ''

@@ -1,6 +1,7 @@
 // 工作区工程的只读扫描:从常见工程文件里提取通用启动命令,不执行命令、不写盘。
 // 遍历有界且顺序稳定;跳过的依赖与构建产物目录不算截断。
 
+import { createHash } from 'node:crypto'
 import { lstat, readdir, readFile, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { parseTasksText } from './jsonc.mjs'
@@ -1473,7 +1474,9 @@ export async function scanProject(workspace, options = {}) {
       state.halt = true
       return
     }
-    const key = `${kind}:${source}:${target}`
+    const options = { cwd: cwdOf(cwd), env: {} }
+    const digest = createHash('sha256').update(JSON.stringify([command, args, options.cwd])).digest('base64url')
+    const key = `${kind}:${source}:${target}:${digest}`
     if (state.seenKeys.has(key)) return
     state.seenKeys.add(key)
     state.suggestions.push({
@@ -1482,7 +1485,7 @@ export async function scanProject(workspace, options = {}) {
       label: makeLabel(tool, labelTarget, cwd),
       command,
       args,
-      options: { cwd: cwdOf(cwd), env: {} },
+      options,
       source,
     })
   }

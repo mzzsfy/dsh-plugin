@@ -4,7 +4,7 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
 import { nextRunAtOfSchedules, summarizeSchedules } from './cron.mjs'
-import { JOB_MESSAGES, normalizeJob } from './job-fields.mjs'
+import { isSubagentHeader, JOB_MESSAGES, normalizeJob } from './job-fields.mjs'
 
 // 工具名:前缀 cron_board_ 与官方 schedule_* 区分,追加模式不与官方同名
 export const JOB_TOOL_NAMES = ['cron_board_list', 'cron_board_view', 'cron_board_create', 'cron_board_edit']
@@ -100,7 +100,7 @@ function writeCaller(exec) {
   const agent = exec?.agent
   if (!agent?.session?.id) return { error: WRITE_AGENT_REQUIRED }
   const header = agent.session.header
-  if (header?.origin === 'subagent' || header?.delegationDepth > 0 || agent.options?.subagentDepth > 0) {
+  if (isSubagentHeader(header) || agent.options?.subagentDepth > 0) {
     return { error: SUBAGENT_FORBIDDEN }
   }
   let agentPreset

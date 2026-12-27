@@ -16,7 +16,7 @@ import { ShellExecutor } from '@deepseek-ai/dsh-shell'
 import { clampTimeout, deadline, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import { Config, KINDS, buildArgv, requireEntry, resolveConfigStrict, unwrapConfig, assertServiceableConfig, normalizeWin32Path } from './config.mjs'
 import { matchDeny } from './denylist.mjs'
-import { candidateExists, detectCandidates, resolveEntryPath } from './resolve.mjs'
+import { candidateExists, detectCandidates, listShellsOf, resolveEntryPath } from './resolve.mjs'
 import { classifyDenial, classifyRunnerFailure, isRunnerSpawnFailure } from './sandbox-classify.mjs'
 import { registerShellTool, registerToolDefinitions } from './tool.mjs'
 import { mountPwshTakeover } from './pwsh-takeover.mjs'
@@ -195,23 +195,7 @@ export const ShellSelectExecutor = class ShellSelectExecutor extends ShellExecut
 
   /** 会话可见清单:条目 + 解析后的真实路径与可用性(设置页/工具描述共用)。 */
   listShells() {
-    const current = this.config
-    return {
-      default: current.default,
-      shells: current.shells.map((entry) => {
-        const resolved = normalizeWin32Path(resolveEntryPath(entry, candidateExists))
-        return {
-          id: entry.id,
-          kind: entry.kind,
-          args: entry.args,
-          path: resolved,
-          available: resolved !== undefined,
-          login: entry.login === true,
-          distro: entry.distro ?? '',
-          env: entry.env ?? {},
-        }
-      }),
-    }
+    return listShellsOf(this.config)
   }
 
   /** 批量探测 kind 候选(设置页「自动探测」)。 */
@@ -235,19 +219,12 @@ export const ShellSelectExecutor = class ShellSelectExecutor extends ShellExecut
     return { id: entry.id, kind: entry.kind, path: resolved, args: entry.args, login: entry.login === true, distro: entry.distro ?? '', env: entry.env ?? {} }
   }
 
-  /**
-   * 官方契约的 pwsh 落点:配置含 pwsh 条目时走 entryFor;条目被删除或不可解析时
-   * 仍按候选探测现场解析一台 pwsh(官方 dsh-pwsh-local 语义——pwsh 调用永远
-   * PowerShell,不落默认客户端,也不得以配置缺失为由改方言)。探测全失时才抛。
-   */
+  /** 直调只认同名的 PowerShell 条目，显式路径失效不替换程序；缺项按宿主契约探测。 */
   contractEntry() {
-    try {
-      return this.entryFor('pwsh')
-    } catch {
-      const [detected] = detectCandidates(['pwsh'], process.env, candidateExists)
-      if (detected === undefined) throw new Error('no pwsh executable on this machine: the official pwsh contract requires PowerShell (pwsh 7 or Windows PowerShell); reinstall PowerShell or add a pwsh entry in the shell-select settings section')
-      return { id: 'pwsh', kind: 'pwsh', path: normalizeWin32Path(detected.path), args: [], login: false, distro: '', env: {} }
-    }
+    if (this.config.shells.some(entry => entry.id === 'pwsh' && entry.kind === 'pwsh')) return this.entryFor('pwsh')
+    const [detected] = this.detect(['pwsh'])
+    if (detected === undefined) throw new Error('no pwsh executable on this machine: the official pwsh contract requires PowerShell (pwsh 7 or Windows PowerShell); reinstall PowerShell or add a pwsh entry in the shell-select settings section')
+    return { id: 'pwsh', kind: 'pwsh', path: normalizeWin32Path(detected.path), args: [], login: false, distro: '', env: {} }
   }
 
   /** 注册/重注册 shell 工具(描述随客户端清单变化)。

@@ -27,8 +27,8 @@ import {
   RECORD_FIELDS,
 } from './record.mjs'
 import { monotonicNow } from './clock.mjs'
-import { terminalStateOf } from './state.mjs'
-import { readRuns, writeRuns } from './runs-store.mjs'
+import { exitCodeOf, isTerminal, terminalStateOf } from './state.mjs'
+import { configConflict, readRuns, writeRuns } from './runs-store.mjs'
 
 // 生成 runId:UUID v4,与 configId 无关
 export const newRunId = () => randomUUID()
@@ -80,7 +80,22 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
   }
 
   // 落盘:读盘合并 → 整文件原子替换。串行化,否则后完成的会用旧快照覆盖新结果
-  async function persistOnce(firstClearId) {
+  function mergeDisk(disk) {
+    if (!disk.ok) return disk
+    const rows = new Map()
+    for (const row of disk.records) {
+      if (tombstones.has(row.runId)) continue
+      const local = records.get(row.runId)
+      if (local && (local.configId !== row.configId || local.workspace !== row.workspace)) {
+        return { ok: false, reason: 'store/corrupted', detail: 'runId-identity-conflict' }
+      }
+      rows.set(row.runId, row)
+    }
+    for (const [id, row] of records) rows.set(id, row)
+    return configConflict(rows.values()) ?? { ok: true, rows }
+  }
+
+  async function persistOnce(firstClearId, restart) {
     const previous = persistChain
     let release
     persistChain = new Promise((resolve) => {
@@ -94,27 +109,26 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
         return { ok: false, reason: 'store/corrupted' }
       }
       const disk = await readRuns(dataDir)
-      if (disk.ok === false) {
+      const merged = mergeDisk(disk)
+      if (!merged.ok) {
         // 读盘失败说明文件在这期间坏了:此后一律不写,直到重新 load 成功。
         // 原因原样留着:config-duplicate 与 store/corrupted 对用户是两句不同的话
-        corrupted = disk.reason ?? 'store/corrupted'
-        corruptedDetail = disk.detail ?? null
+        corrupted = merged.reason ?? 'store/corrupted'
+        corruptedDetail = merged.detail ?? null
         stale = true
         return { ok: false, reason: corrupted, detail: corruptedDetail }
       }
       droppedCount = disk.droppedCount ?? 0
-      const diskRecords = disk.records
-      // 读盘要 await,内存可能在期间被改过:快照必须在这之后取,
-      // 否则会把旧值写回磁盘、并盖掉更新的记录
-      const memory = [...records.values()]
-      const memoryIds = new Set(memory.map((record) => record.runId))
-      // 合并口径:磁盘上有而内存里没有的记录,只有在「本进程从不认识它」时才保留
-      // (另一个宿主进程新写的)。本进程删除过的必须真的消失,不能被复活。
-      const merged = diskRecords.filter((record) => !tombstones.has(record.runId) || memoryIds.has(record.runId))
-      const byId = new Map(merged.map((record) => [record.runId, record]))
-      for (const record of memory) byId.set(record.runId, record)
+      const byId = merged.rows
       const pending = byId.get(firstClearId)
       if (pending) byId.set(firstClearId, { ...pending, cleared: true })
+      // 重启意图先写盘，不能让退出回调在写入成功前看到它。
+      if (restart) {
+        const current = records.get(restart.runId)
+        if (current?.state === 'running') {
+          byId.set(current.runId, { ...current, ...restart.patch })
+        }
+      }
       const finalRecords = [...byId.values()]
       const result = await writeRuns(dataDir, finalRecords, writes.signal)
       if (result.ok === false) {
@@ -168,38 +182,48 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
     // 磁盘上本进程不认识的记录保留(另一个宿主进程写的)。
     // changed 带被内存覆盖或新追加的 runId:上层据此逐条补发状态帧(按内存追认,
     // 不是新发生的变化);erased 带被抹掉的 runId,同属追认,不发任何帧
-    async reload({ memoryRecords = [], tombstonedIds = [] } = {}) {
+    async reload() {
       const result = await readRuns(dataDir)
-      if (result.ok === false) {
-        corrupted = result.reason ?? 'store/corrupted'
-        corruptedDetail = result.detail ?? null
+      const merged = mergeDisk(result)
+      if (!merged.ok) {
+        corrupted = merged.reason ?? 'store/corrupted'
+        corruptedDetail = merged.detail ?? null
         loaded = false
         return { ok: false, reason: corrupted, detail: corruptedDetail, changed: [], erased: [] }
       }
-      const tombstoned = new Set(tombstonedIds)
-      const memoryMap = new Map(memoryRecords.map((record) => [record.runId, record]))
+      const owned = new Set(records.keys())
       const diskById = new Map(result.records.map((record) => [record.runId, record]))
-      const changed = memoryRecords
-        .map((record) => record.runId)
-        .filter((runId) => {
-          const onDisk = diskById.get(runId)
-          return onDisk === undefined || diskEqual(onDisk, memoryMap.get(runId)) === false
-        })
-      const erased = [...diskById.keys()].filter((runId) => tombstoned.has(runId) === true && memoryMap.has(runId) === false)
-      const merged = result.records
-        .filter((record) => tombstoned.has(record.runId) === false || memoryMap.has(record.runId) === true)
-        .map((record) => memoryMap.get(record.runId) ?? record)
-      for (const record of memoryRecords) {
-        if (diskById.has(record.runId) === false) merged.push(record)
-      }
-      records = new Map(merged.map((record) => [record.runId, record]))
+      const changed = [...owned].filter(id => !diskById.has(id) || !diskEqual(diskById.get(id), records.get(id)))
+      const erased = [...diskById.keys()].filter(id => !merged.rows.has(id))
+      records = merged.rows
       loaded = true
       corrupted = null
       corruptedDetail = null
       droppedCount = result.droppedCount ?? 0
       stale = false
-      tombstones.clear()
-      return { ok: true, changed, erased }
+      return { ok: true, changed, erased, owned }
+    },
+
+    // 只接回指定记录。读盘期间可能已清理、重跑或有其他调用完成恢复，合并与选取之间不能让出执行权。
+    async restoreOne({ workspace, runId, configId }) {
+      const disk = await readRuns(dataDir)
+      const merged = mergeDisk(disk)
+      if (!merged.ok) return { ok: false, code: 'store/corrupted', store: 'runs' }
+      const row = runId !== undefined ? merged.rows.get(runId)
+        : [...merged.rows.values()].find(item => item.workspace === workspace && item.configId === configId)
+      if (!row) return { ok: true, record: null }
+      if (row.workspace !== workspace) return { ok: false, code: 'workspace/unavailable', reason: 'workspace-mismatch' }
+      // 已损坏的整库只有先校验目标归属、再走原校正流程才能恢复写入。
+      if (corrupted) return { ok: true, record: row, needsReload: true }
+      if (records.has(row.runId)) {
+        const receipt = disk.records.find(item => item.runId === row.runId && item.localExitConfirmed)
+        const sameLaunch = receipt && receipt.startedAt === row.startedAt && !receipt.containerLogType && !row.containerLogType
+        return { ok: true, record: row, localExitConfirmed: !!sameLaunch }
+      }
+      if (isRemovedByHostInterrupt(row.state)) return { ok: true, record: null }
+      const record = isInterruptible(row.state) ? applyHostInterrupt(row) : row
+      this.replace(record)
+      return { ok: true, record, restored: true }
     },
 
     // 磁盘状态快照:损坏时带 reason(可能是 config-duplicate),正常时带被丢掉的条数
@@ -215,8 +239,8 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
     // 落盘。调用方按第一次尝试的结果决定成败;失败之后再调一次就是重试。
     // 拉起之前的事务用 persist 的返回决定事务成败,拉起之后的每一次状态变化也调它,
     // 失败一次成功一次就追上
-    async persist(firstClearId) {
-      const run = persistOnce(firstClearId).then((result) => {
+    async persist(firstClearId, restart) {
+      const run = persistOnce(firstClearId, restart).then((result) => {
         lastPersist = result
         return result
       })
@@ -252,11 +276,6 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
 
     isCorrupted: () => corrupted !== null,
     isLoaded: () => loaded,
-
-    // 恢复校正的内存快照:全部记录 + 本进程删掉的 runId。reload 用它们做内存对磁盘的覆盖
-    snapshotForReconcile() {
-      return { records: [...records.values()], tombstonedIds: [...tombstones] }
-    },
 
     // 全部记录(按 runId 稳定顺序)
     all() {
@@ -311,6 +330,11 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
       const prev = records.get(runId)
       if (prev === undefined) return null
       const next = { ...prev, ...patch }
+      if (isTerminal(next.state)) {
+        next.exitCode = exitCodeOf(next.exitCode)
+        next.restartTransaction = null
+        next.stopDeadline = null
+      }
       records.set(runId, next)
       emitRecord(prev, next)
       return next
@@ -327,33 +351,36 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
       return next
     },
 
-    // 复用记录(已确认终态或 cleanup):回到排队中
-    reuse(runId, { queuePosition = null } = {}) {
+    // 同一配置只保留一个槽位。继承清空点之前的日志归属，不复用控制身份。
+    replaceInstance(runId, successor = newRunId()) {
       const prev = records.get(runId)
       if (prev === undefined) return null
-      const next = prepareReuse(prev, { queuePosition, readyAt: readyAt() })
-      records.set(runId, next)
+      const next = { ...prepareReuse(prev, { readyAt: readyAt() }), runId: successor, localExitConfirmed: false }
+      records.delete(runId)
+      tombstones.add(runId)
+      records.set(successor, next)
       emitRecord(prev, next)
       return next
     },
 
-    // 落终态:按四级优先级判定。这一代到此结束,写失败的五个字段随同一次落盘归零
-    toTerminal(runId, { interrupted = false, userStopRequested = false, exitCode = 0, failureMark = null }) {
+    // 落终态:按退出码与中断归属判定。这一代到此结束,写失败的五个字段随同一次落盘归零
+    toTerminal(runId, { interrupted = false, stopAccepted = false, exitCode = undefined, failureMark = null }) {
       const prev = records.get(runId)
       if (prev === undefined) return null
-      const state = terminalStateOf({ interrupted, userStopRequested, exitCode })
-      const next = { ...applyTerminal(prev, { state, failureMark }), interruptedFrom: null }
+      const code = exitCodeOf(exitCode)
+      const state = terminalStateOf({ interrupted, stopAccepted, exitCode: code })
+      const next = { ...applyTerminal(prev, { state, failureMark, exitCode: code }), interruptedFrom: null }
       records.set(runId, next)
       emitRecord(prev, next)
       return next
     },
 
     // 未确认记录按归属表推进到已确认终态(五种推进路径共用)
-    promote(runId) {
+    promote(runId, facts) {
       const prev = records.get(runId)
       if (prev === undefined) return null
       if (prev.state !== 'stop-unconfirmed-live' && prev.state !== 'stop-unconfirmed-cleanup') return prev
-      const next = applyPromotion(prev)
+      const next = applyPromotion(prev, facts)
       records.set(runId, next)
       emitRecord(prev, next)
       return next
@@ -393,9 +420,10 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
     // 宿主中断的回灌(第一步):准备中的记录删除;running / stopping 落 live 并把
     // 中断前状态写进 interruptedFrom;两种未确认态不退化;已确认终态原样回灌。
     // 第二步(探测)在服务层做,中间态只存在于回灌流程内部,不发状态帧
-    restoreAfterHostRestart() {
+    restoreAfterHostRestart(owned = new Set()) {
       const changes = []
       for (const [runId, record] of [...records]) {
+        if (owned.has(runId)) continue
         if (isRemovedByHostInterrupt(record.state)) {
           this.remove(runId, 'host-interrupted')
           changes.push({ runId, action: 'removed', state: record.state })

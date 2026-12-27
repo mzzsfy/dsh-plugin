@@ -100,13 +100,13 @@ test('ACC-LIFE-47 两种来源的 cleared 与日志区显示', async () => {
     const prior = service.recordOf(first.runId)
     // 清空点检查失败:轮到推进读账本时把配置抽走(同 life70 的钩子)
     ledger.beforeRead = async () => {
-      if (service.recordOf(first.runId)?.state !== 'queued') return
+      if (service.store.byConfigId(CONFIG_ID, workspace)?.state !== 'queued') return
       ledger.beforeRead = null
       ledger.configs = []
     }
     const started = await service.start({ configId: CONFIG_ID, workspace })
     assert.equal(started.ok, true, JSON.stringify(started))
-    const state = await waitTerminal(service, first.runId)
+    const state = await waitTerminal(service, started.runId)
     assert.equal(state, 'failed-beforeRun')
     const record = service.recordOf(started.runId)
     assert.equal(record.failureStage, '清空点')
@@ -117,8 +117,7 @@ test('ACC-LIFE-47 两种来源的 cleared 与日志区显示', async () => {
 
   // 来源二:beforeRun 执行中途失败——已过清空点,cleared 为真,日志区显示已产生输出
   await withFixture(async ({ service, workspace, ledger }) => {
-    const beforeRun = ['cmd-that-fails']
-    ledger.configs[0] = { ...ledger.configs[0], beforeRun }
+    ledger.configs[0] = { ...ledger.configs[0], hooks: [{kind:'script', command:'cmd-that-fails'}] }
     const started = await service.start({ configId: CONFIG_ID, workspace })
     assert.equal(started.ok, true, JSON.stringify(started))
     const state = await waitTerminal(service, started.runId)

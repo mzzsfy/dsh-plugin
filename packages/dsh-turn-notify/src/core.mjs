@@ -97,15 +97,18 @@ export const APPROVAL_ASKED_KIND = 'approval/asked'
 const REASON_KIND_TO_CATEGORY = {
   [CATEGORY_DONE]: CATEGORY_DONE,
   [CATEGORY_ERROR]: CATEGORY_ERROR,
-  aborted: CATEGORY_ERROR,
   [CATEGORY_INTERRUPTED]: CATEGORY_INTERRUPTED,
   blocked: CATEGORY_APPROVAL,
   [CATEGORY_MAX_TOKENS]: CATEGORY_MAX_TOKENS,
 }
 
+// `legacy` 是原始原因缺失的导入记录；不能把用户停止或未知取消报成故障。
+const HOST_CANCEL_CAUSES = new Set(['disposed', 'parent', 'hook'])
+
 export function mapEventToCategory(type, data) {
   if (type === TURN_END_KIND) {
     const kind = data && data.reason && data.reason.kind
+    if (kind === 'aborted') return HOST_CANCEL_CAUSES.has(data.reason.reason?.kind) ? CATEGORY_INTERRUPTED : null
     return Object.prototype.hasOwnProperty.call(REASON_KIND_TO_CATEGORY, kind) ? REASON_KIND_TO_CATEGORY[kind] : null
   }
   if (type === APPROVAL_ASKED_KIND) return CATEGORY_APPROVAL
@@ -117,8 +120,9 @@ export function mapEventToCategory(type, data) {
 // delegationDepth(普通 fork 的 depth 为 0,不算)
 export function isSubagent(header) {
   const source = header || {}
-  if (source.origin === 'subagent') return true
-  return source.parentSession !== undefined && (source.delegationDepth ?? 0) >= 1
+  if (source.origin !== undefined) return source.origin === 'subagent'
+  return typeof source.parentSession === 'string' && source.parentSession.trim() !== '' &&
+    Number.isSafeInteger(source.delegationDepth) && source.delegationDepth >= 1
 }
 
 // 子代理结束到父会话被唤醒的投递裕量;超过视为与子代理无关的新回合。

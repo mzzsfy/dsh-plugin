@@ -32,10 +32,28 @@ test('S01 港美报价按各自列义解析,币种随市场派生', async () => 
   assert.equal(us.volume, '17954387')
   assert.equal(us.amount, null, '美股来源不给成交额')
   assert.equal(us.amountUnit, 'USD')
-  // 美股端点回的是美东墙上时间: f[3] 的 23:27:35 与同行的 "Nov 05 10:27AM EST" 相差 13 小时,
-  // 按 +08:00 读会把时刻算早十几个小时, 让延迟判定误报成实时
-  assert.equal(us.quoteAt, '2026-11-06T04:27:35.000Z', '美股时间按美东解析')
+  assert.equal(us.quoteAt, '2026-11-05T15:27:35.000Z', '完整时间与同行美东标准时指向同一分钟')
 })
+
+for (const [scenario, stamp, local, expected] of [
+  ['冬令时', '2026-11-05 23:27:35', 'Nov 05 10:27AM EST', '2026-11-05T15:27:35.000Z'],
+  ['夏令时', '2026-07-06 22:27:35.123', 'Jul 06 10:27AM EDT', '2026-07-06T14:27:35.123Z'],
+  ['夏令时跨日', '2026-07-07 03:01:20', 'Jul 6 3:01 PM EDT', '2026-07-06T19:01:20.000Z'],
+  ['缺少美东对照列', '2026-07-06 22:27:35', '', '2026-07-06T14:27:35.000Z'],
+  ['显式偏移', '2026-07-06T10:27:35-04:00', 'Jul 06 10:27AM EDT', '2026-07-06T14:27:35.000Z'],
+  ['对照时分冲突', '2026-11-05 23:27:35', 'Nov 05 11:27AM EST', null],
+  ['对照日期冲突', '2026-07-07 03:01:20', 'Jul 07 03:01PM EDT', null],
+  ['时区冲突', '2026-07-06 22:27:35', 'Jul 06 10:27AM EST', null],
+  ['完整时刻不合法', '2026-02-30 23:27:35', 'Mar 02 10:27AM EST', null],
+]) {
+  test(`STOCK-03 新浪美股${scenario}的来源时间`, async () => {
+    const fields = US_ROW.split(',')
+    fields[3] = stamp
+    fields[25] = local
+    const result = await sina.quotes({ securities: [security('XNYS', 'ABC')], providerInstanceId: 'sn' }, ctxWith(`var hq_str_gb_abc="${fields.join(',')}";`))
+    assert.equal(result.items[0].quoteAt, expected)
+  })
+}
 
 test('S02 沪深列义不因多市场改造而漂移', async () => {
   const body = `var hq_str_sz000001="${CN_ROW}";`

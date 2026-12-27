@@ -148,6 +148,32 @@ test('Given 多个子代理 When 生成子代理档 Then 合并小时桶按模�
   assert.equal(breakdown.missing, 1)
 })
 
+test('COST-09a 当期和今日按各子会话最新用量估价，跨代理同规则合并但免费不抹去付费', () => {
+  const timed = [
+    rule('a/b', price(10, 0, 0, 0), [{ kind: 'dailyWindow', from: '09:00', to: '09:59' }]),
+    rule('*/*', price(0, 0, 0, 0)),
+  ]
+  const hour = (h, n) => ({ time: at(h), model: 'a/b', ...bucket({ uncachedInputTokens: n }) })
+  const child = (...hours) => ({ origin: 'subagent', parentId: 'A', projectionValues: { usageDashModelUsage: { hours } } })
+  const byId = {
+    A: { id: 'A' }, B: child(hour(9, 1_000_000)), C: child(hour(9, 500_000), hour(10, 500_000)), D: child(hour(11, 10)),
+  }
+  const detail = core.subagentDetailOf(byId, 'A', {}, timed)
+  assert.deepEqual(detail.rows.map(r => r.cost), [10, 0, 0])
+  const model = panelModel({ rules: timed, now: new Date(at(11)), modelUsage: { hours: [hour(11, 1)] },
+    subagentHours: subagentHoursOf(byId, 'A', {}).hours })
+  for (const group of [model, model.today]) {
+    assert.equal(group.totals.combined, 10)
+    assert.equal(group.subs.total, detail.total)
+    assert.deepEqual(group.subs.rows.map(r => [r.price.input, r.buckets.inputTokens, r.cost]), [[10, 1_000_000, 10], [0, 1_000_010, 0]])
+    assert.equal(new Set(group.subs.rows.map(r => r.key)).size, 2)
+  }
+  assert.equal(subagentCostBreakdownOf(byId, 'A', {}, timed).total, 10)
+  const view = costPanelViewOf(model, zhT)
+  assert.deepEqual(view.sections[1].rows.map(r => r.amount), ['¥10.0000', '¥0.0000'])
+  assert.match(view.sections[1].rows[0].terms[0].rule, /09:00/)
+})
+
 test('Given 两档明细 When 合成合计 Then 含子代理为当期与子代理之和', () => {
   const totals = costTotalsOf({ total: 0.003 }, { total: 0.004 })
   assert.deepEqual(totals, { self: 0.003, subagents: 0.004, combined: 0.007 })

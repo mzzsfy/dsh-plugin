@@ -38,7 +38,6 @@ async function fixture(t, spawnProcess, hooks = {}) {
   const service = createService({
     dataDir, settingsStore, workspaceStore, spawnProcess,
     loadWorkspace: ws => workspaceStore.read(ws),
-    inspectWorkspace: ws => workspaceStore.inspect(ws),
     scanWorkspace: ws => workspaceStore.scan(ws),
     timings: () => ({ gracefulMs: FORCE_MS, forceMs: FORCE_MS }),
   })
@@ -82,7 +81,7 @@ function nextWrite(t, service) {
 }
 
 for (const exited of [true, false]) {
-  test(`ACC-LIFE-28 主命令拉起时取消，${exited ? '终止成功不带提示和标识' : '终止超时附提示和实例标识'}`, async t => {
+  test(`ACC-LIFE-28 主命令拉起时取消，${exited ? '终止成功不带提示和标识' : '终止超时保留跟踪和提示'}`, async t => {
     const spawned = Promise.withResolvers()
     const terminating = Promise.withResolvers()
     const child = controlledChild(t, () => terminating.resolve(performance.now()))
@@ -104,21 +103,24 @@ for (const exited of [true, false]) {
     assert.deepEqual(frames.slice(before), [])
     if (exited) { child.finish(0); child.clear() }
     const [reply] = await bounded(Promise.all([stopping, starting]))
+    if (!exited) {
+      assert.ok(performance.now() - signalAt >= FORCE_MS, '未确认退出时必须等待终止结果到上界')
+      assert.equal(reply.outcome, 'stopUnconfirmedLive')
+      assert.equal(service.recordOf(runId).state, 'stop-unconfirmed-live')
+      assert.match(service.recordOf(runId).history, /进程退出未确认/)
+      assert.equal((await disk())[0].state, 'stop-unconfirmed-live')
+      assert.equal(frames.at(-1).state,'stop-unconfirmed-live')
+      return
+    }
     assert.deepEqual(reply, { ok: true, outcome: 'cancelled', reason: null, state: 'starting' })
     assert.equal(service.recordOf(runId), null)
     assert.deepEqual(await disk(), [])
     const end = { kind: 'end', runId, runSeq, reason: 'cancelled' }
-    if (!exited) {
-      assert.ok(performance.now() - signalAt >= FORCE_MS, '未确认退出时必须等待终止结果到上界')
-      end.instanceKey = frames.at(-1).instanceKey
-      assert.match(end.instanceKey, /\S/)
-      end.notice = '拉起阶段被取消，进程可能仍在运行'
-    }
     assert.deepEqual(frames.slice(before), [end])
   })
 }
 
-test('ACC-LIFE-29 build 超时后杀树到上界仍未退出，记录和磁盘保留 failed-build 与残留提示', async t => {
+test('ACC-LIFE-29 构建超时终止未确认，记录和磁盘保留未确认状态与原因', async t => {
   const timeoutMs = 25
   const signals = []
   const child = controlledChild(t, () => signals.push(performance.now()))
@@ -128,7 +130,7 @@ test('ACC-LIFE-29 build 超时后杀树到上界仍未退出，记录和磁盘�
     launches.push(commandOf(spec))
     buildAt = performance.now()
     return child.handle
-  }, { build: { command: BUILD, timeoutMs }, beforeRun: [BEFORE] })
+  }, { hooks: [{ kind:'build', command: BUILD, timeoutMs }, { kind:'script', command: BEFORE }] })
   const startedAt = performance.now()
   const accepted = await bounded(start())
   const elapsed = performance.now() - startedAt
@@ -144,16 +146,15 @@ test('ACC-LIFE-29 build 超时后杀树到上界仍未退出，记录和磁盘�
   const [stored] = await disk()
   for (const row of [record, stored, frames.at(-1)]) {
     assert.equal(row.runId, accepted.runId)
-    assert.equal(row.state, 'failed-build')
-    assert.equal(row.failureMark, 'failed-build')
+    assert.equal(row.state, 'stop-unconfirmed-live')
+    assert.equal(row.failureMark, null)
     assert.equal(row.cleared, true)
   }
-  assert.equal(record.failureStage, 'build')
-  assert.equal(stored.failureDetail, record.failureDetail)
-  assert.match(record.failureDetail, /进程树可能仍在目标内运行，请手动检查/)
+  assert.equal(stored.history, record.history)
+  assert.match(record.history, /进程树可能仍在目标内运行，请手动检查/)
 })
 
-test('ACC-LIFE-39 强停超时落 live，重试重发信号，托管范围清空后才经重试探测落 stopped', async t => {
+test('ACC-LIFE-39 强停超时落 live，重试重发信号，托管范围清空后落停止并保留非零退出码', async t => {
   let signals = 0
   const child = controlledChild(t, () => { signals++ })
   const { service, start, frames, disk } = await fixture(t, () => child.handle)
@@ -176,8 +177,9 @@ test('ACC-LIFE-39 强停超时落 live，重试重发信号，托管范围清空
   child.clear()
   const result = await bounded(persisted)
   assert.ok(result.ok, JSON.stringify(result))
-  assert.deepEqual(frames.slice(before).map(row => [row.runId, row.state, row.failureMark]), [[runId, 'stopped', null]])
-  assert.equal((await disk())[0]?.state, 'stopped')
+  assert.deepEqual(frames.slice(before).map(row => [row.runId, row.state, row.failureMark, row.exitCode]), [[runId, 'stopped', null, 9]])
+  const [stored] = await disk()
+  assert.deepEqual([stored.state, stored.failureMark, stored.exitCode], ['stopped', null, 9])
   assert.equal(signals, 2)
 })
 
@@ -205,7 +207,7 @@ for (const [expected, stage, commands] of [
       }
       const exitCode = command === commands.at(-1) ? 7 : 0
       return { done: Promise.resolve({ exitCode, signal: null }), waitForExit: async () => true, terminate() {} }
-    }, { build: { command: BUILD }, beforeRun: [BEFORE] })
+    }, { hooks: [{kind:'build',command:BUILD}, {kind:'script',command:BEFORE}] })
     const accepted = await start()
     assert.equal(accepted.ok, true)
     assert.deepEqual(calls, commands)

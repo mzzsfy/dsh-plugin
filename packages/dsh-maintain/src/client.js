@@ -802,13 +802,14 @@ function installDisabled(status, busy, restarting) {
 function canStartInstall(status, busy, restarting, preflight, safeMode = false) {
   if (installDisabled(status, busy, restarting) || preflight?.ok !== true) return false
   return safeMode ? preflight.safeMode?.available === true && typeof preflight.safeMode.fingerprint === 'string'
-    : preflight.environmentOk !== false && !(preflight.pluginSummary?.block > 0)
+    : preflight.environmentOk !== false && (preflight.pluginBlocksIgnored === true || !(preflight.pluginSummary?.block > 0))
 }
 // LOGIC-END canStartInstall
 
 // LOGIC-BEGIN preflightSummaryLine
 function preflightSummaryLine(preflight, safeMode = false) {
   if (!preflight) return '尚未检查'
+  if (preflight.ok === true && preflight.pluginBlocksIgnored === true) return '检查通过（已忽略插件兼容阻断）'
   if (safeMode && preflight.ok === true && preflight.safeMode?.available === true) return '检查通过'
   if (preflight.environmentOk === false) return '环境检查未通过'
   if (safeMode) return preflight.safeMode?.reason || '安全模式检查未通过'
@@ -1189,7 +1190,7 @@ function OpsCard(props) {
           }, restartConfirmLabel(props.armed, props.activeWorkTotal))),
         h('div', { className: 'dm-field__hint' },
           '重启直接终止宿主进程,以非零退出码 75 离场;依赖进程管理器(pm2 自动拉起 / systemd 默认 Restart=on-failure / supervisor 默认 autorestart=unexpected 等托管循环)据此重启,手动终端启动的进程不会自动恢复。',
-          '在跑回合保持中断状态(不写结束记录),下次启动按中断收起;装了自动继续类插件会从断点续跑。'),
+          '重启可能中断工作。即使装有自动继续插件，也不保证恢复任务。请在重启后核对会话、队列和后台任务。'),
         h('div', { className: 'dm-field__hint' }, '重启后本页自动检测宿主恢复并刷新;若长时间未恢复请手动刷新。'))),
   )
 }
@@ -1233,6 +1234,7 @@ function UpgradeDialog(props) {
   const changeLine = buildInstallChangeLine(status)
   const [autoRestart, setAutoRestart] = useState(true)
   const [intent, setIntent] = useState({ safeMode: false })
+  const [ignorePluginBlocks, setIgnorePluginBlocks] = useState(false)
   const [result, setResult] = useState(null)
   const [refreshNonce, setRefreshNonce] = useState(0)
   const [optionReport, setOptionReport] = useState(null)
@@ -1248,9 +1250,10 @@ function UpgradeDialog(props) {
   const recoveryKey = status.recovery ? [status.recovery.kind, status.recovery.operationId, status.recovery.summary].join('\u0000') : ''
   useEffect(() => {
     const controller = new AbortController()
-    const request = { targetVersion, intent, safeMode, nonce: refreshNonce }
+    const request = { targetVersion, intent, safeMode, ignorePluginBlocks, nonce: refreshNonce }
     const payload = safeMode ? { targetVersion, safeMode: true } : { targetVersion }
     if (safeMode && intent.whitelist !== undefined) payload.safeModeWhitelist = intent.whitelist
+    if (ignorePluginBlocks) payload.ignorePluginBlocks = true
     setResult(null)
     post(PREFLIGHT_URL, payload, controller.signal)
       .then((report) => {
@@ -1262,9 +1265,9 @@ function UpgradeDialog(props) {
         if (!controller.signal.aborted) setResult({ ...request, error: error?.message ?? String(error) })
       })
     return () => controller.abort()
-  }, [targetVersion, safeMode, intent, refreshNonce, recoveryKey])
+  }, [targetVersion, safeMode, intent, ignorePluginBlocks, refreshNonce, recoveryKey])
   // 新意图首帧也必须禁提交,不能等 effect 清理旧报表。
-  const current = result?.targetVersion === targetVersion && result?.intent === intent && result?.safeMode === safeMode && result?.nonce === refreshNonce ? result : null
+  const current = result?.targetVersion === targetVersion && result?.intent === intent && result?.safeMode === safeMode && result?.ignorePluginBlocks === ignorePluginBlocks && result?.nonce === refreshNonce ? result : null
   const preflight = current?.report ?? null
   const preflightError = current?.error ?? null
   const recovery = preflight?.recovery ?? status.recovery ?? null
@@ -1299,6 +1302,8 @@ function UpgradeDialog(props) {
       h('div', { className: 'dm-dialog__title' }, '确认安装'),
       h('div', { className: 'dm-dialog__hint' }, '版本变更:当前 运行 ' + (status.runningVersion || '未知') + ' / 已装 ' + (status.installedVersion || '未知')),
       h('div', { className: 'dm-notice dm-notice--warn' }, changeLine),
+      h('div', { className: 'dm-notice dm-notice--warn' },
+        '切换版本前会直接中断运行中的回合、后台任务和终端，即使关闭自动重启也一样。重启只针对宿主，不保证任务继续。请先保存工作。'),
       safeModeSupported ? h('label', { className: 'dm-switch' },
         ...switchToggle({ checked: safeMode, disabled: safeModeDisabled, onChange: (e) => {
            const checked = e.target.checked
@@ -1320,6 +1325,18 @@ function UpgradeDialog(props) {
           setOptionReport(null)
           setIntent({ safeMode: true })
         } }, '恢复默认白名单') : null) : null,
+      ignorePluginBlocks || preflight?.pluginCompatibilityBlocked === true
+        ? h('label', { className: 'dm-switch' },
+            ...switchToggle({ checked: ignorePluginBlocks, onChange: (e) => {
+              setResult(null)
+              setIgnorePluginBlocks(e.target.checked)
+            } }),
+            '忽略插件兼容阻断（强制安装）')
+        : null,
+      ignorePluginBlocks
+        ? h('div', { className: 'dm-notice dm-notice--warn' },
+            '已忽略插件兼容阻断：不兼容插件不会被停用或升级，强制安装后可能加载失败或导致宿主异常。')
+        : null,
       h('div', { className: 'dm-dialog__hint', 'aria-live': 'polite' }, '升级前检查:' + preflightSummaryLine(preflight, safeMode)),
       preflightRecoveryBlock(recovery, h, { busy: props.busy?.recovery, restarting: props.restarting,
         onRecover: () => props.onRecoverRecovery && props.onRecoverRecovery(recovery?.operationId),
@@ -1397,7 +1414,7 @@ function UpgradeDialog(props) {
         h('button', {
           className: 'dm-btn dm-btn--primary',
           disabled: startDisabled,
-          onClick: () => props.onConfirm(targetVersion, restartAfterInstall, safeMode, coldPreview?.fingerprint, intent.whitelist),
+          onClick: () => props.onConfirm(targetVersion, restartAfterInstall, safeMode, coldPreview?.fingerprint, intent.whitelist, ignorePluginBlocks),
         }, preflight === null ? '检查中…' : '开始安装'),
       ),
     ),
@@ -1714,11 +1731,12 @@ function MaintainApp() {
     submitEdit(SAFE_MODE_WHITELIST_URL, { plugins: list }, 'safeModeWhitelist', (error) => '保存失败:' + (error && error.message ? error.message : String(error)))
   }
 
-  function onUpgrade(targetVersion, autoRestart, safeMode, safeModeFingerprint, safeModeWhitelist) {
+  function onUpgrade(targetVersion, autoRestart, safeMode, safeModeFingerprint, safeModeWhitelist, ignorePluginBlocks) {
     setUpgradeDialogOpen(false)
     markBusy('upgrade', true)
     const payload = safeMode ? { targetVersion, safeMode: true, autoRestart: true, safeModeFingerprint } : { targetVersion, autoRestart }
     if (safeMode && safeModeWhitelist !== undefined) payload.safeModeWhitelist = safeModeWhitelist
+    if (ignorePluginBlocks === true) payload.ignorePluginBlocks = true
     post(UPGRADE_URL, payload)
       .then((next) => {
         const snapshot = next && next.status ? next.status : next

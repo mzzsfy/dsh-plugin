@@ -48,6 +48,45 @@ async function ready(f) {
   await f.execute('boss_simulator_authorize_task', { taskId: 't1', sourceMessageRef: { sessionId: 'admin', eventSeq: 1 } })
 }
 
+test('BOSS-04 缺回执保持未知并跟随；明确拒绝才能按零收口', async () => {
+  for (const receipt of [undefined, {}, { accepted: false }]) {
+    const f = fixture()
+    await ready(f)
+    const followed = []
+    f.runtime.followRuns = (...args) => followed.push(args)
+    f.runtime.sessionAdapter.dispatchPrompt = async args => { f.prompts.push(args); return receipt }
+    const service = createRunService(f.runtime)
+    const request = { taskId: 't1', workItemId: 'w1', runId: 'r1', requestId: 'q1', content: '执行' }
+    const rejected = receipt?.accepted === false
+    await assert.rejects(service.dispatch(request), rejected ? /拒绝/ : /未确认/)
+    const { runs: { r1 } } = await f.store.loadAggregate('t1')
+    assert.deepEqual([r1.state, r1.tokenTotal, r1.usageCoverage], rejected ? ['rejected', 0, 'complete'] : ['unknown', null, 'unknown'])
+    assert.deepEqual(followed, rejected ? [] : [['t1', r1.sessionId]])
+    await service.dispatch(request)
+    assert.equal(f.prompts.length, 1)
+  }
+})
+
+test('BOSS-05 缺回执时可核对，结算后不再投影历史派发异常，明确拒绝仍有原因', async () => {
+  for (const rejected of [false, true]) {
+    const f = fixture()
+    await ready(f)
+    f.runtime.sessionAdapter.dispatchPrompt = async args => { f.prompts.push(args); return rejected ? { accepted: false } : undefined }
+    const service = createRunService(f.runtime)
+    const request = { taskId: 't1', workItemId: 'w1', runId: 'r1', requestId: 'q1', content: '执行' }
+    await assert.rejects(service.dispatch(request), rejected ? /拒绝/ : /未确认/)
+    const detail = async () => projectTaskDetail(await f.store.loadAggregate('t1'), await f.store.loadControl()).runs[0]
+    const before = await detail()
+    assert.match(before.dispatchError, rejected ? /拒绝/ : /未确认/)
+    if (rejected) continue
+    await report(f, (await f.store.loadAggregate('t1')).runs.r1, 'ready_for_review')
+    const after = await detail()
+    assert.equal(after.state, 'settled')
+    assert.equal(after.dispatchError, null)
+    assert.equal(f.prompts.length, 1)
+  }
+})
+
 async function report(f, run, verdict) {
   const collector = createRunReportCollector({ taskId: 't1', sessionId: run.sessionId, store: f.store })
   const event = (type, data, seq) => ({ type, data: { turn: 1, ...data }, seq, time: seq * 100 })

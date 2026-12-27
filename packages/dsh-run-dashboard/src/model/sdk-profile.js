@@ -3,7 +3,7 @@
 // 不执行命令、不对字段值做二次命令解析:字符串保留为单参数,参数数组按原序展开,空数组不产生参数。
 // 枚举与开关的声明片段只能是常量参数,与其它字段的组合一律写在命令模板的引用里,避免片段互相引用成环。
 
-import { BUILTIN_SDK_PROFILES } from './builtin-sdk-profiles.js'
+import { BUILTIN_SDK_PROFILES, excludedSyncSource } from './builtin-sdk-profiles.js'
 
 // 同名的既有用户定义优先。内置目录只参与读取和解析，不能随设置写回。
 const builtins = new Map(BUILTIN_SDK_PROFILES.map(profile => [profile.id, profile]))
@@ -102,6 +102,33 @@ function checkCommand(profile, stage, byId) {
   return checkArgItems(command.args ?? [], byId, `${stage}.args`)
 }
 
+const MAX_PROJECT_RULES = 32
+const MAX_PROJECT_TEXT = 4096
+const validPath = value => typeof value === 'string' && value.length <= MAX_PROJECT_TEXT &&
+  !/[\x00-\x1f\x7f<>:"|\\]/.test(value) && value.split('/').every(part => part && part.trim() === part && part !== '.' && part !== '..')
+const validList = (items, accept) => Array.isArray(items) && items.length <= MAX_PROJECT_RULES && items.every(accept)
+const validFile = value => validPath(value) && !/[*?]/.test(value) && !value.split('/').some(part => part.startsWith('.'))
+export const validProjectPatterns = items => validList(items, validPath)
+
+function checkProject(project, byId) {
+  if (project === undefined) return null
+  if (!isObject(project)) return fail('project', '项目声明必须是对象')
+  if (!validList(project.markers, item => validFile(item) && !item.includes('/'))) return fail('project.markers', '项目标记必须是文件名数组')
+  for (const name of ['exclude', 'include']) {
+    if (name === 'include' && project.include === undefined) continue
+    if (!validProjectPatterns(project[name])) return fail(`project.${name}`, '请使用相对项目根的路径或通配符数组')
+  }
+  const { artifact, init } = project
+  if (artifact !== undefined && byId.get(artifact)?.type !== 'path') return fail('project.artifact', '产物必须引用路径字段')
+  if (init === undefined) return null
+  if (!isObject(init)) return fail('project.init', '初始化建议必须是对象')
+  if (typeof init.command !== 'string' || !init.command.trim() || init.command.includes('\0') || init.command.length > MAX_PROJECT_TEXT) {
+    return fail('project.init.command', '请填写有效的初始化命令')
+  }
+  if (!validList(init.watch, validFile)) return fail('project.init.watch', '监听文件必须是相对项目根的路径数组')
+  return null
+}
+
 function checkFields(profile) {
   if (profile.fields === undefined || profile.fields === null) return null
   if (Array.isArray(profile.fields) === false) return fail('fields', '字段列表必须是数组')
@@ -151,6 +178,8 @@ export function validateSdkProfile(profile) {
   const fieldsError = checkFields(profile)
   if (fieldsError) return fieldsError
   const byId = fieldsById(profile)
+  const projectError = checkProject(profile.project, byId)
+  if (projectError) return projectError
   for (const stage of STAGES) {
     const commandError = checkCommand(profile, stage, byId)
     if (commandError) return commandError
@@ -188,6 +217,38 @@ function resolveArgItem({ field, spread, value, args }) {
   return fail(field.id, '参数数组字段只能展开引用')
 }
 
+// 复制内置模板会去掉内置标记并更换 ID，同步参数语义仍随运行命令保留。
+export const isSyncProfile = profile => profile?.run?.sync === 'rsync'
+export const syncTargetError = (profile, target) => isSyncProfile(profile) && target && target.type !== 'local'
+  ? '同步配置的「运行于」请选择本机，服务器填在远端目录中。' : null
+
+// 排除项只作为模式，不能清空规则、反选文件或成为删除等操作选项。
+function syncArgument(id, value, args) {
+  if (id === 'exclude') {
+    if (!Array.isArray(value) || value.some(pattern => typeof pattern !== 'string' || !pattern.trim() || /[\x00-\x1f\x7f]|^[+-] |^!$|\$\{/.test(pattern))) {
+      return fail(id, '请填写排除模式，如 *.log，不支持变量、清空或反选规则')
+    }
+    for (const pattern of value) args.push(`--exclude=${pattern}`)
+    return null
+  }
+  if (typeof value !== 'string') return fail(id, '路径必须是字符串')
+  if (id === 'source') {
+    if (!value.trim() || /[\x00-\x1f\x7f:\\]|^\/|\$\{/.test(value) || value.split('/').includes('..')) {
+      return fail(id, '请使用相对运行目录的本机路径，如 ./api/，用 / 分隔')
+    }
+    if (value.split('/').some(excludedSyncSource)) return fail(id, '源路径包含默认排除的隐藏项、依赖目录或密钥名')
+  } else {
+    const match = /^(?:[\w.][\w.-]*@)?(?:\w[\w.-]*|\[[\da-f:]+\]):(\/[^\x00-\x1f\x7f\\]+)$/i.exec(value)
+    const parts = match?.[1].split('/') ?? []
+    if (/^[a-z]:/i.test(value) || value.includes('${') || !parts.some(part => part.trim() && part !== '.') || parts.includes('..')) {
+      return fail(id, '请填写 SSH 主机和远端非根目录，如 user@build-box:/srv/api/')
+    }
+    if (!value.endsWith('/')) value += '/'
+  }
+  args.push(value)
+  return null
+}
+
 /**
  * 解析某阶段的命令。stage 取 run/build/version;values 为运行配置的字段值表。
  * 成功返回 {ok:true,command,args};失败返回 {ok:false,field,reason},与校验错误同形。
@@ -223,7 +284,8 @@ export function resolveSdkCommand(profile, stage, values) {
       if ((field.requiredFor ?? []).includes(stage)) return fail(id, '缺少必填字段值')
       continue
     }
-    const itemError = resolveArgItem({ field, spread, value, args })
+    const itemError = isSyncProfile(profile) && stage === 'run' && ['source', 'destination', 'exclude'].includes(id)
+      ? syncArgument(id, value, args) : resolveArgItem({ field, spread, value, args })
     if (itemError) return itemError
   }
   return { ok: true, command: commandName, args }

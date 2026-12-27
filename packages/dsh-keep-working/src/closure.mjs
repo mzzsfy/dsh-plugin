@@ -128,7 +128,7 @@ export function turnSnapshot(events, turn) {
   const truncated = isTruncated(slice[last])
   return {
     slice, tailText: assistantText(slice[last]?.data?.message), initiator: initiatorIn(slice),
-    steered: notice !== -1, truncated,
+    steered: notice !== -1, truncated, noticeIndex: notice,
     // 先前截断已经续过，不再为它向同一回合追加通知。
     handledTruncation: notice > last || (!truncated && (notice !== -1 || slice.some(isTruncated))),
   }

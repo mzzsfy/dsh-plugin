@@ -1,7 +1,6 @@
-// 验收矩阵 STORE 组补测:ACC-STORE-01/02/03/04/05/07/10/11/12/15/16/17/18/21。
+// 验收矩阵 STORE 组补测:ACC-STORE-01/02/03/04/05/07/10/11/12/15/17/18。
 // 每条用例名带 ACC-STORE-xx 与条款短句,便于矩阵回填。
 // 来源:.work/run-dashboard-product-requirements.md L121-L208(第 3 节)、L727(第 10 节验收清单)、L868(字段缺省值)。
-// 两条曾经发现的实现缺口(ACC-STORE-17 更新字段合并、ACC-STORE-18 文件级损坏先于迁移失败)已在本轮修好,相关用例不再 skip。
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -9,14 +8,12 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { configsFingerprintOf, createConfigEditor } from '../src/lib/config-editor.mjs'
+import { createConfigEditor } from '../src/lib/config-editor.mjs'
 import { emptyLedger, readSupplement, validateLedgerShape, writeSupplement } from '../src/lib/ledger.mjs'
-import { digestOfTask, taskFileFingerprintOf } from '../src/lib/config-task.mjs'
+import { configsFingerprintOf, digestOfTask, taskFileFingerprintOf } from '../src/lib/config-task.mjs'
 import { parseTasksText } from '../src/lib/jsonc.mjs'
 import { rebuildTasksFile, rewriteTasks } from '../src/lib/config-projection.mjs'
 import { createWorkspaceStore } from '../src/lib/workspace.mjs'
-import { legacyEntriesOf, migrateWorkspace, planMigration, readLegacyDocument } from '../src/lib/migration.mjs'
-import { createSettingsStore } from '../src/lib/settings.mjs'
 
 const HEX64 = /^[0-9a-f]{64}$/
 
@@ -70,45 +67,6 @@ const pathExistsOf = async (path) => {
 
 const userTaskLine = '\t\t{"label": "用户任务", "type": "shell", "command": "echo hi"},'
 
-// 与 editor-util.ledgerSemantics 同构的语义映射(唯一可信来源在那边,这里只做断言用复制),
-// 供 ACC-STORE-02 验证「txn.configsDigest 是本次提交后账本 configs/groups 的语义指纹」
-const ledgerSemanticsOf = (raw) => {
-  const configs = Array.isArray(raw?.configs) ? raw.configs : []
-  const trimOf = (value) => (typeof value === 'string' ? value.trim() : (value ?? null))
-  return {
-    version: raw?.version ?? null,
-    migration: raw?.migration !== null && typeof raw?.migration === 'object' ? 'present' : null,
-    groups: (Array.isArray(raw?.groups) ? raw.groups : []).map((group) => ({
-      name: group?.name ?? null,
-      collapsed: group?.collapsed ?? null,
-      lastOrder: group?.lastOrder ?? null,
-      createdSeq: group?.createdSeq ?? null,
-    })),
-    retiredIds: [...(Array.isArray(raw?.retiredIds) ? raw.retiredIds : [])],
-    configs: configs.map((item) => {
-      const task = item?.task ?? {}
-      const options = task?.options ?? {}
-      return {
-        configId: item?.configId ?? null,
-        label: trimOf(item?.label),
-        taskLabel: typeof task?.taskLabel === 'string' && task.taskLabel.trim() !== '' ? task.taskLabel.trim() : trimOf(item?.label),
-        task: {
-          command: trimOf(task?.command),
-          args: (Array.isArray(task?.args) ? task.args : []).map(String),
-          cwd: typeof options?.cwd === 'string' && options.cwd !== '' ? options.cwd : null,
-          env: Object.keys(options?.env ?? {}).sort().map((key) => [key, String(options.env[key])]),
-        },
-        targetId: item?.targetId ?? null,
-        group: typeof item?.group === 'string' && item.group !== '' ? item.group : null,
-        order: item?.order ?? null,
-        hidden: item?.hidden === true,
-        build: item?.build !== null && typeof item?.build === 'object' ? item.build : null,
-        beforeRun: [...(Array.isArray(item?.beforeRun) ? item.beforeRun : [])],
-      }
-    }),
-  }
-}
-
 // ---------- ACC-STORE-01 字段唯一归属 ----------
 
 test('ACC-STORE-01 字段唯一归属:DSH 任务只带五个声明字段,DSH 专属字段只在补充文件', async () => {
@@ -121,15 +79,14 @@ test('ACC-STORE-01 字段唯一归属:DSH 任务只带五个声明字段,DSH 专
         group: '组一',
         order: 1000,
         hidden: true,
-        build: { command: 'npm run build' },
-        beforeRun: ['echo hi'],
+        hooks: [{ kind: 'build', command: 'npm run build' }, { kind: 'script', command: 'echo hi' }],
       },
       mode: 'create',
     })
     assert.equal(created.ok, true, JSON.stringify(created))
     const tasksRaw = await readFile(tasksPath, 'utf8')
     // tasks.json 一侧:五个声明字段之外,DSH 专属字段一个都不出现
-    for (const marker of ['"configId"', '"targetId"', '"group"', '"order"', '"hidden"', '"build"', '"beforeRun"', '"envVars"', '"sdkId"']) {
+    for (const marker of ['"configId"', '"targetId"', '"group"', '"order"', '"hidden"', '"hooks"', '"envVars"', '"sdkId"']) {
       assert.equal(tasksRaw.includes(marker), false, `tasks.json 不应出现 ${marker}`)
     }
     const parsed = parseTasksText(tasksRaw)
@@ -144,19 +101,17 @@ test('ACC-STORE-01 字段唯一归属:DSH 任务只带五个声明字段,DSH 专
     assert.equal(config.group, '组一')
     assert.equal(config.order, 1000)
     assert.equal(config.hidden, true)
-    assert.deepEqual(config.build, { command: 'npm run build' })
-    assert.deepEqual(config.beforeRun, ['echo hi'])
+    assert.deepEqual(config.hooks, [{ kind: 'build', command: 'npm run build' }, { kind: 'script', command: 'echo hi' }])
     assert.equal(config.targetId, undefined)
   })
 })
 
 // ---------- ACC-STORE-02 补充文件顶层与 txn ----------
 
-test('ACC-STORE-02 补充文件顶层为 version/txn/migration/groups/retiredIds/configs,txn 含两个 digest', async () => {
+test('ACC-STORE-02 补充文件顶层为 version/txn/groups/retiredIds/configs,txn 含两个 digest', async () => {
   const seedLedger = {
     ...emptyLedger(),
     txn: { seq: 2, state: 'committed', tasksDigest: 'x', configsDigest: 'y' },
-    migration: { sourceFingerprint: null, completedAt: '2026-01-01T00:00:00.000Z', globalIds: [] },
     groups: [{ name: '组一', collapsed: false, lastOrder: null, createdSeq: 0 }],
     retiredIds: ['old-1'],
     configs: [],
@@ -165,8 +120,7 @@ test('ACC-STORE-02 补充文件顶层为 version/txn/migration/groups/retiredIds
     const created = await editor.saveConfiguration({ configuration: { label: '服务', command: 'node' }, mode: 'create' })
     assert.equal(created.ok, true, JSON.stringify(created))
     const raw = await readJsonOf(suppPath)
-    // 六个顶层键齐全且顺序固定(实现契约:字段顺序固定,便于人读与 diff)
-    assert.deepEqual(Object.keys(raw), ['version', 'txn', 'migration', 'groups', 'retiredIds', 'configs'])
+    assert.deepEqual(Object.keys(raw), ['version', 'txn', 'groups', 'retiredIds', 'configs'])
     assert.equal(raw.version, 1)
     assert.equal(Number.isInteger(raw.version), true)
     // txn 四个键,state 只取 committed,两个 digest 都是 64 位十六进制指纹
@@ -185,8 +139,7 @@ test('ACC-STORE-02 补充文件顶层为 version/txn/migration/groups/retiredIds
     const ledgerNow = await readSupplement(join(suppPath, '..', '..'))
     assert.equal(ledgerNow.ok, true, JSON.stringify(ledgerNow))
     assert.equal(raw.txn.configsDigest, configsFingerprintOf(ledgerNow.ledger), 'configsDigest 等于账本 configs/groups 的语义指纹')
-    // 同构映射自检:同一份盘上数据两次映射必须一致(保证断言口径稳定)
-    assert.deepEqual(ledgerSemanticsOf(raw), ledgerSemanticsOf(await readJsonOf(suppPath)))
+    assert.equal(raw.txn.tasksDigest, taskFileFingerprintOf(tasksOnDisk.value.tasks))
     // groups 每项四字段、retiredIds 原样保留
     assert.deepEqual(Object.keys(raw.groups[0]), ['name', 'collapsed', 'lastOrder', 'createdSeq'])
     assert.deepEqual(raw.retiredIds, ['old-1'])
@@ -195,7 +148,7 @@ test('ACC-STORE-02 补充文件顶层为 version/txn/migration/groups/retiredIds
 
 // ---------- ACC-STORE-03 语义指纹的忽略与计入 ----------
 
-test('ACC-STORE-03 语义指纹只忽略任务数组书写顺序与 env 键序,args 与 beforeRun 的顺序计入', () => {
+test('ACC-STORE-03 语义指纹只忽略任务数组书写顺序与 env 键序,args 与 hooks 的顺序计入', () => {
   const taskA = { label: 'a', type: 'process', command: 'node', args: ['--a', '--b'], options: { env: { A: '1', B: '2' } } }
   const taskB = { label: 'b', type: 'process', command: 'echo', options: {} }
   // 任务数组书写顺序不计
@@ -207,8 +160,7 @@ test('ACC-STORE-03 语义指纹只忽略任务数组书写顺序与 env 键序,a
   const reorderedArgs = { ...taskA, args: ['--b', '--a'] }
   assert.notEqual(taskFileFingerprintOf([taskA]), taskFileFingerprintOf([reorderedArgs]))
   assert.notEqual(digestOfTask(taskA), digestOfTask(reorderedArgs))
-  // beforeRun 顺序计入(账本一侧)
-  const configOf = (beforeRun) => [{ configId: 'c', label: 'C', task: { taskLabel: 'C', command: 'n' }, beforeRun }]
+  const configOf = commands => [{ configId: 'c', label: 'C', task: { taskLabel: 'C', command: 'n' }, hooks: commands.map(command => ({ kind: 'script', command })) }]
   assert.notEqual(
     configsFingerprintOf({ configs: configOf(['echo 1', 'echo 2']), groups: [] }),
     configsFingerprintOf({ configs: configOf(['echo 2', 'echo 1']), groups: [] }),
@@ -252,8 +204,8 @@ test('ACC-STORE-05 tasks.json 内无 DSH 标记', async () => {
     const created = await editor.saveConfiguration({ configuration: { label: '服务', command: 'node' }, mode: 'create' })
     assert.equal(created.ok, true, JSON.stringify(created))
     const raw = await readFile(tasksPath, 'utf8')
-    // 事务凭证、迁移记录、DSH 专属任务字段都不进 tasks.json
-    for (const marker of ['"txn"', '"migration"', '"retiredIds"', '"configs"', '"dependsOn"', '"instanceLimit"', '"runOptions"', '"problemMatcher"', '"isBackground"']) {
+    // 事务凭证、DSH 专属任务字段都不进任务文件。
+    for (const marker of ['"txn"', '"retiredIds"', '"configs"', '"dependsOn"', '"instanceLimit"', '"runOptions"', '"problemMatcher"', '"isBackground"']) {
       assert.equal(raw.includes(marker), false, `tasks.json 不应出现 ${marker}`)
     }
   })
@@ -386,9 +338,8 @@ test('ACC-STORE-12 .vscode 目录只在第一次写盘前创建', async () => {
 
 // ---------- ACC-STORE-15 configId:新建严格、读取宽容、retired 先于 orphan ----------
 
-test('ACC-STORE-15 configId 新建严格读取宽容;retired-id 与 orphan-record-exists 同时成立先报前者', async () => {
+test('ACC-STORE-15 configId 新建与读取同样严格;retired-id 与 orphan-record-exists 同时成立先报前者', async () => {
   await withWorkspace(async ({ workspace, suppPath, editor }) => {
-    // 读取宽容:磁盘上的 configId 不合新建时的形状照样能读
     const seeded = {
       ...emptyLedger(),
       txn: { seq: 1, state: 'committed', tasksDigest: 'x', configsDigest: 'y' },
@@ -398,8 +349,10 @@ test('ACC-STORE-15 configId 新建严格读取宽容;retired-id 与 orphan-recor
     await writeFile(suppPath, `${JSON.stringify(seeded, null, 2)}\n`, 'utf8')
     await writeFile(join(workspace, '.vscode', 'tasks.json'), '{\n  "version": "2.0.0",\n  "tasks": [\n    {\n      "label": "别名",\n      "type": "process",\n      "command": "n",\n      "args": [],\n      "options": {}\n    }\n  ]\n}\n', 'utf8')
     const read = await readSupplement(workspace)
-    assert.equal(read.ok, true, JSON.stringify(read))
-    assert.equal(read.ledger.configs[0].configId, 'A_1')
+    assert.equal(read.ok, false, JSON.stringify(read))
+    assert.equal(read.reason, 'shape-invalid')
+    seeded.configs[0].configId = 'a-1'
+    await writeFile(suppPath, JSON.stringify(seeded))
     // 新建严格:形状不合法(validateConfigId reason=shape)被拦;账本缺 txn/损坏等文件级原因不在这里判
     const badShape = await editor.saveConfiguration({ configuration: { configId: 'Bad_ID', label: '别名2', command: 'n' }, mode: 'create' })
     assert.equal(badShape.ok, false, JSON.stringify(badShape))
@@ -427,66 +380,6 @@ test('ACC-STORE-15 configId 新建严格读取宽容;retired-id 与 orphan-recor
     const orphan = await editor3.saveConfiguration({ configuration: { configId: 'orphan-9', label: '孤儿', command: 'n' }, mode: 'create' })
     assert.equal(orphan.ok, false)
     assert.equal(orphan.reason, 'orphan-record-exists')
-  })
-})
-
-// ---------- ACC-STORE-16 旧配置降级迁移逐条列出 ----------
-
-const withMigrate = async (fn) => {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-acc-mig-'))
-  const workspace = join(dir, 'ws')
-  const dataDir = join(dir, 'data')
-  await mkdir(workspace, { recursive: true })
-  const legacyPath = join(workspace, '.dsh', 'run', 'configs.json')
-  await mkdir(join(workspace, '.dsh', 'run'), { recursive: true })
-  const store = createSettingsStore({ dataDir })
-  try {
-    return await fn({ dir, workspace, dataDir, legacyPath, store })
-  } finally {
-    await rm(dir, { recursive: true, force: true, maxRetries: 3 })
-  }
-}
-
-test('ACC-STORE-16 旧配置降级迁移:缺命令不跳过、缺 label 用 id、都缺生成新 ID、type 不认识用占位目标', async () => {
-  await withMigrate(async ({ workspace, dataDir, legacyPath, store }) => {
-    const entries = [
-      { id: 'ok', name: '正常', run: { command: 'node', args: ['a.js'] } },
-      { id: 'no-cmd', name: '缺命令' },
-      { id: 'no-name', run: { command: 'echo' } },
-      { name: '无 id 有名', run: { command: 'echo' } },
-      { run: { command: 'echo' } },
-      { id: 'weird', name: '怪目标', run: { command: 'echo' }, environment: { kind: 'mystery' } },
-    ]
-    await writeFile(legacyPath, `// 旧版配置\n${JSON.stringify({ version: '1', configurations: entries }, null, 2)}\n`, 'utf8')
-    const result = await migrateWorkspace({ workspace, dataDir, settingsStore: store, runtimePoolPath: null })
-    assert.equal(result.ok, true, JSON.stringify(result))
-    assert.equal(result.action, 'migrated')
-    // 六条全部迁出,一条不跳过
-    const supplement = await readSupplement(workspace)
-    assert.equal(supplement.ok, true)
-    assert.equal(supplement.ledger.configs.length, 6)
-    // 缺 command:迁成不可运行配置(command 为空串),降级逐条列出
-    const noCmd = supplement.ledger.configs.find((config) => config.configId === 'no-cmd')
-    assert.equal(noCmd.command, '')
-    // 缺 label(名字也没有):显示名用 id
-    assert.equal(supplement.ledger.configs.find((config) => config.configId === 'no-name').label, 'no-name')
-    // 缺 id 但有名字:生成合法新 ID,显示名保留
-    const generated = supplement.ledger.configs.find((config) => config.label === '无 id 有名')
-    assert.match(generated.configId, /^[a-z0-9][a-z0-9-]*$/)
-    // id 与名字都缺:显示名就是生成的新 ID
-    const blank = supplement.ledger.configs.find((config) => config.label === config.configId)
-    assert.ok(blank !== undefined, '无 id 无名的配置显示名等于生成的 ID')
-    assert.match(blank.configId, /^[a-z0-9][a-z0-9-]*$/)
-    // type(kind)不认识:占位目标,originalType 带出
-    assert.deepEqual(
-      result.placeholders.find((item) => item.configId === 'weird'),
-      { configId: 'weird', reason: 'environment-kind', originalType: 'mystery' },
-    )
-    // 降级清单逐条:缺命令与缺名字各自有一条
-    const degradedBy = (configId, code) => result.degraded.some((item) => item.configId === configId && item.code === code)
-    assert.equal(degradedBy('no-cmd', 'command-missing'), true)
-    assert.equal(degradedBy('no-name', 'label-missing'), true)
-    assert.equal(degradedBy(blank.configId, 'label-missing'), true)
   })
 })
 
@@ -548,18 +441,6 @@ test('ACC-STORE-18 文件级损坏原因有固定判定顺序:第 0 步最先、
   assert.equal(orderFirst.reason, 'order-invalid', `order-invalid 应先于 txn-regressed,实际 ${orderFirst.reason}`)
 })
 
-test('ACC-STORE-18 文件级损坏与迁移失败同时成立时报文件级损坏', async () => {
-  const plan = planMigration({
-    legacy: { exists: true, text: '这不是 JSON {{{', fingerprint: 'f' },
-    supplement: { ok: true, ledger: emptyLedger(), missing: false },
-    tasks: { missing: false, text: '{ 坏掉的', syntaxError: 'syntax-error' },
-    settings: { ok: true, settings: { targets: [], sdks: [] } },
-    workspace: '/unused',
-  })
-  assert.equal(plan.action, 'failed')
-  assert.equal(plan.reason, 'syntax-error', `文件级损坏应先报,实际 ${plan.reason}`)
-})
-
 test('ACC-STORE-62 损坏判定链中占位 .vscode 优先于坏 JSON，账本为空时也要报 storage-path-invalid', async () => {
   await withWorkspace(async ({ workspace }) => {
     await rm(join(workspace, '.vscode'), { recursive: true, force: true })
@@ -592,7 +473,7 @@ test('ACC-STORE-17 Agent 更新时没写的字段保持原值,清掉须显式传
         label: '服务', command: 'node old.js', args: ['--port', '8080'],
         options: { cwd: 'sub', env: { A: '1' } },
         group: '组一', order: 1000, hidden: true,
-        build: { command: 'npm run build' }, beforeRun: ['echo hi'],
+        hooks: [{ kind: 'build', command: 'npm run build' }, { kind: 'script', command: 'echo hi' }],
       },
       mode: 'create',
     })
@@ -610,63 +491,18 @@ test('ACC-STORE-17 Agent 更新时没写的字段保持原值,清掉须显式传
     assert.equal(kept.group, '组一', '没写的 group 保持原值')
     assert.equal(kept.order, 1000, '没写的 order 保持原值')
     assert.equal(kept.hidden, true, '没写的 hidden 保持原值')
-    assert.equal(kept.build?.command, 'npm run build', '没写的 build 保持原值')
-    assert.deepEqual(kept.beforeRun, ['echo hi'], '没写的 beforeRun 保持原值')
-    // 显式清掉:build null、beforeRun 空数组、group 空串、options.env 空对象
+    assert.deepEqual(kept.hooks, [{ kind: 'build', command: 'npm run build' }, { kind: 'script', command: 'echo hi' }])
     const cleared = await editor.saveConfiguration({
-      configuration: { configId: created.configId, build: null, beforeRun: [], group: '', options: { env: {} } },
+      configuration: { configId: created.configId, hooks: [], group: '', options: { env: {} } },
       mode: 'update',
     })
     assert.equal(cleared.ok, true, JSON.stringify(cleared))
     const after = await readSupplement(workspace)
     const gone = after.ledger.configs.find((config) => config.configId === created.configId)
     assert.equal(gone.task.command, 'node new.js', '仍没写的 command 保持原值')
-    assert.equal(gone.build ?? null, null, '显式 null 清掉 build')
-    assert.deepEqual(gone.beforeRun ?? [], [], '显式空数组清掉 beforeRun')
+    assert.deepEqual(gone.hooks, [], '显式空数组清掉 hooks')
     assert.equal(gone.group ?? null, null, '显式空串清掉 group')
     assert.deepEqual(gone.task.options.env ?? {}, {}, '显式空对象清掉 options.env')
     assert.equal(gone.task.options.cwd, 'sub', '没写的 options.cwd 仍保持原值')
   })
-})
-
-// ---------- ACC-STORE-21 旧文件「能解析」的判定 ----------
-
-test('ACC-STORE-21 旧文件能解析只要求合法 JSON 且顶层为对象;configs 缺失走空迁移;不是数组按迁移失败', () => {
-  // 旧签名:JSONC(注释、尾逗号)可解析
-  const legacyDoc = readLegacyDocument('// 注释\n{"version":"1","configurations":[{"id":"a","name":"A","run":{"command":"n"}},]}\n')
-  assert.equal(legacyDoc.kind, 'legacy')
-  const legacyEntries = legacyEntriesOf(legacyDoc)
-  assert.equal(legacyEntries.ok, true)
-  assert.equal(legacyEntries.list.length, 1)
-  // 能解析只要求合法 JSON 且顶层是对象:数组不能解析
-  assert.deepEqual(readLegacyDocument('[]'), { kind: 'invalid', source: 'json', message: '旧文件顶层必须是对象' })
-  const arrayDoc = planMigration({
-    legacy: { exists: true, text: '[]', fingerprint: 'f' },
-    supplement: { ok: true, ledger: emptyLedger(), missing: false },
-    tasks: { missing: true, text: null, syntaxError: null },
-    settings: { ok: true, settings: { targets: [], sdks: [] } },
-    workspace: '/unused',
-  })
-  assert.equal(arrayDoc.action, 'failed')
-  assert.equal(arrayDoc.reason, 'migration-failed')
-  // 规范格 configs 缺失:按空数组走空迁移
-  const noConfigs = planMigration({
-    legacy: { exists: true, text: '{"version":1}', fingerprint: 'f' },
-    supplement: { ok: true, ledger: emptyLedger(), missing: false },
-    tasks: { missing: true, text: null, syntaxError: null },
-    settings: { ok: true, settings: { targets: [], sdks: [] } },
-    workspace: '/unused',
-  })
-  assert.equal(noConfigs.action, 'migrated')
-  assert.equal(noConfigs.planned.length, 0)
-  // 规范格 configs 不是数组:按迁移失败
-  const badConfigs = planMigration({
-    legacy: { exists: true, text: '{"version":1,"configs":5}', fingerprint: 'f' },
-    supplement: { ok: true, ledger: emptyLedger(), missing: false },
-    tasks: { missing: true, text: null, syntaxError: null },
-    settings: { ok: true, settings: { targets: [], sdks: [] } },
-    workspace: '/unused',
-  })
-  assert.equal(badConfigs.action, 'failed')
-  assert.equal(badConfigs.reason, 'migration-failed')
 })

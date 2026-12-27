@@ -40,7 +40,7 @@ const finance = {
 }
 const cyclePayload = { config: { kind: 'monthly', startDay: 15, days: 30 }, window: { from: '2026-10-15', to: '2026-11-16' } }
 
-function fixture() {
+function fixture({ budget = () => finance, toast = { show() {} } } = {}) {
   const posts = [], effects = []
   // current[hookIndex] 回放本轮渲染取到的值;取多一个就会错位,由用例里的状态断言兜底
   let component, current = [], hookIndex = 0
@@ -68,30 +68,32 @@ function fixture() {
   const fetch = async (url, init = {}) => {
     const method = init.method ?? 'GET'
     posts.push({ path: String(url), method, body: init.body ? JSON.parse(init.body) : null })
-    if (String(url).endsWith('/budget') && method === 'GET') return { json: async () => ({ ok: true, value: finance }) }
+    if (String(url).endsWith('/budget') && method === 'GET') return { json: async () => ({ ok: true, value: await budget() }) }
+    if (String(url).endsWith('/features')) return { json: async () => ({ ok: true, value: { features: { guard: true } } }) }
     if (String(url).endsWith('/cycle') && method === 'GET') return { json: async () => ({ ok: true, value: cyclePayload }) }
     return { json: async () => ({ ok: true, value: {} }) }
   }
-  const window = { __ModuleLoader__: { load: (entry) => { component = entry.factory } } }
-  const source = CLIENT_SOURCE.replace(INJECT_HOOK, `      __test: { GuardSection, CycleConfig },\n${INJECT_HOOK}`)
+  const window = { __ModuleLoader__: { load: (entry) => { component = entry.factory } }, setInterval() {}, clearInterval() {} }
+  const source = CLIENT_SOURCE.replace(INJECT_HOOK, `      __test: { GuardSection, CycleConfig, HudSummaryBody, hudRefresh },\n${INJECT_HOOK}`)
   new Function('window', 'document', 'localStorage', 'fetch', source)(window, document, { getItem: () => null, setItem() {} }, fetch)
-  component((name) => (name === 'react' ? React : {})).apply({
-    effect: (fn) => { fn() }, locale: { register() {} }, get: () => undefined,
+  const plugin = component((name) => (name === 'react' ? React : { toast }))
+  plugin.apply({
+    effect: (fn) => { fn() }, locale: { register() {}, bind: () => key => key }, get: () => undefined,
     slots: { inject: (_name, fn) => fn(), register: () => {} },
     // 哨兵阈值走宿主设置投影:取不到表单时组件退回接口读数
     configForms: { get: () => ({ getSnapshot: () => ({ value: undefined }), subscribe: () => () => {}, mutate: async () => true }) },
   })
-  const { __test } = component((name) => (name === 'react' ? React : {}))
+  const { __test } = plugin
   function runEffect(fn) {
     hookIndex = 0
     fn?.()
     hookIndex = 0
   }
-  const mount = (name) => {
+  const mount = (name, props = { t: (key) => key }) => {
     current = []
     const render = () => {
       hookIndex = 0
-      const tree = __test[name]({ t: (key) => key })
+      const tree = __test[name](props)
       effects.splice(0).forEach(runEffect)
       return tree
     }
@@ -99,8 +101,77 @@ function fixture() {
     const settle = async () => { for (let i = 0; i < 8; i += 1) await flush(); return render() }
     return { render, settle }
   }
-  return { mount, posts }
+  return { mount, posts, document, refresh: () => __test.hudRefresh({ force: true }) }
 }
+
+const observedBudget = (state, config = {}) => ({
+  active: true,
+  config: { ...finance.config, enabled: true, ...config },
+  status: state == null ? null : { enabled: true, action: 'warn', budgets: [{ scope: 'daily', state }] },
+})
+
+for (const [action, state, installed] of [['block', 'exceeded', false], ['degrade', 'exceeded', true], ['warn', 'exceeded', true], ['warn', 'warn', true]]) {
+  test(`COST-12 摘要区分预算状态 ${state} 和建议 ${action}；安装状态 ${installed}`, async () => {
+    const value = observedBudget('warn')
+    value.guard = { installed, action: installed ? action : 'none', blockedAt: null, degrade: null }
+    value.status.action = action
+    value.status.budgets.push({ scope: 'monthly', state, action, spent: state === 'exceeded' ? 101 : 90, limit: 100 })
+    const f = fixture({ budget: () => value })
+    const summary = f.mount('HudSummaryBody', {})
+    summary.render()
+    const tree = await summary.settle()
+    const shown = textOf(tree)
+    assert.match(shown, /预算/)
+    assert.doesNotMatch(shown, /已拦截|已降级|已熔断/)
+    if (state === 'exceeded') {
+      assert.match(shown, /已超限/)
+      assert.doesNotMatch(shown, /接近限额|预警/)
+    } else assert.match(shown, /接近限额|预警/)
+    assert.equal(shown.includes('拦截服务不可用'), !installed)
+  })
+}
+
+test('COST-07 设置页和 HUD 共享超限提示：预警、未知、重读、隐藏和关闭不会重复通知', async () => {
+  let payload = observedBudget('warn')
+  const notifications = []
+  const f = fixture({ budget: () => payload, toast: { show: (...args) => notifications.push(args) } })
+  await openedGuard(f)
+  assert.equal(notifications.length, 0)
+  f.document.visibilityState = 'hidden'
+  payload = observedBudget('exceeded')
+  await f.refresh()
+  f.document.visibilityState = 'visible'
+  for (const config of [{ enabled: false }, { notify: false }]) {
+    payload = observedBudget('exceeded', config)
+    await f.refresh()
+  }
+  assert.equal(notifications.length, 0)
+  for (const state of ['exceeded', 'exceeded', null, 'exceeded']) {
+    payload = observedBudget(state)
+    await f.refresh()
+  }
+  await openedGuard(f)
+  assert.deepEqual(notifications, [['guardOverLimit', { kind: 'warn' }]])
+  payload = observedBudget('ok')
+  await f.refresh()
+  payload = observedBudget('exceeded')
+  await f.refresh()
+  assert.equal(notifications.length, 2)
+  assert.equal(writes(f.posts).length, 0)
+})
+
+test('COST-02/07 预算读数变为不可用不再显示正常，缺少页内提示能力要展示说明', async () => {
+  let payload = observedBudget('ok')
+  const f = fixture({ budget: () => payload, toast: null })
+  const { guard, tree } = await openedGuard(f)
+  assert.match(textOf(tree), /guardNotifyUnavailable/)
+  payload = observedBudget(null)
+  await f.refresh()
+  guard.render()
+  const latest = expandFolds(await guard.settle())
+  assert.match(textOf(latest), /guardNoStatus/)
+  assert.doesNotMatch(textOf(latest), /guardStateOk|guardStateWarn/)
+})
 
 const writes = (posts) => posts.filter((p) => p.method === 'POST')
 const budgetWrites = (posts) => writes(posts).filter((p) => p.path.endsWith('/budget'))

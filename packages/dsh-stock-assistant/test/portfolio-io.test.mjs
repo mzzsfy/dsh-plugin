@@ -48,6 +48,18 @@ test('IO03 导入追加新条目', () => {
   assert.equal(next.watchlist.order.at(-1), tencent.id)
 })
 
+test('IO03b 导入新条目的虚拟币精度按展示档收敛,不把交易精度上限当展示位', () => {
+  const local = control([item(maotai)])
+  const itemOf = (exchange, code, name) => {
+    const security = makeSecurity(exchange, code, name)
+    return { id: security.id, exchange, code, officialName: name, alias: '', pinned: false, marks: [], quantity: null, tags: [] }
+  }
+  const file = { format: PORTFOLIO_FORMAT, version: 1, exportedAt: 1, items: [itemOf('BINANCE', 'BTCUSDT', 'BTC'), itemOf('LBANK', 'ETHUSDT', 'ETH')] }
+  const next = importPortfolio(local, file)
+  assert.equal(next.watchlist.items['BINANCE:crypto:BTCUSDT'].priceScale, 6, 'BINANCE 8 位交易精度收成 6 位展示位')
+  assert.equal(next.watchlist.items['LBANK:crypto:ETHUSDT'].priceScale, 2, 'LBANK 缺省展示位 2 位')
+})
+
 // 版式不认识就整体拒绝: 用错的文件覆盖自选是最坏的失败方式
 test('IO04 拒绝不认识的格式与版本', () => {
   const local = control([item(maotai)])

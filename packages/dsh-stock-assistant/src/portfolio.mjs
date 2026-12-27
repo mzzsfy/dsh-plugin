@@ -2,7 +2,7 @@
 // 数据源实例、端点、代理、凭据引用一律不进文件 —— 导出物是拿来分享和跨机迁移的,
 // 带上来源配置就等于把别人的代理出口与端点一起发出去, 而且导入方也用不上。
 import { z } from 'zod'
-import { fail, MARKET_META } from './market-model.mjs'
+import { fail, MARKET_META, priceScaleOf } from './market-model.mjs'
 import { marksSchema, tagName, MAX_TAGS, quantitySchema } from './schemas.mjs'
 // 自选上限与 schemas 的控制记录上限同源: 导入不允许把上限拉高
 const MAX_ITEMS = 100
@@ -59,7 +59,8 @@ export function mergePortfolio(control, file) {
     if (exchange !== item.data.exchange || code !== item.data.code) fail('INVALID_PORTFOLIO', `导入文件第 ${index + 1} 条证券身份不一致`, 422)
     const meta = MARKET_META[exchange]
     if (!meta || !instrument || !meta.codePattern.test(code)) fail('INVALID_PORTFOLIO', `导入文件第 ${index + 1} 条证券的市场或代码无效`, 422)
-    return { ...item.data, instrument, currency: meta.currency, timezone: meta.timezone, priceScale: meta.priceScale, listingStatus: 'listed' }
+    // 与 makeSecurity 同一展示档规则:虚拟币的 meta.priceScale 是交易精度上限,不是展示小数位
+    return { ...item.data, instrument, currency: meta.currency, timezone: meta.timezone, priceScale: priceScaleOf(meta, meta.priceScale), listingStatus: 'listed' }
   })
   const w = control.watchlist
   const order = [...w.order], map = { ...w.items }

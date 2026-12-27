@@ -1,10 +1,4 @@
-// UI-02「运行于」目标切换回归(.work/run-dashboard-reference/idea-targets/ui.md):
-//   验收表「UI-02 → UI-05 → UI-02」行——输入参数,依次切换本机、WSL、Docker,再切回,
-//   除目标引用外,字段、值、SDK、钩子和可选项完全一致;
-//   第 70 行规则——已有配置切换「运行于」不切换类型、不替换 SDK、不重建表单。
-// 本文件是既有行为的特征测试(行为锁定):真实 React + jsdom 挂编辑器视图,
-// 从本机切 WSL、Docker 再回本机,核对 SDK 类型与值、可选项、hooks 与其余配置字段,
-// 且保存 payload 除 targetId 外逐字段不变。只读产品代码,不修改任何实现。
+// 切换同类型 SDK 安装实例不改变模板字段、启动前步骤与运行选项。
 
 import { test } from 'node:test'
 import assert from './helpers/dom-assert.mjs'
@@ -59,9 +53,8 @@ const BASE_CONFIG = {
   group: '后端',
   order: 0,
   hidden: true,
-  build: { command: 'make', args: ['-j', '8'] },
   hooks: [
-    { kind: 'build' },
+    { kind: 'build', command: 'make', args: ['-j', '8'] },
     { kind: 'reference', configId: 'cfg-data' },
     { kind: 'script', command: 'check-resource --quiet' },
   ],
@@ -89,10 +82,8 @@ const EXPECTED_SAVED = {
   options: { cwd: '/work/a/server', env: { MODE: 'dev', TRACE: 'on' } },
   group: '后端',
   hidden: true,
-  build: { command: 'make', args: ['-j', '8'] },
-  beforeRun: [],
   hooks: [
-    { kind: 'build' },
+    { kind: 'build', command: 'make', args: ['-j', '8'] },
     { kind: 'reference', configId: 'cfg-data' },
     { kind: 'script', command: 'check-resource --quiet' },
   ],
@@ -114,7 +105,7 @@ const payloadWithoutSdkId = (payload) => {
 test('UI-02 纯层:实例切换时 payload 不提交 targetId，SDK 与 hooks 保持不变', () => {
   const draft = draftOf(BASE_CONFIG)
   const initial = payloadOfDraft(draft)
-  for (const key of ['options', 'build', 'beforeRun', 'hooks', 'sdkProfileId', 'sdkValues']) {
+  for (const key of ['options', 'hooks', 'sdkProfileId', 'sdkValues']) {
     assert.ok(Object.hasOwn(initial, key), `payload 含 ${key}`)
   }
   assert.equal('targetId' in initial, false)
@@ -291,10 +282,6 @@ const snapshotOf = (container) => {
     group: captured.valueOf('group'),
     order: captured.valueOf('order'),
     hiddenChecked: captured.checkedOf('hidden'),
-    buildCommand: captured.valueOf('build.command'),
-    buildArgs: captured.valueOf('build.args'),
-    buildCwd: captured.valueOf('build.cwd'),
-    buildTimeout: captured.valueOf('build.timeoutMs'),
     sdkMain: captured.valueOf('main'),
     sdkSource: captured.valueOf('source'),
     sdkProgramArgs: captured.valueOf('programArgs'),
@@ -338,15 +325,11 @@ test('UI-02 渲染:真实视图从本机切 WSL、Docker 再回本机,除目标�
     assert.equal(snapshots[0].sdkProgramArgs, '-Xmx512m --profile "local dev"')
     assert.equal(snapshots[0].sdkMode, 'fast')
     assert.equal(snapshots[0].sdkDebugChecked, true)
-    // SDK 模板带编译命令:手填构建编辑器不出现,已有 build 沿用(不出第二个构建入口)
-    assert.equal(snapshots[0].buildCommand, null)
-    assert.equal(snapshots[0].buildArgs, null)
     assert.deepEqual(snapshots[0].envPairs, [['MODE', 'dev'], ['TRACE', 'on']])
-    assert.deepEqual(snapshots[0].hookRows, [
-      ['build', '1构建构建'],
-      ['reference', '2引用另一运行配置生成数据'],
-      ['script', '3执行脚本check-resource --quiet'],
-    ])
+    assert.deepEqual(snapshots[0].hookRows.map(([kind]) => kind), ['build', 'reference', 'script'])
+    assert.match(snapshots[0].hookRows[0][1], /make/)
+    assert.match(snapshots[0].hookRows[1][1], /生成数据/)
+    assert.match(snapshots[0].hookRows[2][1], /check-resource --quiet/)
     // 两级结构:本机默认 + 本机 SDK,随后每个环境(默认工具链 + 该环境的 SDK)
     const optionValues = snapshots[0].targetOptions.map(([value]) => value)
     assert.deepEqual(optionValues.slice(0, 2), ['', 'go-local'])

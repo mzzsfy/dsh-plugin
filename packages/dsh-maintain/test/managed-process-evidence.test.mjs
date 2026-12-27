@@ -1,9 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { runProcess } from '../src/managed-process.mjs'
+import { readProcessTree } from '../src/managed-process-query.mjs'
+
+// 父测试被强停时仍能自行退出；不占用正常用例的事件循环。
+const fixtureDeadline = 'setTimeout(() => process.exit(1), 30 * 1000).unref()'
 
 async function temp(t, prefix) {
   const root = await mkdtemp(join(tmpdir(), prefix))
@@ -14,10 +18,29 @@ async function temp(t, prefix) {
 test('结构化证据: 成功退出携带阶段/时长/输出与最后进度', async t => {
   const root = await temp(t, 'maintain-proc-evidence-')
   const outputPath = join(root, 'install.log')
+  const sampled = join(root, 'sampled')
   const updates = []
   const result = await runProcess({
     executable: process.execPath,
-    args: ['-e', 'console.log("npm notice installing"); console.error("npm warn deprec"); setTimeout(()=>{}, 900)'],
+    // 等系统实际采到进程，而不是用固定存活时间猜测 Windows 查询速度。
+    args: ['-e', `
+      ${fixtureDeadline}
+      const fs = require('node:fs')
+      console.log('npm notice installing')
+      const timer = setInterval(() => {
+        if (fs.existsSync(process.argv[1])) {
+          console.error('npm warn deprec')
+          clearInterval(timer)
+        }
+      }, 25)
+    `, sampled],
+    query: {
+      async readProcessTree(pid, options) {
+        const tree = await readProcessTree(pid, options)
+        if (tree?.root) await writeFile(sampled, '')
+        return tree
+      },
+    },
     timeoutMs: 10 * 1000,
     stage: 'install', operationId: 'op-1', outputPath,
     onProgress: (event) => updates.push(event),
@@ -57,7 +80,7 @@ test('结构化证据: 非零退出有明确阶段/时长/退出码/最后进展
 test('结构化证据: 超时终止进程树, 确认无残留时不伪装仍存活', async t => {
   const result = await runProcess({
     executable: process.execPath,
-    args: ['-e', 'console.log("start"); setInterval(() => { console.log("tick") }, 200)'],
+    args: ['-e', `${fixtureDeadline}; console.log("start"); setInterval(() => { console.log("tick") }, 200)`],
     timeoutMs: 300, stage: 'install',
   })
   assert.equal(result.ok, false)

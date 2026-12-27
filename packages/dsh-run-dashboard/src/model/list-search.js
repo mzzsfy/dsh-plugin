@@ -6,7 +6,9 @@ import {
   NON_TERMINAL_STATES,
   auxiliaryMarkOf,
   badgeOf,
+  exitCodeOf,
   isKnownState,
+  isTerminal,
 } from '../lib/state.mjs'
 
 const IDLE_STATE = 'idle'
@@ -53,13 +55,6 @@ export function configSearchTextOf(config) {
     config.sdkProfileId,
     config.targetId,
   ])
-  for (const step of [config.build, ...(Array.isArray(config.beforeRun) ? config.beforeRun : [])]) {
-    if (step === null || typeof step !== 'object') {
-      appendValue(parts, step)
-      continue
-    }
-    appendValue(parts, [step.command, step.args, step.cwd])
-  }
   if (Array.isArray(config.hooks)) {
     for (const hook of config.hooks) {
       if (hook === null || typeof hook !== 'object') continue
@@ -67,6 +62,7 @@ export function configSearchTextOf(config) {
         hook.kind,
         hook.configId,
         hook.command,
+        hook.cwd,
         hook.file,
         hook.interpreter,
         hook.interpreterArgs,
@@ -80,6 +76,12 @@ export function configSearchTextOf(config) {
 export function recordSearchTextOf(record) {
   if (record === null || typeof record !== 'object') return ''
   const parts = []
+  const exit =
+    isTerminal(record.state) === true
+      ? `退出码 ${exitCodeOf(record.exitCode)}`
+      : Number.isInteger(record.exitCode)
+        ? `退出码 ${record.exitCode}`
+        : null
   appendValue(parts, [
     record.runId,
     record.configId,
@@ -88,7 +90,7 @@ export function recordSearchTextOf(record) {
     record.workspace,
     record.failureStage,
     record.failureDetail,
-    Number.isInteger(record.exitCode) ? `退出码 ${record.exitCode}` : null,
+    exit,
   ])
   parts.push(stateSearchTextOf(record.state))
   return normalizedText(parts)

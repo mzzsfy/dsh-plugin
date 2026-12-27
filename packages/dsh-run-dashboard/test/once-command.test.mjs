@@ -1,4 +1,4 @@
-// 一次性命令:在当前会话工作区本机执行,不保存配置、不创建运行记录。
+// 一次性命令:在当前会话工作区本机执行,不保存配置、不创建持久运行记录。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises'
@@ -93,7 +93,8 @@ test('exec: 本机当前工作区执行并返回退出码、stdout/stderr、参�
     assert.equal(observed.env, basename(workspace))
     assert.deepEqual(observed.argv, ['one', 'two'])
     assert.equal(fake.spawned.length, 1)
-    assert.equal(service.store.all().length, 0, '一次性命令不产生运行记录')
+    assert.equal(service.store.all().length, 0, '一次性命令不产生持久运行记录')
+    assert.equal(service.recordOf(result.runId)?.ephemeral, true)
     assert.deepEqual(await readdir(join(workspace, '.vscode')), [], '一次性命令不写配置或任务文件')
   })
 })

@@ -123,8 +123,8 @@ test('任务文件语义指纹:未声明字段计入(问题匹配器等是用户
   assert.notEqual(taskFileFingerprintOf(a), taskFileFingerprintOf(b))
 })
 
-test('账本语义指纹:只含 configs 与 groups,不含 txn/migration/retiredIds', () => {
-  const ledger = { version: 1, txn: { seq: 7 }, migration: { sourceFingerprint: null }, retiredIds: ['z'], configs: [diskConfig()], groups: [] }
+test('账本语义指纹:只含 configs 与 groups,不含 txn/retiredIds', () => {
+  const ledger = { version: 1, txn: { seq: 7 }, retiredIds: ['z'], configs: [diskConfig()], groups: [] }
   const withoutTxn = { version: 1, configs: [diskConfig()], groups: [] }
   assert.equal(configsFingerprintOf(ledger), configsFingerprintOf(withoutTxn))
 })

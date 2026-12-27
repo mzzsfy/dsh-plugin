@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createFakeSubprocess } from './helpers/subprocess.mjs'
 import { createServer } from 'node:http'
+import { once } from 'node:events'
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -92,6 +93,8 @@ test('宿主工具从执行 Agent 的会话头解析已登记的工作区，不�
     for (const invocation of [
       { action: 'stop', id: 'r-x' },
       { action: 'restart', id: 'r-x' },
+      { action: 'run.recover', id: 'r-x' },
+      { action: 'run.recover', query: 'configId=api' },
       { action: 'log', id: 'r-x' },
       { action: 'run.clear', id: 'r-x', query: 'confirm=true' },
       { action: 'run.abandon', id: 'r-x', query: 'confirm=true' },
@@ -148,6 +151,7 @@ test('宿主工具只能访问执行会话当前工作区，不能读取或操�
 
     const crossCalls = [
       { action: 'log', id: runId },
+      { action: 'run.recover', id: runId },
       { action: 'stop', id: runId },
       { action: 'restart', id: runId },
       { action: 'run.clear', id: runId, query: 'confirm=true' },
@@ -324,7 +328,7 @@ test('只读服务: sdks 与 environments 支持筛选、概览和分段分页',
   })
 })
 
-const withHarness = async (fn) => {
+const withHarness = async (fn, { withBus = false } = {}) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-e2e-'))
   const workspace = join(dir, 'ws')
   await mkdir(join(workspace, '.vscode'), { recursive: true })
@@ -345,6 +349,16 @@ const withHarness = async (fn) => {
 
   const dataDir = join(dir, 'data')
   const host = createFakeHost({ workspace })
+  const cleanups = []
+  if (withBus) {
+    host.ctx.fiber = { entry: { options: { name } } }
+    host.ctx.effect = effect => cleanups.push(effect())
+    host.ctx.webServer = host.webServer
+    host.webServer.registerUpgrade = ({ handler }) => {
+      host.upgrade = handler
+      return () => { host.upgrade = null }
+    }
+  }
   const dispose = await apply(host.ctx, { dataDir, workspace })
 
   // 把 register 收到的 prefix 处理器挂到真 HTTP 服务上
@@ -357,6 +371,7 @@ const withHarness = async (fn) => {
     }
     void reg.handler(req, res)
   })
+  if (host.upgrade) server.on('upgrade', host.upgrade)
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   const port = server.address().port
   const base = `http://127.0.0.1:${port}${'/api/dsh-run-dashboard'}`
@@ -364,6 +379,7 @@ const withHarness = async (fn) => {
   try {
     return await fn({ base, workspace, dataDir, host, dispose })
   } finally {
+    for (const cleanup of cleanups.reverse()) cleanup()
     await new Promise((resolve) => server.close(resolve))
     await dispose()
     await delay(100)
@@ -375,6 +391,99 @@ const getJson = async (url, init) => {
   const response = await fetch(url, init)
   return { status: response.status, body: await response.json() }
 }
+
+test('AI 运行提示：仅运行工具受理时广播，手动启动、只读操作和拒绝的命令不广播', { timeout: 2 * WAIT_EXIT_MS }, async t => {
+  await withHarness(async ({ base, host, workspace }) => {
+    const ws = new WebSocket(new URL('/api/bus/ws', base.replace('http:', 'ws:')))
+    const notices = []
+    const ready = new EventTarget()
+    ws.addEventListener('message', ({ data }) => {
+      const frame = JSON.parse(data)
+      if (frame.type === 'message') notices.push([frame.plugin, frame.payload])
+      if (frame.type === 'ready') ready.dispatchEvent(new Event(String(frame.revision)))
+    })
+    // 用同一连接上的订阅回执划分消息批次，不靠定时等待判断漏报或多报。
+    const flush = async revision => {
+      const ack = once(ready, String(revision), { signal: AbortSignal.timeout(WAIT_EXIT_MS) })
+      ws.send(JSON.stringify({ type: 'subscribe', plugins: [name], revision }))
+      await ack
+      return notices.splice(0)
+    }
+    const exec = { agent: { session: { header: { id: 's-1' } } } }
+    const run = (args, context = exec) => host.services.get('runner_run').execute(args, context)
+    const save = (configId, scripts = []) => host.services.get('runner_config').execute({
+      action: 'config.save', data: { configId, label: configId, command: process.execPath, hooks: scripts.map(command => ({kind:'script',command})) },
+    }, exec)
+    const subprocess = host.ctx.get('subprocess')
+    const spawnService = () => {
+      const child = Promise.withResolvers()
+      return { done: child.promise, terminate: () => child.resolve({ exitCode: 0 }), waitForExit: () => child.promise.then(() => true) }
+    }
+    const manualSpawned = Promise.withResolvers()
+    subprocess.spawn = () => {
+      manualSpawned.resolve()
+      return spawnService()
+    }
+    const notice = [name, { type: 'ai-task-run' }]
+    try {
+      await once(ws, 'open', { signal: AbortSignal.timeout(WAIT_EXIT_MS) })
+      await flush(1)
+      assert.equal((await save('manual')).ok, true)
+      assert.equal((await save('agent', ['hold-before-run'])).ok, true)
+      const manual = await getJson(`${base}/runs`, {
+        method: 'POST', headers: { 'content-type': 'application/json', 'x-dsh-session-id': 's-1' },
+        body: JSON.stringify({ configId: 'manual' }),
+      })
+      assert.equal(manual.body.ok, true)
+      // 面板在入队时即收到响应；手动命令真正拉起后才能把替身切到下一条前置任务。
+      await manualSpawned.promise
+      assert.equal((await run({ action: 'start', id: 'missing' })).ok, false)
+      assert.equal((await run({ action: 'restart', id: 'missing' })).ok, false)
+      assert.equal((await run({ action: 'exec', data: { command: '' } })).ok, false)
+      assert.deepEqual(await flush(2), [])
+
+      // 只拦住下一条前置命令；主命令和重启的服务仍返回可终止的句柄。
+      const prepared = Promise.withResolvers()
+      const preparing = once(ready, 'preparing', { signal: AbortSignal.timeout(WAIT_EXIT_MS) })
+      subprocess.spawn = () => {
+        subprocess.spawn = spawnService
+        ready.dispatchEvent(new Event('preparing'))
+        return { done: prepared.promise }
+      }
+      const starting = run({ action: 'start', id: 'agent' })
+      let started
+      try {
+        await preparing
+        started = await starting
+        assert.equal(started.ok, true)
+        assert.ok((await run({ action: 'list' })).runs.some(row => row.runId === started.runId && row.state === 'building'))
+        assert.deepEqual(await flush(3), [notice], '前置命令尚未结束时应已收到一次运行提示')
+      } finally {
+        prepared.resolve({ exitCode: 0 })
+      }
+      await t.waitFor(async () => {
+        assert.ok((await run({ action: 'list' })).runs.some(row => row.runId === started.runId && row.state === 'running'))
+      }, { timeout: WAIT_EXIT_MS })
+      assert.deepEqual(await flush(4), [])
+      assert.equal((await run({ action: 'restart', id: manual.body.runId })).ok, true)
+      assert.deepEqual(await flush(5), [notice])
+      subprocess.spawn = ({ env }) => {
+        if (env.TEST_ONCE === 'reject') throw new Error('拒绝启动')
+        if (env.TEST_ONCE === 'accept') return { done: Promise.resolve({ exitCode: 0 }) }
+        return spawnService()
+      }
+      const command = mode => ({ action: 'exec', data: { command: process.execPath, timeoutMs: 2_000, options: { env: { TEST_ONCE: mode } } } })
+      const child = cwd => ({ agent: { session: { header: { id: 'sub', origin: 'subagent', parentSession: 's-1', delegationDepth: 1, cwd } } } })
+      assert.equal((await run(command('accept'), child())).reason, 'no-workspace')
+      assert.equal((await run(command('reject'))).reason, 'spawn-failed')
+      assert.deepEqual(await flush(6), [])
+      assert.equal((await run(command('accept'), child(workspace))).exitCode, 0)
+      assert.deepEqual(await flush(7), [notice])
+    } finally {
+      ws.close()
+    }
+  }, { withBus: true })
+})
 
 test('设置恢复只读修好的全局文件，目录、可用性和普通读取一致，不泄露连接密码', async () => {
   await withHarness(async ({ base, dataDir }) => {
@@ -440,7 +549,7 @@ test('端到端:插件导出 name 与 apply,注册了前缀路由', async () => 
   })
 })
 
-test('端到端:真实 apply 后工作区首访即迁移,GET /editor 返回迁移来的配置', async () => {
+test('端到端:真实 apply 后访问编辑器不导入旧运行池，不创建工作区文件', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-apply-mig-'))
   const workspace = join(dir, 'ws')
   const dataDir = join(dir, 'data')
@@ -448,7 +557,7 @@ test('端到端:真实 apply 后工作区首访即迁移,GET /editor 返回迁�
   await mkdir(join(workspace, '.vscode'), { recursive: true })
   await mkdir(join(workspace, '.dsh', 'run'), { recursive: true })
   await mkdir(join(dshHome, 'run'), { recursive: true })
-  // 旧运行库池与旧配置:迁移的唯一来源
+  // 旧运行池和配置不得被自动读入或改写。
   await writeFile(
     join(dshHome, 'run', 'runtimes.json'),
     `${JSON.stringify({ node: [{ id: 'node-20', label: 'Node 20', path: join(process.execPath, '..') }] })}\n`,
@@ -487,17 +596,16 @@ test('端到端:真实 apply 后工作区首访即迁移,GET /editor 返回迁�
   try {
     // 起点:账本不存在
     const before = await readFile(join(workspace, '.vscode', 'dsh-tasks.json'), 'utf8').catch(() => null)
-    assert.equal(before, null, '起点未迁移')
+    assert.equal(before, null)
+    const oldPath = join(workspace, '.dsh', 'run', 'configs.json')
+    const original = await readFile(oldPath)
     const { body } = await getJson(`${base}/editor`, { headers: { 'x-dsh-workspace-id': 'ws-1' } })
     assert.equal(body.ok, true, JSON.stringify(body).slice(0, 300))
-    assert.equal(body.configs.length, 1, '首访返回迁移来的配置,而不是空列表')
-    assert.equal(body.configs[0].configId, 'legacy-svc')
-    const after = await readFile(join(workspace, '.vscode', 'dsh-tasks.json'), 'utf8')
-    const disk = JSON.parse(after)
-    assert.deepEqual(disk.migration.globalIds, [], '迁移记录已写入')
-    // 再访一次:不应再迁移一遍
+    assert.deepEqual(body.configs, [])
     const second = await getJson(`${base}/editor`, { headers: { 'x-dsh-workspace-id': 'ws-1' } })
-    assert.equal(second.body.configs.length, 1)
+    assert.deepEqual(second.body.configs, [])
+    for (const file of ['tasks.json', 'dsh-tasks.json']) await assert.rejects(readFile(join(workspace, '.vscode', file)), {code:'ENOENT'})
+    assert.deepEqual(await readFile(oldPath), original)
   } finally {
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
@@ -800,6 +908,7 @@ const withService = async (fn) => {
   const openedDeep = deepSearch
   service = createService({
     dataDir,
+    inspectEnvironment: async file => ({ stdout: file === 'docker' ? '27.0.1 linux' : 'Ubuntu\r\n' }),
     spawnProcess: (spec) => fake.spawn(spec),
     loadWorkspace: (ws) => store.read(ws),
     scanWorkspace: (ws) => store.scan(ws),
@@ -881,12 +990,12 @@ test('日志:beforeLine 向前翻页,页尾接上一页页首', async () => {
   })
 })
 
-test('动作:help 返回动作表与示例', async () => {
-  await withService(async ({ service }) => {
-    const result = await service.runAction('help', {}, {})
+test('动作:已注册的运行工具返回动作表与示例', async () => {
+  await withHarness(async ({ host }) => {
+    const result = await host.services.get('runner_run').execute({action:'help',query:'target=all'}, {})
     assert.equal(result.ok, true)
     assert.ok(Array.isArray(result.actions))
-    assert.ok(result.actions.some((item) => item.name === 'start'))
+    assert.ok(result.actions.some((item) => item.action === 'start' && item.examples.length > 0))
   })
 })
 
@@ -978,6 +1087,7 @@ test('动作:start 之后 list 出现记录,stop 后落终态', async () => {
       await delay(20)
     }
     assert.equal(service.recordOf(started.runId).state, 'stopped')
+    assert.equal(service.recordOf(started.runId).failureMark, null)
   })
 })
 
@@ -1013,7 +1123,7 @@ test('内置 Node.js 实例：编辑器保存后真实启动，路径空格与�
     assert.ok((await service.runAction('sdk.save', { sdk }, {})).ok)
     const sdkValues = { entry: 'entry point.cjs', programArgs: ['two words', '', 'a&b', '"quoted"', '%PATH%', '$HOME'] }
     await writeFile(join(workspace, sdkValues.entry), 'console.log(JSON.stringify(process.argv.slice(2)))')
-    const saved = await service.saveConfig({ workspace, configuration: { configId, label: '示例', sdkId: sdk.sdkId, sdkValues } })
+    const saved = await service.saveConfig({ workspace, configuration: { configId, label: '示例', sdkProfileId:'node', sdkId: sdk.sdkId, sdkValues } })
     assert.ok(saved.ok, JSON.stringify(saved))
     const started = await service.start({ configId, workspace })
     assert.ok(started.ok, JSON.stringify(started))
@@ -1196,7 +1306,10 @@ test('SDK:删掉默认条目后该类型没有默认,不自动提升别的', asy
     const binDir = dirname(process.execPath)
     await service.runAction('sdk.save', { sdk: { sdkId: 'first', type: 'node', name: '一', binDir, isDefault: true } }, {})
     await service.runAction('sdk.save', { sdk: { sdkId: 'second', type: 'node', name: '二', binDir } }, {})
-    const removed = await service.runAction('sdk.delete', { sdkId: 'first' }, {})
+    const denied = await service.runAction('sdk.delete', { sdkId: 'first' }, {})
+    assert.equal(denied.reason, 'sdk-in-use')
+    assert.deepEqual(denied.references, [])
+    const removed = await service.runAction('sdk.delete', { sdkId: 'first', force: true }, {})
     assert.equal(removed.ok, true, JSON.stringify(removed))
     const sdks = await service.runAction('sdks', {}, {})
     assert.equal(sdks.items.length, 1)
@@ -1252,7 +1365,7 @@ test('ACC-TARGET-11/12/13:删被引用 SDK 列出引用并保留绑定;ID 不复
     // 用户可先改绑或删目标,之后 SDK 删除成功;删掉的 ID 不会被同 ID 新建复活
     const released = await service.runAction('target.delete', { targetId: boundTargetId }, {})
     assert.equal(released.ok, true, JSON.stringify(released))
-    const removedAfter = await service.runAction('sdk.delete', { sdkId: 'node-a' }, {})
+    const removedAfter = await service.runAction('sdk.delete', { sdkId: 'node-a', force: true }, {})
     assert.equal(removedAfter.ok, true, JSON.stringify(removedAfter))
     assert.deepEqual(removedAfter.references, [], '无引用时删除返回空引用列表')
 
@@ -1275,7 +1388,7 @@ test('ACC-TARGET-11/12/13:删被引用 SDK 列出引用并保留绑定;ID 不复
   })
 })
 
-test('动作:sdks 与 environments 探测真实本机能力', async () => {
+test('动作:sdks 与 environments 呈现本机探测结果', async () => {
   await withService(async ({ service, workspace }) => {
     // 先存一个真的能用(node 的 bin 目录),空列表断言太宽松会漏掉字段名错位
     const binDir = dirname(process.execPath)

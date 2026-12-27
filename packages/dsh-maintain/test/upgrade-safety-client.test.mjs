@@ -16,7 +16,7 @@ const preflightUrl = '/api/maintain/preflight'
 const targetVersion = '2.0.0'
 const PASS = { environmentOk: true, ok: true, pluginSummary: { block: 0, warn: 0 }, safeMode: { available: false, candidates: [] } }
 const CANDIDATES = [{ name: '@scope/a', version: '1.0.0' }, { name: '@scope/b' }]
-const BLOCKED = { ...PASS, ok: false, pluginSummary: { block: 1, warn: 0 }, safeMode: { available: true, candidates: CANDIDATES } }
+const BLOCKED = { ...PASS, ok: false, pluginCompatibilityBlocked: true, pluginSummary: { block: 1, warn: 0 }, safeMode: { available: true, candidates: CANDIDATES } }
 const COLD_PASS = { ...BLOCKED, ok: true, safeMode: { ...BLOCKED.safeMode, fingerprint: 'preview' } }
 const h = (type, props, ...children) => ({ type, props, children })
 
@@ -111,6 +111,22 @@ function toggleSafeMode(nodes, checked) {
 }
 
 const readyDialog = () => mountDialog({ safeModeUpgradeAvailable: true })
+
+for (const autoRestart of [true, false]) {
+  test(`UP-01 自动重启=${autoRestart}：已有工作时说明中断，原按钮仍直接提交`, async () => {
+    const dialog = mountDialog({ activeWork: { total: 3, agents: 1, jobs: 1, terminals: 1 } })
+    dialog.requests[0].resolve(PASS)
+    await flush()
+    getSwitch(dialog.commit(), '安装后自动重启宿主').props.onChange({ target: { checked: autoRestart } })
+    const nodes = dialog.commit()
+    assert.match(dialogText(nodes), /中断.*回合.*后台任务.*终端/)
+    assert.match(dialogText(nodes), /不保证.*(继续|恢复)/)
+    const install = installButton(nodes)
+    assert.equal(install.props.disabled, false)
+    install.props.onClick()
+    assert.deepEqual(dialog.confirmations.map(args => args.slice(0, 2)), [[targetVersion, autoRestart]])
+  })
+}
 
 const postUpgrade = (post) => loadFunction('function onUpgrade(', 'function onRestoreSafeMode(', {
   UPGRADE_URL: '/api/maintain/upgrade', setUpgradeDialogOpen() {}, markBusy() {}, post,
@@ -309,6 +325,93 @@ test('普通预检未知时不可提交；只有兼容性警告时可安装', ()
   assert.match(preflightSummaryLine(null), /尚未检查/)
   assert.equal(canStartInstall(status, {}, false, { ...PASS, pluginSummary: { block: 0, warn: 2 } }), true)
   assert.equal(canStartInstall(status, {}, false, { ...BLOCKED, okWithSafeMode: true }), false)
+})
+
+test('普通预检的插件兼容阻断可显式忽略并提交强制安装', async () => {
+  const dialog = readyDialog()
+  dialog.requests[0].resolve(BLOCKED)
+  await flush()
+  let nodes = dialog.commit()
+  assert.equal(installButton(nodes).props.disabled, true)
+  const force = getSwitch(nodes, '忽略插件兼容阻断')
+  assert.ok(force, '插件兼容阻断存在时必须显示强制开关')
+  force.props.onChange({ target: { checked: true } })
+  nodes = dialog.commit()
+  assert.equal(installButton(nodes).props.disabled, true)
+  assert.deepEqual(dialog.requests[1].payload, { targetVersion, ignorePluginBlocks: true })
+  dialog.requests[1].resolve({ ...BLOCKED, ok: true, pluginBlocksIgnored: true })
+  await flush()
+  nodes = dialog.commit()
+  assert.equal(installButton(nodes).props.disabled, false)
+  assert.match(dialogText(nodes), /已忽略插件兼容阻断/)
+  installButton(nodes).props.onClick()
+  const calls = []
+  postUpgrade((url, payload) => { calls.push({ url, payload }); return new Promise(() => {}) })(...dialog.confirmations[0])
+  assert.deepEqual(calls, [{ url: '/api/maintain/upgrade', payload: { targetVersion, autoRestart: true, ignorePluginBlocks: true } }])
+})
+
+test('冷安全模式保留项阻断可显式忽略，指纹与开关随请求提交', async () => {
+  const dialog = readyDialog()
+  toggleSafeMode(dialog.commit(), true)
+  dialog.commit()
+  dialog.requests[1].resolve({
+    ...BLOCKED,
+    safeMode: { available: true, candidates: [], options: [], reason: '保留项与目标版本不兼容: @scope/protected' },
+  })
+  await flush()
+  let nodes = dialog.commit()
+  assert.equal(installButton(nodes).props.disabled, true)
+  const force = getSwitch(nodes, '忽略插件兼容阻断')
+  assert.ok(force, '安全模式保留项阻断时必须显示强制开关')
+  force.props.onChange({ target: { checked: true } })
+  nodes = dialog.commit()
+  assert.equal(installButton(nodes).props.disabled, true)
+  assert.deepEqual(dialog.requests[2].payload, { targetVersion, safeMode: true, ignorePluginBlocks: true })
+  dialog.requests[2].resolve({
+    ...BLOCKED,
+    ok: true,
+    pluginBlocksIgnored: true,
+    safeMode: {
+      available: true, candidates: [], options: [], fingerprint: 'forced',
+      ignoredIncompatible: ['@scope/protected'],
+    },
+  })
+  await flush()
+  nodes = dialog.commit()
+  assert.equal(installButton(nodes).props.disabled, false)
+  assert.match(dialogText(nodes), /已忽略插件兼容阻断/)
+  installButton(nodes).props.onClick()
+  const calls = []
+  postUpgrade((url, payload) => { calls.push({ url, payload }); return new Promise(() => {}) })(...dialog.confirmations[0])
+  assert.deepEqual(calls, [{
+    url: '/api/maintain/upgrade',
+    payload: { targetVersion, safeMode: true, autoRestart: true, safeModeFingerprint: 'forced', ignorePluginBlocks: true },
+  }])
+})
+
+test('插件兼容阻断仅由强制开关显式放行，环境门仍生效', () => {
+  const status = { channelLatest: targetVersion }
+  const forced = { ...BLOCKED, ok: true, pluginBlocksIgnored: true }
+  assert.equal(canStartInstall(status, {}, false, forced), true)
+  assert.match(preflightSummaryLine(forced), /已忽略插件兼容阻断/)
+  assert.equal(canStartInstall(status, {}, false, { ...forced, environmentOk: false }), false)
+})
+
+test('安全模式只有将被停用的候选插件时不显示强制开关', async () => {
+  const dialog = readyDialog()
+  toggleSafeMode(dialog.commit(), true)
+  dialog.commit()
+  dialog.requests[1].resolve({
+    ...BLOCKED,
+    ok: true,
+    pluginCompatibilityBlocked: false,
+    pluginSummary: { block: 1, warn: 0 },
+    safeMode: { available: true, candidates: CANDIDATES, options: [], fingerprint: 'cold' },
+  })
+  await flush()
+  const nodes = dialog.commit()
+  assert.equal(getSwitch(nodes, '忽略插件兼容阻断'), undefined)
+  assert.equal(installButton(nodes).props.disabled, false)
 })
 
 test('预检项排序：阻断置顶，其次注意，通过置底且同级保持原顺序', () => {

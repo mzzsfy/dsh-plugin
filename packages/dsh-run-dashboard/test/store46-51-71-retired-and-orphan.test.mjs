@@ -51,7 +51,6 @@ test('ACC-STORE-46 用退役 ID 或现存孤儿记录 ID 新建返回 config/inv
   await writeFile(join(vscode, 'dsh-tasks.json'), JSON.stringify({
     version: 1,
     txn: { seq: 1, state: 'committed', tasksDigest: null, configsDigest: null },
-    migration: { sourceFingerprint: null, completedAt: '2026-01-01T00:00:00.000Z', globalIds: [] },
     groups: [], retiredIds: ['ret-1'],
     configs: [],
   }, null, 2) + '\n', 'utf8')

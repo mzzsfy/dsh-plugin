@@ -13,7 +13,31 @@ const deepFreeze = (value) => {
   return value
 }
 
+const syncDirectories = ['node_modules', '__pycache__', 'venv']
+const syncKeySuffixes = ['.pem', '.key', '.p12', '.pfx', '.ppk']
+const syncKeys = ['id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519', 'id_ecdsa_sk', 'id_ed25519_sk']
+
+// rsync 的过滤从源目录内开始，显式选中的源路径还需单独核对。
+export const excludedSyncSource = part => (part.startsWith('.') && part !== '.') || syncDirectories.includes(part) ||
+  syncKeys.includes(part) || syncKeySuffixes.some(suffix => part.endsWith(suffix))
+
 const TOOLCHAINS = [
+  {
+    schemaVersion: 1,
+    id: 'rsync',
+    name: '同步文件到远程服务器（rsync）',
+    version: { executable: 'rsync', args: ['--version'] },
+    run: { executable: 'rsync', sync: 'rsync', args: [
+      '-rtci', '--protect-args', '--exclude=.*', ...syncDirectories.map(name => `--exclude=${name}/`),
+      ...syncKeySuffixes.map(suffix => `--exclude=*${suffix}`), ...syncKeys.map(name => `--exclude=${name}`),
+      { spread: 'exclude' }, '--', { field: 'source' }, { field: 'destination' },
+    ] },
+    fields: [
+      { id: 'source', name: '本机源文件或目录', type: 'path', requiredFor: ['run'], placeholder: './api/（末尾加 / 只同步目录内容）' },
+      { id: 'destination', name: '远端目录（系统 SSH）', type: 'text', requiredFor: ['run'], placeholder: 'user@build-box:/srv/api/' },
+      { id: 'exclude', name: '额外排除规则', type: 'args', optional: true, placeholder: '*.log dist/ "local data/"' },
+    ],
+  },
   {
     schemaVersion: 1,
     id: 'java',
@@ -88,6 +112,11 @@ const TOOLCHAINS = [
     schemaVersion: 1,
     id: 'node',
     name: 'Node.js',
+    project: {
+      markers: ['package.json'],
+      exclude: ['node_modules', 'coverage', 'dist', 'build'],
+      init: { command: 'npm install', watch: ['package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock'] },
+    },
     version: { executable: 'node', args: ['--version'] },
     run: { executable: 'node', args: [{ spread: 'interpreterArgs' }, { field: 'entry' }, { spread: 'programArgs' }] },
     fields: [
@@ -146,6 +175,14 @@ const TOOLCHAINS = [
     schemaVersion: 1,
     id: 'python',
     name: 'Python',
+    project: {
+      markers: ['pyproject.toml', 'requirements.txt', 'setup.py', 'setup.cfg', 'Pipfile'],
+      exclude: ['__pycache__', 'venv', 'virtualenv', 'site-packages', '*.egg-info', '*.pyc', '*.pyo', 'dist', 'build'],
+      init: {
+        command: 'python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt',
+        watch: ['requirements.txt', 'pyproject.toml', 'setup.py', 'setup.cfg'],
+      },
+    },
     version: { executable: 'python', args: ['--version'] },
     run: { executable: 'python', args: [{ spread: 'interpreterArgs' }, { field: 'entry' }, { spread: 'programArgs' }] },
     fields: [
@@ -158,6 +195,7 @@ const TOOLCHAINS = [
     schemaVersion: 1,
     id: 'go',
     name: 'Go',
+    project: { markers: ['go.mod'], exclude: ['vendor'], artifact: 'output' },
     version: { executable: 'go', args: ['version'] },
     build: { executable: 'go', args: ['build', { spread: 'buildArgs' }, '-o', { field: 'output' }, { field: 'source' }] },
     run: { executable: { field: 'output' }, args: [{ spread: 'programArgs' }] },

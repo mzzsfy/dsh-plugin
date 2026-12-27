@@ -79,7 +79,7 @@ export function createExecutor({ store, logger, runner, sessionRunner, maxExpans
       }
       activeTotal++
       activeByJob.set(item.job.id, activeOf(item.job.id) + 1)
-      // 终态写失败不悬挂:状态留在内存,下次任意写落盘自愈
+      // 收尾失败由 runUnit 补记和告警,不重跑执行体
       runUnit(item).catch(() => {})
     }
   }
@@ -95,6 +95,7 @@ export function createExecutor({ store, logger, runner, sessionRunner, maxExpans
       cancelState.cancel?.()
     }
     cancelByRunId.set(record.runId, { cancel: requestCancel, jobId: job.id })
+    let terminal
     try {
       const startedAt = Date.now()
       await store.runs.update(record.runId, { status: 'running', startedAt })
@@ -117,7 +118,8 @@ export function createExecutor({ store, logger, runner, sessionRunner, maxExpans
         env,
         mask: readMaskEnvInPrompt ? readMaskEnvInPrompt() : false,
         // 会话 runner 无可取消句柄:删除/停止窗口内以谓词在创建会话/投递 prompt 前自检
-        isCancelled: () => stopped || refusing.has(job.id),
+        isCancelled: () => cancelState.requested || stopped || refusing.has(job.id),
+        readBinding: () => store.jobs.get(job.id)?.session?.pinnedSessionId,
         // 日志写入为旁路:失败留痕但不产生未处理 rejection(磁盘满/权限变更不应打断执行链)
         logSink: {
           append: (chunk) => {
@@ -135,9 +137,9 @@ export function createExecutor({ store, logger, runner, sessionRunner, maxExpans
         },
         updateRecord: (patch) => store.runs.update(record.runId, patch),
         // 读改写放进 store 的同一临界区:并发配置编辑不会被这份旧快照覆盖回旧值
-        updateBinding: (sessionId) => store.jobs.updateRuntime(job.id, (row) => ({
-          session: { ...(row.session ?? {}), pinnedSessionId: sessionId },
-          pinnedSessionId: undefined,
+        updateBinding: async (sessionId, previous = executionJob.session?.pinnedSessionId) => Boolean(await store.jobs.updateRuntime(job.id, (row) => {
+          if (row.session?.mode !== 'pinned' || row.session.pinnedSessionId !== previous) return false
+          return { session: { ...row.session, pinnedSessionId: sessionId }, pinnedSessionId: undefined }
         })),
       })
       // 统一形态:{ promise, cancel };async 兼容形态(既有 runner/测试桩)转 { promise, cancel: 无 }
@@ -158,6 +160,7 @@ export function createExecutor({ store, logger, runner, sessionRunner, maxExpans
       if (outcome.message !== undefined) patch.message = outcome.message
       if (outcome.sessionId !== undefined) patch.sessionId = outcome.sessionId
       if (outcome.model !== undefined) patch.model = outcome.model
+      terminal = patch
       await store.runs.update(record.runId, patch)
       // 任务卡状态回填:看板状态点/耗时直接读任务行(手动与 cron 同源更新)
       const jobPatch = { lastStatus: outcome.status, lastDurationMs: patch.durationMs }
@@ -171,13 +174,13 @@ export function createExecutor({ store, logger, runner, sessionRunner, maxExpans
       const persisted = current !== undefined && current.status !== 'queued' && current.status !== 'running'
       try {
         if (!persisted) {
-          await store.runs.update(record.runId, {
+          await store.runs.update(record.runId, terminal ?? {
             status: 'fail',
             endedAt: Date.now(),
             message: detail,
           })
         }
-        await store.jobs.updateRuntime(job.id, { lastStatus: persisted ? current.status : 'fail' })
+        await store.jobs.updateRuntime(job.id, { lastStatus: persisted ? current.status : terminal?.status ?? 'fail' })
       } catch (persistError) {
         // 两条路径都留痕(可观测性):未落库=数据面缺口须知晓;已落库=任务卡回填缺口
         const persistDetail = persistError && persistError.message ? persistError.message : String(persistError)
@@ -201,17 +204,8 @@ export function createExecutor({ store, logger, runner, sessionRunner, maxExpans
     }
   }
 
-  // 只摘内存队列项,不写记录:调用方随后自行决定记录是删除还是取消
-  function dropQueued(records) {
-    const pending = new Set(records.map((record) => record.runId))
-    for (let i = queue.length - 1; i >= 0; i--) {
-      if (pending.has(queue[i].record.runId)) queue.splice(i, 1)
-    }
-  }
-
-  // 排队记录收敛:移出内存队列并按 cancelled 补写终态(补写失败不打断停止链)
+  // 已摘出队列或尚未发布的预占记录按 cancelled 补写终态
   async function markCancelled(records, message) {
-    dropQueued(records)
     for (const record of records) {
       const current = store.runs.get(record.runId)
       if (current === undefined || current.status !== 'queued') continue
@@ -283,14 +277,11 @@ export function createExecutor({ store, logger, runner, sessionRunner, maxExpans
           })
           // 先登记再补写:create 成功后的任何失败都必须能回滚这条已落库记录
           records.push(record)
-          // 预占期间的停止/删除态不入队(循环后统一补终态),避免内存队列残留永不执行的项
-          if (!stopped && !refusing.has(job.id)) queue.push({ job, record, env: combinations[i], runnerFor })
         }
       } catch (error) {
         // 预占中途失败:已落库的 queued 记录收敛为 cancelled,不留永远排队的孤儿;
         // 删除窗口类拒绝则连行一起清掉(任务已不可见,取消终态也仍是孤儿)
         if (Number.isInteger(error && error.status)) {
-          dropQueued(records)
           await discardRecords(records)
         } else {
           await markCancelled(records, CANCELLED_PREEMPT_MESSAGE)
@@ -305,20 +296,24 @@ export function createExecutor({ store, logger, runner, sessionRunner, maxExpans
       }
       // 删除窗口落在最后一次预占之后:任务已不可见,记录不得留库,显式 409 拒绝
       if (refusing.has(job.id) || !store.jobs.get(job.id)) {
-        dropQueued(records)
         await discardRecords(records)
         throw conflictError(JOB_DELETING_REASON)
       }
-      // 单次任务入队即禁用:先占运行再落禁用,封死 cron 连续 tick 的重复触发窗口;
-      // 禁用写失败必须回滚已入队记录,否则调度失败后仍留有可被后续 pump 捡起的孤儿
+      // 预占和单次停用全部提交后才发布,其他运行唤醒队列时不能抢跑。
       try {
         if (job.runOnce === true) {
           await store.jobs.update(job.id, { enabled: false })
+          if (stopped) {
+            await markCancelled(records, CANCELLED_STOP_MESSAGE)
+            return records.map(record => record.runId)
+          }
+          assertClaimable(job.id)
         }
       } catch (error) {
         await markCancelled(records, CANCELLED_PREEMPT_MESSAGE)
         throw error
       }
+      records.forEach((record, i) => queue.push({ job, record, env: combinations[i], runnerFor }))
       pump()
       return records.map((record) => record.runId)
     },

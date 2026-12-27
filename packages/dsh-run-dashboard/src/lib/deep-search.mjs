@@ -24,8 +24,7 @@
 //   请求内容不合法 → 快照不存在或失效 → 读文件失败
 
 import { isUtf8 } from 'node:buffer'
-import { randomUUID } from 'node:crypto'
-import { open } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
 import { alignToCodePoint } from './frame-buffer.mjs'
 
 import {
@@ -188,26 +187,16 @@ function decodeLine(buffer, budget = Infinity) {
  * 深搜服务。依赖:
  *   lookup(runId)       返回运行记录,没有就是 null
  *   corrupted()         全局运行记录是否损坏
- *   logPathOf(record)   这一代的日志文件路径
  *   limitBytes()        当前的单实例日志内存上限(字节),只约束快照的行首偏移表
- *   windowOf(record)    保留窗口 { startByte, writtenPos };startByte 是窗口里最老的那个字节,
- *                       writtenPos 是 DSH 写入位置。startByte 不小于 writtenPos 即窗口为空。
- *                       startByte 之前的字节已被淘汰,写入位置之后的字节不是日志。
- *                       拿不到窗口(返回 null)时按「整个文件都在窗口里、写入位置等于文件长度」处理。
- *   windowOfResolved(record)  同一个窗口,但取值内部先把保留窗口 resolve 到稳定状态再返回。
- *                       形状与 windowOf 逐字段相同,能给出「升容量之后第一次搜索」的准确范围。
- *                       给了它就优先用它:窗口在 resolve 之后一次取定,正好符合快照冻结的语义。
+ *   windowOfResolved(record, consume)  在窗口解析的串行区内交付 { handle, resolved }，回调结束后关闭。
  *   deletedOf(runId)    这条记录是不是被用户清理掉的
  */
 export function createDeepSearch({
   lookup,
   corrupted: isCorrupted,
-  logPathOf,
   limitBytes,
-  windowOf,
   windowOfResolved,
   deletedOf = () => false,
-  paths = { runsPathOf: () => null },
 }) {
   /** @type {Map<string, object>} snapshotId → 条目,条目带 state: 'live' | 'dead' */
   const entries = new Map()
@@ -302,75 +291,26 @@ export function createDeepSearch({
     }
   }
 
-  // 这一代日志的上界:物理长度与 DSH 写入位置里小的那个,之后的外部追加不算日志。
-  // 窗口优先取 resolve 过的那个:升容量之后第一次搜索也能拿到补齐之后的起点
-  async function measure(handle, record) {
-    let size
-    try {
-      size = (await handle.stat()).size
-    } catch (error) {
-      return { ok: false, reason: unreadableReasonOf(error) }
-    }
-    const window = (windowOfResolved === undefined ? windowOf?.(record) : await windowOfResolved(record)) ?? null
-    const writtenPos = window === null ? size : nonNegative(window.writtenPos)
-    // 窗口为空(startByte 不小于写入位置)时没有可搜的行,起点收到上界上
-    const startByte = window === null ? 0 : Math.min(nonNegative(window.startByte), writtenPos)
-    return { ok: true, fileBytes: Math.min(size, writtenPos), startByte }
-  }
-
-  /**
-   * 一次读取的全部字节都在同一个句柄上取。
-   *
-   * 生产适配器 windowOfResolved(record, consume) 在串行区内、文件关闭前调用回调,
-   * 回调拿到 { handle, resolved }:handle 只在回调期间有效,resolved 带这一代的
-   * runSeq / replaced / oldRunSeq。于是「观察窗口」与「按坐标读字节」落在同一个文件上。
-   *
-   * run(handle, resolved) 里可以做任意多次读,但不能再把 handle 传出去。
-   * 没有 consume 形态时退回旧路:自己 open,窗口取 windowOf。
-   */
+  // 只信窗口服务在身份核验后交付的句柄。没交付时保留它的失败原因，不按路径重开。
   async function withHandle(record, run) {
-    if (typeof windowOfResolved === 'function') {
-      let handedOff = false
-      const result = await windowOfResolved(record, async ({ handle, resolved }) => {
-        handedOff = true
-        return run(handle ?? null, resolved ?? null)
+    let handedOff = false
+    const result = await windowOfResolved(record, async ({ handle, resolved }) => {
+      handedOff = true
+      if (resolved?.replaced) return invalidCursor({ runSeq: resolved.runSeq, oldRunSeq: resolved.oldRunSeq })
+      if (!handle || resolved?.clean !== true) return unreadable(resolved?.detail)
+      const size = await sizeOf(handle)
+      if (size === null) return unreadable()
+      const fileBytes = Math.min(size, nonNegative(resolved.writtenPos))
+      return run(handle, {
+        runSeq: resolved.runSeq,
+        fileBytes,
+        startByte: Math.min(nonNegative(resolved.windowStartByte), fileBytes),
+        identity: await identityOf(handle),
       })
-      // 适配器确实按新形态接了回调:用它给的句柄与边界
-      if (handedOff === true) return result
-      // 没接回调有两种情形,必须分清:
-      //  · resolve 自己失败(文件不在、打不开):它已经把结构化结果返回了。
-      //    这里同样按「句柄拿不到 + resolved.clean 为假」交给 run,由它报 log/unreadable ——
-      //    绝不自己按路径再 open 一次,否则同一件事会报成两种结果
-      //  · 适配器是旧形态、根本不认回调:才退回自己 open
-      if (isResolveOutcome(result) === true) return await run(null, result)
-    }
-    return run(null, null)
-  }
-
-  // resolve 的返回值是否为「结构化结论」:它一定带 clean 与 runSeq
-  const isResolveOutcome = (value) =>
-    value !== null && typeof value === 'object' && 'clean' in value && 'runSeq' in value
-
-  // resolved 或两字段窗口折算成上界与起点
-  const boundsOf = (source) => ({
-    writtenPos: source === null || source === undefined ? null : nonNegative(source.writtenPos ?? source.total),
-    startByte: source === null || source === undefined ? 0 : nonNegative(source.windowStartByte ?? source.startByte),
-  })
-
-  async function openLog(record) {
-    let handle
-    try {
-      handle = await open(logPathOf(record), 'r')
-    } catch (error) {
-      return { ok: false, reason: unreadableReasonOf(error) }
-    }
-    const measured = await measure(handle, record)
-    if (measured.ok === false) {
-      await closeQuietly(handle)
-      return measured
-    }
-    const identity = await identityOf(handle)
-    return { ok: true, handle, fileBytes: measured.fileBytes, startByte: measured.startByte, identity, owned: true }
+    })
+    if (handedOff || result?.ok === false) return result
+    if (result?.cleared === false) return searchRejected('not-cleared')
+    return unreadable(result?.detail)
   }
 
   // 文件身份:同一个 inode 就是同一个文件。dev/ino 在 Windows 上也由 libuv 给出
@@ -387,14 +327,6 @@ export function createDeepSearch({
   const sameFile = (left, right) => {
     if (left === null || right === null || left === undefined || right === undefined) return true
     return left.dev === right.dev && left.ino === right.ino
-  }
-
-  const closeQuietly = async (handle) => {
-    try {
-      await handle.close()
-    } catch {
-      // 关闭失败不影响结果
-    }
   }
 
   // 读一个字节区间。读不满就是读不出来:上界之内的字节必须都在
@@ -415,6 +347,19 @@ export function createDeepSearch({
   async function readChunk(handle, offset, length) {
     const read = await readExact(handle, offset, offset + length)
     return read.ok ? read.buffer : null
+  }
+
+  // 快照窗口内容的摘要:同 inode 截短后重写到不小于旧长度时,长度与身份都看不出改写
+  async function contentHashOf(handle, start, end) {
+    const hash = createHash('sha256')
+    let cursor = start
+    while (cursor < end) {
+      const chunk = await readChunk(handle, cursor, Math.min(SCAN_CHUNK, end - cursor))
+      if (chunk === null) return null
+      hash.update(chunk)
+      cursor += chunk.length
+    }
+    return hash.digest('hex')
   }
 
   /** byte 所在行的行首:向前找最近的换行符。byte 为 0 时就是它自己。 */
@@ -508,60 +453,29 @@ export function createDeepSearch({
   /**
    * 建快照并扫一遍:窗口与上界在拿到句柄那一刻定死,此后文件再长也不读。
    *
-   * 有同句柄适配器时,整个扫描都在 resolve 的回调里跑,句柄不逸出:
+   * 整个扫描都在 resolve 的回调里跑,句柄不逸出:
    * 这样「按窗口算出的边界」与「按坐标读到的字节」必然属于同一个文件。
    */
   async function buildSnapshot(record, { panel, limit, matcher }) {
-    return withHandle(record, async (handle, resolved) => {
-      // 适配器判出这一代已经被替换:旧坐标属于旧文件,不能拿来读新文件
-      if (resolved !== null && resolved.replaced === true) {
-        return { ok: false, code: 'log/invalid-cursor', runSeq: resolved.runSeq, oldRunSeq: resolved.oldRunSeq }
-      }
-      if (resolved !== null && resolved.clean === false) {
-        return unreadable(resolved.detail ?? 'file-missing')
-      }
-      let owned = false
-      let opened
-      if (handle === null) {
-        // 没有同句柄适配器:自己开
-        opened = await openLog(record)
-        if (opened.ok === false) return unreadable(opened.reason)
-        owned = true
-      } else {
-        const size = await sizeOf(handle)
-        if (size === null) return unreadable()
-        const bounds = boundsOf(resolved)
-        const writtenPos = bounds.writtenPos ?? size
-        opened = {
-          ok: true,
-          handle,
-          fileBytes: Math.min(size, writtenPos),
-          startByte: Math.min(bounds.startByte, Math.min(size, writtenPos)),
-          identity: await identityOf(handle),
-        }
-      }
+    return withHandle(record, async (handle, opened) => {
       try {
+        const entry = emptyEntry(record, { panel, fileBytes: opened.fileBytes, limit, identity: opened.identity })
+        entry.runSeq = opened.runSeq
         // 窗口为空(起点不小于上界):窗口里没有任何行,不读内容、不建表,直接给零命中
-        if (opened.startByte >= opened.fileBytes) {
-          return { ok: true, entry: emptyEntry(record, { panel, fileBytes: opened.fileBytes, limit, identity: opened.identity }) }
-        }
-        const active = opened.handle
+        if (opened.startByte >= opened.fileBytes) return { ok: true, entry }
         // 窗口起点(可能落在行中间)的真实行首:窗口起点之前开始的这一行整行仍要扫。
         // 起点恰在行首(少数情况:窗口起点被退到了行首)时不需要这一行
-        const baseByte = opened.startByte === 0 ? 0 : await lineStartOf(active, opened.startByte)
+        const baseByte = opened.startByte === 0 ? 0 : await lineStartOf(handle, opened.startByte)
         if (baseByte === null) return unreadable()
-        const preceding = baseByte === 0 ? 0 : await countNewlines(active, 0, baseByte)
+        const preceding = baseByte === 0 ? 0 : await countNewlines(handle, 0, baseByte)
         if (preceding === null) return unreadable()
-        const entry = emptyEntry(record, { panel, fileBytes: opened.fileBytes, limit, identity: opened.identity })
         Object.assign(entry, {
-          // 同句柄适配器给的 runSeq 才是这一次读取真正所属的代次
-          runSeq: resolved === null ? record.runSeq : resolved.runSeq,
           windowStart: opened.startByte,
           baseByte,
           // 窗口起点之前那些行的行数:行号 = 表内下标 + preceding + 1
           preceding,
         })
-        const scanned = await scanLines(active, entry, matcher)
+        const scanned = await scanLines(handle, entry, matcher)
         if (scanned.ok === false) return scanned
         entry.offsets = entry.offsets.slice(0, entry.offsetCount)
         entry.truncated = scanned.truncated
@@ -574,9 +488,6 @@ export function createDeepSearch({
         return { ok: true, entry }
       } catch (error) {
         return unreadable(unreadableReasonOf(error))
-      } finally {
-        // 只有自己开的才自己关;同句柄适配器负责关闭
-        if (owned === true) await closeQuietly(opened.handle)
       }
     })
   }
@@ -632,12 +543,14 @@ export function createDeepSearch({
     const parts = []
     let lineSize = 0
     let atLineStart = true
+    const contentHash = createHash('sha256')
     // 命中的扫描停下之后,剩下只补行首:上下文要按发起那一刻的整个窗口来取
     let offsetsOnly = false
     while (from < entry.windowEnd) {
       const want = Math.min(SCAN_CHUNK, entry.windowEnd - from)
       const chunk = await readChunk(handle, from, want)
       if (chunk === null) return unreadable()
+      contentHash.update(chunk)
       let start = 0
       while (start < chunk.length) {
         if (atLineStart && !recordOffset(entry, from + start)) return searchRejected('snapshot-limit')
@@ -661,6 +574,7 @@ export function createDeepSearch({
       }
       from += chunk.length
     }
+    entry.contentHash = contentHash.digest('hex')
     return { ok: true, truncated: offsetsOnly }
   }
 
@@ -865,7 +779,7 @@ export function createDeepSearch({
    * 认快照并读它。
    *
    * use(handle, entry) 在同一个句柄上做这次调用的全部读取,返回值原样交给调用方:
-   * 有同句柄适配器时它跑在 resolve 的回调里,句柄不逸出,也就不会被并发释放提前关掉。
+   * 它跑在 resolve 的回调里,句柄不逸出,也就不会被并发释放提前关掉。
    */
   async function resolveSnapshot(snapshotId, panelId, use) {
     if (isCorrupted()) return corrupted()
@@ -897,43 +811,34 @@ export function createDeepSearch({
     if (entry.panel !== panelKeyOf(panelId)) return invalidCursor({ runSeq: record.runSeq })
     // 前缀这几步是同步的,到这里才第一次 await。此后再有人释放/顶掉这个快照,下面在回调里复查
     return withHandle(entry.record, async (handle, resolved) => {
-      // 适配器判出这一代已被替换:旧坐标属于旧文件
-      if (resolved !== null && resolved.replaced === true) return invalidCursor({ runSeq: resolved.runSeq, oldRunSeq: resolved.oldRunSeq })
-      if (resolved !== null && resolved.clean === false) return unreadable(resolved.detail ?? 'file-missing')
-      if (resolved !== null && resolved.runSeq !== entry.runSeq) {
+      if (resolved.runSeq !== entry.runSeq) {
         retire(entry)
         return invalidCursor({ runSeq: resolved.runSeq })
-      }
-      let owned = false
-      if (handle === null) {
-        try {
-          handle = await open(logPathOf(entry.record), 'r')
-        } catch (error) {
-          return unreadable(unreadableReasonOf(error))
-        }
-        owned = true
       }
       try {
         // 拿到句柄之后,快照可能已经被并发释放/顶掉。用句柄前把活状态复查一次
         if (entries.get(snapshotId) !== entry || entry.state !== 'live') {
           return invalidCursor({ runSeq: lookup(entry.runId)?.runSeq ?? record.runSeq })
         }
-        const size = await sizeOf(handle)
-        if (size === null) return unreadable()
-        const bounds = resolved === null ? null : boundsOf(resolved)
-        // 上界取适配器给的那个;没有就按当前物理长度
-        const fileBytes = bounds === null || bounds.writtenPos === null ? size : Math.min(size, bounds.writtenPos)
-        const identity = await identityOf(handle)
+        const { fileBytes, identity } = resolved
         // 同长度 rename 轮转:同路径上已是另一个文件,dev/ino 一对就露馅,不能拿旧坐标读它
         if (sameFile(identity, entry.identity) === false || fileBytes < entry.fileBytes) {
           retire(entry)
           return invalidCursor({ runSeq: record.runSeq })
         }
+        // 同 inode 的截短重写可能把长度补回甚至超过旧长度:按窗口内容摘要识别改写
+        if (entry.contentHash !== undefined) {
+          const currentHash = await contentHashOf(handle, entry.baseByte, entry.windowEnd)
+          if (currentHash === null) return unreadable()
+          if (currentHash !== entry.contentHash) {
+            retire(entry)
+            return invalidCursor({ runSeq: record.runSeq })
+          }
+        }
         // 全部读取都在这一层里完成:同句柄适配器返回之后句柄就关了
         return await use(handle, entry)
-      } finally {
-        // 只有自己开的才自己关;同句柄适配器负责关闭
-        if (owned === true) await closeQuietly(handle)
+      } catch (error) {
+        return unreadable(unreadableReasonOf(error))
       }
     })
   }
@@ -1068,6 +973,7 @@ export function createDeepSearch({
     noteRunSeq,
     invalidateRun,
     releasePanel,
+    runIdOf: snapshotId => (entries.get(snapshotId) ?? evicted.get(snapshotId))?.runId,
     // 诊断与测试:活快照数
     liveCount: () => [...entries.values()].filter((entry) => entry.state === 'live').length,
     liveCountOf: (panelId) => liveOf(panelKeyOf(panelId)).length,

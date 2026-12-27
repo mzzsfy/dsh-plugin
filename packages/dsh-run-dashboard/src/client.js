@@ -5,9 +5,10 @@
 // 入口形态按第 1 节:悬浮球是主入口,不提供主页导航入口。
 // 球与面板挂在 document.body 下的独立容器里,不占用宿主的 main / sidebar 槽位
 // 宿主设置里的独立分区是管理入口,由 index.js 侧注册。
-// 数据面只有 HTTP 路由 /api/dsh-run-dashboard/*。
+// 任务数据走 HTTP 路由 /api/dsh-run-dashboard/*，工具运行提示走公共总线。
 
 import * as editorHalf from './client-editor.js'
+import { isEditorBase } from './editor-util.js'
 import { createEditorView } from './client-editor-view.js'
 import { visibleLogLinesOf } from './client-log-noise.js'
 import {
@@ -23,7 +24,7 @@ import {
   createSettingsSection,
   targetPayloadOf,
 } from './client-settings-view.js'
-import { applyEdit, closedEditorPlan, draftOf, NEW_DRAFT_KEY, newDraft, REBUILD_CONFIRM_TEXT } from './editor-page.js'
+import { afterDuplicate, closedEditorPlan, NEW_DRAFT_KEY, newDraft, REBUILD_CONFIRM_TEXT } from './editor-page.js'
 import {
   defaultSelectedKeys,
   scanFailureText,
@@ -36,20 +37,19 @@ import {
 import {
   badgeClassOfRun,
   badgeTextOfRun,
+  cleanupFailureReason,
+  clearDeletedFailureText,
   failureTitleOf,
   IDLE_PREFIX,
   isIdleRunId,
   listText,
   orphanLabelOf,
-  otherWorkspaceNameOf,
-  otherWorkspaceSuffixes,
-  otherWorkspaceTitle,
   undoTextOf,
 } from './client-list/format.js'
 import { nextSelection, rejectOf, selectionOf } from './client-list/state.js'
 import { anomalyOf, buttonTableOf, grayReasonsOf, groupHeaderMenuOf, isRecordLevel, logMenuOf, rowMenuOf } from './client-list/menu.js'
-import { createListState, listPlanOf, noteLoaded, noteSeen, packNotices, refreshZeroOrder, toggledMap } from './client-list/state.js'
-import { ANOMALY, otherWorkspaceHeaderVisible, splitZeroedGroups, workspaceExpandedOf } from './client-list/visibility.js'
+import { createListState, listPlanOf, orphanCleanupOf, packNotices } from './client-list/state.js'
+import { ANOMALY } from './client-list/visibility.js'
 import { createListView } from './client-list/view.js'
 import { detailLinesOf } from './client-list/detail.js'
 import { dropEndNotice, endNoticeOf, packEndNotices, pruneEndNotices, recordEndNotice } from './client-list/end-notice.js'
@@ -59,6 +59,7 @@ import { draggableOf } from './client-list/drop.js'
 import { beginListDrag } from './client-list/drag.js'
 import { applyOrderBatch } from './lib/order.mjs'
 import { applyRunFrame, readRunsResponse, readScanResponse, storeCorruptedOf } from './model/readout.js'
+import { applyOnceFrame, createOnceReads, findOnce, isOnceRunId } from './model/once.js'
 import { configSearchTextOf, createListSearch, recordSearchTextOf } from './model/list-search.js'
 import {
   applyReadResult,
@@ -69,12 +70,14 @@ import {
   beginReload,
 } from './model/session.js'
 import { reduceSequence } from './model/list.js'
+import { AI_RUN_NOTIFY_TYPE } from './shared/run-events.js'
 
 window.__ModuleLoader__.load({
   id: '@mzzsfy/dsh-run-dashboard',
   factory(require) {
     const React = require('react')
     const ReactDOMClient = require('react-dom/client')
+    const commonTools = require('@mzzsfy/dsh-common-tools/client')
     const { useState, useEffect, useRef, useCallback, useMemo, useReducer } = React
     const h = (type, props, ...children) => React.createElement(type, props ?? null, ...children)
     const toolPaths = {
@@ -138,6 +141,10 @@ window.__ModuleLoader__.load({
     const DRAG_THRESHOLD = 3
     // 拖动结束后浏览器补发的 click 落在这个窗口内才算同一次手势
     const DRAG_CLICK_MS = 250
+    const BALL_SHAKE_MS = 600
+    const BALL_SHAKE_FRAMES = [0, -4, 4, -4, 4, -2, 2, 0].map(x => ({
+      transform: x === 0 ? 'none' : `translateX(${x}px) rotate(${x}deg)`,
+    }))
 
     // 导航只替换 SVG 内部，因此将图形及描边的属性放在同一组内。
     const MARK_VIEW = 16
@@ -183,6 +190,9 @@ window.__ModuleLoader__.load({
     const LOG_RECOVER_MAX_PAGES = 64
     // 由帧触发的自动恢复连续失败到这个次数就停手,等用户重新打开日志;连接事件触发的恢复不计数
     const LOG_RECOVER_MAX_FAILURES = 3
+    const SELECTED_RETRY_MIN_MS = 1000
+    const ONCE_REFRESH_MIN_MS = 1000
+    const SELECTED_RETRY_MAX_MS = 30 * SELECTED_RETRY_MIN_MS
     // 一跳时补读定位某一行行首的扫描块大小
     const LINE_SCAN_CHUNK = 64 * 1024
 
@@ -203,19 +213,6 @@ window.__ModuleLoader__.load({
       'failed-build': '编译失败',
       'failed-exit': '异常退出',
     }
-
-    // 停止按钮的两种形态:普通停止与强制停止
-    const STOPPING_STATES = new Set(['stopping', 'stop-unconfirmed-live'])
-    // 可发停止的态
-    const STOPPABLE = new Set([
-      'queued',
-      'building',
-      'starting',
-      'running',
-      'stopping',
-      'restarting',
-      'stop-unconfirmed-live',
-    ])
 
     // 局部槽位直接跟随宿主主题;根选择器可为逗号分隔列表。
     const RD_TOKENS = (root) => `
@@ -653,6 +650,8 @@ ${SCAN_KIND_TONE_RULES}
   cursor: pointer;
   min-width: 0;
 }
+/* 分组展开后的子行:缩进并用浅底表明从属关系 */
+.rd-row--grouped { background: var(--rd-bg-subtle); }
 .rd-row__label {
   font-weight: 400;
   color: var(--rd-text);
@@ -693,11 +692,13 @@ ${SCAN_KIND_TONE_RULES}
   color: var(--rd-text-2);
   white-space: nowrap;
 }
-/* 运行状态使用通行交通色，不跟随主题的通用状态槽位。 */
+/* 运行状态使用通行交通色：绿=活动，灰=正常停止，红=异常或未确认，不跟随主题的通用状态槽位。 */
 .rd-dot { display: block; width: 8px; height: 8px; flex: none; border-radius: 50%; background: #d74444; }
-.rd-badge--preparing .rd-dot { background: #228b55; border-radius: 0; }
+.rd-badge--preparing .rd-dot, .rd-row[data-state="stopping"] .rd-dot { background: #228b55; border-radius: 0; }
 .rd-badge--running .rd-dot { background: #228b55; }
+.rd-row[data-state="stop-unconfirmed-live"] .rd-dot { background: var(--rd-warn); border-radius: 0; }
 .rd-badge--stopped .rd-dot { background: #d74444; }
+.rd-badge--normal-stop .rd-dot { background: #8a8f98; }
 .rd-badge--idle .rd-dot { width: 10px; height: 10px; background: transparent; border: 1.5px solid var(--rd-text-3); }
 .rd-muted { color: var(--rd-text-2); font-size: 12px; }
 .rd-warn { color: var(--rd-warn); font-size: 12px; }
@@ -746,8 +747,11 @@ ${SCAN_KIND_TONE_RULES}
 .rd-group:hover { background: var(--rd-bg-hover); }
 .rd-group__title { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rd-group[aria-busy="true"] { opacity: 0.6; cursor: progress; }
-.rd-group--other { cursor: default; }
-.rd-group--zeroed { cursor: pointer; color: var(--rd-text-3); }
+.rd-group--other { flex: none; border: 0; background: transparent; text-align: start; font-family: inherit; }
+.rd-group--other:focus-visible { outline: 2px solid var(--rd-accent); outline-offset: -2px; }
+.rd-row__origin { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.rd-row__origin .rd-row__label { flex: none; line-height: 18px; }
+.rd-row__workspace { font-size: 11px; line-height: 16px; color: var(--rd-text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rd-group__caret { width: 12px; flex: 0 0 auto; font-size: 11px; color: var(--rd-text-3); text-align: center; }
 .rd-group__count { font-size: 11px; color: var(--rd-text-3); font-variant-numeric: tabular-nums; }
 .rd-row .rd-row__more { order: 4; margin-left: auto; flex: 0 0 28px; height: 28px; padding: 0; background: transparent; border: none; border-radius: var(--dsw-radius-sm); color: var(--rd-text-2); font: 600 16px/1 system-ui; cursor: pointer; }
@@ -757,6 +761,8 @@ ${SCAN_KIND_TONE_RULES}
 .rd-row .rd-detail__actions { order: 3; min-width: 32px; overflow-x: auto; flex-wrap: nowrap; scrollbar-width: thin; margin-inline-start: auto; }
 .rd-row .rd-detail__actions > .rd-button__wrap { flex-shrink: 0; }
 .rd-list .rd-row { gap: 4px; padding-inline: 6px 2px; height: 34px; font-size: 13px; }
+.rd-list--other .rd-row { height: 40px; }
+.rd-list-pane .rd-row--grouped { padding-left: 24px; }
 .rd-row--selected .rd-row__label { font-weight: 600; }
 .rd-row .rd-detail__actions .rd-icon-button:enabled { color: var(--rd-ok); }
 .rd-row .rd-detail__actions [data-action=stop]:enabled { color: var(--rd-err); }
@@ -1163,7 +1169,8 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-menu__item[aria-checked="true"] { opacity: 1; color: var(--rd-accent); background: var(--rd-bg-selected); }
 .rd-menu__item[aria-checked="true"]::after { content: ''; width: 5px; height: 10px; margin-inline-start: auto; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); flex: none; }
 .rd-menu__name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.rd-menu__item[data-menu-item="clear"]:is(:hover,:focus-visible):enabled { color: var(--rd-err); background: var(--dsw-alias-interactive-bg-hover-danger); }
+.rd-menu__item[data-menu-item="clear"]:is(:hover,:focus-visible):enabled,
+.rd-menu__item[data-menu-item="clearDeleted"]:is(:hover,:focus-visible):enabled { color: var(--rd-err); background: var(--dsw-alias-interactive-bg-hover-danger); }
 /* 菜单的键盘焦点项:与悬停同一底色,由方向键移动 */
 .rd-menu__item:focus-visible { background: var(--rd-bg-hover); outline: none; }
 /* 分组之间的分隔线:项按操作组排开 */
@@ -1200,6 +1207,19 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-list-pane:has(.rd-row--drop-forbidden, .rd-group--drop-forbidden),
 .rd-list-pane:has(.rd-row--drop-forbidden, .rd-group--drop-forbidden) * { cursor: not-allowed; }
 .rd-row--dragging { opacity: 0.6; }
+.rd-sort-grip {
+  flex: none; display: grid; place-items: center; width: 28px; height: 28px; padding: 0;
+  border: 0; border-radius: var(--dsw-radius-sm); color: var(--rd-text-2); background: transparent;
+  touch-action: none; user-select: none; cursor: grab;
+}
+.rd-sort-grip::before {
+  content: ''; width: 12px; height: 2px; border-radius: 999px;
+  background: currentColor; box-shadow: 0 -4px currentColor, 0 4px currentColor;
+}
+.rd-sort-grip:hover { color: var(--rd-text); background: var(--rd-bg-hover); }
+.rd-sort-grip:active { cursor: grabbing; }
+.rd-sort-grip:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
+@media (pointer: coarse) { .rd-sort-grip { width: 44px; height: 44px; } }
 .rd-group--drop-inside { outline: 2px dashed var(--rd-accent); outline-offset: -2px; border-radius: var(--dsw-radius-sm); }
 /* 分隔条:1px hairline 居中在 8px 命中区里,hover/拖时转 accent 提示可拖 */
 .rd-splitter {
@@ -1222,6 +1242,7 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-panel[data-layout="columns"] .rd-workspace { padding: 0 6px 0 12px; min-height: 28px; border-color: var(--rd-line); }
 .rd-panel[data-layout="columns"] .rd-listbar { padding-inline: 12px; }
 .rd-panel[data-layout="columns"] .rd-list { padding-inline: 8px; }
+.rd-panel[data-layout="columns"] .rd-group--other { margin-inline: 8px; }
 .rd-splitter[aria-orientation="vertical"] { width: 8px; height: auto; cursor: col-resize; background-size: 1px 100%; }
 .rd-splitter[aria-orientation="vertical"]::after { width: 3px; height: 32px; }
 .rd-splitter:focus-visible::after { outline: 2px solid var(--rd-accent); outline-offset: 2px; }
@@ -1311,6 +1332,11 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-settings summary { cursor: pointer; font-weight: 500; }
 .rd-settings summary + .rd-field { margin-top: 8px; }
 .rd-sdk-profiles fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.rd-sdk-field { position: relative; display: flex; flex-direction: column; gap: 8px; padding-block: 12px; border-top: 1px solid var(--rd-line); }
+.rd-sdk-field > .rd-button { align-self: flex-start; }
+.rd-sdk-field:has(> .rd-sort-grip) { padding-inline-start: 36px; }
+.rd-sdk-field > .rd-sort-grip { position: absolute; inset-inline-start: 0; top: 12px; }
+@media (pointer: coarse) { .rd-sdk-field:has(> .rd-sort-grip) { padding-inline-start: 52px; } }
 .rd-settings-hint { overflow-wrap: anywhere; }
 .rd-settings .rd-field-row { align-items: end; }
 @media (pointer: coarse), (max-width: 570px) {
@@ -1318,7 +1344,6 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
   .rd-menu { max-height: min(72dvh, 520px); }
 }
 .rd-settings-column .rd-field-row:empty { display: none; }
-.rd-settings-column .rd-new-target > .rd-field-row:last-child { justify-content: flex-end; }
 .rd-settings-title { font-weight: 600; font-size: 14px; margin: 0; color: var(--rd-text); }
 .rd-settings-hint { color: var(--rd-text-2); font-size: 13px; line-height: 1.5; }
 .rd-settings-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0; border-top: 1px solid var(--rd-line-soft); }
@@ -1745,7 +1770,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 
     const fetchJson = async (path, init, workspaceId = null) => {
       const response = await fetch(`${API_PREFIX}${path}`, { ...init, headers: requestHeaders(init, workspaceId) })
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      if (!response.ok) {
+        const error = new Error(`HTTP ${response.status}`)
+        error.status = response.status
+        throw error
+      }
       return response.json()
     }
 
@@ -1816,9 +1845,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
     //   面板靠它维护列表、徽章与按钮;日志正文一概不进这条连接
     //   runId 非空:选中记录的日志订阅,带订阅位置(代次与已显示内容末尾字节)与面板标识
     // EventSource 重连时按地址重发,所以每次断开后重建它,位置才是这一刻的
-    function frameStreamUrl({ runId = null, runSeq = null, atByte = null }) {
+    function frameStreamUrl({ runId = null, runSeq = null, atByte = null, workspaceId = null }) {
       const params = new URLSearchParams({ clientId: PANEL_ID_VALUE })
       if (typeof runId === 'string' && runId !== '') params.set('runId', runId)
+      if (workspaceId !== null) params.set('workspaceId', workspaceId)
       if (typeof runSeq === 'number') params.set('seq', String(runSeq))
       if (typeof atByte === 'number') params.set('at', String(atByte))
       return `${API_PREFIX}/events?${params.toString()}`
@@ -1912,32 +1942,36 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
     // 每行的行首字节由位置推出。区间为空时第一行从 startByte 起
     const utf8BytesOf = (text) => new TextEncoder().encode(String(text ?? '')).length
 
-    // 读取响应里的行:按字节切出来的每一行都以换行收尾,只有文件末行可能没有。
-    // 行内文本只留正文(去掉换行与行尾 \r);ended 记录这一行在文件里是否已经写完整
+    // 读取协议不把 LF 放进正文。按源字节边界判定末行是否写完，保留 CRLF 的真实宽度。
     function rowsOfPage(page) {
       const source = page?.lines ?? []
-      const rows = source.map((line) => ({
-        line: line.line,
-        text: stripTrailingCr(line.text),
-        byteStart: line.byteStart,
-        ended: String(line.text).endsWith('\n'),
-        // 日志行自带 stream('stderr' 上错误色);旧响应不带 stream 时保持普通色
-        stream: line.stream === 'stderr' ? 'stderr' : (line.stream === 'stdout' ? 'stdout' : null),
-      }))
-      // 单行超过保留窗口被截短:保留行首那一段,行内显示 truncated 局部标记(L599)
-      for (const cut of Array.isArray(page?.truncated) ? page.truncated : []) {
-        if (cut === null || typeof cut !== 'object') continue
-        const row = rows.find((item) => item.byteStart === cut.byteOffset) ?? null
-        if (row !== null) row.truncated = cut
-      }
-      return rows
+      const cuts = Array.isArray(page?.truncated) ? page.truncated : []
+      return source.map((line, index) => {
+        const byteEnd = source[index + 1]?.byteStart ?? page.nextByte
+        const truncated = cuts.find(cut => cut?.byteOffset === line.byteStart)
+        return {
+          line: line.line,
+          // 切口的 CR 仍是行内正文，不能当作 CRLF 去掉。
+          text: truncated ? line.text : stripTrailingCr(line.text),
+          ...(truncated && { truncated }),
+          byteStart: line.byteStart,
+          byteEnd,
+          ended: index + 1 < source.length || String(line.text).endsWith('\n') || byteEnd > line.byteStart + utf8BytesOf(line.text),
+          stream: line.stream === 'stderr' ? 'stderr' : (line.stream === 'stdout' ? 'stdout' : null),
+        }
+      })
     }
 
-    // 两段行相接:以行号为键合并,新来的优先(同一行号以这一次的为准),按行号排序
+    // 超预算的同一行会分多页返回。只拼接字节连续的未完行，保留末段的结束位置和截短状态；重读整行仍以新页为准。
     function joinByLine(previous, next) {
       const byLine = new Map()
-      for (const row of previous ?? []) byLine.set(row.line, row)
-      for (const row of next ?? []) byLine.set(row.line, row)
+      const add = row => {
+        const prefix = byLine.get(row.line)
+        const contiguous = prefix?.ended === false && typeof prefix.byteEnd === 'number' && prefix.byteEnd === row.byteStart
+        byLine.set(row.line, contiguous ? { ...row, byteStart: prefix.byteStart, text: prefix.text + row.text } : row)
+      }
+      previous?.forEach(add)
+      next?.forEach(add)
       return [...byLine.values()].sort((left, right) => left.line - right.line)
     }
 
@@ -1998,9 +2032,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       if (anchorRow !== null && anchorRow.byteStart !== anchor.lineStart) return { step: 'truncated', runSeq: pageSeq }
       const firstRow = rows[0] ?? null
       if (firstRow === null) return { step: 'same-generation', truncated: false }
-      // 重拉结果第一行就是锚点行的下一行,或锚点行本身还在里面:中间没有未送达区间
-      if (firstRow.line <= anchor.line + 1) return { step: 'same-generation', truncated: false }
-      return { step: 'catchup', untilLine: firstRow.line }
+      // 即使行号相邻，断线前的半行也可能多出一截，不能把缺失的字节当作已读。
+      if (firstRow.line > anchor.line + 1 || firstRow.byteStart > anchor.endByte) return { step: 'catchup', untilLine: firstRow.line }
+      return { step: 'same-generation', truncated: false }
     }
 
     // 补读的一页是否已经与重拉结果接上:行号不小于重拉结果第一行就算接上
@@ -2232,64 +2266,43 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
     }
 
     // 输出帧与已显示内容重叠时掐掉重叠段:切点落在多字节字符中间就退到该字符起点
-    function codeUnitSafeCut(text, cutChars) {
-      const chars = [...String(text ?? '')]
-      if (cutChars <= 0) return chars.join('')
-      // 按码点计:从字符串尾部数已显示的字符数,不落在半个字符上
-      const kept = chars.slice(Math.max(0, cutChars))
-      return kept.join('')
+    function codeUnitSafeCut(text, cutBytes) {
+      const value = String(text ?? '')
+      if (!(cutBytes > 0)) return value
+      const bytes = new TextEncoder().encode(value)
+      if (cutBytes >= bytes.length) return ''
+      while (cutBytes > 0 && (bytes[cutBytes] & 0xc0) === 0x80) cutBytes--
+      return new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes.subarray(cutBytes))
     }
 
-    // 区间里的一行只存正文(换行符与行尾 \r 都不在文本里),它在文件里占的字节是正文加一个换行。
     // 已显示内容的末尾字节位置:末行还没写完时是正文末尾,写完时是换行之后
     function tailPositionOf(lines) {
       const rows = lines ?? []
       const last = rows[rows.length - 1]
       if (last === undefined) return 0
+      if (typeof last.byteEnd === 'number') return last.byteEnd
       const end = last.byteStart + utf8BytesOf(last.text)
-      return last.ended === false ? end : end + 1    }
+      return last.ended === false ? end : end + 1
+    }
 
-    // 帧携带的文本按行并入已加载区间:末尾不足一行的片段留在最后一行,后续帧接在它后面。
-    // 行号从区间最后一行的行号顺延;fromCursor 为真表示这一帧从已显示内容的末尾起,首段另起一行
-    function appendLogText(lines, text, startByte = null, fromCursor = false) {
-      const merged = (lines ?? []).map((row) => ({ ...row }))
+    // 帧边界不等于行边界。连续帧续写半行，换行或空洞后才另起一行。
+    function appendLogText(lines, text, startByte = null) {
+      const merged = [...(lines ?? [])]
       const parts = String(text ?? '').split('\n')
-      const lastAtEntry = merged[merged.length - 1]
-      // 续接进已经换行收尾的末行时另起一行;末行还没写完(常见于帧首)才接着写
-      let freshAtEnd = false
-      if (fromCursor === false && lastAtEntry !== undefined && lastAtEntry.ended === true) {
-        const nextLine = lastAtEntry.line + 1
-        merged.push({
-          line: nextLine,
-          text: '',
-          byteStart: lastAtEntry.byteStart + utf8BytesOf(lastAtEntry.text) + 1,
-          ended: false,
-        })
-        freshAtEnd = true
-      }
-      if (merged.length === 0) {
-        merged.push({ line: 1, text: '', byteStart: typeof startByte === 'number' ? startByte : 0, ended: false })
-      }
-      // 帧的首段续在最后一行,还是从新的一行起
-      if (fromCursor) {
-        merged[merged.length - 1] = { ...merged[merged.length - 1], ended: true }
-        merged.push({ line: merged[merged.length - 1].line + 1, text: '', byteStart: startByte ?? tailPositionOf(merged), ended: false })
-      } else if (freshAtEnd === true && parts.length > 0 && parts[0] === '') {
-        // 文本以换行开头:新开的空行不占行,后面的段照常接上
-        parts.shift()
-      }
+      const previousEnd = tailPositionOf(merged)
+      let position = startByte ?? previousEnd
+      let line = merged.at(-1)?.line ?? 0
       for (let index = 0; index < parts.length; index += 1) {
         const part = parts[index]
-        const tail = merged[merged.length - 1]
-        merged[merged.length - 1] = { ...tail, text: `${tail.text}${part}` }
-        // 除最后一段之外都以换行收尾:这一行写完,下一段从下一行号起
-        if (index < parts.length - 1) {
-          merged[merged.length - 1] = { ...merged[merged.length - 1], ended: true }
-          merged.push({ line: tail.line + 1, text: '', byteStart: tailPositionOf(merged), ended: false })
-        }
+        const ended = index < parts.length - 1
+        if (!ended && !part) break
+        const tail = index === 0 && position === previousEnd && merged.at(-1)?.ended === false
+          ? merged.pop() : { line: ++line, text: '', byteStart: position }
+        position += utf8BytesOf(part) + Number(ended)
+        const value = tail.text + part
+        if (value !== '') merged.push({ ...tail, text: ended ? stripTrailingCr(value) : value, byteEnd: position, ended })
       }
-      const kept = merged.filter((row) => row.text !== '')
-      return kept.length > LOG_MAX_LINES ? kept.slice(-LOG_MAX_LINES) : kept
+      return merged.length > LOG_MAX_LINES ? merged.slice(-LOG_MAX_LINES) : merged
     }
 
     // ---------- 组件 ----------
@@ -2562,6 +2575,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 
     const LogView = ({
       runId,
+      workspaceId,
       generation = null,
       record,
       searchState,
@@ -2621,8 +2635,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const flowRef = useRef(null)
       // 打开类读取在途落了帧:等它返回再决定那几帧算不算漏掉
       const pendingFrames = useRef([])
-      // 在途的打开类读取数:重拉也是打开类,它不压加载标记但要管首帧的判断
-      const openingRef = useRef(0)
+      // 打开与重连都读取日志末尾，旧打开请求不得覆盖后来的恢复结果。
+      const openingRef = useRef(null)
       const goneRef = useRef(false)
       const aliveRef = useRef(true)
       // 浅搜索:关键词、三个选项与当前命中活在同一个状态对象里,跨「已清空」与内容变化保留,
@@ -2681,25 +2695,38 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const fromCursor = frame.startByte <= before
         const end = typeof frame.endByte === 'number' ? frame.endByte : before + utf8BytesOf(text)
         cursor.current = floor !== null && end > floor ? floor : end
-        setLines((previous) => appendLogText(previous, text, fromCursor ? before : frame.startByte, previous.length > 0))
+        setLines((previous) => appendLogText(previous, text, fromCursor ? before : frame.startByte))
       }, [])
 
+      const cancelOpening = useCallback(() => {
+        if (!openingRef.current) return
+        openingRef.current.abort()
+        openingRef.current = null
+        setInFlight(count => count - 1)
+      }, [])
       const reload = useCallback(async () => {
         // 选中的是没有记录的配置:日志区显示「配置尚无记录」,没有任何可读的内容
         if (noRecord === true) return
         // 全局对账没完成前不补读:重放一结束 effect 会重跑,那时再按锚点恢复
         if (pageSession.replayPending === true) return
         // 打开日志:不带游标,读末尾一百行。它是矩阵事件,阶梯与「已到开头」一起重置
-        openingRef.current += 1
+        cancelOpening()
+        const opening = new AbortController()
+        openingRef.current = opening
         setInFlight((count) => count + 1)
         let result
         try {
-          result = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`)
+          result = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`, { signal: opening.signal }, workspaceId)
+        } catch (error) {
+          if (opening.signal.aborted) return
+          throw error
         } finally {
-          openingRef.current = Math.max(0, openingRef.current - 1)
-          setInFlight((count) => count - 1)
+          if (openingRef.current === opening) {
+            openingRef.current = null
+            setInFlight(count => count - 1)
+          }
         }
-        if (!aliveRef.current || seqOrderOf(result.runSeq, seqRef.current) === 'stale') return
+        if (opening.signal.aborted || !aliveRef.current || seqOrderOf(result.runSeq, seqRef.current) === 'stale') return
         if (result.ok === false) {
           if (RECOVER_GONE.includes(result.code)) {
             goneRef.current = true
@@ -2748,10 +2775,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         pendingFrames.current = []
         for (const frame of pending) {
           if (frame.runSeq !== seqRef.current) continue
-          if (typeof frame.startByte === 'number' && frame.startByte < cursor.current) continue
           takeOutput(frame)
         }
-      }, [runId, noRecord, clearGaps, takeOutput])
+      }, [runId, workspaceId, noRecord, clearGaps, takeOutput, cancelOpening])
 
       // 向上加载一页:只有在途没有别的向上加载、且没到开头时才发
       const loadEarlier = useCallback(async () => {
@@ -2764,6 +2790,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const want = stepRef.current
           const result = await fetchJson(
             `/runs/${encodeURIComponent(runId)}/log?beforeLine=${first.line}&limitLines=${want}${seqQuery(runSeqRef.current)}`,
+            null, workspaceId,
           )
           if (!aliveRef.current || seqOrderOf(result.runSeq, seqRef.current) === 'stale') return
           if (result.ok === false) {
@@ -2794,7 +2821,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           upInFlight.current = false
           setInFlight((count) => Math.max(0, count - 1))
         }
-      }, [runId])
+      }, [runId, workspaceId])
 
       // 行列表同步到 ref:向上加载读第一条行号,但不该因此重建回调
       useEffect(() => {
@@ -2806,9 +2833,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         async (fromByte) => {
           return fetchJson(
             `/runs/${encodeURIComponent(runId)}/log?afterByte=${fromByte}&limitLines=${LOG_RECOVER_PAGE_LINES}${seqQuery(runSeqRef.current)}`,
+            null, workspaceId,
           )
         },
-        [runId],
+        [runId, workspaceId],
       )
 
       // 断线恢复:重拉、补读到末尾,第 7 步的三件事在同一个同步流程里做完。
@@ -2823,17 +2851,19 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           }
           const failed = (code) => {
             if (!current()) return
-            if (code === 'log/unreadable' && recoveryRef.current.progress === RECOVER.retry) flushStaged()
+            if (recoveryRef.current.progress === RECOVER.retry) flushStaged()
             setError(code ?? 'log/unreadable')
             recoveryRef.current = recoveryAfterFailure(recoveryRef.current, triggeredBy)
           }
           try {
             // 第 1 步:锚点取已加载区间最后一行,进度置「重拉中」
             recoveryRef.current = recoveryOnDisconnect(recoveryRef.current, linesRef.current, seqRef.current)
-            const { anchor } = recoveryRef.current
+            // 已经读过的空日志有明确断点；首次打开尚未返回时则只需要读尾页。
+            const anchor = recoveryRef.current.anchor ?? (loaded ? { runSeq: seqRef.current, line: 0, lineStart: 0, endByte: 0 } : null)
+            const partial = linesRef.current.at(-1)?.ended === false
             let page
             try {
-              page = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`)
+              page = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`, null, workspaceId)
             } catch (caught) {
               failed(String(caught?.message ?? caught))
               return
@@ -2879,7 +2909,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               // 第 5 步:补读锚点行之后、重拉结果第一行之前的那一段
               recoveryRef.current = { ...recoveryRef.current, progress: RECOVER.catchup, untilLine: outcome.untilLine }
               const inserted = []
-              let from = anchor.endByte
+              // 从普通半行中间请求会被服务端顺延到下一行；从行首重读并按行号替换。
+              let from = partial ? anchor.lineStart : anchor.endByte
               let pages = 0
               let hole = false
               let joined = false
@@ -2911,39 +2942,28 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                   untilLine: outcome.untilLine,
                   pageFirstByte: caught.firstLineByte,
                 })
-                if (picked.continuation !== null) {
-                  // 锚点行还没写完:续接片段接回它的末尾,已显示的那一行也随之补上
-                  const tail = picked.continuation
-                  setLines((previous) =>
-                    previous.map((row) =>
-                      row.line === anchor.line ? { ...row, text: `${row.text}${tail.text}`, ended: true } : row,
-                    ),
-                  )
-                  linesRef.current = linesRef.current.map((row) =>
-                    row.line === anchor.line ? { ...row, text: `${row.text}${tail.text}`, ended: true } : row,
-                  )
-                }
+                if (picked.continuation !== null) inserted.push(picked.continuation)
                 inserted.push(...picked.rows)
                 const stop = catchupEndOf({ reached: joined, hole, pages })
                 if (stop.done) {
                   if (stop.reason === 'hole') setCatchupGap({ afterLine: anchor.line, beforeLine: outcome.untilLine })
                   if (stop.reason === 'cap') setCapGap(true)
-                  // 重拉结果里被补读覆盖的行不再重复插入:同一行号以重拉结果为准
-                  const covered = new Set(inserted.map((row) => row.line))
-                  rows = rows.filter((row) => !covered.has(row.line))
-                  rows = joinByLine(inserted, rows)
                   break
                 }
                 const advanced = typeof caught.nextByte === 'number' ? caught.nextByte : from
                 if (advanced <= from) break
                 from = advanced
               }
+              rows = joinByLine(inserted, rows)
             }
             // 第 7 步:先显示重拉结果与补读行,再放出暂存帧,最后清失败标记。同步流程里做完
-            const shown = joinByLine(linesRef.current, rows)
+            // 运行中的文件快照可能落后于已送达的缓冲区输出，不能用旧尾行回退游标。
+            const shown = end < cursor.current ? linesRef.current : joinByLine(linesRef.current, rows)
             linesRef.current = shown
             setLines(shown)
-            cursor.current = end
+            cursor.current = Math.max(cursor.current, end)
+            openedClearedRef.current = page.cleared === true || openedClearedRef.current
+            setLoaded(true)
             if (stopped()) readFloor.current = Math.max(readFloor.current, end)
             flushStaged()
             recoveryRef.current = { ...recoveryState(), failures: fromConnection ? 0 : recoveryRef.current.failures }
@@ -2952,7 +2972,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (flowRef.current === token) flowRef.current = null
           }
         },
-        [runId, catchupPage, reload, takeOutput],
+        [runId, workspaceId, catchupPage, reload, takeOutput, loaded],
       )
 
       const [viewBottom, setViewBottom] = useState(true)
@@ -3239,7 +3259,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           }
           if (kind !== 'output' || stopped()) return
           // 打开类读取在途时先攒着:它的内容有打开响应带回来,这几帧不当作漏掉
-          if (openingRef.current > 0) {
+          if (openingRef.current !== null) {
             pendingFrames.current.push(frame)
             return
           }
@@ -3256,7 +3276,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const trigger = recoverTriggerOf({
             cursor: cursor.current,
             startByte: frame.startByte,
-            opening: openingRef.current > 0,
+            opening: openingRef.current !== null,
             progress: recoveryRef.current.progress,
             flow: flowRef.current !== null,
             failures: recoveryRef.current.failures,
@@ -3284,60 +3304,66 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       // 同步接收本轮剩余帧后才开始恢复。旧请求完成时不能解锁或覆盖下一次恢复。
       scheduleRecoveryRef.current = (triggeredBy, fromConnection = false) => {
         if (flowRef.current !== null) return
+        if (fromConnection && openingRef.current) {
+          cancelOpening()
+          for (const frame of pendingFrames.current) stageOrDeliver(frame)
+          pendingFrames.current = []
+        }
         const token = Symbol()
         flowRef.current = token
         void Promise.resolve().then(() => runRecovery(token, triggeredBy, fromConnection))
       }
 
       // 订阅选中记录的帧流,位置带当前代次与已显示内容末尾字节。
-      // 断线由 EventSource 自带重连;每次连接重建都重带位置,断开的那一刻按锚点恢复
+      // 原生重连会复用旧地址。选中流单独退避，每次重建都用当前游标。
       const seqForStream = typeof runSeq === 'number' ? runSeq : null
       // 全局对账没完成前不建选中流:重放期间列表与代次都可能变,先连上只会拿旧位置补读。
       // 闸门对象挂在页面会话上,重放一结束(无论成败)就换新对象,这个 effect 重跑一次、只建一条连接
       const gate = pageSession.replayGate
-      const [dropped, setDropped] = useState(0)
-      // 全局对账没完成前不建连接:重放期间列表与代次都可能变,先连上只会拿旧位置补读。
-      // 依赖里的 gate 可能是旧值,建连接前现查一次页面会话
       useEffect(() => {
-        if (pageSession.replayPending === true) return undefined
-        // 没有记录就没有可订阅的流
-        if (noRecord === true) return undefined
-        let opened = false
-        let closed = false
+        if (pageSession.replayPending || noRecord) return undefined
+        let disposed = false
+        let timer = null
+        let delay = SELECTED_RETRY_MIN_MS
+        let close = null
         const drop = () => {
-          if (closed) return
-          closed = true
-          close()
+          disposed = true
+          if (timer !== null) clearTimeout(timer)
+          close?.()
         }
-        // 全局断线时由面板调用:立刻断开,之后这个连接的帧一概不投
+        const connect = reconnecting => {
+          timer = null
+          if (disposed || pageSession.replayPending || gate !== pageSession.replayGate || goneRef.current) return
+          const url = frameStreamUrl({ runId, runSeq: seqForStream, atByte: cursor.current, workspaceId })
+          const current = () => !disposed && close === disconnect
+          const disconnect = openFrameStream(url, {
+            frame: frame => {
+              if (!current()) return
+              if (frame?.kind === 'output') delay = SELECTED_RETRY_MIN_MS
+              handleFrameRef.current(frame)
+            },
+            open: () => {
+              if (current() && reconnecting) scheduleRecoveryRef.current('connection', true)
+            },
+            error: () => {
+              if (!current()) return
+              close = null
+              disconnect()
+              if (pageSession.replayPending || goneRef.current) return
+              flowRef.current = null
+              timer = setTimeout(() => connect(true), delay)
+              delay = Math.min(SELECTED_RETRY_MAX_MS, delay * 2)
+            },
+          })
+          close = disconnect
+        }
         pageSession.dropSelected = drop
-        const url = frameStreamUrl({ runId, runSeq: seqForStream, atByte: cursor.current })
-        const close = openFrameStream(url, {
-          frame: (frame) => { if (!closed) handleFrameRef.current(frame) },
-          open: () => {
-            // 第一次连上是订阅本身;此后再连上是连接事件,它触发的恢复不受连续失败上限约束
-            if (opened) scheduleRecoveryRef.current('connection', true)
-            opened = true
-          },
-          error: () => {
-            if (closed) return
-            // 断开的连接不再投帧:它的残留输出不属于重建后的那条订阅
-            closed = true
-            close()
-            // 连接断开那一刻记下锚点、进度置「重拉中」,等重连成功后重拉
-            if (recoveryRef.current.progress === RECOVER.idle) {
-              recoveryRef.current = recoveryOnDisconnect(recoveryRef.current, linesRef.current, seqRef.current)
-            }
-            // 全局对账还没完成就断开:什么都不做,等闸门放开后由 effect 重建唯一的连接
-            if (pageSession.replayPending === true) setDropped((value) => value + 1)
-          }
-        })
+        connect(false)
         return () => {
-          closed = true
-          close()
+          drop()
           if (pageSession.dropSelected === drop) pageSession.dropSelected = null
         }
-      }, [runId, noRecord, seqForStream, gate, dropped])
+      }, [runId, noRecord, seqForStream, gate, workspaceId])
 
       // 打开日志:进入面板、切换记录、代次切换都走这一条,它也是矩阵事件
       useEffect(() => {
@@ -3364,6 +3390,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }
         return () => {
           aliveRef.current = false
+          openingRef.current?.abort()
         }
       }, [runId, noRecord, reload, clearGaps])
 
@@ -3572,6 +3599,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         notices: [],
         // 深搜模态框:开合与冻结参数在面板层持有,遮罩盖住整个面板(需求 L709)
         deepOpen: false,
+        deepGeneration: null,
         deepFrozen: null,
         // 四类提示各自的收纳条展开状态(按类 key);属于页面会话,重新读取保留
         noticeExpanded: new Map(),
@@ -3583,6 +3611,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         // 右键菜单、删除/清理的二次确认:同一时刻最多一个
         menu: null,
         confirm: null,
+        clearingOnce: new Set(),
+        onceReads: createOnceReads(),
         // 首次读取成功前不把连上当作重连
         runsReady: false,
         // 重放进行中:到达的状态帧只记残留,重放完成后再按序并入
@@ -3592,8 +3622,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         replayGate: {},
         // 重放序号:晚到的旧重放结果按它丢弃
         replayToken: 0,
-        // 列表区的页面会话级状态:两个开关、其他工作区分组头的折叠标记、归零顺序与资格
-        // (见 createListState)。当前工作区的用户分组折叠另走账本持久化
+        // 当前工作区的用户分组折叠另走账本持久化
         list: createListState(),
         // 当前工作区的配置列表搜索词;切换已加载工作区时清空
         listQuery: '',
@@ -3606,6 +3635,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         editorState: null,
         editorHost: null,
         editorBusy: false,
+        editorOpening: null,
         editorScan: null,
         // 原始日志入口状态:倒计时起点 + 失败原因,只属于当前选中的记录(键是 runId)
         logOpen: openLogInitial(),
@@ -3637,15 +3667,23 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       if (workspace === null) return { target: null, hint: { workspaceId: null } }
       return { target: { ...workspace, workspaceId: workspace.id }, hint: { workspaceId: workspace.id, title: workspace.title } }
     }
-    // 列表区视图:行、两个开关、其他工作区分组头、右键菜单、二次确认。纯展示,不发请求
-    const { ShowHiddenToggle, OtherHeader, Row, Menu, Confirm } = createListView({ React })
+    const { ShowHiddenToggle, OtherTasks, Row, Menu, Confirm } = createListView({ React })
     const Panel = ({ barProps, dragTitle, closePanel, width, height }) => {
       const [version, bump] = useReducer((value) => value + 1, 0)
       const [logActions, setLogActions] = useState(null)
       const logActionsRef = useRef(null)
       const [busy, setBusy] = useState(false)
+      // 优雅停止可能等待进程退出，不锁整个看板；同一实例仅允许升级一次强停。
+      const pendingStops = useMemo(() => new Map(), [])
+      const forceStopOf = record => record?.state === 'stopping' || record?.state === 'stop-unconfirmed-live'
+      const stopPending = record => {
+        const pending = pendingStops.get(record?.runId)
+        return !!pending && (pending.force || !forceStopOf(record))
+      }
       const state = pageSession.state
-      const openLogRun = pageSession.openLogRunId === null ? null : (state.runs.find((run) => run.runId === pageSession.openLogRunId) ?? null)
+      const openLogRun = pageSession.openLogRunId === null ? null : isOnceRunId(pageSession.openLogRunId)
+        ? findOnce(state, pageSession.openLogRunId) : state.runs.find(run => run.runId === pageSession.openLogRunId) ?? null
+      const logWorkspaceId = isOnceRunId(openLogRun?.runId) ? state.loaded.id : null
       const openLogGeneration = pageSession.openLogRunId === null ? null : `${pageSession.openLogRunId}:${openLogRun?.runSeq ?? 'idle'}`
       const invokeLogAction = useCallback((id) => {
         const actions = logActionsRef.current
@@ -3673,10 +3711,105 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         bump()
       }, [bump, openLogGeneration])
       useEffect(() => () => pageSession.rowDrag?.cancel(), [])
-      const readFramesRef = useRef(null)
+      // 重载、行回读和受理请求可重叠，各自只重放在途的状态与终结帧。
+      const pendingRunReads = useMemo(() => new Set(), [])
+      function beginRunRead() {
+        const frames = []
+        pendingRunReads.add(frames)
+        return frames
+      }
+      function noteRunFrame(frame) {
+        for (const frames of pendingRunReads) frames.push(frame)
+      }
+      const { onceReads } = pageSession
+      const onceRefresh = useMemo(() => ({ pending: null, timer: null, earliest: 0, missing: new Set(), reconcile: false }), [])
+      function cancelOnceRefresh() {
+        onceRefresh.pending?.abort()
+        onceRefresh.pending = null
+        clearTimeout(onceRefresh.timer)
+        onceRefresh.timer = null
+        onceRefresh.earliest = 0
+        onceRefresh.reconcile = false
+        onceRefresh.missing.clear()
+      }
+      useEffect(() => {
+        onceRefresh.active = true
+        return () => {
+          onceRefresh.active = false
+          cancelOnceRefresh()
+        }
+      }, [])
+      function mergeOnce(read, next, body, scan) {
+        const snapshot = body?.ok && body.once?.workspace === next.loaded?.path ? body.once : scan?.ok ? scan : null
+        pageSession.state = onceReads.merge(read, pageSession.state, next, snapshot)
+        const loaded = pageSession.state.loaded
+        if (read.workspaceId !== loaded?.id) return
+        for (const frame of read.frames.values()) {
+          if (frame.kind === 'state' && frame.workspace === loaded.path && !findOnce(pageSession.state, frame.runId)) {
+            onceRefresh.missing.add(frame.runId)
+          }
+        }
+        refreshMissingOnce()
+      }
+      // 状态帧没有命令与日志路径。首次补读失败后，后续终态帧也能触发补读。
+      async function refreshMissingOnce() {
+        const refresh = onceRefresh
+        const { loaded } = pageSession.state
+        if (!refresh.active || !loaded || refresh.pending || refresh.timer !== null) return
+        for (const id of refresh.missing) if (findOnce(pageSession.state, id)) refresh.missing.delete(id)
+        if (!refresh.reconcile && !refresh.missing.size) return
+        const wait = refresh.earliest - Date.now()
+        if (wait > 0) {
+          refresh.timer = setTimeout(() => {
+            refresh.timer = null
+            void refreshMissingOnce()
+          }, wait)
+          return
+        }
+        refresh.missing.clear()
+        refresh.reconcile = false
+        const request = new AbortController()
+        refresh.pending = request
+        refresh.earliest = Date.now() + ONCE_REFRESH_MIN_MS
+        const read = onceReads.begin(loaded.id)
+        try {
+          const body = await fetchJson('/scan?once=1', { signal: request.signal }, loaded.id).catch(() => null)
+          if (request.signal.aborted || !sameLoaded(loaded) || !body?.ok) return
+          mergeOnce(read, pageSession.state, null, body)
+          if (isOnceRunId(pageSession.selectedRunId)) correctSelection()
+          bump()
+        } finally {
+          onceReads.cancel(read)
+          if (refresh.pending === request) {
+            refresh.pending = null
+            void refreshMissingOnce()
+          }
+        }
+      }
+      function receiveOnce(frame) {
+        if (frame.runSeq !== 1 || (frame.kind !== 'state' && frame.kind !== 'end')) return
+        onceReads.note(frame)
+        const { loaded } = pageSession.state
+        if (frame.kind === 'end') onceRefresh.missing.delete(frame.runId)
+        if (frame.kind === 'state' && (!loaded || frame.workspace !== loaded.path)) return
+        if (frame.kind === 'state' && !findOnce(pageSession.state, frame.runId)) {
+          onceRefresh.missing.add(frame.runId)
+          void refreshMissingOnce()
+          return
+        }
+        const next = applyOnceFrame(pageSession.state, frame)
+        if (next === pageSession.state) return
+        pageSession.state = next
+        if (frame.kind === 'end') {
+          pageSession.notices = pageSession.notices.filter(item => item.configId !== frame.runId)
+          if (pageSession.selectedRunId === frame.runId) correctSelection()
+        }
+        bump()
+      }
       const reportGeneration = useCallback((runSeq, kind, frame) => {
         const id = pageSession.openLogRunId
         if (id === null || frame.runId !== id || !Number.isInteger(runSeq)) return
+        if (isOnceRunId(id)) return receiveOnce(frame)
         const before = pageSession.state.runs
         const current = before.find(run => run.runId === id)
         if (!current || current.runSeq > runSeq) return
@@ -3685,7 +3818,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const update = switched && kind !== 'state' ? { kind: 'state', runId: id, runSeq } : frame
         const next = applyRunFrame(before, update)
         if (next === before) return
-        readFramesRef.current?.push(update)
+        noteRunFrame(update)
         pageSession.state = { ...pageSession.state, runs: next }
         if (switched) {
           pageSession.dropSelected?.()
@@ -3695,6 +3828,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       }, [])
       const reload = useCallback(async (boundWorkspace = null, { clearFeedback = true, probe = false, rejectToken = pageSession.rejectToken } = {}) => {
         pageSession.rowDrag?.cancel()
+        pageSession.menu = null
         if (pageSession.editorScan !== null && pageSession.editorScan !== undefined) {
           pageSession.editorScan = null
           renderEditorOverlayRef.current()
@@ -3702,8 +3836,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         // 会话号与读取序号一起捕获:序号会被新一轮 apply 复位,单看序号挡不住跨会话碰撞
         const generation = pageGeneration
         const token = ++pageSession.readToken
-        const readFrames = []
-        readFramesRef.current = readFrames
+        const readFrames = beginRunRead()
+        let onceRead
         const current = () => generation === pageGeneration && token === pageSession.readToken
         setBusy(true)
         try {
@@ -3711,65 +3845,75 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const probed = boundWorkspace === null ? probeTarget : { target: boundWorkspace, hint: { workspaceId: boundWorkspace.workspaceId ?? boundWorkspace.id, title: boundWorkspace.title } }
           if (generation !== pageGeneration) return
           const hinted = boundWorkspace ?? probed.target ?? (probeTarget.target === null ? pageSession.hostWorkspace : null)
-          const target = hinted === null ? null : { id: hinted.workspaceId, path: hinted.path, title: hinted.title }
-          pageSession.hostWorkspace = target === null ? null : { ...target, workspaceId: target.id, staleRefresh: pageSession.hostWorkspace?.staleRefresh === true }
+          const target = hinted === null ? null : { id: hinted.workspaceId ?? hinted.id, path: hinted.path, title: hinted.title }
+          // 绑定读取只更新看板内容，不把编辑器的工作区当作宿主当前会话。
+          if (boundWorkspace === null) pageSession.hostWorkspace = target === null ? null : { ...target, workspaceId: target.id, staleRefresh: pageSession.hostWorkspace?.staleRefresh === true }
           const plan = planTargetRead({ target, loaded: pageSession.state.loaded })
           if (plan.action !== 'read') {
-            const globalRuns = pageSession.state.loaded === null
-              ? readRunsResponse(await fetchJson('/runs').catch(() => ({ ok: false, code: 'network' })), probed.hint)
-              : null
+            const body = pageSession.state.loaded === null ? await fetchJson('/runs').catch(() => ({ ok: false, code: 'network' })) : null
             if (current()) {
-              pageSession.state = applyReadResult(pageSession.state, { target: probed.target, scan: null, runs: null })
+              if (channelUnavailable(body)) return
+              const globalRuns = readRunsResponse(body, probed.hint)
+              pageSession.state = applyReadResult(pageSession.state, { target: probed.target, scan: null, runs: globalRuns })
               if (globalRuns?.ok) {
-                pageSession.state = { ...pageSession.state, runs: globalRuns.runs, runsLoaded: true, preparing: globalRuns.preparing ?? null }
+                pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) }
                 pageSession.runsReady = true
+                correctSelection()
               }
               bump()
             }
             return
           }
           const readId = probed.hint.workspaceId ?? target?.id ?? null
+          onceRead = onceReads.begin(readId)
+          onceRefresh.loading = onceRead
           // 仅展开与手动重载要求探测；先等当前工作区的探测结束，再读取运行快照。
           const scanBody = await fetchJson(probe === true ? '/scan?probe=1' : '/scan', null, readId).catch((error) => ({ ok: false, code: 'network', reason: String(error?.message ?? error) }))
-          if (current() === false) return
+          if (current() === false || channelUnavailable(scanBody)) return
           const [runsBody, settingsBody] = await Promise.all([
             fetchJson('/runs', null, readId).catch((error) => ({ ok: false, code: 'network', reason: String(error?.message ?? error) })),
             fetchJson('/settings').catch((error) => ({ ok: false, code: 'network', reason: String(error?.message ?? error) })),
           ])
-          if (current() === false) return
+          if (current() === false || channelUnavailable(runsBody) || channelUnavailable(settingsBody)) return
           const settingsCorrupted = settingsBody?.code === 'store/corrupted' && settingsBody.store === 'settings'
           const settingsPath = settingsCorrupted && typeof settingsBody.path === 'string' && settingsBody.path !== ''
             ? settingsBody.path
             : null
           const readSettings = settingsBody?.ok === true || settingsCorrupted
-          pageSession.state = applyReadResult(pageSession.state, {
+          const next = applyReadResult(pageSession.state, {
             target,
             scan: { ...readScanResponse(scanBody, { workspaceId: readId, title: target?.title ?? null }), ...(readSettings ? { settingsCorrupted, settingsPath } : {}) },
             runs: readRunsResponse(runsBody, { workspaceId: readId, title: target?.title ?? null })
           })
+          if (pageSession.state.loaded?.id !== next.loaded?.id || pageSession.state.loaded?.path !== next.loaded?.path) cancelOnceRefresh()
+          if (onceRead.reconcile && next.loaded?.id === readId) onceRefresh.reconcile = true
+          mergeOnce(onceRead, next, runsBody, scanBody)
           if (pageSession.state.loadFailure === null && pageSession.state.targetUnreachable === false) pageSession.displayRows = new Map()
           pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) }
-          if (pageSession.state.loadState === 'ok' && !pageSession.state.targetUnreachable) correctSelection()
+          if (isOnceRunId(pageSession.selectedRunId) || (pageSession.state.loadState === 'ok' && !pageSession.state.targetUnreachable)) correctSelection()
           // 重新读取只丢弃已经不成立的结束提示,不补发(需求第 2 节)
           pageSession.endNotices = pruneEndNotices(pageSession.endNotices, {
             runs: pageSession.state.runs,
             loadedPath: pageSession.state.loaded?.path ?? null,
           })
           // 动作未受理时刷新只核对记录，操作反馈留到另一次重新读取
-          if (clearFeedback === true) pageSession.notices = []
+          if (clearFeedback === true) pageSession.notices = boundWorkspace ? pageSession.notices.filter(item => item.kind === 'clearDeleted') : []
           else pageSession.notices = pageSession.notices.filter(item => item.kind === 'reject' && item.rejectId !== rejectToken)
           if (clearFeedback === true || pageSession.rejectToken === rejectToken) pageSession.rejected = null
           pageSession.runsReady = true
           pageSession.logOpen = openLogClearFailure(openLogReset(pageSession.logOpen))
           bump()
         } finally {
-          if (readFramesRef.current === readFrames) readFramesRef.current = null
+          if (onceRefresh.loading === onceRead) onceRefresh.loading = null
+          onceReads.cancel(onceRead)
+          pendingRunReads.delete(readFrames)
           if (current()) setBusy(false)
         }
       }, [])
       useEffect(() => {
         // 事件流属于这一次挂载:cleanup 之后仍在队列里的回调一律不动会话
         let connected = false
+        let disconnected = false
         let live = true
         // 帧处理时维护结束提示:需要当前异常态、开关与配置,所以从页面会话现值取
         const noteEndNotice = (frame, before, next) => {
@@ -3801,7 +3945,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           frame: (frame) => {
             if (live === false) return
             if (acceptsOnGlobal(frame) === false) return
-            readFramesRef.current?.push(frame)
+            if (isOnceRunId(frame.runId)) return receiveOnce(frame)
+            noteRunFrame(frame)
             if (pageSession.replayPending === true) {
               pageSession.replayResidue.push(frame)
               return
@@ -3836,6 +3981,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           error: () => {
             if (live === false) return
             connected = false
+            disconnected = true
             pageSession.replayPending = pageSession.runsReady === true
             pageSession.replayToken += 1
             pageSession.cancelSelectedRecovery?.()
@@ -3845,13 +3991,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           open: () => {
             if (live === false) return
             const reconnecting = connected === false && pageSession.runsReady === true
+            // 首次读取未结束时没有重放；切区期间重放的也仍是旧区。新列表落地时补齐这段断线窗口。
+            const loading = onceRefresh.loading
+            if (disconnected && loading && (!reconnecting || loading.workspaceId !== pageSession.state.loaded?.id)) {
+              loading.reconcile = true
+            }
+            disconnected = false
             connected = true
             if (reconnecting === false) return
-            const token = ++pageSession.replayToken
-            void replayRuns(token).then(() => {
-              if (live === false) return
-              if (pageSession.replayPending === true && pageSession.replayToken === 0) pageSession.replayPending = false
-            })
+            void replayRuns(++pageSession.replayToken)
           }
         })
         return () => {
@@ -3863,23 +4011,26 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       pageSession.requestReplay = () => { void replayRef.current?.(++pageSession.replayToken) }
       const replayRuns = useCallback(async (token) => {
         const loaded = pageSession.state.loaded
-        if (loaded === null) return
         // 与读取序号同理:重放序号会在新一轮 apply 复位,必须再按会话号判一次
         const generation = pageGeneration
         const current = () => generation === pageGeneration && token === pageSession.replayToken
         if (current() === false) return
+        // 新一轮重放会取得新的运行快照，上一轮断线期间积压的帧不能再覆盖这份快照。
+        pageSession.replayResidue = []
         pageSession.replayPending = true
+        const onceRead = loaded && onceReads.begin(loaded.id)
         let body
         try {
-          body = await fetchJson('/runs', null, loaded.id)
+          body = await fetchJson('/runs', null, loaded?.id)
         } catch (error) {
           body = { ok: false, code: 'network', reason: String(error?.message ?? error) }
         }
-        if (current() === false) return
-        const read = readRunsResponse(body, { workspaceId: loaded.id, title: loaded.title })
+        if (current() === false) return onceReads.cancel(onceRead)
+        const read = readRunsResponse(body, { workspaceId: loaded?.id, title: loaded?.title })
         pageSession.replayPending = false
         pageSession.replayGate = {}
         const residue = pageSession.replayResidue.splice(0)
+        if (onceRead) mergeOnce(onceRead, pageSession.state, body)
         if (read.ok === true) {
           const older = new Map(pageSession.state.runs.map(run => [run.runId, run]))
           pageSession.state = { ...pageSession.state, runs: read.runs.map(record => {
@@ -3918,6 +4069,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           offWorkspace?.()
         }
       }, [])
+      function channelUnavailable(body) {
+        if (body?.ok !== false || body.reason !== 'subprocess-unavailable') return false
+        pageSession.state = { ...pageSession.state, notice: body.message, staleError: body.reason }
+        bump()
+        return true
+      }
       const reloadRef = useRef(reload)
       reloadRef.current = reload
       const moreRef = useRef(null)
@@ -3943,8 +4100,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         pageSession.endShown = new Set()
         pageSession.endExpanded = false
       }, [])
-      const refreshHint = hostSwitchNotice({ state, hostWorkspace: pageSession.hostWorkspace }) !== null || pageSession.hostWorkspace?.staleRefresh === true
+      const hostSwitched = hostSwitchNotice({ state, hostWorkspace: pageSession.hostWorkspace }) !== null
+      const refreshHint = hostSwitched || pageSession.hostWorkspace?.staleRefresh === true
       const collapsedOf = (unit) => {
+        if (unit.meta?.ephemeral === true) return pageSession.list.ephemeralCollapsed.has(unit.group)
         const workspace = unit.meta?.workspace ?? null
         if (workspace !== null && workspace !== state.loaded?.path) {
           return pageSession.list.wsCollapsed.get(workspace)?.has(unit.group) === true
@@ -3954,6 +4113,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const toggleGroup = async (unit) => {
         const workspace = unit.meta?.workspace ?? state.loaded?.path ?? null
         const next = collapsedOf(unit) === false
+        if (unit.meta?.ephemeral === true) {
+          const ephemeralCollapsed = new Set(pageSession.list.ephemeralCollapsed)
+          if (next) ephemeralCollapsed.add(unit.group)
+          else ephemeralCollapsed.delete(unit.group)
+          pageSession.list = { ...pageSession.list, ephemeralCollapsed }
+          bump()
+          return
+        }
         if (workspace !== state.loaded?.path) {
           const set = new Set(pageSession.list.wsCollapsed.get(workspace) ?? [])
           if (next) set.add(unit.group)
@@ -3964,7 +4131,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           bump()
           return
         }
-        // 目标不可访问 / 文件级损坏 / 迁移失败 / `.vscode` 不可写:分组折叠要写配置文件,置灰不发请求
+        // 分组折叠要写配置文件，不可写时不发请求。
         if (grayReasonsOf({ anomaly }).plan !== null) return
         const queue = pageSession.groupWriteQueue.get(workspace) ?? Promise.resolve()
         const task = queue.then(() => writeGroupCollapsed(workspace, unit.group, next))
@@ -4201,6 +4368,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       }
       const renderEditorOverlayRef = useRef(() => {
       })
+      const switchEditorDraft = id => {
+        const now = pageSession.editorState
+        if (!now || pageSession.editorBusy || (now.readOnly && id === NEW_DRAFT_KEY)) return
+        pageSession.editorState = editorHalf.switchDraft(now, id)
+        renderEditorOverlayRef.current()
+      }
       renderEditorOverlayRef.current = () => {
         const host = pageSession.editorHost
         const current = pageSession.editorState
@@ -4245,43 +4418,22 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             pageSession.editorState = { ...latest, targets: payload.targets ?? [], sdks: payload.sdks ?? [], sdkProfiles: payload.sdkProfiles ?? [], settingsCorrupted: false }
             renderEditorOverlayRef.current()
           },
-          onCreate: () => {
-            const now = pageSession.editorState
-            if (!now || now.readOnly || pageSession.editorBusy) return
-            const drafts = new Map(now.drafts)
-            if (!drafts.has(NEW_DRAFT_KEY)) drafts.set(NEW_DRAFT_KEY, newDraft())
-            pageSession.editorState = { ...now, drafts, selectedId: NEW_DRAFT_KEY, mode: 'create', saveError: null, importSuccess: 0 }
-            renderEditorOverlayRef.current()
-          },
+          onCreate: () => switchEditorDraft(NEW_DRAFT_KEY),
           onDelete: deleteEditorConfig,
           onEdit: (configId, patch) => {
             const now = pageSession.editorState
-            const draft = now?.drafts.get(configId)
-            if (draft === undefined || now.selectedId !== configId) return
-            const drafts = new Map(now.drafts)
-            drafts.set(configId, applyEdit(draft, patch))
-            pageSession.editorState = { ...now, drafts, dirty: true, edited: new Set(now.edited).add(configId), importSuccess: 0 }
-            pageSession.editorRenderQueued = false
+            if (!now || pageSession.editorBusy || now.readOnly) return
+            pageSession.editorState = editorHalf.editDraft(now, configId, patch)
             renderEditorOverlayRef.current()
           },
-          onSelect: (configId) => {
-            const now = pageSession.editorState
-            if (now === null || pageSession.editorBusy) return
-            const selected = now.drafts.get(configId)
-            if (!selected) return
-            pageSession.editorState = { ...now, selectedId: configId, mode: selected.configId == null ? 'create' : 'edit' }
-            pageSession.editorRenderQueued = false
-            renderEditorOverlayRef.current()
-          },
-          onSave: (action) => void submitEditorSave(action),
+          onSelect: switchEditorDraft,
+          onSave: (action, nextId) => void submitEditorSave(action, nextId),
           onReorder: (source, target, after) => {
             const now = pageSession.editorState
             if (source === target || now?.drafts.get(source)?.configId == null || now.drafts.get(target)?.configId == null) return
             const ids = [...now.drafts.keys()].filter(id => id !== source)
             ids.splice(ids.indexOf(target) + Number(after), 0, source)
-            const drafts = new Map(ids.map(id => [id, now.drafts.get(id)]))
-            const orders = [...drafts.values()].filter(row => row.configId != null).map(({ configId }, index) => ({ configId, order: (index + 1) * 1000 }))
-            pageSession.editorState = { ...now, drafts, orders, dirty: true }
+            pageSession.editorState = editorHalf.orderDrafts(now, ids)
             pageSession.editorRenderQueued = false
             renderEditorOverlayRef.current()
           },
@@ -4297,7 +4449,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             scheduleOverlayRender()
           },
           onDuplicate: (configId) => void duplicateConfig(configId),
-          onOverwrite: () => void submitEditorOverwrite(),
+          onOverwrite: () => void submitEditorSave(null, current.banner?.review?.nextId, true),
           onReload: () => {
             const now = pageSession.editorState
             if (now === null) return
@@ -4327,7 +4479,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       }
       const closeEditorRef = useRef(() => {
       })
-      const closeEditorAfterWrite = async (bound, generation) => {
+      const closeEditorAfterWrite = async (bound, generation, selection) => {
         if (generation !== pageGeneration) return
         const plan = closedEditorPlan({
           workspace: bound,
@@ -4337,75 +4489,71 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         })
         if (plan.read !== true) return
         await reloadRef.current(plan.workspace)
-        if (generation !== pageGeneration) return
+        if (generation !== pageGeneration || !sameLoaded(bound)) return
+        if (selection?.configId && pageSession.state.configs.some(config => config.configId === selection.configId)) {
+          pageSession.selectedWorkspacePath = bound.path
+          pageSession.selectedConfigId = selection.configId
+          pageSession.selectedRunId = null
+          correctSelection()
+        }
         bump()
       }
-      const submitEditorSave = async (action) => {
-        const current = pageSession.editorState
+      const submitEditorSave = async (action, nextId = null, overwrite = false) => {
+        let current = pageSession.editorState
         const bound = current?.boundWorkspace ?? null
-        if (current === null || bound === null || current.readOnly === true) return
+        if (current === null || bound === null || current.readOnly || pageSession.editorBusy) return
         const generation = pageGeneration
+        const request = (path, init) => fetchJson(path, init, bound.id)
         pageSession.editorBusy = true
         renderEditorOverlayRef.current()
         try {
-          const result = await editorHalf.submitSave({
-            state: current,
-            action,
-            request: (path, init) => fetchJson(path, init, bound.id)
-          })
-          // 写盘已经发生,但这一轮界面已经不在了:结果不再往会话里写
+          const result = overwrite
+            ? await editorHalf.submitOverwrite({ state: current, request })
+            : await editorHalf.submitSave({ state: current, action, request })
           if (generation !== pageGeneration) return
           if (result.ok !== true) {
-            pageSession.editorState = editorHalf.applySaveFailure(current, result.failure ?? result.result ?? null)
+            const failure = result.failure ?? result.result ?? null
+            if (failure?.kind === 'conflict' && overwrite) {
+              pageSession.editorState = editorHalf.applyOverwriteConflict(current, failure)
+              return
+            }
+            const failed = editorHalf.applySaveFailure(current, failure)
+            if (failure?.kind === 'conflict') {
+              const reviewed = await editorHalf.reviewConflictForOverwrite({ state: failed, request, action, nextId })
+              if (generation !== pageGeneration) return
+              if (!reviewed.ok) {
+                pageSession.editorState = editorHalf.applySaveFailure(failed, {
+                  kind: 'internal', text: reviewed.reason ?? '保存失败，请重新加载后再试。',
+                })
+                return
+              }
+              pageSession.editorState = reviewed.state
+              return
+            }
+            pageSession.editorState = failed
+            return
+          }
+          if (nextId !== null) {
+            // 保存回执不含完整基准，不能把下一次修改建立在旧任务快照上。
+            const opened = await editorHalf.openConfigEditor({
+              entry: nextId === NEW_DRAFT_KEY ? 'toolbar' : 'manage', configId: nextId, request,
+            }).catch(() => null)
+            if (generation !== pageGeneration) return
+            if (!opened?.ok || !isEditorBase(opened.state.base) || opened.state.selectedId !== nextId) {
+              pageSession.editorState = editorHalf.applySaveFailure({ ...current, readOnly: true, dirty: false, draftDirty: false }, {
+                kind: 'internal', text: '当前配置已保存，但无法切换。请关闭并重新打开编辑器。',
+              })
+              return
+            }
+            pageSession.editorState = { ...opened.state, boundWorkspace: bound, cleanupNotice: current.cleanupNotice }
             return
           }
           pageSession.editorState = null
           pageSession.editorScan = null
-          pageSession.dropSelected?.()
-          await closeEditorAfterWrite(bound, generation)
-        } finally {
-          if (generation === pageGeneration) {
-            pageSession.editorBusy = false
-            renderEditorOverlayRef.current()
-          }
-        }
-      }
-      const submitEditorOverwrite = async () => {
-        const current = pageSession.editorState
-        const bound = current?.boundWorkspace ?? null
-        if (current === null || bound === null) return
-        const generation = pageGeneration
-        pageSession.editorBusy = true
-        renderEditorOverlayRef.current()
-        try {
-          // 覆盖的统一规则(r24 L228-230):每次覆盖都以「最后一次选择覆盖那一刻重读磁盘」为基准
-          const checked = await editorHalf.recheckBeforeOverwrite({
-            state: current,
-            request: (path, init) => fetchJson(path, init, bound.id)
-          })
-          if (generation !== pageGeneration) return
-          if (checked.ok !== true) {
-            pageSession.editorState = editorHalf.applySaveFailure(current, {
-              kind: 'internal',
-              text: checked.reason ?? '保存失败',
-              locked: false
-            })
-            return
-          }
-          const result = await editorHalf.submitOverwrite({
-            state: checked.state,
-            request: (path, init) => fetchJson(path, init, bound.id)
-          })
-          if (generation !== pageGeneration) return
-          // 覆盖「以这一刻为基准」:保存继续用重读后的基准,失败也带上重读出来的轮次
-          if (result.ok !== true) {
-            pageSession.editorState = editorHalf.applySaveFailure(checked.state, result.failure ?? result.result ?? null)
-            return
-          }
-          pageSession.editorState = null
-          pageSession.editorScan = null
-          pageSession.dropSelected?.()
-          await closeEditorAfterWrite(bound, generation)
+          await closeEditorAfterWrite(bound, generation, result.selection)
+        } catch {
+          if (generation !== pageGeneration || !pageSession.editorState) return
+          pageSession.editorState = editorHalf.applySaveFailure(current, { kind: 'internal', text: '保存失败，请检查连接后重试。' })
         } finally {
           if (generation === pageGeneration) {
             pageSession.editorBusy = false
@@ -4415,6 +4563,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       }
       const deleteEditorConfig = async (id) => {
         const current = pageSession.editorState
+        const host = pageSession.editorHost
         const bound = current?.boundWorkspace
         const draft = current?.drafts.get(id)
         if (!bound || !draft || current.selectedId !== id || current.readOnly || pageSession.editorBusy) return '当前配置不能删除'
@@ -4433,20 +4582,26 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               return `删除失败：${result?.detail || result?.reason || result?.code || '请重试'}`
             }
           }
-          if (pageSession.editorState !== current) return null
-          const drafts = new Map(current.drafts)
+          // 上传设置刷新只替换环境目录，仍属于同一编辑器和同一删除目标。
+          const latest = pageSession.editorState
+          if (pageSession.editorHost !== host || latest?.boundWorkspace !== bound || latest.selectedId !== id) return null
+          const drafts = new Map(latest.drafts)
           const index = [...drafts.keys()].indexOf(id)
           drafts.delete(id)
           if (drafts.size === 0) drafts.set(NEW_DRAFT_KEY, newDraft())
           const selectedId = [...drafts.keys()][Math.min(index, drafts.size - 1)]
-          const edited = new Set(current.edited)
-          edited.delete(id)
-          const orders = current.orders?.filter(item => item.configId !== id)
+          const orders = latest.orders?.filter(item => item.configId !== id)
+          let cleanupNotice = latest.cleanupNotice
+          if (result?.cleanupFailures?.length) {
+            const failures = result.cleanupFailures.map(item => `${item.runId}（${cleanupFailureReason(item)}）`).join('、')
+            cleanupNotice = `配置已删除，以下运行记录未清理：${failures}。关闭编辑器后，可在看板「更多」中选择「清理已删除配置」重试。`
+            pushNotice(cleanupNotice, { kind: 'clearDeleted' })
+          }
           pageSession.editorState = {
-            ...current, drafts, selectedId, edited, orders, dirty: edited.size > 0 || Boolean(orders?.length),
+            ...latest, drafts, selectedId, orders, draftDirty: false, dirty: Boolean(orders?.length), cleanupNotice,
             mode: drafts.get(selectedId).configId == null ? 'create' : 'edit',
-            configs: current.configs.filter(item => item.configId !== id), saveError: null,
-            revision: result?.revision ?? current.revision, base: result?.base ?? current.base,
+            configs: latest.configs.filter(item => item.configId !== id), saveError: null, banner: null,
+            revision: result?.revision ?? latest.revision, base: result?.base ?? latest.base,
           }
           return null
         } catch (error) {
@@ -4461,7 +4616,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const duplicateConfig = async (configId) => {
         const current = pageSession.editorState
         const bound = current?.boundWorkspace ?? null
-        if (current === null || bound === null) return
+        if (!bound || current.readOnly || pageSession.editorBusy) return
         const generation = pageGeneration
         pageSession.editorBusy = true
         renderEditorOverlayRef.current()
@@ -4473,23 +4628,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           })
           if (generation !== pageGeneration) return
           if (result.ok !== true) {
-            pageSession.editorState = { ...current, saveError: result.result ?? null }
+            pageSession.editorState = editorHalf.applySaveFailure(result.readOnly ? { ...current, readOnly: true } : current, result.failure)
             return
           }
-          // 复制是立即写盘的独立操作,不改变选择(r24 selectionAfterSave):
-          // 只把新副本补进草稿,选中的仍是原来那条
-          const drafts = new Map(current.drafts)
-          if (result.config !== undefined && result.config !== null) {
-            drafts.set(result.config.configId, draftOf(result.config))
-          }
-          pageSession.editorState = {
-            ...current,
-            drafts,
-            configs: result.config ? [...current.configs, result.config] : current.configs,
-            base: result.result?.base ?? current.base,
-            revision: result.revision ?? current.revision,
-            saveError: null
-          }
+          pageSession.editorState = afterDuplicate(current, result.result)
         } finally {
           // 旧一轮回来时不能清新会话的忙碌标记,也不能替它重绘
           if (generation === pageGeneration) {
@@ -4500,22 +4642,30 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       }
       const openEditor = useCallback(async (entry, configId) => {
         const loaded = pageSession.state.loaded
-        if (loaded === null) return
-        // 这一次打开属于哪一轮页面会话
+        if (loaded === null || pageSession.editorBusy || pageSession.editorState) return
         const generation = pageGeneration
+        const opening = new AbortController()
+        pageSession.editorOpening = opening
         pageSession.editorScan = null
         pageSession.editorBusy = true
         bump()
         try {
           const opened = await editorHalf.openConfigEditor({
-            entry,
+            entry: entry === 'row' ? 'manage' : entry,
             configId,
-            request: (path, init) => fetchJson(path, init, loaded.id)
+            request: path => fetchJson(path, { signal: opening.signal }, loaded.id)
+              .catch(() => ({ ok: false, code: 'editor/open-failed' }))
           })
-          // 会话已经结束或换了一轮:不改会话、不挂遮罩、不渲染
-          if (generation !== pageGeneration) return
+          if (generation !== pageGeneration || opening.signal.aborted || !sameLoaded(loaded)) return
           if (opened.ok !== true) {
+            if (channelUnavailable(opened)) return
+            pushNotice('无法读取运行配置，请重新加载工作区后重试。')
             pageSession.state = { ...pageSession.state, staleError: opened.reason ?? opened.code ?? 'editor/open-failed' }
+            return
+          }
+          // 顶部管理入口可默认打开首行，行菜单只能打开指定配置。
+          if (entry === 'row' && opened.state.selectedId !== configId) {
+            pushNotice('配置已不存在，请重新加载工作区。')
             return
           }
           const doc = globalThis.document
@@ -4525,7 +4675,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           pageSession.editorState = { ...opened.state, boundWorkspace: loaded }
         } finally {
           // 旧一轮回来时不能清新会话的忙碌标记,也不能替它重绘
-          if (generation === pageGeneration) {
+          if (generation === pageGeneration && pageSession.editorOpening === opening) {
+            pageSession.editorOpening = null
             pageSession.editorBusy = false
             renderEditorOverlayRef.current()
             bump()
@@ -4572,24 +4723,51 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           { kind: 'reject', configId: configId ?? null, rejectId: pageSession.rejectToken }
         )
       }
-      const sameLoaded = (before) =>
+      const sameLoaded = (before) => before === null ? pageSession.state.loaded === null :
         pageSession.state.loaded?.id === before.id && pageSession.state.loaded?.path === before.path
+      const deleteRun = (runId, workspaceId) => fetchJson(`/runs/${encodeURIComponent(runId)}`, {
+        method: 'DELETE', body: JSON.stringify({ confirm: true }),
+      }, workspaceId)
+      const clearOnce = async ({ runId, workspace }) => {
+        const record = findOnce(pageSession.state, runId)
+        const pending = pageSession.clearingOnce
+        if (!sameLoaded(workspace) || !CONFIRMED_TERMINAL.has(record?.state) || pending.has(runId)) return bump()
+        pending.add(runId)
+        bump()
+        const result = await deleteRun(runId, workspace.id).catch(error => error.status
+          ? { code: 'http', status: error.status } : { code: 'network' })
+        pending.delete(runId)
+        if (pending !== pageSession.clearingOnce || !sameLoaded(workspace)) return
+        if (result?.ok === true) {
+          receiveOnce({ kind: 'end', reason: 'cleared', runId, runSeq: record.runSeq })
+        } else if (findOnce(pageSession.state, runId)) {
+          pageSession.notices = pageSession.notices.filter(item => item.configId !== runId)
+          pushNotice(`清理日志失败：${cleanupFailureReason(result)}，请重试。`, { configId: runId })
+          bump()
+        }
+      }
       const fetchBoth = async (before) => Promise.all([
-        fetchJson('/runs', null, before.id).catch((error) => ({ ok: false, reason: String(error?.message ?? error) })),
-        fetchJson('/scan', null, before.id).catch((error) => ({ ok: false, reason: String(error?.message ?? error) })),
+        fetchJson('/runs', null, before?.id).catch((error) => ({ ok: false, reason: String(error?.message ?? error) })),
+        before && fetchJson('/scan', null, before.id).catch((error) => ({ ok: false, reason: String(error?.message ?? error) })),
       ])
-      // 记录级操作之后只重拉运行记录与配置:选择与日志内容都不动
+      // 记录操作后的全局快照也要合入在途帧。无工作区时不读取配置。
       const settleRows = async (before, { reread = false, rejectToken = pageSession.rejectToken } = {}) => {
+        const generation = pageGeneration
+        const onceRead = before && onceReads.begin(before.id)
+        const readFrames = beginRunRead()
         const [runsBody, scanBody] = await fetchBoth(before)
-        if (sameLoaded(before) === false) return
-        const runs = readRunsResponse(runsBody, { workspaceId: before.id, title: before.title })
-        const scan = readScanResponse(scanBody, { workspaceId: before.id, title: before.title })
+        pendingRunReads.delete(readFrames)
+        if (generation !== pageGeneration || !sameLoaded(before)) return onceReads.cancel(onceRead)
+        const hint = { workspaceId: before?.id, title: before?.title }
+        const runs = readRunsResponse(runsBody, hint)
+        const scan = before && readScanResponse(scanBody, hint)
         const next = { ...pageSession.state }
         if (runs.ok === true) {
-          next.runs = runs.runs.map(record => {
+          const snapshot = runs.runs.map(record => {
             const live = pageSession.state.runs.find(run => run.runId === record.runId)
             return Number.isInteger(live?.runSeq) && live.runSeq > (record.runSeq ?? 0) ? live : record
           })
+          next.runs = readFrames.reduce(applyRunFrame, snapshot)
           next.preparing = runs.preparing ?? null
           next.runsLoaded = true
           next.storeCorrupted = false
@@ -4598,7 +4776,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           next.storeCorrupted = true
           next.storePath = runs.storePath
         }
-        if (scan.ok === true && scan.workspace !== null) {
+        if (scan?.ok === true && scan.workspace !== null) {
           next.configs = scan.configs
           next.groups = scan.groups
           next.revision = scan.revision ?? null
@@ -4607,12 +4785,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           // 成功读取清掉目标不可访问标记,`.vscode` 可写性按这次结果维护(与 applyReadResult 一致)
           next.targetUnreachable = false
           next.notWritable = scan.writable === false
-        } else if (scan.corrupted === true) {
+        } else if (scan?.corrupted === true) {
           next.targetUnreachable = false
-        } else if (scan.ok === false && scan.workspace === null) {
+        } else if (scan?.ok === false && scan.workspace === null) {
           next.targetUnreachable = true
         }
-        pageSession.state = next
+        if (onceRead) mergeOnce(onceRead, next, runsBody, scanBody)
+        else pageSession.state = next
         if (reread === true) {
           pageSession.notices = pageSession.notices.filter(item => item.kind === 'reject' && item.rejectId !== rejectToken)
           if (pageSession.rejectToken === rejectToken) pageSession.rejected = null
@@ -4631,19 +4810,29 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const rejectToken = pageSession.rejectToken
         if (before === null && !['stop', 'abandon', 'clear'].includes(action)) return { ok: false, code: 'workspace/unavailable' }
         const generation = pageGeneration
-        setBusy(true)
+        if (action === 'stop') {
+          pendingStops.set(args.runId, args)
+          bump()
+        } else setBusy(true)
         try {
           let result = null
+          let startFrames
           if (action === 'start') {
-            result = await fetchJson('/runs', { method: 'POST', body: JSON.stringify({ configId: args.configId }) }, before.id)
+            startFrames = beginRunRead()
+            try {
+              result = await fetchJson('/runs', { method: 'POST', body: JSON.stringify({ configId: args.configId }) }, before.id)
+            } finally {
+              pendingRunReads.delete(startFrames)
+            }
           } else if (action === 'restart') {
+            // 重启回执只预告新编号。退出前仍由旧实例接受控制，按状态帧或快照切换。
             result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}/restart`, { method: 'POST', body: JSON.stringify({ cancelRestart: args.cancelRestart === true }) }, before.id)
           } else if (action === 'stop') {
             result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}/stop`, { method: 'POST', body: JSON.stringify({ force: args.force === true }) }, before?.id)
           } else if (action === 'abandon') {
             result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}/abandon`, { method: 'POST', body: '{}' }, before?.id)
           } else if (action === 'clear') {
-            result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}`, { method: 'DELETE', body: JSON.stringify({ confirm: true }) }, before?.id)
+            result = await deleteRun(args.runId, before?.id)
           } else if (action === 'setMeta') {
             result = await fetchJson('/configs/meta', {
               method: 'PATCH',
@@ -4667,9 +4856,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           } else if (action === 'removeGroup') {
             result = await fetchJson(`/groups?name=${encodeURIComponent(args.name)}${pageSession.state.revision === null ? '' : `&expectedRevision=${pageSession.state.revision}`}`, { method: 'DELETE' }, before.id)
           }
-          if (generation !== pageGeneration) return result
+          if (generation !== pageGeneration || !sameLoaded(before) || (action === 'stop' && pendingStops.get(args.runId) !== args)) return result
           const reassign = action === 'setMeta' || action === 'setOrder' || action === 'removeGroup'
-          if (reassign && result?.ok === true && sameLoaded(before) && readToken === pageSession.readToken && pageSession.state.revision === revision) {
+          if (reassign && result?.ok === true && readToken === pageSession.readToken && pageSession.state.revision === revision) {
             const current = pageSession.state
             const patch = action === 'setOrder' ? applyOrderBatch(current, args)
               : action === 'removeGroup' ? { groups: current.groups.filter(group => group.name !== args.name) }
@@ -4679,66 +4868,50 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             bump()
           }
           if (result?.ok !== true) {
+            if (channelUnavailable(result)) return result
             if (WRITE_ACTIONS.has(action) === false) {
               reject({ configId: args.configId, label: args.label }, result ?? { code: 'internal' })
             }
             bump()
             return result
           }
-          // 被受理的运行与重启:选择立即更新为这次运行解析到的 runId,日志按打开流程加载
-          if ((action === 'start' || action === 'restart') && typeof result.runId === 'string') {
+          // 受理回包可晚于排队取消、下一次启动或主命令拉起，不能覆盖已经收到的实况。
+          if (startFrames && typeof result.runId === 'string') {
+            const configId = args.configId
+            const runs = pageSession.state.runs
+            const live = runs.find(run => run.workspace === before.path && run.configId === configId)
+            if (!live || (live.runId === args.runId && live.runId !== result.runId)) {
+              const accepted = { runId: result.runId, configId, workspace: before.path, state: result.state,
+                runSeq: result.runSeq, cleared: result.cleared === true, logOriginUnknown: true }
+              const records = startFrames.filter(frame => frame.runId === result.runId).reduce(applyRunFrame, [accepted])
+              pageSession.state = { ...pageSession.state, runs: [...runs.filter(run => run !== live), ...records] }
+            }
             pageSession.selectedWorkspacePath = before.path
             pageSession.selectedRunId = result.runId
-            pageSession.selectedConfigId = typeof result.configId === 'string' ? result.configId : args.configId ?? null
-            rememberDisplay(before.path, pageSession.state.configs.find(item => item.configId === pageSession.selectedConfigId))
-            pageSession.openLogRunId = result.runId
+            pageSession.selectedConfigId = configId
             pageSession.rejected = null
-            const nextRecord = pageSession.state.runs.find((run) => run.runId === result.runId)
-            const acceptedRecord = {
-              ...(nextRecord ?? {}),
-              runId: result.runId,
-              configId: pageSession.selectedConfigId,
-              workspace: before.path,
-              state: result.state ?? nextRecord?.state,
-              runSeq: result.runSeq ?? nextRecord?.runSeq,
-              cleared: result.cleared === true,
-              accepted: true,
-            }
-            pageSession.state = {
-              ...pageSession.state,
-              runs: [...pageSession.state.runs.filter((run) => run.runId !== result.runId), acceptedRecord],
-            }
+            correctSelection()
             bump()
           }
           const rowAction = action === 'start' || action === 'restart' || action === 'stop' || action === 'abandon' || action === 'clear'
           const reread = action === 'createGroup' || action === 'setGroup'
-          if (rowAction) {
-            if (before !== null) await settleRows(before, { reread: result?.ok === true || reread, rejectToken })
-            else if (pageSession.state.loaded === null) {
-              const runs = readRunsResponse(await fetchJson('/runs'), {})
-              if (generation === pageGeneration && pageSession.state.loaded === null && runs.ok) {
-                pageSession.state = { ...pageSession.state, runs: runs.runs, preparing: runs.preparing ?? null }
-                bump()
-              }
-            }
-            if (pageSession.state.runs.some((run) => run.accepted === true)) {
-              pageSession.state = { ...pageSession.state, runs: pageSession.state.runs.filter((run) => run.accepted !== true) }
-              bump()
-            }
-          }
+          if (rowAction) await settleRows(before, { reread: true, rejectToken })
           if (reread || (!rowAction && reassign === false)) {
             if (reread) await reloadRef.current(before)
             else await reloadRef.current(null, { clearFeedback: result?.ok === true, rejectToken })
           }
           return result
         } catch (error) {
-          if (generation === pageGeneration && !WRITE_ACTIONS.has(action)) {
+          if (generation === pageGeneration && sameLoaded(before) && !WRITE_ACTIONS.has(action) && (action !== 'stop' || pendingStops.get(args.runId) === args)) {
             reject({ configId: args.configId, label: args.label }, { code: 'network', reason: String(error?.message ?? error) })
             bump()
           }
           return { ok: false, code: 'network' }
         } finally {
-          if (generation === pageGeneration) setBusy(false)
+          if (action === 'stop') {
+            if (pendingStops.get(args.runId) === args) pendingStops.delete(args.runId)
+            if (generation === pageGeneration) bump()
+          } else if (generation === pageGeneration) setBusy(false)
         }
       }
       // 写盘类操作:失败时该次操作回滚显示并给「本次操作已撤销」
@@ -4755,6 +4928,101 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }
         return result
       }
+      // 复核最新配置与记录中仍可清理的孤儿;清理接口不校验配置归属,校验与 DELETE 之间
+      // 仍有其他会话恢复配置的极小窗口,故每条 DELETE 前都重新读取一次
+      const readClearableOrphans = async (before, generation) => {
+        const [runsBody, scanBody] = await fetchBoth(before)
+        if (generation !== pageGeneration || !sameLoaded(before)) return { kind: 'stale-workspace' }
+        const runs = readRunsResponse(runsBody, { workspaceId: before.id, title: before.title })
+        if (runs.ok !== true) {
+          return { kind: 'unreadable', result: { code: runs.corrupted === true ? 'store/corrupted' : 'state/read-failed' } }
+        }
+        const scan = readScanResponse(scanBody, { workspaceId: before.id, title: before.title })
+        if (scan.ok !== true || scan.workspace === null || scan.workspace.id !== before.id || scan.workspace.path !== before.path) {
+          return { kind: 'unreadable', result: { code: scan.corrupted === true ? 'config/corrupted' : 'state/read-failed' } }
+        }
+        const orphans = listPlanOf({
+          loaded: before,
+          configs: scan.configs,
+          runs: runs.runs,
+          anomaly: ANOMALY.NONE,
+          list: pageSession.list,
+          selected: null,
+        }).orphans
+        return { kind: 'ok', clearableRunIds: new Set(orphanCleanupOf(orphans).clearableRunIds) }
+      }
+      // 已删除配置的批量清理:逐条复用单条记录清理接口,结束后统一对账
+      const clearDeletedConfigs = async (confirm) => {
+        const generation = pageGeneration
+        const before = pageSession.state.loaded
+        if (before === null || !sameLoaded(confirm.workspace)) {
+          pushNotice(listText.clearDeletedSwitched)
+          bump()
+          return
+        }
+        const runIds = Array.isArray(confirm.runIds) ? confirm.runIds : []
+        if (runIds.length === 0) return
+        setBusy(true)
+        try {
+          let cleared = 0
+          let failed = 0
+          let failure = null
+          const replaceNotice = (text) => {
+            pageSession.notices = (pageSession.notices ?? []).filter((item) => item.kind !== 'clearDeleted')
+            if (text !== null) pushNotice(text, { kind: 'clearDeleted' })
+          }
+          const preflight = await readClearableOrphans(before, generation)
+          if (preflight.kind === 'stale-workspace') return
+          if (preflight.kind === 'unreadable') {
+            await settleRows(before)
+            if (generation !== pageGeneration || !sameLoaded(before)) return
+            replaceNotice(clearDeletedFailureText({ cleared: 0, failed: runIds.length, result: preflight.result }))
+            bump()
+            return
+          }
+          if (runIds.some((runId) => preflight.clearableRunIds.has(runId) === false)) {
+            await settleRows(before)
+            if (generation !== pageGeneration || !sameLoaded(before)) return
+            replaceNotice(listText.clearDeletedStateChanged)
+            bump()
+            return
+          }
+          for (let index = 0; index < runIds.length; index += 1) {
+            const runId = runIds[index]
+            if (index > 0) {
+              const check = await readClearableOrphans(before, generation)
+              if (check.kind === 'stale-workspace') return
+              if (check.kind === 'unreadable' || check.clearableRunIds.has(runId) === false) {
+                failed = runIds.length - cleared
+                failure = failure ?? (check.kind === 'unreadable' ? check.result : { reason: 'not-clearable' })
+                break
+              }
+            }
+            try {
+              const result = await deleteRun(runId, before.id)
+              if (generation !== pageGeneration) return
+              if (result?.ok === true || result?.code === 'run/not-found') {
+                cleared += 1
+                continue
+              }
+              failed += 1
+              failure = failure ?? result
+            } catch (error) {
+              failed += 1
+              failure = failure ?? (Number.isInteger(error?.status)
+                ? { code: 'http', status: error.status, reason: `HTTP ${error.status}` }
+                : { code: 'network', reason: String(error?.message ?? error) })
+            }
+          }
+          if (generation !== pageGeneration || !sameLoaded(before)) return
+          await settleRows(before)
+          if (generation !== pageGeneration || !sameLoaded(before)) return
+          replaceNotice(failed > 0 ? clearDeletedFailureText({ cleared, failed, result: failure }) : null)
+          bump()
+        } finally {
+          if (generation === pageGeneration) setBusy(false)
+        }
+      }
       const cancelRestartForPanel = async (record, label) => {
         return await commitConfig('restart', { runId: record.runId, configId: record.configId, label, cancelRestart: true })
       }
@@ -4762,6 +5030,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       function correctSelection() {
         const { workspacePath, runId, configId } = selectionOf(pageSession)
         const { runs, configs, loaded, storeCorrupted, loadState } = pageSession.state
+        if (isOnceRunId(runId)) {
+          if (!findOnce(pageSession.state, runId)) {
+            pageSession.deepOpen = false
+            pageSession.deepFrozen = null
+            clearSelection()
+          }
+          return
+        }
         if (storeCorrupted || (runId === null && configId === null)) return
         if (workspacePath === loaded?.path && loadState === 'ok') {
           rememberDisplay(workspacePath, configs.find(item => item.configId === configId))
@@ -4772,17 +5048,17 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           runs: runs.filter(run => run.workspace === workspacePath),
           configIds: new Set(display ? [configId] : []),
         })
-        if (next === null) {
-          pageSession.selectedWorkspacePath = null
-          pageSession.selectedRunId = null
-          pageSession.selectedConfigId = null
-          pageSession.selectedDisplay = null
-          pageSession.openLogRunId = null
-          return
-        }
+        if (next === null) return clearSelection()
         pageSession.selectedRunId = next.runId
         pageSession.selectedConfigId = next.configId
         pageSession.openLogRunId = next.runId === null ? `${IDLE_PREFIX}${next.configId}` : next.runId
+      }
+      function clearSelection() {
+        pageSession.selectedWorkspacePath = null
+        pageSession.selectedRunId = null
+        pageSession.selectedConfigId = null
+        pageSession.selectedDisplay = null
+        pageSession.openLogRunId = null
       }
       function rememberDisplay(workspace, config) {
         pageSession.selectedDisplay = config ? { workspace, configId: config.configId, label: config.label ?? config.name ?? config.configId } : null
@@ -4822,8 +5098,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       }
       // 原始日志入口状态:单击日志图标不改选择,所以只由选择变化来清;
       // 选中实例变了(切换实例、记录没了)就把倒计时与失败原因一起作废
+      const onceMenuId = pageSession.menu?.target?.config?.onceRun?.runId
       if (pageSession.logOpenKey !== null && pageSession.selectedRunId !== null
-        && pageSession.selectedRunId !== pageSession.logOpenKey) {
+        && pageSession.selectedRunId !== pageSession.logOpenKey && onceMenuId !== pageSession.logOpenKey) {
         keepLogOpen(pageSession, pageSession.selectedRunId)
       }
       // 倒计时:armed 状态 3 秒内没有第二次点击就自动复位
@@ -4867,10 +5144,39 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }
         bump()
       }
-      const menuRecord = pageSession.menu?.target?.record
-      if (menuRecord && !pageSession.state.runs.some(run => run.runId === menuRecord.runId && run.runSeq === menuRecord.runSeq)) {
+      // 选择按配置跟随，菜单和确认只对打开时的工作区、实例和动作有效。
+      function currentTarget(target, workspace) {
+        if (target.kind === 'log') return target.generation === openLogGeneration
+        if (!sameLoaded(workspace)) return false
+        if (target.kind === 'group') return true
+        const { record, config } = target
+        const live = pageSession.state.runs
+        if (!record) return !live.some(run => run.workspace === workspace?.path && run.configId === config?.configId)
+        if (isOnceRunId(record.runId)) return !!findOnce(pageSession.state, record.runId)
+        const run = live.find(item => item.runId === record.runId)
+        return !!run && run.runSeq === record.runSeq && run.state === record.state && run.restartTransaction === record.restartTransaction
+      }
+      const menu = pageSession.menu
+      if (menu && !currentTarget(menu.target, menu.workspace)) {
         pageSession.menu = null
         keepLogOpen(pageSession, null)
+      } else if (isOnceRunId(menu?.target.record?.runId)) {
+        const menuRun = findOnce(state, menu.target.record.runId)
+        menu.target.record = menuRun
+        menu.items = rowMenuOf({ ephemeral: true, state: menuRun.state, clearing: pageSession.clearingOnce.has(menuRun.runId) })
+      }
+      function currentConfirm(confirm) {
+        const current = pageSession.state
+        if (confirm.kind === 'rebuildTasks') return current.target === confirm.boundWorkspace && current.loadFailure === 'tasks-file-missing'
+        if (!sameLoaded(confirm.workspace)) return false
+        if (confirm.kind === 'clearOnce') return !!findOnce(current, confirm.runId)
+        if (confirm.kind === 'clear') return current.runs.some(run => run.runId === confirm.runId && CONFIRMED_TERMINAL.has(run.state))
+        return true
+      }
+      if (pageSession.confirm && !currentConfirm(pageSession.confirm)) pageSession.confirm = null
+      if (pageSession.deepOpen && pageSession.deepGeneration !== openLogGeneration) {
+        pageSession.deepOpen = false
+        pageSession.deepFrozen = null
       }
       const onLogFile = (row) => {
         const record = row.record ?? null
@@ -4891,7 +5197,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           return
         }
         // 第二次点击一经发出,这次打开不受之后的失焦、移出影响:结果按成败回写,不属于当前记录就丢掉
-        const path = String(record.logPath)
+        const path = isOnceRunId(runId)
+          ? `${API_PREFIX}/runs/${encodeURIComponent(runId)}/raw?${new URLSearchParams({ workspaceId: pageSession.state.loaded.id })}`
+          : record.logPath
         const settle = (outcome) => {
           if (pageSession.logOpenKey === runId) pageSession.logOpen = openLogSettle(pageSession.logOpen, outcome)
           if (outcome.ok === false) pushNotice('宿主没有打开文件的能力，请复制完整路径')
@@ -4980,10 +5288,18 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const extra = rows.runs.map(run => pageSession.displayRows?.get(run.runId))
         .filter(config => config && !rows.configs.some(c => c.configId === config.configId))
       const displayConfigs = rows.configs.concat(extra)
+      if (hostSwitched && pageSession.list.showHidden === true) {
+        pageSession.list = { ...pageSession.list, showHidden: false }
+      }
       const listSearchWorkspace = state.loaded === null ? null : `${state.loaded.id ?? ''}\n${state.loaded.path ?? ''}`
       if (pageSession.listSearchWorkspace !== listSearchWorkspace) {
         pageSession.listSearchWorkspace = listSearchWorkspace
         pageSession.listQuery = ''
+        pageSession.list = {
+          ...pageSession.list,
+          showHidden: false,
+          ephemeralCollapsed: new Set(),
+        }
       }
       const listQuery = typeof pageSession.listQuery === 'string' ? pageSession.listQuery : ''
       const setListQuery = (value) => {
@@ -5001,9 +5317,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       })
       // 读取失败提示:标题 + 具体原因 + 恢复入口(第 2/3/5 节)
       const readFailure = readFailureOf({ anomaly, loadFailure: state.loadFailure, detail: state.loadDetail })
-      // 一个工作区成为已加载工作区:它的「已收起」标记作废,归零资格一并清掉
-      const noted = noteLoaded(pageSession.list, state.loaded?.path ?? null)
-      if (noted !== pageSession.list) pageSession.list = { ...noted, opened: pageSession.list.opened }
       // 记录传全局的那一份:listPlanOf 自己按已加载工作区路径分成主列表与「其他工作区」
       const plan = listPlanOf({
         loaded: state.loaded,
@@ -5018,65 +5331,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         && state.storeCorrupted === false
         && (displayConfigs.length > 0 || plan.orphans.length > 0)
       const listSearch = createListSearch(showListSearch ? listQuery : '')
-      const workspaceItems = pageSession.workspaces?.list?.getSnapshot?.()?.items ?? []
-      const otherNames = plan.others.map((group) => ({
-        path: group.path,
-        name: otherWorkspaceNameOf(workspaceItems.find((item) => item.path === group.path) ?? { path: group.path }),
-      }))
-      const suffixes = otherWorkspaceSuffixes(otherNames)
-      // 归零:运行数与待确认数都是 0 的分组头。它与「显示已停止」开关无关(L88)
-      const zeroedPaths = new Set(
-        plan.others.filter((group) => group.counts.running + group.counts.pending === 0).map((group) => group.path),
-      )
-      const presentPaths = new Set(plan.others.map((group) => group.path))
-      const zeroNext = refreshZeroOrder(pageSession.list, { zeroed: zeroedPaths, present: presentPaths })
-      // 分组头出现过就记一笔:归零后不消失;成为已加载工作区时资格清掉(noteLoaded)
-      let seenNext = new Set(zeroNext.seen ?? [])
-      for (const group of plan.others) {
-        const hasCounts = group.counts.running + group.counts.pending > 0
-        if (hasCounts || group.hasTemp === true) seenNext = noteSeen(seenNext, group.path)
-      }
-      for (const path of [...seenNext]) if (presentPaths.has(path) === false) seenNext.delete(path)
-      if (
-        zeroNext.zeroOrder.join('/') !== pageSession.list.zeroOrder.join('/')
-        || [...seenNext].join('/') !== [...(pageSession.list.seen ?? [])].join('/')
-      ) {
-        pageSession.list = { ...pageSession.list, zeroOrder: zeroNext.zeroOrder, seen: seenNext }
-      }
-      const currentList = pageSession.list
-      const zeroedSplit = splitZeroedGroups({ zeroOrder: currentList.zeroOrder })
-      const allOtherGroups = plan.others
-        .map((group) => {
-          const counts = group.counts
-          const name = otherNames.find((item) => item.path === group.path)?.name ?? group.path
-          const headerShown = otherWorkspaceHeaderVisible({
-            counts,
-            showStopped: currentList.showStopped.get(group.path) === true,
-            reverted: currentList.wasLoaded.has(group.path),
-            temp: group.hasTemp,
-            seen: currentList.seen?.has(group.path) === true,
-          })
-          const recent = zeroedSplit.keep.includes(group.path)
-          const folded = zeroedSplit.collapsed.includes(group.path)
-          const suffix = suffixes.get(group.path) ?? null
-          return {
-            path: group.path,
-            name,
-            title: otherWorkspaceTitle(suffix === null ? name : `${name}（${suffix}）`, counts),
-            records: group.records,
-            showStopped: currentList.showStopped.get(group.path) === true,
-            // 展开当且仅当没有「已收起」标记;选择带来的临时展开不改标记
-            collapsed: workspaceExpandedOf({ collapsed: currentList.collapsed.has(group.path), temp: group.hasTemp }) === false,
-            // 归零过的分组头只有最近归零的三个常驻;更早的收进收纳条,展开时也列出来
-            shown: headerShown && (folded === false || currentList.zeroedBarOpen === true),
-            folded,
-            counts,
-          }
-        })
-        .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN') || a.path.localeCompare(b.path))
-      const otherGroups = allOtherGroups.filter((group) => group.shown)
-      const foldedGroups = allOtherGroups.filter((group) => group.folded === true && group.shown === false)
-      const foldedCount = foldedGroups.length
       // 列表区顶部四类提示:固定顺序 异常态 → 计数 → 对账 → 操作反馈,同类 5 条上限与收纳
       const noticeAreas = noticeAreasOf({
         state,
@@ -5102,12 +5356,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           return
         }
         if (id === 'rebuild-tasks') {
-          if (pageSession.state.loaded === null || pageSession.state.loadFailure !== 'tasks-file-missing') return
+          const boundWorkspace = state.target
+          if (!boundWorkspace || state.loadFailure !== 'tasks-file-missing' || busy || pageSession.tasksRebuild) return
           pageSession.confirm = {
             kind: 'rebuildTasks',
-            boundWorkspace: pageSession.state.loaded,
+            boundWorkspace,
             text: REBUILD_CONFIRM_TEXT,
-            notes: [],
+            notes: [`工作区：${boundWorkspace.path}`],
             okText: '重建任务文件',
           }
           bump()
@@ -5180,14 +5435,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       // 行的展示:标签、徽章、辅助标记、三个按钮、是否带原始日志图标
       const rowModelOf = (row) => {
         const state3 = row.record?.state ?? 'idle'
+        const ephemeral = row.config?.ephemeral === true
         const gray = grayReasonsOf({ anomaly, belongsOther: row.kind === 'other' })
-        const buttons = buttonTableOf({
+        const buttons = ephemeral ? [] : buttonTableOf({
           state: state3,
           gray,
-          // 「强制停止（重试）」= 已经强制停止过一次仍未确认(停止未确认态)
-          stopForce: state3 === 'stop-unconfirmed-live',
           cancelRestart: row.record?.state === 'stopping' && row.record?.restartTransaction === 'stopping',
-        }).map((button) => ({ ...button, enabled: button.enabled === true && busy === false }))
+        }).map((button) => ({ ...button, enabled: button.enabled && !busy && !stopPending(row.record) }))
         const hasRecord = row.record !== null && row.record !== undefined
         const logPath = String(row.record?.logPath ?? '')
         const isSelectedRun = pageSession.logOpenKey !== null && pageSession.logOpenKey === row.record?.runId
@@ -5218,7 +5472,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           badgeClass: badgeClassOfRun(state3),
           // 辅助标记并进徽章文字之后,行上不再单列一格
           badge: true,
-          aux: null,
+          aux: ephemeral ? listText.ephemeral : null,
           failureTitle: failureTitleOf(state3),
           queued: row.record?.queued === true,
           logWriteFailed: row.record?.logWriteFailed === true,
@@ -5233,7 +5487,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           buttons,
         }
       }
-      // 同一记录重跑时只保留搜索偏好，旧日志、游标和订阅属于上一代。
+      // 同一实例换日志时保留搜索偏好，新实例从空白搜索开始。
       const logSearch = useMemo(() => createSearchState(), [pageSession.openLogRunId])
       const logTail = pageSession.openLogRunId === null ? [] : detailLinesOf({
         record: openLogRun,
@@ -5248,11 +5502,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const rowNodeOf = (row) => h(Row, {
         key: row.key ?? `row-${row.record?.runId ?? row.config?.configId}`,
         row: rowModelOf(row),
-        onRowPointerDown: listSearch.active ? null : onRowPointerDown,
+        onRowPointerDown: listSearch.active || row.config?.ephemeral === true ? null : onRowPointerDown,
         suppressClick,
         onSelect: () => selectRow(row),
         onAction: onRowAction,
         onMenu: (event) => {
+          if (busy || stopPending(row.record) || !currentTarget(row, state.loaded)) return
           // 打开模态框(行菜单)只复位倒计时,不清失败原因
           const reset = openLogResetCountdown(pageSession)
           if (reset !== pageSession.logOpen) pageSession.logOpen = reset
@@ -5267,8 +5522,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               belongsOther: row.kind === 'other',
               temp: row.temp === true,
               cancelRestart: row.record?.state === 'stopping' && row.record?.restartTransaction === 'stopping',
+              ephemeral: row.config?.ephemeral === true,
             }),
-            groups: sequence.filter(unit => unit.kind === 'group').map(unit => unit.meta),
+            groups: sequence.filter(unit => unit.kind === 'group' && unit.meta?.ephemeral !== true).map(unit => unit.meta),
+            workspace: state.loaded,
             target: row,
           }
           if (row.record?.logOriginUnknown) void resolveMenuLog(pageSession.menu)
@@ -5277,13 +5534,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       })
       // 记录级项点下去才把选择切到这一行;配置级项不改变选择
       const onRowAction = (row, button) => {
-        if (button?.enabled !== true) return
+        if (button?.enabled !== true || busy || stopPending(row.record) || !currentTarget(row, state.loaded)) return
         const record = row.record ?? null
         const configId = row.config?.configId ?? record?.configId ?? null
         const label = row.label
         if (button.id === 'run') {
           if (record !== null) selectRecord(record)
-          void commitConfig('start', { configId, label })
+          void commitConfig('start', { configId, runId: record?.runId, label })
           return
         }
         if (button.id === 'restart') {
@@ -5291,13 +5548,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           void commitConfig('restart', { runId: record?.runId, configId, label })
           return
         }
-        if (button.id === 'stop') {
+        if (button.id === 'stop' || button.id === 'retryCleanup') {
           if (record !== null) selectRecord(record)
           const restartStopping = record?.state === 'stopping' && record?.restartTransaction === 'stopping'
           if (restartStopping) return void cancelRestartForPanel(record, label)
           void commitConfig('stop', {
             runId: record?.runId,
-            force: (record?.state === 'stopping' && !restartStopping) || record?.state === 'stop-unconfirmed-live',
+            force: forceStopOf(record),
+            configId,
             label,
           })
         }
@@ -5305,7 +5563,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const onMenuPick = (item) => {
         const menu = pageSession.menu
         pageSession.menu = null
-        if (menu === null || item.enabled !== true) {
+        if (menu === null || item.enabled !== true || !currentTarget(menu.target, menu.workspace)) {
           bump()
           return
         }
@@ -5327,6 +5585,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             }
             pageSession.confirm = {
               kind: 'removeGroup',
+              workspace: menu.workspace,
               name,
               text: listText.removeGroupConfirm(name),
               notes: [],
@@ -5342,18 +5601,17 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const record = row.record ?? null
         const configId = row.config?.configId ?? record?.configId ?? null
         const label = row.label
-        if (isRecordLevel(item.id) === true && record !== null) selectRecord(record)
-        if (item.id === 'run') return void commitConfig('start', { configId, label })
-        if (item.id === 'restart') return void commitConfig('restart', { runId: record?.runId, configId, label })
-        if (item.id === 'stop') {
-          const restartStopping = record?.state === 'stopping' && record?.restartTransaction === 'stopping'
-          if (restartStopping) return void cancelRestartForPanel(record, label)
-          return void commitConfig('stop', { runId: record?.runId, force: true, label })
-        }
+        if (['run', 'restart', 'stop', 'retryCleanup'].includes(item.id)) return onRowAction(row, item)
+        if (isRecordLevel(item.id) && record !== null) selectRecord(record)
         if (item.id === 'abandon') return void commitConfig('abandon', { runId: record?.runId, label })
         if (item.id === 'clear') {
-          pageSession.confirm = {
+          pageSession.confirm = row.config?.ephemeral ? {
+            kind: 'clearOnce', runId: record.runId, workspace: pageSession.state.loaded,
+            text: listText.clearOnceConfirm(label ?? configId),
+            notes: [listText.clearOnceWarning], okText: listText.menu.clearOnce,
+          } : {
             kind: 'clear',
+            workspace: menu.workspace,
             runId: record?.runId,
             text: listText.clearConfirm(label ?? configId),
             notes: [
@@ -5364,6 +5622,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           }
           bump()
           return
+        }
+        if (item.id === 'editConfig') {
+          if (!menu.workspace || !sameLoaded(menu.workspace)) {
+            pushNotice('工作区已切换，请重新选择要编辑的配置。')
+            bump()
+            return
+          }
+          return void openEditor('row', configId)
         }
         if (item.id === 'hide') return void commitConfig('setMeta', { configId, label, patch: { hidden: true } })
         if (item.id === 'moveOutGroup') return void commitConfig('setGroup', { configId, label, group: null })
@@ -5394,8 +5660,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (confirm === null) return
         if (confirm.kind === 'rebuildTasks' && (busy || pageSession.tasksRebuild !== null)) return
         pageSession.confirm = null
-        if (confirm.kind === 'rebuildTasks') pageSession.tasksRebuild = confirm
+        if (!currentConfirm(confirm)) return bump()
         if (confirm.kind === 'clear') return void commitConfig('clear', { runId: confirm.runId })
+        if (confirm.kind === 'clearOnce') return void clearOnce(confirm)
+        if (confirm.kind === 'clearDeleted') return void clearDeletedConfigs(confirm)
         if (confirm.kind === 'moveToNewGroup') {
           const name = String(confirm.value ?? '').trim()
           if (name === '') {
@@ -5427,35 +5695,30 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }
         if (confirm.kind === 'removeGroup') return void commitConfig('removeGroup', { name: confirm.name })
         if (confirm.kind === 'rebuildTasks') {
-          if (!confirm.boundWorkspace || !sameLoaded(confirm.boundWorkspace)) {
-            pushNotice('工作区已切换，请重新选择要重建的任务文件')
-            bump()
-            return
-          }
+          pageSession.tasksRebuild = confirm
           const boundWorkspace = confirm.boundWorkspace
-            const generation = pageGeneration
-            void (async () => {
-              setBusy(true)
-              try {
-                const result = await fetchJson('/tasks/rebuild', { method: 'POST', body: JSON.stringify({ confirm: true }) }, boundWorkspace.id)
-                if (generation !== pageGeneration || !sameLoaded(boundWorkspace)) return
-                if (result?.ok === true) await reload()
-                else if (result?.ok === false) {
-                  pushNotice(result.detail ?? `重建任务文件失败：${result.reason ?? result.code ?? '未知原因'}`, { kind: 'event' })
-                  bump()
-                }
-                else {
-                  pushNotice('重建请求已发送，但未取得明确结果。请重新读取确认是否恢复。', { kind: 'event' })
-                  bump()
-                }
-              } catch (error) {
-                if (generation === pageGeneration && sameLoaded(boundWorkspace)) {
-                  pushNotice(`重建任务文件失败：${error?.message ?? error}`, { kind: 'event' })
-                  bump()
-                }
-              } finally {
-                if (pageSession.tasksRebuild === confirm) pageSession.tasksRebuild = null
-                if (generation === pageGeneration) setBusy(false)
+          const generation = pageGeneration
+          const readToken = pageSession.readToken
+          const current = () => generation === pageGeneration && readToken === pageSession.readToken && currentConfirm(confirm)
+          void (async () => {
+            setBusy(true)
+            try {
+              const result = await editorHalf.submitRebuild({ request: (path, init) => fetchJson(path, init, boundWorkspace.id) })
+              if (!current()) return
+              if (result?.ok === true) await reload(boundWorkspace)
+              else {
+                pushNotice(result?.ok === false ? result.detail ?? `重建任务文件失败：${result.reason ?? result.code ?? '未知原因'}`
+                  : '重建请求已发送，但未取得明确结果。请重新读取确认是否恢复。', { kind: 'event' })
+                bump()
+              }
+            } catch (error) {
+              if (current()) {
+                pushNotice(`重建任务文件失败：${error?.message ?? error}`, { kind: 'event' })
+                bump()
+              }
+            } finally {
+              if (pageSession.tasksRebuild === confirm) pageSession.tasksRebuild = null
+              if (generation === pageGeneration && readToken === pageSession.readToken) setBusy(false)
             }
           })()
           return
@@ -5464,6 +5727,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       }
       const openGroupMenu = (event, { groupName = null, members = 0 } = {}) => {
         event?.preventDefault?.()
+        if (busy || !sameLoaded(state.loaded)) return
         const anomaly2 = anomalyOf({
           storeCorrupted: pageSession.state.storeCorrupted,
           loadFailure: pageSession.state.loadFailure,
@@ -5475,6 +5739,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           x: Math.max(0, Number(event?.clientX) || 0),
           y: Math.max(0, Number(event?.clientY) || 0),
           items: groupHeaderMenuOf({ members, writableGray: gray.newConfig }),
+          workspace: state.loaded,
           target: { kind: 'group', groupName },
         }
         bump()
@@ -5485,7 +5750,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (listSearch.active || pageSession.rowDrag || event.button !== 0 || event.isPrimary === false) return
         pageSession.rowClickGuard = false
         if (!dragId || busy || anomaly !== ANOMALY.NONE || pageSession.editorState || pageSession.editorBusy) return
-        pageSession.rowDrag = beginListDrag(event, dragId, state, (dragged, batch) => {
+        const dragState = {
+          ...state,
+          configs: state.configs.filter((item) => item.ephemeral !== true),
+          groups: state.groups.filter((group) => group.ephemeral !== true),
+        }
+        pageSession.rowDrag = beginListDrag(event, dragId, dragState, (dragged, batch) => {
           pageSession.rowDrag = null
           pageSession.rowClickGuard = dragged
           const current = pageSession.state
@@ -5499,7 +5769,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const allowed = draggableOf({ ...row, kind: row.kind === 'config' && row.record ? 'record' : row.kind })
         startDrag(event, allowed.draggable && state.configs.some(item => item.configId === configId) ? { kind: 'config', configId } : null)
       }
-      const onGroupPointerDown = (event, unit, writing) => startDrag(event, writing ? null : { kind: 'group', name: unit.group })
+      const onGroupPointerDown = (event, unit, writing) => {
+        if (unit.meta?.ephemeral === true) return
+        startDrag(event, writing ? null : { kind: 'group', name: unit.group })
+      }
       const suppressClick = event => {
         const suppress = pageSession.rowClickGuard && event.type === 'click'
         pageSession.rowClickGuard = false
@@ -5627,7 +5900,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 toggle()
               },
               onPointerDown: listSearch.active ? undefined : (event) => onGroupPointerDown(event, unit, writing),
-              onContextMenu: (event) => openGroupMenu(event, { groupName: unit.group, members: unit.members.length }),
+              onContextMenu: unit.meta?.ephemeral === true
+                ? undefined
+                : (event) => openGroupMenu(event, { groupName: unit.group, members: unit.members.length }),
               onKeyDown: (event) => {
                 if (event.key !== 'Enter' && event.key !== ' ') return
                 event.preventDefault()
@@ -5641,59 +5916,17 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (effectiveCollapsed) return [head]
           const rows = [...members, ...orphans].sort((a, b) =>
             (a.config?.order ?? a.record?.order ?? Infinity) - (b.config?.order ?? b.record?.order ?? Infinity))
-          return [head, ...rows.map(rowNodeOf)]
+          return [head, ...rows.map(row => rowNodeOf({ ...row, grouped: true }))]
         }
         const row = rowByConfig.get(unit.config.configId)
         return row === undefined || matchedConfigRows.has(row) === false ? [] : [rowNodeOf(row)]
       })
-      const groupNodesOf = (group) => {
-        const head = h(OtherHeader, {
-          key: `other-${group.path}`,
-          group: { path: group.path, title: group.title, showStopped: group.showStopped },
-          collapsed: group.collapsed,
-          onToggle: () => {
-            // 唯一的写入点:用户点分组头
-            pageSession.list = { ...pageSession.list, collapsed: toggledMap(pageSession.list.collapsed, group.path) }
-            bump()
-          },
-          onShowStopped: (value) => {
-            const showStopped = new Map(pageSession.list.showStopped)
-            if (value === true) showStopped.set(group.path, true)
-            else showStopped.delete(group.path)
-            pageSession.list = { ...pageSession.list, showStopped }
-            bump()
-          },
-          onMenu: null,
-        })
-        if (group.collapsed) return [head]
-        const rowNodes = group.records
-          .filter((item) => item.visible === true)
-          // 临时显示的行放在该分组内部:活动态行在前、已确认终态行在后
-          .sort((a, b) => (a.temp === true ? 1 : 0) - (b.temp === true ? 1 : 0))
-          .map((item) => rowNodeOf({
-            kind: 'other',
-            key: `other-${group.path}-${item.record.runId}`,
-            record: item.record,
-            config: null,
-            label: item.record.configLabel ?? item.record.configId,
-            hidden: false,
-            temp: item.temp === true,
-            inGroup: null,
-            selected: selectionHit(item.record),
-          }))
-        return [head, ...rowNodes]
-      }
-      const otherNodes = otherGroups.flatMap(groupNodesOf)
-      // 收纳条展开期间:被收纳的归零分组头按归零顺序接在最近三个之后
-      const foldedNodes = currentList.zeroedBarOpen === true
-        ? foldedGroups.flatMap(groupNodesOf)
-        : []
       const storeCorrupted = state.storeCorrupted === true
       // 损坏时「新建配置」入口如果本来该出现(零配置)就留着但置灰,悬停新文案(L82);
       // 零配置空态标题不显示
       const emptyState = displayConfigs.length === 0 && state.loaded !== null && anomaly !== ANOMALY.CONFIG_CORRUPTED
       const { newConfig: newBlocked, editConfig: editBlocked } = grayReasonsOf({ anomaly })
-      const showHiddenToggle = state.loaded !== null && displayConfigs.length > 0 && state.storeCorrupted === false
+      const showHiddenToggle = hostSwitched === false && state.loaded !== null && displayConfigs.length > 0 && state.storeCorrupted === false
       const listSearchEmpty = showListSearch && listSearch.active && searchMatchCount === 0
       const listSearchBar = showListSearch
         ? h('div', { className: 'rd-list-search', 'data-role': 'list-search', role: 'search' }, [
@@ -5748,7 +5981,18 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const currentLogActions = logActions !== null && logActions.generation === openLogGeneration ? logActions : null
       const logMenuItems = currentLogActions === null ? [] : logMenuOf(currentLogActions)
       const logMenuVisible = logMenuItems.some((item) => item.enabled === true)
-      const moreVisible = showHiddenToggle || logMenuVisible
+      // 配置读取可信时才判定孤儿;损坏/迁移/不可访问下配置列表不可信,不能据此删除记录
+      const orphanCleanup = anomaly === ANOMALY.NONE || anomaly === ANOMALY.NOT_WRITABLE
+        ? orphanCleanupOf(plan.orphans)
+        : { clearableRunIds: [], blocked: 0, total: 0 }
+      const showOrphanCleanup = orphanCleanup.total > 0
+      const orphanCleanupEnabled = orphanCleanup.clearableRunIds.length > 0 && busy === false
+      const orphanCleanupTitle = busy === true
+        ? listText.clearDeletedBusy
+        : orphanCleanup.clearableRunIds.length === 0
+          ? listText.clearDeletedUnavailable
+          : listText.clearDeletedTitle(orphanCleanup.clearableRunIds.length)
+      const moreVisible = showHiddenToggle || logMenuVisible || showOrphanCleanup
       const resetLogOpenCountdown = () => {
         // 复位事件:失焦、移出面板、打开模态框只复位倒计时,不清失败原因
         const next = openLogResetCountdown(pageSession)
@@ -5811,19 +6055,43 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         h('div', { className: 'rd-float-actions' },
           emptyState || state.loaded === null ? null : h('button', {
             type: 'button', className: 'rd-float-reload rd-toolbar-new', 'data-role': 'open-configs',
-            disabled: busy || editBlocked !== null, title: editBlocked ?? '运行配置', 'aria-label': '运行配置', 'aria-haspopup': 'dialog',
+            disabled: busy || pageSession.editorBusy || editBlocked !== null, title: editBlocked ?? '运行配置', 'aria-label': '运行配置', 'aria-haspopup': 'dialog',
             onClick: () => void openEditor('manage', pageSession.selectedWorkspacePath === state.loaded.path ? pageSession.selectedConfigId : null),
           }, toolIcon('configs'), h('span', null, '运行配置')),
           moreVisible ? h('details', { className: 'rd-more', ref: moreRef },
             h('summary', { className: 'rd-float-reload', title: '更多', 'aria-label': '更多' }, toolIcon('more')),
             h('div', { className: 'rd-listbar' },
               showHiddenToggle ? h(ShowHiddenToggle, {
-                checked: currentList.showHidden === true,
+                checked: pageSession.list.showHidden === true,
                 onChange: value => {
                   pageSession.list = { ...pageSession.list, showHidden: value }
                   bump()
                 },
               }) : null,
+              showOrphanCleanup ? h('button', {
+                type: 'button',
+                className: 'rd-menu__item',
+                'data-role': 'clear-deleted',
+                'data-menu-item': 'clearDeleted',
+                disabled: orphanCleanupEnabled === false,
+                title: orphanCleanupTitle,
+                onClick: () => {
+                  if (moreRef.current !== null) moreRef.current.open = false
+                  if (orphanCleanupEnabled === false) return
+                  pageSession.confirm = {
+                    kind: 'clearDeleted',
+                    workspace: state.loaded,
+                    runIds: [...orphanCleanup.clearableRunIds],
+                    text: listText.clearDeletedConfirm(orphanCleanup.clearableRunIds.length),
+                    notes: [
+                      listText.clearConfirmLogFile,
+                      orphanCleanup.blocked > 0 ? listText.clearDeletedRemaining(orphanCleanup.blocked) : null,
+                    ].filter((note) => note !== null),
+                    okText: listText.menu.clearDeleted,
+                  }
+                  bump()
+                },
+              }, listText.menu.clearDeleted) : null,
               logMenuVisible ? h('div', { className: 'rd-more__log-actions' },
                 ...logMenuItems.map((item) => h('button', {
                   key: item.id,
@@ -5851,9 +6119,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           readFailure === null
             ? null
             : h('div', { className: 'rd-notice rd-read-failure', 'data-role': 'read-failure', 'data-kind': readFailure.kind },
-              readFailure.kind === 'migration' && typeof state.loadPaths?.legacy === 'string' && state.loadPaths.legacy !== ''
-                ? h('div', { className: 'rd-read-failure__detail', 'data-role': 'read-failure-legacy' }, `旧配置文件：${state.loadPaths.legacy}`)
-                : null,
               readFailure.hint === null ? null : h('div', { className: 'rd-read-failure__hint', 'data-role': 'read-failure-hint' }, readFailure.hint),
               readFailure.actions.length === 0
                 ? null
@@ -5863,6 +6128,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                   className: 'rd-button rd-read-failure__action',
                   'data-role': 'read-failure-action',
                   'data-action': action.id,
+                  disabled: action.id === 'rebuild-tasks' && (busy || !state.target || !!pageSession.tasksRebuild),
                   onClick: (event) => {
                     event.preventDefault()
                     onReadFailureAction(action.id)
@@ -5944,7 +6210,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 ]),
               ])
               : null,
-            state.loaded === null
+            state.loaded === null && state.staleError !== 'subprocess-unavailable'
               ? h('div', { className: 'rd-empty', 'data-role': 'no-workspace' }, '打开一个工作区后点重新加载')
               : null,
             listSearchEmpty
@@ -5994,26 +6260,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               ])
               : null,
           ),
-          storeCorrupted ? null : otherNodes,
-          storeCorrupted ? null : foldedNodes,
-          foldedCount > 0 && storeCorrupted !== true
-            ? h('div', {
-              className: 'rd-group rd-group--zeroed',
-              'data-role': 'zeroed-groups',
-              role: 'button',
-              tabIndex: 0,
-              'aria-expanded': currentList.zeroedBarOpen === true,
-              onClick: () => {
-                pageSession.list = { ...pageSession.list, zeroedBarOpen: currentList.zeroedBarOpen !== true }
-                bump()
-              },
-              onKeyDown: (event) => {
-                if (event.key !== 'Enter' && event.key !== ' ') return
-                event.preventDefault()
-                pageSession.list = { ...pageSession.list, zeroedBarOpen: currentList.zeroedBarOpen !== true }
-                bump()
-              },
-            }, currentList.zeroedBarOpen === true ? listText.collapseZeroedGroups : listText.stoppedGroups(foldedCount))
+          !storeCorrupted && plan.others.length > 0
+            ? h(OtherTasks, {
+              key: listSearchWorkspace,
+              groups: plan.others,
+              counts: plan.otherCounts,
+              workspaces: pageSession.workspaces?.list?.getSnapshot?.()?.items ?? [],
+              rowNodeOf,
+            })
             : null,
         ),
         h('div', {
@@ -6040,6 +6294,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             : h(LogView, {
               key: openLogGeneration,
               runId: pageSession.openLogRunId,
+              workspaceId: logWorkspaceId,
               generation: openLogGeneration,
               searchState: logSearch,
               record: openLogRun,
@@ -6052,6 +6307,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               onOpenMenu: openLogMenu,
               // 深搜模态框在面板这一层渲染:遮罩盖住整个面板,不只是日志区(需求 L709)
               onDeepOpen: (frozen) => {
+                pageSession.deepGeneration = openLogGeneration
                 pageSession.deepFrozen = frozen
                 pageSession.deepOpen = true
                 deepOpenRef.current = true
@@ -6062,6 +6318,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         ),
         h(Menu, {
           menu: pageSession.menu,
+          editBusy: busy || pageSession.editorBusy,
           logRow: pageSession.menu?.target?.record ? rowModelOf(pageSession.menu.target) : null,
           onLogFile: () => onLogFile(pageSession.menu.target),
           onLogCopy: () => copyText(String(pageSession.menu.target.record?.logPath ?? ''), '已复制原始日志文件路径'),
@@ -6098,7 +6355,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               runId: pageSession.openLogRunId,
               pattern: pageSession.deepFrozen?.pattern ?? '',
               options: pageSession.deepFrozen?.options ?? {},
-              fetchJson,
+              fetchJson: (path, init) => fetchJson(path, init, logWorkspaceId),
               onClose: () => {
                 deepOpenRef.current = false
                 pageSession.deepOpen = false
@@ -6276,7 +6533,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const offset = { left: place.left - ball.x - BALL_BORDER, top: place.top - ball.y - BALL_BORDER }
       return h('span', { className, 'aria-hidden': 'true', style: { left: `${offset.left}px`, top: `${offset.top}px` } }, text3)
     }
-    function RunDashboardRoot() {
+    function RunDashboardRoot({ bus } = {}) {
       const ballBootRef = useRef(null)
       if (ballBootRef.current === null) {
         const viewport = { width: window.innerWidth, height: window.innerHeight }
@@ -6298,11 +6555,26 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const suppressClickRef = useRef(0)
       const [runningCount, setRunningCount] = useState(0)
       const [badgeUnknown, setBadgeUnknown] = useState(false)
+      const ballButton = useRef(null)
       const dragRef = useRef(null)
       const panelDragRef = useRef(null)
       // 面板内 Panel 挂上来的重新加载入口:标题栏按钮经它调用
       ballRef.current = ball
       panelRef.current = panelRect
+      useEffect(() => {
+        if (expanded || !bus) return
+        let shake
+        const unsubscribe = bus.subscribe(payload => {
+          if (payload?.type !== AI_RUN_NOTIFY_TYPE) return
+          shake?.cancel()
+          if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
+          shake = ballButton.current?.animate(BALL_SHAKE_FRAMES, { duration: BALL_SHAKE_MS })
+        })
+        return () => {
+          unsubscribe()
+          shake?.cancel()
+        }
+      }, [bus, expanded])
       useEffect(() => {
         // 面板展开时球不显示:不拉数;收起后再拉一次,把面板期间运行记录的变化与损坏态带回来
         if (expanded === true) return undefined
@@ -6365,6 +6637,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       }, [expanded, cancelGesture])
       const closePanel = () => {
         if (pageSession.deepOpen === true || pageSession.editorState !== null) return
+        if (pageSession.editorOpening) {
+          pageSession.editorOpening.abort()
+          pageSession.editorOpening = null
+          pageSession.editorBusy = false
+        }
         cancelGesture()
         setExpanded(false)
       }
@@ -6518,6 +6795,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         'button',
         {
           type: 'button',
+          ref: ballButton,
           className: 'rd-ball',
           title: PANEL_LABEL,
           'aria-label': PANEL_LABEL,
@@ -6561,7 +6839,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         globalThis.navigator?.clipboard?.writeText?.(path)
       },
     })
-    const mountRoot = () => {
+    const mountRoot = (bus) => {
       const body = globalThis.document?.body
       if (!body) return () => {
       }
@@ -6577,7 +6855,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         return () => {
         }
       }
-      root.render(h(RunDashboardRoot))
+      root.render(h(RunDashboardRoot, { bus }))
       return () => {
         try {
           root.unmount()
@@ -6591,6 +6869,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       inject: ['slots', 'sessions', 'workspaces'],
       apply(ctx) {
         ensureStyle(globalThis.document)
+        const bus = commonTools.setupCommonTools?.(ctx)
         // 禁用再启用:结束上一轮页面会话,一切从初值开始,并换一个新会话号
         const previousOverlay = pageSession.editorHost
         pageGeneration += 1
@@ -6607,7 +6886,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         currentSessionId = mainSessionIdOf(sessionList?.getSnapshot?.())
         let disposeRoot = null
         ctx.effect(() => {
-          disposeRoot = mountRoot()
+          disposeRoot = mountRoot(bus)
           return () => {
             // 先作废这一轮:会话号前进后,在途响应回来时一律对不上
             pageGeneration += 1

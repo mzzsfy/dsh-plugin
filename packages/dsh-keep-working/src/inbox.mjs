@@ -1,4 +1,6 @@
 import { REMINDER_SOURCE } from './closure.mjs'
+import { blocksRecovery } from './cancel.mjs'
+import { isDerivedSessionHeader } from './session-kind.mjs'
 
 /** 恢复请求的生产者，不冒充真人输入。 */
 export const RESUME_SOURCE = 'keep-working:resume'
@@ -32,6 +34,28 @@ export function hasPendingInput(events) {
 export function inboxEmpty(agent) {
   const inbox = agent.inbox
   return inbox?.nextTurn?.length === 0 && inbox.nextStep?.length === 0
+}
+
+/** 停止后仍留在队列里的新真人输入才解除停手；仅出现又撤回的编辑不算。 */
+export function hasQueuedUserAfter(events, seq) {
+  const queues = { 'next-turn': [], 'next-step': [] }
+  const beforeStop = new Set()
+  for (const event of events) {
+    if (event?.type !== 'agent/inbox/spliced') continue
+    const { target, start, removedCount = 0, inserted = [] } = event.data ?? {}
+    const queue = queues[target]
+    if (!Array.isArray(queue) || !Array.isArray(inserted)) continue
+    const before = event.seq <= seq
+    if (before) {
+      for (const message of inserted) if (typeof message?.id === 'string') beforeStop.add(message.id)
+    }
+    queue.splice(start, removedCount, ...inserted.map((message) => ({
+      source: message?.source,
+      afterStop: !before && !(typeof message?.id === 'string' && beforeStop.has(message.id)),
+    })))
+  }
+  return Object.values(queues).some(queue =>
+    queue.some((message) => message.afterStop && message.source?.kind === 'user'))
 }
 
 const BOOT_WAKE = 'keep-working:boot-wake'
@@ -122,7 +146,7 @@ export function bootBacklog(events, since) {
       } else if (open && outcome !== 'canceled') claimed.push(...removed)
     }
   }
-  if (reason?.kind === 'aborted' && reason.reason?.kind === 'user') return
+  if (blocksRecovery(reason)) return
   if (hasUnadmittedInput(events)) return
   const turns = queues['next-turn']
   const steps = queues['next-step']
@@ -177,7 +201,7 @@ function actionableBacklog(turns, steps, runningJobs, since) {
 }
 
 /** 维护期间宿主暂存唤醒请求。只撤回自己的空信号，退出维护后由宿主领取原输入。 */
-export async function wakeBacklog(agent, backlog, createUserMessage, current, kind = BOOT_WAKE) {
+export async function wakeBacklog(agent, backlog, createUserMessage, current, kind = BOOT_WAKE, submit = message => agent.steer(message)) {
   const inbox = agent.inbox
   if (typeof agent.runMaintenance !== 'function' || typeof inbox?.remove !== 'function' ||
       typeof agent.steer !== 'function') return false
@@ -189,7 +213,7 @@ export async function wakeBacklog(agent, backlog, createUserMessage, current, ki
     const wake = createUserMessage({ content: [], source: { kind, form: 'notice', summary: '接回排队输入' } })
     if (signal.aborted || !unchanged() || !wake.id || backlog.nextTurn.includes(wake.id) || backlog.nextStep.includes(wake.id)) return false
     try {
-      agent.steer(wake)
+      if (submit(wake) === false) return false
     } finally {
       if (inbox.nextStep.some(item => item.id === wake.id)) inbox.remove(wake.id)
     }
@@ -198,20 +222,8 @@ export async function wakeBacklog(agent, backlog, createUserMessage, current, ki
 }
 
 /** 在同步投递点重新检查宿主，观察不到完整队列时也不发送。 */
-export function submitRecovery(ctx, agent, message, config) {
-  if (agent.status !== 'idle' || !inboxEmpty(agent)) return 'skipped'
+export function submitRecovery(agent, message) {
+  if (isDerivedSessionHeader(agent.session?.header) || agent.status !== 'idle' || !inboxEmpty(agent)) return 'skipped'
   agent.followup(message)
-  try {
-    const goals = ctx.get('goals')
-    if (!config.resumeGoals || !config.resumePausedGoals || typeof goals?.get !== 'function') return 'submitted'
-    const view = goals.get(agent)
-    if (view?.phase !== 'paused' || typeof view.id !== 'string' || view.id === '' ||
-        !Number.isSafeInteger(view.revision) || view.revision <= 0) return 'submitted'
-    goals.resume(agent, { id: view.id, revision: view.revision })
-  } catch (error) {
-    try {
-      ctx.logger?.warn?.(`[keep-working] 发送后复核或恢复目标失败 ${agent?.id}: ${String(error)}`)
-    } catch {}
-  }
   return 'submitted'
 }

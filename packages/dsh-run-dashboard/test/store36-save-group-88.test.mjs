@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createTool } from '../src/tool.mjs'
+import { createActionTools } from '../src/tool.mjs'
 import { createService } from '../src/lib/service.mjs'
 import { createWorkspaceStore } from '../src/lib/workspace.mjs'
 import { createSettingsStore } from '../src/lib/settings.mjs'
@@ -24,8 +24,8 @@ test('ACC-STORE-36 config.save 保留配置中的组名，新建分组时另按�
   await store.transact(workspace, ({ commit }) => commit({ ledger: { groups: [{ name: 'Existing', collapsed: false,
     lastOrder: null, createdSeq: 1 }], configs: [] } }))
   const before = JSON.parse(await readFile(join(workspace, '.vscode', 'dsh-tasks.json'), 'utf8'))
-  const tool = createTool({ call: (action, args) => service.runAction(action, args, { workspace, workspaceReason: null }) })
-  const result = await tool.execute({ action: 'config.save', configuration: { configId: 'build', label: 'Development',
+  const [, tool] = createActionTools({ call: (action, args) => service.runAction(action, args, { workspace, workspaceReason: null }) })
+  const result = await tool.execute({ action: 'config.save', data: { configId: 'build', label: 'Development',
     command: 'node', group: '开发' } }, {})
   assert.equal(result.ok, true, JSON.stringify(result))
   const ledger = JSON.parse(await readFile(join(workspace, '.vscode', 'dsh-tasks.json'), 'utf8'))

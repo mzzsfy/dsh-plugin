@@ -170,7 +170,6 @@ test('/scan:工作区正常但配置损坏时按损坏返回,不当成工作区�
     read: async () => ({ ok: false, reason: 'shape-invalid', detail: '顶层必须是对象,tasks 必须是数组' }),
     tasksPathOf: (workspace) => `${workspace}/.vscode/tasks.json`,
     supplementPathOf: (workspace) => `${workspace}/.vscode/dsh-tasks.json`,
-    legacyPathOf: (workspace) => `${workspace}/.dsh/run/configs.json`,
   }
   await withRouter(
     async ({ router }) => {
@@ -180,9 +179,9 @@ test('/scan:工作区正常但配置损坏时按损坏返回,不当成工作区�
       assert.equal(payload.reason, 'shape-invalid')
       assert.equal(payload.detail, '顶层必须是对象,tasks 必须是数组', '带出读取失败的原因详情')
       assert.ok(payload.workspace, '带出工作区路径')
-      assert.match(String(payload.tasksPath), /\.vscode[\\/]tasks\.json$/, '带出两个文件与旧文件的路径')
+      assert.match(String(payload.tasksPath), /\.vscode[\\/]tasks\.json$/, '带出两个工作区文件的路径')
       assert.match(String(payload.supplementPath), /dsh-tasks\.json$/)
-      assert.match(String(payload.legacyPath), /configs\.json$/)
+      assert.equal('legacyPath' in payload, false)
     },
     { store, service: {} },
   )

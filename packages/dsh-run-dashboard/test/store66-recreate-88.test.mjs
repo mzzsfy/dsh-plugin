@@ -7,10 +7,10 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { createConfigEditor, tasksFingerprintOf } from '../src/lib/config-editor.mjs'
+import { createConfigEditor } from '../src/lib/config-editor.mjs'
 import { reconcile } from '../src/lib/reconcile.mjs'
 import { emptyLedger } from '../src/lib/ledger.mjs'
-import { flatConfigOf } from '../src/lib/config-task.mjs'
+import { flatConfigOf, taskFileFingerprintOf } from '../src/lib/config-task.mjs'
 import { parseTasksText } from '../src/lib/jsonc.mjs'
 
 const TASKS_HEADER = `{\n  "version": "2.0.0",\n  "tasks": [\n`
@@ -46,7 +46,7 @@ const readLedgerOf = async (workspace) =>
 const dshTaskBlock = (label, marker) =>
   `    { "label": ${JSON.stringify(label)}, "type": "shell", "command": "echo", "args": ["${marker}"] }`
 
-// 账本种子:磁盘形态,无 txn、无 migration,与真实手写补充文件一致
+// 账本种子:磁盘形态,无 txn,与真实手写补充文件一致
 const seedLedger = () => {
   const ledger = emptyLedger()
   ledger.configs = [
@@ -90,7 +90,7 @@ test('ACC-STORE-66 手删后重建同名同内容的投影任务,删除配置时
     assert.ok(disk.retiredIds.includes('c-svc'))
     assert.equal(disk.txn.seq, 1)
     assert.equal(disk.txn.state, 'committed')
-    assert.equal(disk.txn.tasksDigest, tasksFingerprintOf(parsed.value.tasks))
+    assert.equal(disk.txn.tasksDigest, taskFileFingerprintOf(parsed.value.tasks))
   }, { ledger: seedLedger(), tasksText: seedTasks })
 })
 

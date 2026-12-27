@@ -2,12 +2,12 @@
 // 以原始字节写入同一条日志文件。两个场景互补:
 //   1) 进程管理器级:准备段先写,主进程接管同一个 writer,按事件给出的字节逐段落盘,
 //      文件内容与分发偏移逐字节可对账;
-//   2) 服务级端到端:真实子进程三段输出(build、beforeRun、主命令),校验阶段顺序、
-//      单流内部顺序与文件字节内容(非法 UTF-8 原样保留,不被改写成替换符)。
+//   2) 服务级端到端:真实子进程三段输出按事件顺序跨代对账，准备和主进程分别核对落盘字节。
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { PassThrough } from 'node:stream'
+import { readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -124,19 +124,24 @@ test('ACC-LIFE-64 进程管理器:准备段与主进程输出按事件顺序以�
   }
 })
 
-test('ACC-LIFE-64 端到端:build、beforeRun、主命令的 stdout/stderr 按读取顺序落进日志文件,非法 UTF-8 原样保留', async () => {
+test('ACC-LIFE-64 端到端:准备输出按序保留原始字节，主命令拉起后换代并从头写入', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-streams-e2e-'))
   const workspace = join(dir, 'ws')
   await mkdir(join(workspace, '.vscode'), { recursive: true })
   const dataDir = join(dir, 'data')
   const settingsStore = createSettingsStore({ dataDir })
   const store = createWorkspaceStore({ dataDir, settingsStore })
+  const fake = createFakeSubprocess()
+  let prepared
   const service = createService({
     dataDir,
-    spawnProcess: createFakeSubprocess().spawn,
+    spawnProcess: spec => {
+      const [record] = service.store.all()
+      if (record.state === 'starting') prepared = readFileSync(service.logPathOf(record))
+      return fake.spawn(spec)
+    },
     loadWorkspace: (ws) => store.read(ws),
     scanWorkspace: (ws) => store.scan(ws),
-    inspectWorkspace: (ws) => store.inspect(ws),
     settingsStore,
   })
   try {
@@ -153,15 +158,16 @@ test('ACC-LIFE-64 端到端:build、beforeRun、主命令的 stdout/stderr 按�
         args: ['-e', "process.stdout.write('M1\\n');setTimeout(()=>{process.stdout.write('M2\\n')},300);setInterval(()=>{},1000)"],
         options: { cwd: workspace, env: {} },
         // build:stdout 先 B1,stderr 同刻 EB,隔一段再写原始字节与 B2
-        build: {
+        hooks: [{ kind:'build',
           command: step("process.stdout.write('B1\\n');process.stderr.write('EB\\n');setTimeout(()=>{process.stdout.write(Buffer.from([255,254,0,1]));process.stdout.write('B2\\n')},300)"),
         },
-        // beforeRun:stdout 两段,间隔给出
-        beforeRun: [step("process.stdout.write('P1\\n');setTimeout(()=>{process.stdout.write('P2\\n')},300)")],
+        { kind:'script', command:step("process.stdout.write('P1\\n');setTimeout(()=>{process.stdout.write('P2\\n')},300)") }],
       },
     }, { workspace })
     assert.equal(saved.ok, true, JSON.stringify(saved))
 
+    const output = []
+    service.events.on('output', (runId, chunk) => output.push({ runId, seq: service.recordOf(runId).runSeq, ...chunk }))
     // start 动作等到事务结束才 resolve:不 await 它,才能在准备阶段进行中做轮询
     let startOutcome = null
     const pending = service.runAction('start', { configId }, { workspace }).then((value) => {
@@ -179,20 +185,44 @@ test('ACC-LIFE-64 端到端:build、beforeRun、主命令的 stdout/stderr 按�
       return service.recordOf(runId)?.state === 'building'
     }, 15000, 'build 第一段输出落在准备阶段')
     assert.equal(service.recordOf(runId).state, 'building', 'build 输出落盘时记录处于准备阶段')
+    const building = await service.runAction('log', { runId }, {})
+    assert.equal(building.ok, true)
+    assert.equal(building.runSeq, 1)
+    assert.ok(building.lines.some(line => line.text === 'B1'))
 
     // 主进程第二段落盘时记录仍在运行:输出是运行中实时写入,不是退出后补写
     await waitUntil(() => fileHas(Buffer.from('M2\n')), 15000, '主进程第二段输出')
     assert.equal(service.recordOf(runId).state, 'running', '主进程输出落盘时记录仍在运行')
 
     assert.equal((await pending).ok, true, JSON.stringify(startOutcome))
+    const stale = await service.runAction('log', { runId, afterByte: building.firstLineByte, runSeq: building.runSeq }, {})
+    assert.deepEqual(stale, { ok: false, code: 'log/invalid-cursor', runSeq: 2 })
+    const main = await service.runAction('log', { runId, afterByte: 0, runSeq: 2 }, {})
+    assert.equal(main.ok, true)
+    assert.equal(main.runSeq, 2)
+    assert.deepEqual(main.lines.map(line => line.text), ['M1', 'M2'])
     const stopped = await service.stop({ runId })
     assert.equal(stopped.ok, true, JSON.stringify(stopped))
     assert.equal(await waitState(service, runId, ['stopped', 'failed-exit', 'exited']), 'stopped')
 
     const final = await readFile(file)
+    assert.deepEqual(final, Buffer.from('M1\nM2\n'))
+    assert.equal(main.totalBytes, final.length)
+    const frames = output.filter(frame => frame.runId === runId)
+    const bytes = Buffer.concat(frames.map(frame => frame.buffer))
+    assert.deepEqual(bytes, Buffer.concat([prepared, final]), '主命令拉起前准备输出完整落盘，两代字节与事件逐字节一致')
+    for (const [seq, fileBytes] of [[1, prepared], [2, final]]) {
+      let pos = 0
+      for (const frame of frames.filter(frame => frame.seq === seq)) {
+        assert.equal(frame.byteStart, pos)
+        pos += frame.buffer.length
+        assert.equal(frame.byteEnd, pos)
+      }
+      assert.equal(pos, fileBytes.length, `第 ${seq} 代从零开始独立计算偏移`)
+    }
     const at = (needle, label) => {
-      const i = final.indexOf(needle)
-      assert.notEqual(i, -1, `文件里没有 ${label}`)
+      const i = bytes.indexOf(needle)
+      assert.notEqual(i, -1, `输出里没有 ${label}`)
       return i
     }
     const iB1 = at(Buffer.from('B1\n'), 'B1')
@@ -215,12 +245,17 @@ test('ACC-LIFE-64 端到端:build、beforeRun、主命令的 stdout/stderr 按�
     assert.ok(iP2 < iM1, `beforeRun 段必须整体在主进程之前:P2@${iP2} M1@${iM1}`)
 
     // 文件内容:原始字节只出现一次,非法 UTF-8 没有被改写成替换符
-    assert.equal(final.indexOf(RAW_INVALID), final.lastIndexOf(RAW_INVALID), '原始字节段只写一次')
-    assert.equal(final.includes(RAW_REPLACEMENT), false, '非法 UTF-8 不得改写成替换符')
+    assert.equal(prepared.indexOf(RAW_INVALID), iRaw)
+    assert.equal(prepared.lastIndexOf(RAW_INVALID), iRaw, '原始字节段只写一次')
+    assert.equal(bytes.includes(RAW_REPLACEMENT), false, '非法 UTF-8 不得改写成替换符')
 
-    // 没有任何额外字节:七个三字节标记加四字节原始段
-    const total = 7 * 3 + RAW_INVALID.length
-    assert.equal(final.length, total, `文件总字节数应为 ${total},实际 ${final.length}`)
+    // 标题各占一行，不能把命令预览误算成进程的真实输出。
+    const buildTitle = bytes.subarray(0, Math.min(iB1, iEB))
+    const scriptTitle = bytes.subarray(Math.max(iEB, iB2) + Buffer.byteLength('B2\n'), iP1)
+    assert.match(buildTitle.toString(), /^执行前置步骤 1\/2：编译 .+\r?\n$/)
+    assert.match(scriptTitle.toString(), /^执行前置步骤 2\/2：脚本 .+\r?\n$/)
+    const total = 7 * Buffer.byteLength('B1\n') + RAW_INVALID.length + buildTitle.length + scriptTitle.length
+    assert.equal(bytes.length, total, `总字节数应为 ${total},实际 ${bytes.length}`)
   } finally {
     await service.shutdown()
     await delay(100)

@@ -109,9 +109,7 @@ const waitWrittenBeyond = async (service, runId, previous) => {
  * 承载替换把 wslc run 换成本机 node 跑「目标参数里容器路径对应的宿主脚本」——
  * 目标参数不同,实例执行的行为就不同。binding.targetId 是配置当前引用的目标,场景里可以改。
  */
-const withFixture = async (fn, inspectCarrier = async (_, args) => {
-  throw Object.assign(new Error('absent'), { code: 1, stderr: `Error: No such object: ${args.at(-1)}` })
-}) => {
+const withFixture = async (fn, inspectCarrier) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-acc04-'))
   const workspace = join(dir, 'ws')
   const dataDir = join(dir, 'data')
@@ -155,23 +153,45 @@ const withFixture = async (fn, inspectCarrier = async (_, args) => {
       hidden: false,
     },
   ]
+  let container
   const fake = createFakeSubprocess({
     transform: (spec) => {
-      if (spec.argv[0] !== 'wslc') return spec
-      // inspect / rm 立即退出:探测与承载清理在真机上查不到就是失败,本机换成秒退
-      if (spec.argv[1] !== 'run') return { ...spec, argv: [process.execPath, '-e', 'process.exit(0)'] }
+      if (spec.argv[1] === 'rm') {
+        assert.equal(spec.argv.at(-1), container.Id)
+        container.State = { Running: false, Status: 'exited' }
+        return { ...spec, argv: [process.execPath, '-e', 'process.exit(0)'] }
+      }
       // run:按目标参数的容器工作目录找到宿主挂载目录里的同名脚本
       const cwdIndex = spec.argv.indexOf('-w')
       const containerWork = cwdIndex >= 0 ? spec.argv[cwdIndex + 1] : CONTAINER_WORK_A
       const image = cwdIndex >= 0 ? spec.argv[cwdIndex + 2] : TARGET_IMAGE
+      const [label, tag] = spec.argv[spec.argv.indexOf('--label') + 1].split('=')
+      container = { Id: 'a'.repeat(64), Name: `/${spec.argv[spec.argv.indexOf('--name') + 1]}`,
+        Config: { Labels: { [label]: tag } }, State: { Running: true, Status: 'running' } }
       const script = join(hostMountOf(image === TARGET_IMAGE_B ? CONTAINER_WORK_B : containerWork, mountRoot), 'writer.mjs')
       return { ...spec, argv: [process.execPath, script] }
     },
   })
   const service = createService({
     dataDir,
-    inspectCarrier,
-    spawnProcess: (spec) => fake.spawn(spec),
+    async inspectCarrier(file, args) {
+      assert.deepEqual([file, ...args], ['wslc', 'inspect', args.at(-1)])
+      if (container?.State.Running) return { stdout: JSON.stringify([container]) }
+      if (inspectCarrier) return inspectCarrier(file, args, container)
+      throw Object.assign(new Error('absent'), { code: 1, stderr: `Error: No such object: ${args.at(-1)}` })
+    },
+    spawnProcess(spec) {
+      assert.equal(spec.argv[0], 'wslc')
+      if (spec.argv[1] === 'image' && spec.argv[2] === 'inspect') return { done: Promise.resolve({ exitCode: 0 }) }
+      assert.ok(['run', 'rm'].includes(spec.argv[1]))
+      const child = fake.spawn(spec)
+      if (spec.argv[1] === 'run') {
+        const active = container
+        active.terminate = child.terminate
+        child.done.then(() => { active.State = { Running: false, Status: 'exited' } })
+      } else if (spec.argv[1] === 'rm') container.terminate()
+      return child
+    },
     loadWorkspace: async () => {
       await binding.beforeRead?.()
       return { ok: true, configs: configs(), groups: [] }
@@ -206,9 +226,10 @@ test('ACC-SETTINGS-04 改名与删除重建:同一个目标 ID,已运行实例�
     const started = await startResident(service, workspace)
     const runId = started.runId
 
-    // 改名:设置页改名就是同参数 upsert,名称不参与 ID 哈希
-    const renamed = await settingsStore.upsertTargets([{ type: TARGET_TYPE, image: TARGET_IMAGE, name: '改名后的目标' }])
+    const base = (await settingsStore.read()).settings.targets[0]
+    const renamed = await service.runAction('target.save', { base, target: { type: TARGET_TYPE, image: TARGET_IMAGE, name: '改名后的目标' } }, {})
     assert.equal(renamed.ok, true, JSON.stringify(renamed))
+    assert.equal((await settingsStore.read()).settings.targets[0].name, '改名后的目标')
     assert.equal(renamed.targetIds[0], binding.targetId, '改名不改变目标 ID')
     // 删除后按原参数重建:参数决定 ID,重建得到同一个 ID,配置的引用依旧有效
     const removed = await settingsStore.removeTarget(binding.targetId)
@@ -236,7 +257,7 @@ test('ACC-SETTINGS-04 改名与删除重建:同一个目标 ID,已运行实例�
     // 停止照常:走的是启动时冻结的目标,落 stopped
     const stopped = await service.stop({ runId })
     assert.equal(stopped.ok, true, JSON.stringify(stopped))
-    assert.equal(await waitTerminal(service, runId), 'stopped', '停止不受设置修改影响')
+    assert.equal(await waitTerminal(service, runId), 'stopped', '已确认原实例移除，停止不受设置修改影响')
     void mirrorA
   })
 })
@@ -270,7 +291,7 @@ test('ACC-SETTINGS-04 删除目标:已运行实例不受影响,新一轮启动�
     const stopped = await service.stop({ runId })
     assert.equal(stopped.ok, true, JSON.stringify(stopped))
     assert.equal(stopped.outcome, STOP_OUTCOME.STOPPED, '停止按确认退出结算')
-    assert.equal(await waitTerminal(service, runId), 'stopped', '已运行实例的停止与目标是否存在无关')
+    assert.equal(await waitTerminal(service, runId), 'stopped', '已运行实例的终止状态与目标是否存在无关')
   })
 })
 
@@ -285,15 +306,16 @@ test('ACC-TARGET-09 受理后清空前删除目标，原代次与日志字节保
     const before = await readFile(file)
     assert.ok(before.length > 0)
     binding.beforeRead = async () => {
-      if (service.recordOf(runId)?.state !== 'queued') return
+      if (!service.store.all().some(row => row.runId !== runId && row.configId === 'c-acc04' && row.state === 'queued')) return
       delete binding.beforeRead
       await settingsStore.removeTarget(binding.targetId)
     }
     const accepted = await service.start({ workspace, configId: 'c-acc04' })
     assert.equal(accepted.ok, true)
-    assert.equal(accepted.runId, runId)
-    assert.equal(await waitTerminal(service, runId), 'failed-beforeRun')
-    const failed = service.recordOf(runId)
+    assert.notEqual(accepted.runId, runId)
+    assert.equal(service.recordOf(runId), null)
+    assert.equal(await waitTerminal(service, accepted.runId), 'failed-beforeRun')
+    const failed = service.recordOf(accepted.runId)
     assert.equal(failed.failureStage, '清空点')
     assert.match(failed.failureDetail, /target-deleted/)
     assert.equal(failed.runSeq, priorSeq)
@@ -349,8 +371,8 @@ test('ACC-TARGET-10 承载失联保持 live，恢复发现残留转 cleanup，�
     assert.equal((await service.retryCleanupNow(runId)).state, 'stop-unconfirmed-cleanup')
     mode = 'missing'
     assert.equal((await service.retryCleanupNow(runId)).state, 'stopped')
-  }, async (_, args) => {
-    if (mode === 'present') return { stdout: '[]' }
+  }, async (_, args, container) => {
+    if (mode === 'present') return { stdout: JSON.stringify([container]) }
     if (mode === 'offline') throw Object.assign(new Error('timeout'), { killed: true })
     throw Object.assign(new Error('absent'), { code: 1, stderr: `Error: No such container: ${args.at(-1)}` })
   })
@@ -383,6 +405,7 @@ test('ACC-SETTINGS-04 旧实例延迟返回的清理结果不能覆盖新一轮'
     const { runId } = await startResident(service, workspace)
     const gate = Promise.withResolvers()
     const original = service.processes.carrierState
+    let next
     let calls = 0
     service.processes.carrierState = async () => {
       if (++calls === 1) await gate.promise
@@ -392,16 +415,37 @@ test('ACC-SETTINGS-04 旧实例延迟返回的清理结果不能覆盖新一轮'
       const stopping = service.stop({ runId })
       assert.equal(await waitTerminal(service, runId), 'stopped')
       assert.ok(calls >= 2)
-      await startResident(service, workspace)
+      next = await startResident(service, workspace)
+      assert.notEqual(next.runId, runId)
       gate.resolve()
       await stopping
       await new Promise(resolve => setImmediate(resolve))
-      assert.equal(service.recordOf(runId).state, 'running')
+      assert.equal(service.recordOf(runId), null)
+      assert.equal(service.recordOf(next.runId).state, 'running')
     } finally {
       gate.resolve()
       service.processes.carrierState = original
-      await service.stop({ runId })
+      await service.stop({ runId: next?.runId ?? runId })
     }
+  })
+})
+
+test('ACC-SETTINGS-04 原地换镜像:运行中的旧实例可停止,同一配置下次使用新镜像', { skip: WSL_ONLY_SKIP }, async () => {
+  await withFixture(async ({ service, settingsStore, workspace, binding }) => {
+    const { runId } = await startResident(service, workspace)
+    const base = (await settingsStore.read()).settings.targets[0]
+    const target = { type: TARGET_TYPE, image: TARGET_IMAGE_B, name: '构建' }
+    const changed = await service.runAction('target.save', { base, target }, {})
+    assert.deepEqual(changed.targetIds, [binding.targetId])
+    const record = service.recordOf(runId)
+    const before = service.windowOf(record).writtenPos
+    assert.ok(await waitWrittenBeyond(service, runId, before) > before)
+    assert.equal((await service.stop({ runId })).ok, true)
+    assert.equal(await waitTerminal(service, runId), 'stopped')
+    const next = await service.start({ configId: 'c-acc04', workspace })
+    assert.equal(next.ok, true)
+    assert.equal(await waitTerminal(service, next.runId), 'failed-exit')
+    assert.equal(service.recordOf(next.runId).exitCode, PARAM_EXIT_B)
   })
 })
 
@@ -429,6 +473,7 @@ test('ACC-SETTINGS-04 改绑定与参数:新一轮启动执行新目标,运行�
     const stopped = await service.stop({ runId })
     assert.equal(stopped.ok, true, JSON.stringify(stopped))
     assert.equal(await waitTerminal(service, runId), 'stopped')
+    assert.equal(service.recordOf(runId).failureMark, null)
     const next = await service.start({ configId: 'c-acc04', workspace })
     assert.equal(next.ok, true, JSON.stringify(next))
     // 镜像 B 的脚本按参数退出:非零退出码落 failed-exit,退出码就是「执行的是哪套目标参数」

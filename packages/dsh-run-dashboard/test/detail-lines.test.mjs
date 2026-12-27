@@ -39,7 +39,7 @@ test('详情区:孤儿记录写「配置已删除」与 configId', () => {
   assert.equal(lineOf(lines, 'workspace'), null)
 })
 
-test('详情区:失败类终态三要素,退出码不可得时写出来', () => {
+test('详情区:失败类终态写阶段与原因,全部已确认终态统一追加退出码行', () => {
   const failed = detailLinesOf({
     record: { runId: 'r1', configId: 'c1', state: 'failed-exit', failureStage: '退出', failureDetail: '异常退出', exitCode: 3 },
     label: 'svc',
@@ -48,33 +48,32 @@ test('详情区:失败类终态三要素,退出码不可得时写出来', () => 
   const text = lineOf(failed, 'failure')
   assert.match(text, /失败阶段：退出/)
   assert.match(text, /异常退出/)
-  assert.match(text, /退出码 3/)
+  assert.doesNotMatch(text, /退出码/)
+  assert.equal(lineOf(failed, 'exit-code'), '退出码 3')
 
   const noCode = detailLinesOf({
     record: { runId: 'r1', configId: 'c1', state: 'failed-exit', failureStage: '退出', failureDetail: '用户放弃确认，退出未被确认', exitCode: null },
     label: 'svc',
     config: { configId: 'c1' },
   }).lines
-  assert.match(lineOf(noCode, 'failure'), /退出码不可得/)
   assert.match(lineOf(noCode, 'failure'), /用户放弃确认/)
+  assert.equal(lineOf(noCode, 'exit-code'), '退出码 -1', '未知退出码统一为 -1')
 
-  // 退出码不可得的默认原因文本:不重复写两遍「退出码不可得」
-  const probe = detailLinesOf({
-    record: { runId: 'r3', configId: 'c1', state: 'failed-exit', failureStage: '退出', failureDetail: '进程已退出，退出码不可得', exitCode: null },
-    label: 'svc',
-    config: { configId: 'c1' },
-  }).lines
-  const probeText = lineOf(probe, 'failure')
-  assert.match(probeText, /进程已退出，退出码不可得/)
-  assert.equal(probeText.split('退出码不可得').length - 1, 1, '「退出码不可得」只写一遍')
-
-  // 非失败终态不写第 3 项
+  // 非失败终态不写失败原因,但统一追加退出码行
   const ok = detailLinesOf({
-    record: { runId: 'r2', configId: 'c1', state: 'exited' },
+    record: { runId: 'r2', configId: 'c1', state: 'exited', exitCode: 0 },
     label: 'svc',
     config: { configId: 'c1' },
   }).lines
   assert.equal(lineOf(ok, 'failure'), null)
+  assert.equal(lineOf(ok, 'exit-code'), '退出码 0')
+  // 活动态不提前显示退出码
+  const running = detailLinesOf({
+    record: { runId: 'r3', configId: 'c1', state: 'running' },
+    label: 'svc',
+    config: { configId: 'c1' },
+  }).lines
+  assert.equal(lineOf(running, 'exit-code'), null)
 })
 
 test('详情区:历史提示有值才显示', () => {

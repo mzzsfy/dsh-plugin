@@ -1,7 +1,6 @@
 // 闸门一致性:每份 route-gate.mjs 副本必须逐字节同源(避免各族语义漂移),并且每条路由注册点的
 // handler 都必须真的被闸门包装——"文件里出现两次闸门名字"不算接线,注释/空文件不算。
-// "哪些包该带副本"由现状结构性推导:有 HTTP 路由注册点(kind=route)的包必须带副本,
-// 只有 upgrade 面的包(common-tools)走内联 admit,不要求副本。数量不进断言,加减包自动适配。
+// HTTP 与 upgrade 共用准入契约，独立发包的副本与公共库同步。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
@@ -11,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { scanPackages } from './route-gate-scan.mjs'
 
 const PACKAGES = fileURLToPath(new URL('../packages/', import.meta.url))
-const GATE_COPY = fileURLToPath(new URL('../packages/dsh-usage-panel/src/route-gate.mjs', import.meta.url))
+const GATE_COPY = fileURLToPath(new URL('../packages/dsh-common-tools/src/route-gate.mjs', import.meta.url))
 
 // 真实仓库的扫描在一份测试里会被多条用例各跑一次,文件树在同一进程内不变,
 // 只扫一次即可(全仓遍历十份副本包,单次十几秒,重复三次就是这笔预算的大头)
@@ -50,7 +49,6 @@ function audit(root, exceptions = REGISTRATION_EXCEPTIONS, scan = scanPackages(r
       problems.push(`${pkg} ${relative(root, item.file)}:${item.line} 有 webServer.${item.callee} 调用但未识别出注册对象(变量形态注册),请用对象字面量`)
     }
     if (result.registrations.length === 0) {
-      // 只放 route-gate.mjs 的包必须报出来;非副本包(upgrade 面)允许只有 upgrade 注册
       if (result.hasRouteGateCopy) problems.push(`${pkg}: 未找到任何路由注册(只放 route-gate.mjs 不算接线)`)
       continue
     }
@@ -72,43 +70,30 @@ function audit(root, exceptions = REGISTRATION_EXCEPTIONS, scan = scanPackages(r
 }
 
 test('每个有路由的包都带 route-gate.mjs,且副本逐字节一致', () => {
-  // 结构性推导"哪些包该带副本":有 route 类型注册点的包必须带,只有 upgrade 面的不要求
   const scan = realScan()
   const missing = []
   for (const [name, result] of scan) {
-    const hasRoute = result.registrations.some((registration) => registration.kind === 'route')
-    if (hasRoute && !result.hasRouteGateCopy) missing.push(name)
+    if (result.registrations.length && !result.hasRouteGateCopy) missing.push(name)
   }
   assert.deepEqual(missing, [], `以下包有路由注册点却没有 route-gate.mjs 副本: ${missing.join(', ')}`)
 
   // 反向:带副本的包必须真的注册过路由,否则是死副本
   const idle = []
   for (const [name, result] of scan) {
-    const hasRoute = result.registrations.some((registration) => registration.kind === 'route')
-    if (result.hasRouteGateCopy && !hasRoute) idle.push(name)
+    if (result.hasRouteGateCopy && !result.registrations.length) idle.push(name)
   }
   assert.deepEqual(idle, [], `以下包只有 route-gate.mjs 副本而没有路由注册点: ${idle.join(', ')}`)
 
   // 副本必须逐字节同源
   const all = copies()
   assert.ok(all.length > 0, '至少应找到一份 route-gate.mjs 副本,否则扫描路径可能失效')
-  const [first, ...rest] = all
-  for (const item of rest) {
-    assert.equal(item.text, first.text, `${item.name}/${item.dir}/route-gate.mjs 与 ${first.name} 不一致`)
+  const source = readFileSync(GATE_COPY, 'utf8')
+  for (const item of all) {
+    assert.equal(item.text, source, `${item.name}/${item.dir}/route-gate.mjs 与公共库不一致，请运行 node scripts/sync-route-gate.mjs`)
   }
 })
 
-test('副本必须把闸门自身异常判为拒绝,不得 fail-open', () => {
-  for (const item of copies()) {
-    assert.match(item.text, /catch \{\s*\/\/[^]*?admission = \{ kind: 'deny', status: DEFAULT_REJECTION \}/, `${item.name} 的 catch 分支未按 403 拒绝`)
-    assert.doesNotMatch(item.text, /admission = undefined\s*\n\s*\}\s*\n\s*if \(admission === undefined\) return false/)
-  }
-})
-
-// 宿主 requestRejection 的契约只保证"undefined = 放行,非 undefined = 拒绝",拒绝值的形态
-// 不受控:null/0/对象/Promise 直接喂 writeHead 会抛 Invalid status code,请求拿不到响应。
-// 每份副本都要跑一遍真实导出,响应桩按 Node 同款规则拒收非法码——回退成 writeHead(rejection)
-// 的实现会在这里直接抛错。
+// 对每份副本执行真实导出，响应桩拒收非法状态码。
 function strictRes() {
   const res = { status: null, body: null, headers: null, ended: 0 }
   res.writeHead = (status, headers) => {
@@ -128,7 +113,20 @@ const ctxReturning = (admission) => ({
   bail: () => (typeof admission === 'function' ? admission() : admission),
 })
 
-test('拒绝值非整数/越界时显式 403 并 end;整数 4xx-5xx 按码;undefined 放行', async () => {
+test('有授权能力但未裁决或缺有效身份时，不能进入业务处理器', async () => {
+  for (const item of copies()) {
+    const { withRouteGate } = await import(pathToFileURL(item.path).href)
+    for (const admission of [undefined, { kind: 'allow', peer: null }, { kind: 'allow', peer: {} }]) {
+      const res = strictRes()
+      await withRouteGate(ctxReturning(admission), () => assert.fail(`${item.name} 未获准却进入业务`))({ headers: {} }, res)
+      assert.equal(res.status, 503, item.name)
+      assert.equal(res.headers['cache-control'], 'no-store')
+      assert.equal(res.ended, 1)
+    }
+  }
+})
+
+test('非法拒绝值与授权异常按 403 结束；整数 4xx-5xx 按码；精简上下文无 bail 放行', async () => {
   const rejected = [
     ['null', () => null, 403],
     ['0', () => 0, 403],
@@ -142,6 +140,7 @@ test('拒绝值非整数/越界时显式 403 并 end;整数 4xx-5xx 按码;undef
     ['越界 399', () => 399, 403],
     ['越界 600', () => 600, 403],
     ['闸门抛错', () => { throw new Error('boom') }, 403],
+    ['读取裁决抛错', () => ({ get kind() { throw new Error('boom') } }), 403],
     ['deny 400', () => ({ kind: 'deny', status: 400 }), 400],
     ['deny 401', () => ({ kind: 'deny', status: 401 }), 401],
     ['deny 429', () => ({ kind: 'deny', status: 429 }), 429],
@@ -184,8 +183,8 @@ test('每条路由注册点都必须接闸门:注释、空文件、只放副本�
   assert.ok(common !== undefined, 'common-tools 的 registerUpgrade 面必须纳入扫描')
   const upgrades = common.registrations.filter((registration) => registration.kind === 'upgrade')
   assert.equal(upgrades.length, 1, 'registerUpgrade 注册点必须被识别')
-  assert.equal(upgrades[0].gated, true, 'upgrade handler 必须调用内联 admit 并处理拒绝')
-  assert.equal(upgrades[0].gatedByHandler, true, 'upgrade 面按 handler 体判定,不允许只靠文件里定义过 admit')
+  assert.equal(upgrades[0].gated, true, 'upgrade handler 必须检查宿主授权并处理拒绝')
+  assert.equal(upgrades[0].gatedByHandler, true, 'upgrade 面按 handler 体判定')
   const total = [...real.scan.values()].reduce((sum, result) => sum + result.registrations.length, 0)
   assert.ok(total >= 40, `注册点总数 ${total} 异常偏低,扫描器可能漏识别注册形态`)
 
@@ -255,9 +254,50 @@ export function apply(ctx) {
   // 4 条业务注册 + gatedRegister 包装器内部那条 register({...withRouteGate}) 也算注册点
   assert.equal(wiredAudit.scan.get('wired').registrations.length, 5)
 
-  // 6) registerUpgrade 面:定义过 admit 但 handler 不调用必须红(删 admit 调用不得假绿)
+  // 同一文件同时注册已包装与未包装的简写处理器；没有副本也要能发现。
+  const shorthand = audit(tree({
+    'short/src/routes.mjs': `const server = ctx.get('webServer')
+      const path = '/probe', handler = async () => {}
+      server.register({ kind: 'exact', path, handler })
+      server.register({ kind: 'exact', path, handler: withRouteGate(ctx, handler) })`,
+  }), [])
+  assert.deepEqual(shorthand.scan.get('short')?.registrations.map(r => r.gated), [false, true])
+  assert.equal(shorthand.problems.length, 1)
+
+  const shadowed = audit(tree({
+    'shadow/src/routes.mjs': `function first() {
+      const handler = withRouteGate(ctx, serveA)
+      server.register({ path, handler: withRouteGate(ctx, serveA) })
+    }
+    function second() {
+      const handler = serveB
+      server.register({ path, handler })
+    }
+    function third(handler) {
+      server.register({ path, handler })
+      server.register({ path, handler: (write ? withRouteGate : raw)(ctx, handler) })
+      server.register({ path, handler: withRouteGate(ctx, handler) || raw })
+    }`,
+  }), [])
+  assert.deepEqual(shadowed.scan.get('shadow').registrations.map(r => r.gated), [true, false, false, false, false])
+
+  for (const declaration of ['function', 'function*', 'async function']) {
+    const duplicate = audit(tree({
+      'duplicate/src/routes.mjs': `function first() {
+        const gatedRoute = (method, handler) => withRouteGate(ctx, route(method, handler))
+        server.register({ path, handler: gatedRoute(method, raw) })
+      }
+      function second() {
+        ${declaration} gatedRoute(method, handler) { return handler }
+        server.register({ path, handler: gatedRoute(method, raw) })
+      }`,
+    }), [])
+    assert.deepEqual(duplicate.scan.get('duplicate').registrations.map(r => r.gated), [false, false], declaration)
+  }
+
+  // 旧式任意 catch 返回状态码不等于接了宿主闸门。
   const upgradeTree = (handlerBody) => tree({
-    'upbus/src/index.js': `const admit = (req) => { try { return ctx.get('connection')?.requestRejection?.(req) } catch { return 403 } }
+    'upbus/src/index.js': `const admit = (req) => { try { return req.status } catch { return 403 } }
 export function apply(ctx) {
   ctx.webServer.registerUpgrade({ path: '/bus', handler(req, socket) { ${handlerBody} } })
 }
@@ -265,12 +305,17 @@ export function apply(ctx) {
   })
   const upgradeOff = audit(upgradeTree('socket.destroy()'), [])
   assert.equal(upgradeOff.problems.filter((problem) => problem.includes('未接闸门')).length, 1, upgradeOff.problems.join('\n'))
-  const upgradeWired = audit(upgradeTree(`const rejection = admit(req)
+  const unrelated = audit(upgradeTree(`const rejection = admit(req)
     if (rejection !== undefined) { socket.destroy(); return }`), [])
+  assert.equal(unrelated.problems.length, 1)
+  for (const statement of ["hostRejection(ctx, req, 'http')", "hostRejection(ctx, req, 'upgrade')"]) {
+    const ignored = audit(upgradeTree(`${statement}; socket.destroy()`), [])
+    assert.equal(ignored.problems.length, 1)
+  }
+  const wrongTransport = audit(upgradeTree(`const status = hostRejection(ctx, req, 'http')
+    if (status !== undefined) { socket.destroy(); return }`), [])
+  assert.equal(wrongTransport.problems.length, 1)
+  const upgradeWired = audit(upgradeTree(`const status = hostRejection(ctx, req, 'upgrade')
+    if (status !== undefined) { socket.destroy(); return }`), [])
   assert.deepEqual(upgradeWired.problems, [], upgradeWired.problems.join('\n'))
-})
-
-test('common-tools 的内联实现同样是 fail-closed', () => {
-  const bus = readFileSync(new URL('../packages/dsh-common-tools/src/host.js', import.meta.url), 'utf8')
-  assert.match(bus, /const admit = \(req\)[\s\S]*?catch \{\s*return 403/)
 })

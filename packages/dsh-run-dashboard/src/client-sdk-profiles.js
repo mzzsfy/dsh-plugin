@@ -4,6 +4,7 @@
 
 import { parseArguments, formatArguments } from './model/argument-line.js'
 import { validateSdkProfile } from './model/sdk-profile.js'
+import { useDraftSort } from './client-draft-sort.js'
 
 const SCHEMA_VERSION = 1
 const FIELD_TYPES = Object.freeze([
@@ -359,13 +360,11 @@ export function createSdkProfiles({ h, hooks, request, toolIcon }) {
       const fields = draft.fields.map((field, at) => (at === index ? { ...field, ...patch } : field))
       editDraft({ fields })
     }
-    const moveField = (index, delta) => {
-      const target = index + delta
-      if (target < 0 || target >= draft.fields.length) return
-      const fields = [...draft.fields]
-      ;[fields[index], fields[target]] = [fields[target], fields[index]]
-      editDraft({ fields })
-    }
+    const builtin = profiles.some(item => item.id === selectedId && item.builtin)
+    const grip = useDraftSort({
+      h, hooks, draft, items: draft?.fields ?? [], disabled: builtin || busy,
+      onSort: fields => editDraft({ fields }),
+    })
     const fieldRow = (field, index) => {
       const required = field.requiredFor ?? []
       const detail = []
@@ -393,12 +392,8 @@ export function createSdkProfiles({ h, hooks, request, toolIcon }) {
       if (field.type === 'switch') {
         detail.push(textField(field.args ?? '', (value) => updateField(index, { args: value }), '开关参数片段', `${field.key}-args`, `sdk-field-${index}-args`, '开启时输出的参数'))
       }
-      const tools = h('div', { key: 'tools', className: 'rd-field-row' }, [
-        h('button', { key: 'remove-field', type: 'button', className: 'rd-button', 'data-settings': `sdk-field-${index}-remove`, onClick: () => editDraft({ fields: draft.fields.filter((_, at) => at !== index) }) }, '删除字段'),
-        h('button', { key: 'up', type: 'button', className: 'rd-button', disabled: index === 0, 'data-settings': `sdk-field-${index}-up`, onClick: () => moveField(index, -1) }, '上移'),
-        h('button', { key: 'down', type: 'button', className: 'rd-button', disabled: index === draft.fields.length - 1, 'data-settings': `sdk-field-${index}-down`, onClick: () => moveField(index, 1) }, '下移'),
-      ])
-      return h('div', { key: field.key, className: 'rd-sdk-field', 'data-sdk-field-key': field.key }, [
+      return h('div', { key: field.key, className: 'rd-sdk-field rd-sort-item', 'data-sdk-field-key': field.key }, [
+        grip(index, field.name || field.id || '未命名字段'),
         h('div', { key: 'row', className: 'rd-field-row' }, [
           textField(field.id, (value) => updateField(index, { id: value }), '字段名', `${field.key}-id`, `sdk-field-${index}-id`, '稳定 ID'),
           textField(field.name, (value) => updateField(index, { name: value }), '显示名称', `${field.key}-name`, `sdk-field-${index}-name`),
@@ -406,11 +401,10 @@ export function createSdkProfiles({ h, hooks, request, toolIcon }) {
           switchField(field.optional === true, (value) => updateField(index, { optional: value }), '可选', `${field.key}-optional`, `sdk-field-${index}-optional`),
         ]),
         ...detail,
-        tools,
+        h('button', { key: 'remove-field', type: 'button', className: 'rd-button', 'data-settings': `sdk-field-${index}-remove`, onClick: () => editDraft({ fields: draft.fields.filter((_, at) => at !== index) }) }, '删除字段'),
       ])
     }
 
-    const builtin = profiles.some(item => item.id === selectedId && item.builtin)
     const listRows = profiles.length === 0
       ? h('div', { key: 'empty', className: 'rd-empty', 'data-settings': 'sdk-profiles-empty' }, loaded ? '还没有 SDK 类型定义' : '加载中…')
       : h('ul', { key: 'rows', className: 'rd-settings-list', 'data-settings': 'sdk-profiles-list' }, profiles.map((profile) => h('li', { key: profile.id, className: 'rd-settings-item', 'data-profile-id': profile.id, 'aria-current': profile.id === selectedId ? 'true' : undefined }, [

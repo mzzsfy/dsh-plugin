@@ -9,7 +9,7 @@ import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import { createRecord } from '../src/lib/record.mjs'
 import { emptyStore, runsPathOf } from '../src/lib/runs-store.mjs'
 import { createService, logPathIn } from '../src/lib/service.mjs'
-import { createTool } from '../src/tool.mjs'
+import { createActionTools } from '../src/tool.mjs'
 
 const runId = 'log-contract'
 
@@ -37,12 +37,12 @@ async function fixture(t, { corrupted = false } = {}) {
   const seed = (runSeq) => service.store.replace({
     ...record, runSeq, cleared: true, state: 'exited', queued: false, startedAt: '2026-01-01T00:00:00.000Z',
   })
-  const tool = createTool({ call: (action, args, exec) => service.runAction(action, args, exec) })
+  const [tool] = createActionTools({ call: (action, args, exec) => service.runAction(action, args, exec) })
   const call = (args) => {
     assert.deepEqual(validateJsonSchemaValue(tool.parameters, args, ''), [])
-    return tool.execute(args, { workspace })
+    return tool.execute(args, { workspace, workspaceScoped: true })
   }
-  const log = (args) => call({ action: 'log', runId, ...args })
+  const log = args => call({ action: 'log', id: runId, query: new URLSearchParams(args).toString() })
   return { service, record, runsFile, file, seed, call, log }
 }
 
@@ -99,27 +99,26 @@ test('ACC-AGENT-31 打开与跟随超过行数上限时分别保留末页和首�
   assert.equal(last.nextByte, opened.totalBytes)
 })
 
-test('ACC-AGENT-32 ACC-AGENT-47 ACC-AGENT-52 全局记录损坏叠加多个错误时，缺失先报，数值按固定顺序，组合先于 runId 类型', async (t) => {
+test('ACC-AGENT-32 ACC-AGENT-47 ACC-AGENT-52 全局记录损坏叠加多个错误时，缺失先报，数值按固定顺序，组合晚于数值', async (t) => {
   const { call, runsFile } = await fixture(t, { corrupted: true })
-  const invalid = { afterByte: -1, beforeLine: 0, runSeq: '1', limitLines: 0 }
+  const invalid = 'afterByte=-1&beforeLine=0&runSeq=0&limitLines=0'
   const cases = [
-    [invalid, 'runId'],
-    [{ runId: null, ...invalid }, 'limitLines'],
-    [{ runId: null, ...invalid, limitLines: 1 }, 'runSeq'],
-    [{ runId: null, afterByte: -1, beforeLine: 0, runSeq: 1 }, 'beforeLine'],
-    [{ runId: null, afterByte: -1, beforeLine: 1, runSeq: 1 }, 'afterByte'],
-    [{ runId: null, afterByte: 0, beforeLine: 1, runSeq: 1 }, 'beforeLine'],
-    [{ runId: null, afterByte: 0, runSeq: 1 }, 'runId'],
-    [{ runId: '', afterByte: 0, runSeq: 1 }, 'runId'],
+    [{ query: invalid }, 'id'],
+    [{ id: runId, query: invalid }, 'limitLines'],
+    [{ id: runId, query: 'afterByte=-1&beforeLine=0&runSeq=0' }, 'runSeq'],
+    [{ id: runId, query: 'afterByte=-1&beforeLine=0&runSeq=1' }, 'beforeLine'],
+    [{ id: runId, query: 'afterByte=-1&beforeLine=1&runSeq=1' }, 'afterByte'],
+    [{ id: runId, query: 'afterByte=0&beforeLine=1&runSeq=1' }, 'beforeLine'],
+    [{ id: '', query: 'afterByte=0&runSeq=1' }, 'id'],
   ]
   for (const [args, parameter] of cases) {
     expectError(await call({ action: 'log', ...args }), 'log/invalid-argument', { parameter })
   }
-  for (const args of [{}, { runId: null }, { runId: '' }]) {
-    expectError(await call({ action: 'stop', ...args }), 'run/invalid', { parameter: 'runId' })
+  for (const args of [{}, { id: ' ' }, { id: '' }]) {
+    expectError(await call({ action: 'stop', ...args }), 'run/invalid', { parameter: 'id' })
   }
-  expectError(await call({ action: 'stop', runId }), 'store/corrupted', { store: 'runs', path: runsFile })
-  expectError(await call({ action: 'log', runId, afterByte: 0, runSeq: 1 }), 'store/corrupted', { store: 'runs', path: runsFile })
+  expectError(await call({ action: 'stop', id: runId }), 'store/corrupted', { store: 'runs', path: runsFile })
+  expectError(await call({ action: 'log', id: runId, query: 'afterByte=0&runSeq=1' }), 'store/corrupted', { store: 'runs', path: runsFile })
 })
 
 test('ACC-AGENT-22 同一越界请求依次解除损坏、记录缺失和代次冲突，未清空只豁免范围、不豁免可读性', async (t) => {
@@ -128,7 +127,9 @@ test('ACC-AGENT-22 同一越界请求依次解除损坏、记录缺失和代次�
   expectError(await log({ ...cursor, limitLines: 0 }), 'log/invalid-argument', { parameter: 'limitLines' })
   expectError(await log(cursor), 'store/corrupted', { store: 'runs', path: runsFile })
   await writeFile(runsFile, JSON.stringify(emptyStore()))
-  assert.deepEqual(await call({ action: 'list' }), { ok: true, runs: [] })
+  const listed = await call({ action: 'list' })
+  assert.equal(listed.ok, true)
+  assert.deepEqual(listed.runs, [])
   expectError(await log(cursor), 'run/not-found')
 
   service.store.replace({ ...record, queuePosition: 1 })
@@ -148,6 +149,6 @@ test('ACC-AGENT-22 同一越界请求依次解除损坏、记录缺失和代次�
   assert.deepEqual((await log(valid)).lines, ['new'])
   await rm(file)
   expectError(await log(valid), 'log/unreadable', { reason: 'file-missing' })
-  assert.equal((await call({ action: 'run.clear', runId, confirm: true })).ok, true)
+  assert.equal((await call({ action: 'run.clear', id: runId, query: 'confirm=true' })).ok, true)
   expectError(await log(cursor), 'log/deleted')
 })

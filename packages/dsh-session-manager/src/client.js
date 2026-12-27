@@ -65,8 +65,10 @@ const CSS = [
   '.sm-row__ws--none { background:transparent; box-shadow:inset 0 0 0 1px var(--sm-border-strong); }',
   '.sm-row__title { font-size:14px; line-height:22px; font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }',
   '.sm-row__error { font-size:12px; line-height:18px; color:var(--sm-danger); }',
-  '.sm-row__path { grid-column:2 / -1; font-family:var(--ds-font-family-code); font-size:12px; line-height:18px; color:var(--sm-text-dim);',
-  '  white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }',
+  '.sm-row__path { grid-column:1 / -1; overflow-wrap:anywhere; font-family:var(--ds-font-family-code); font-size:12px; line-height:18px; color:var(--sm-text-sub); }',
+  '.sm-row__path summary { cursor:pointer; }',
+  '.sm-row__path div { padding:4px 0; }',
+  '.sm-row__path code { display:block; user-select:text; color:var(--sm-text); }',
   '.sm-deleted { display:flex; flex-direction:column; gap:12px; min-width:0; }',
   // 归档行:恢复常显;已删除区保持整组操作悬停显现(删除按钮显隐规则在 .sm-btn 块后)
   '.sm-row__actions { display:flex; gap:2px; justify-content:flex-end; }',
@@ -87,16 +89,22 @@ const CSS = [
   // 否则 busy 禁用态被禁用半透明规则压过而幽灵显形;显现规则特异度更高,不受顺序约束
   '.sm-btn--danger, .sm-btn--danger:disabled { opacity:0; transition:opacity 0.12s ease; }',
   '.sm-row:hover .sm-btn--danger, .sm-row:focus-within .sm-btn--danger { opacity:1; }',
+  '@media (hover:none) { .sm-deleted .sm-row__actions, .sm-btn--danger { opacity:1; } }',
   // 删除确认弹窗:遮罩 + 居中卡片;高 z-index 压过设置面板层,点击遮罩不关闭(强制显式选择)
   '.sm-dialog { position:fixed; inset:0; z-index:10000; display:flex; align-items:center; justify-content:center; padding:24px;',
   '  background:color-mix(in srgb, var(--sm-text) 45%, transparent); }',
-  '.sm-dialog__card { width:min(420px, calc(100vw - 48px)); border:.5px solid var(--sm-card-border); border-radius:var(--sm-radius-lg); padding:20px;',
+  '.sm-dialog__card { width:min(520px, calc(100vw - 48px)); max-height:calc(100dvh - 48px); box-sizing:border-box; overflow-y:auto; overflow-wrap:anywhere; border:.5px solid var(--sm-card-border); border-radius:var(--sm-radius-lg); padding:20px;',
   '  background:var(--sm-card); color:var(--sm-text); box-shadow:var(--dsw-shadow-lv3);',
   '  display:flex; flex-direction:column; gap:12px; }',
   '.sm-dialog__title { font-size:16px; line-height:24px; font-weight:600;',
   '  color:var(--sm-danger); margin:0; }',
   '.sm-dialog__body { font-size:14px; line-height:22px; color:var(--sm-text-sub); margin:0; }',
   '.sm-dialog__warn { font-size:13px; line-height:20px; color:var(--sm-text-sub); margin:0; }',
+  '.sm-scope { flex:none; max-height:28vh; overflow:auto; margin:0; padding:4px 12px; list-style:none; border-radius:var(--sm-radius-md); background:var(--sm-bg-sub); }',
+  '.sm-scope li { display:grid; grid-template-columns:auto minmax(0,1fr) auto; gap:8px; align-items:baseline; padding:6px 0; font-size:12px; line-height:18px; }',
+  '.sm-scope li + li { border-top:1px solid var(--sm-border); }',
+  '.sm-scope code { user-select:text; }',
+  '.sm-scope__missing { color:var(--sm-danger); }',
   '.sm-dialog__actions { display:flex; justify-content:flex-end; gap:8px; }',
   '.sm-dialog__btn { border:1px solid var(--sm-border-strong); background:transparent; cursor:pointer;',
   '  min-height:36px; padding:0 14px; border-radius:var(--sm-radius-sm); font-size:14px; line-height:22px; color:var(--sm-text-sub); }',
@@ -168,16 +176,16 @@ const SIZES_BATCH_SIZE = 500
 const DELETE_BUTTON_TITLE = '删除会话产物会影响其他插件的工作(用量统计等依赖会话产物);若无特殊需求,请不要删除。删除需再次行内确认与弹窗确认。'
 // 行操作按钮悬停说明:文案与行为同源维护,由源码契约测试锁定
 const RESTORE_BUTTON_TITLE = '把该会话从归档移回会话列表;恢复后 10 分钟内暂停自动归档,保护「恢复 → 首条消息」窗口,期间发言即恢复正常活跃计时。'
-const REMOUNT_BUTTON_TITLE = '把这条已删除记录对应的会话重新挂回列表:产物仍在原位置时直接挂载,产物已进系统回收站时先还原再挂载。'
+const REMOUNT_BUTTON_TITLE = '核对原位置、尝试移回插件暂存，然后只挂载主会话。未恢复完整会保留记录。'
 const FORGET_BUTTON_TITLE = '只移除这条已删除记录,不动磁盘上的会话产物;用于产物已手动找回、或不再需要追踪的情况。'
 const MORE_BUTTON_TITLE = '展开该工作区剩余的归档会话;只改变面板显示条数,不改变任何会话的归档状态。'
 const SEARCH_MORE_BUTTON_TITLE = '展开剩余命中;只改变面板显示条数,不改变任何会话的归档状态。'
-const DELETE_DIALOG_TITLE = '确认删除该会话?'
+const DELETE_DIALOG_TITLE = '确认删除以下会话？'
 const DELETE_DIALOG_BODY_PREFIX = '即将删除会话「'
 const DELETE_DIALOG_BODY_SUFFIX = '」。'
-const DELETE_DIALOG_WARN = '删除会影响其他插件的工作,若无特殊需求,请不要删除;删除后请到「已删除」区查看找回方式。'
-const DELETE_TOAST_OS = '已移入系统回收站;还原后可在「已删除」区重新挂载'
-const DELETE_TOAST_QUARANTINE = '环境无系统回收站,已移入插件回收区;可在「已删除」区直接重新挂载找回'
+const DELETE_DIALOG_WARN = '回收站清空、暂存丢失或原本缺失的内容不可恢复。重新挂载只挂主会话，不会重启任务，也不会回滚其他插件的记录。'
+const DELETE_TOAST_OS = '主会话已移入系统回收站，详见「已删除」'
+const DELETE_TOAST_QUARANTINE = '主会话已移入插件暂存，详见「已删除」'
 
 // 请求默认超时:host 被批量解压等同步任务阻塞时路由会迟滞数秒,
 // 无超时则浮层停在「正在读取…」假死;超时按错误抛出,由调用方兜底,
@@ -336,9 +344,7 @@ function projectDeletedRows(deleted, listState) {
   return [...(deleted || [])]
     .sort((left, right) => right.deletedAt - left.deletedAt)
     .map((item) => ({
-      sessionId: item.sessionId,
-      path: item.path,
-      deletedAt: item.deletedAt,
+      ...item,
       title: (byId[item.sessionId] && byId[item.sessionId].displayTitle) || item.sessionId,
     }))
 }
@@ -440,7 +446,7 @@ function ArchiveRow(props) {
           className: 'sm-btn sm-btn--confirm',
           disabled: busy || !confirm || Boolean(confirm.error),
           onClick: props.onConfirm,
-        }, '移入回收站'),
+        }, confirm ? '核对范围' : '读取范围…'),
         h('button', { key: 'cancel', className: 'sm-btn', disabled: busy, onClick: props.onDisarm }, '取消'),
       ]
     : [
@@ -485,29 +491,47 @@ function ClearIcon() {
 }
 
 // 删除确认弹窗:确认链最后一环,行内两击确认之后仍需在此显式确认才发请求。
-// 无确认前不发任何请求;遮罩不响应点击,取消与确认按钮是仅有的出口。
-// 初始焦点落「取消」(安全默认出口),Escape 等价取消;不做焦点圈闭
-// (tab 可离开弹窗但不会误触发删除,圈闭实现成本不成比例)
+// 确认前只请求只读清单。初始焦点落取消，Escape 不触发处置。
 function DeleteDialog(props) {
   const row = props.row
   const busy = props.busy
   const cancelRef = useRef(null)
+  const confirmRef = useRef(null)
+  const scopeRef = useRef(null)
+  const items = row.items
+  const folders = items.filter(item => !item.missing)
   useEffect(() => {
-    if (cancelRef.current) cancelRef.current.focus()
+    if (busy) scopeRef.current.focus()
+    else cancelRef.current.focus()
     const onKey = (event) => {
-      if (event.key === 'Escape' && !busy) props.onCancel()
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        if (!busy) props.onCancel()
+      } else if (event.key === 'Tab') {
+        const stops = busy ? [scopeRef.current] : [scopeRef.current, cancelRef.current, confirmRef.current]
+        const current = stops.indexOf(document.activeElement)
+        event.preventDefault()
+        stops[(current + (event.shiftKey ? -1 : 1) + stops.length) % stops.length].focus()
+      }
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [])
-  return h('div', { className: 'sm-dialog', role: 'alertdialog', 'aria-modal': 'true', 'aria-labelledby': 'sm-dialog-title', 'aria-describedby': 'sm-dialog-body' },
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [busy])
+  return h('div', { className: 'sm-dialog', role: 'alertdialog', 'aria-modal': 'true', 'aria-labelledby': 'sm-dialog-title', 'aria-describedby': 'sm-dialog-body sm-dialog-warn' },
     h('div', { className: 'sm-dialog__card' },
       h('p', { id: 'sm-dialog-title', className: 'sm-dialog__title' }, DELETE_DIALOG_TITLE),
-      h('p', { id: 'sm-dialog-body', className: 'sm-dialog__body' }, DELETE_DIALOG_BODY_PREFIX + (row.title || row.id) + DELETE_DIALOG_BODY_SUFFIX),
-      h('p', { className: 'sm-dialog__warn' }, DELETE_DIALOG_WARN),
+      h('p', { id: 'sm-dialog-body', className: 'sm-dialog__body' }, DELETE_DIALOG_BODY_PREFIX + (row.title || row.id) + DELETE_DIALOG_BODY_SUFFIX,
+        '包含 ' + (items.length - 1) + ' 个派生子会话，不含普通分叉。将回收 ' + folders.length + ' 个完整目录，缺失项只清理列表。'),
+      h('ul', { ref: scopeRef, className: 'sm-scope', tabIndex: 0, 'aria-label': '将处理的会话与日志大小' }, items.map((item, index) =>
+        h('li', { key: item.sessionId }, index ? '子会话' : '主会话', h('code', null, item.sessionId),
+          item.missing ? h('span', { className: 'sm-scope__missing' }, '缺失') : h('span', null, fmtSize(item.sizeBytes))))),
+      h('p', { className: 'sm-dialog__warn' }, '大小只计算日志。目录优先移入系统回收站，需手动逐个还原；失败时尝试插件暂存。',
+        folders.some(item => item.automatic === false) ? '非默认存储位置可能需要手动移回暂存。' : ''),
+      h('p', { id: 'sm-dialog-warn', className: 'sm-dialog__warn' }, DELETE_DIALOG_WARN),
       h('div', { className: 'sm-dialog__actions' },
         h('button', { ref: cancelRef, className: 'sm-dialog__btn', disabled: busy, onClick: props.onCancel }, '取消'),
-        h('button', { className: 'sm-dialog__btn sm-dialog__btn--confirm', disabled: busy, onClick: props.onConfirm }, '确认删除'),
+        h('button', { ref: confirmRef, className: 'sm-dialog__btn sm-dialog__btn--confirm', disabled: busy, onClick: props.onConfirm }, busy ? '正在回收…' : '确认删除'),
       ),
     ),
   )
@@ -516,14 +540,27 @@ function DeleteDialog(props) {
 function DeletedRow(props) {
   const row = props.row
   const busy = props.busy
+  const items = [row, ...(row.children || [])]
+  const pending = items.filter(item => item.pending).length
+  const held = items.filter(item => item.heldPath && !item.pending).length
+  const missing = items.filter(item => item.missing).length
+  const [forgetting, setForgetting] = useState(false)
   return h('div', { className: 'sm-row' + (busy ? ' sm-row--busy' : '') },
     h('span', { key: 'meta', className: 'sm-row__time', title: new Date(row.deletedAt).toLocaleString() }, fmtTime(row.deletedAt)),
     h('span', { className: 'sm-row__title', title: row.title }, row.title),
     h('div', { className: 'sm-row__actions' },
       h('button', { key: 'remount', className: 'sm-btn sm-btn--restore', disabled: busy, title: REMOUNT_BUTTON_TITLE, onClick: props.onRemount }, '重新挂载'),
-      h('button', { key: 'forget', className: 'sm-btn', disabled: busy, title: FORGET_BUTTON_TITLE, onClick: props.onForget }, '移除记录'),
+      h('button', { key: 'forget', className: 'sm-btn', disabled: busy, title: FORGET_BUTTON_TITLE, onClick: () => setForgetting(!forgetting) }, forgetting ? '取消' : '移除记录'),
     ),
-    h('span', { className: 'sm-row__path', title: row.path }, '原位置 ' + row.path),
+    forgetting ? h('div', { className: 'sm-row__path' }, '只移除记录，不移动文件。操作后将失去本组找回入口。',
+      h('button', { className: 'sm-btn sm-btn--confirm', disabled: busy, onClick: props.onForget }, '确认移除记录')) : null,
+    h('details', { className: 'sm-row__path' },
+      h('summary', null, '查看原位置 · 系统回收站 ' + (items.length - held - missing - pending) + ' · 暂存 ' + held
+        + (pending ? ' · 待核对 ' + pending : '') + (missing ? ' · 缺失 ' + missing : '')),
+      items.map((item, index) => h('div', { key: item.sessionId }, (index ? '子会话 ' : '主会话 ') + item.sessionId,
+        item.missing ? ' · 原产物缺失' : h('code', null, '原位置 ' + item.path),
+        item.pending ? h('code', null, '去向待核对：原位置、系统回收站或预留暂存位置 ' + item.heldPath)
+          : item.heldPath ? h('code', null, '删除时暂存于 ' + item.heldPath) : item.missing ? null : '系统回收站手动还原'))),
   )
 }
 
@@ -537,12 +574,12 @@ function DeletedSection(props) {
       h('span', { className: 'sm-card__meta' }, rows.length + ' 条'),
     ),
     h('div', { className: 'sm-desc' },
-      '到系统回收站将会话文件夹还原到原位置,再点「重新挂载」找回;回收区暂存的会话直接点「重新挂载」即可找回;清空回收站后无法找回。'),
+      '按删除时的去向，到系统回收站逐个还原文件夹，再点「重新挂载」。插件会尝试移回插件暂存，只挂载主会话；部分失败可核对路径后重试。'),
     h('div', { className: 'sm-tray' },
       rows.map((row) => h(DeletedRow, {
-        key: row.sessionId,
+        key: row.revision,
         row,
-        busy: props.busyId === row.sessionId,
+        busy: props.busyId !== null,
         onRemount: () => props.onRemount(row),
         onForget: () => props.onForget(row),
       }))),
@@ -556,7 +593,9 @@ function SessionManagerApp(props) {
   const archiveKnown = props.archiveKnown !== false
   const [busyId, setBusyId] = useState(null)
   const [armedId, setArmedId] = useState(null)
-  const [confirms, setConfirms] = useState({})
+  const [preview, setPreview] = useState(null)
+  const previewRequest = useRef(0)
+  const deletedRequest = useRef(0)
   // 删除弹窗受控状态:非 null 即弹窗展示中,确认后才真正发删除请求
   const [pendingDelete, setPendingDelete] = useState(null)
   const [deleted, setDeleted] = useState([])
@@ -595,11 +634,13 @@ function SessionManagerApp(props) {
   }
 
   function refreshDeleted() {
+    const request = ++deletedRequest.current
     api(DELETED_URL)
-      .then((payload) => setDeleted((payload && payload.deleted) || []))
+      .then((payload) => { if (request === deletedRequest.current) setDeleted((payload && payload.deleted) || []) })
       .catch((error) => {
         // 加载失败保留旧数据:清空会让用户误读为台账已清空(数据丢失假象)
         console.warn('[session-manager] 已删除列表加载失败', error)
+        if (request === deletedRequest.current) toast('读取已删除记录失败，请重新打开面板核对', { kind: 'error', sticky: true })
       })
   }
 
@@ -647,58 +688,61 @@ function SessionManagerApp(props) {
   }, [rowIdsKey])
 
   function run(sessionId, action, successText) {
+    if (busyId !== null) return Promise.resolve()
     setBusyId(sessionId)
     return action()
       .then((result) => {
-        if (result && result.partial) toast(result.message, { kind: 'ok' })
+        if (result && result.partial) toast(result.message, { kind: 'warn', sticky: true })
         else if (result && result.message) toast(result.message, { kind: 'ok' })
         else toast(successText || '操作完成', { kind: 'ok' })
-        setArmedId(null)
-        setConfirms({})
       })
       .catch((error) => toast(error && error.message ? error.message : String(error), { kind: 'error', sticky: true }))
-      .then(() => setBusyId(null))
+      .finally(() => { cancelDelete(); setBusyId(null) })
   }
 
-  // 删除确认链:击删除(拉体积)→ 行内确认 → 弹窗确认,弹窗内确认才发请求
+  function cancelDelete() {
+    ++previewRequest.current
+    setArmedId(null)
+    setPendingDelete(null)
+    setPreview(null)
+  }
+
+  // 大小缓存不是删除资格；每次重新确认都刷新整组清单，旧响应不得解锁新确认。
   function onDelete(row) {
-    if (armedId !== row.id) {
-      setArmedId(row.id)
-      // 首段拉取标题 / 时间 / 体积;产物已缺失(missing)仍可确认,删除仅清理列表
-      if (confirms[row.id] === undefined) {
-        api(INFO_URL, { method: 'POST', body: JSON.stringify({ sessionId: row.id }) })
-          .then((info) => setConfirms((prev) => ({ ...prev, [row.id]: info.supported
-            ? { sizeBytes: info.sizeBytes, missing: Boolean(info.missing) }
-            : { error: '当前存储后端不支持按会话删除' } })))
-          .catch((error) => setConfirms((prev) => ({ ...prev, [row.id]: { error: String(error.message || error) } })))
-      }
-      return
-    }
-    setPendingDelete(row)
+    const request = ++previewRequest.current
+    setArmedId(row.id)
+    setPreview(null)
+    api(INFO_URL, { method: 'POST', body: JSON.stringify({ sessionId: row.id, preview: true }) })
+      .then(info => {
+        if (request !== previewRequest.current) return
+        if (info.supported === false) throw new Error('当前存储后端不支持按会话删除')
+        if (!info.supported || !info.revision || !Array.isArray(info.items) || info.items[0]?.sessionId !== row.id) throw new Error('未取得完整预览，请刷新面板')
+        setPreview(info)
+      })
+      .catch(error => { if (request === previewRequest.current) setPreview({ error: String(error.message || error) }) })
   }
 
   // 弹窗确认:处置模式区分成功文案——两种模式找回路径不同
   function onDialogConfirm() {
     const row = pendingDelete
-    if (row === null) return
+    if (!row?.revision || busyId !== null) return
     void run(row.id, async () => {
-      const body = await api(DELETE_URL, { method: 'POST', body: JSON.stringify({ sessionId: row.id }), timeoutMs: LONG_ACTION_TIMEOUT_MS })
+      const body = await api(DELETE_URL, { method: 'POST', body: JSON.stringify({ sessionId: row.id, revision: row.revision }), timeoutMs: LONG_ACTION_TIMEOUT_MS })
       if (body && body.ok && !body.message) {
         return { ...body, message: body.mode === 'quarantine' ? DELETE_TOAST_QUARANTINE : DELETE_TOAST_OS }
       }
       return body
     }, DELETE_TOAST_OS).then(refreshDeleted)
-    setPendingDelete(null)
   }
 
   function onRemount(row) {
-    void run(row.sessionId, () => api(REMOUNT_URL, { method: 'POST', body: JSON.stringify({ sessionId: row.sessionId }), timeoutMs: LONG_ACTION_TIMEOUT_MS }),
+    void run(row.sessionId, () => api(REMOUNT_URL, { method: 'POST', body: JSON.stringify({ sessionId: row.sessionId, revision: row.revision }), timeoutMs: LONG_ACTION_TIMEOUT_MS }),
       '已重新挂载,会话回到工作区列表')
       .then(refreshDeleted)
   }
 
   function onForget(row) {
-    void run(row.sessionId, () => api(FORGET_URL, { method: 'POST', body: JSON.stringify({ sessionId: row.sessionId }) }))
+    void run(row.sessionId, () => api(FORGET_URL, { method: 'POST', body: JSON.stringify({ sessionId: row.sessionId, revision: row.revision }) }))
       .then(refreshDeleted)
   }
 
@@ -707,14 +751,14 @@ function SessionManagerApp(props) {
     row,
     size: sizes[row.id],
     armed: armedId === row.id,
-    busy: busyId === row.id,
-    confirm: confirms[row.id],
+    busy: busyId !== null,
+    confirm: armedId === row.id ? preview : null,
     onUnarchive: () => {
       void run(row.id, () => api(UNARCHIVE_URL, { method: 'POST', body: JSON.stringify({ sessionId: row.id }) }))
     },
     onDelete: () => onDelete(row),
-    onConfirm: () => onDelete(row),
-    onDisarm: () => { setArmedId(null); setConfirms({}) },
+    onConfirm: () => { if (preview?.revision) setPendingDelete({ ...row, items: preview.items, revision: preview.revision }) },
+    onDisarm: cancelDelete,
   })
 
   // 归档空态:快照未就绪时说明「读取中」,不把未知折成空集结论
@@ -859,7 +903,7 @@ function SessionManagerApp(props) {
     h('div', { className: 'sm-toolbar' },
       h('div', { className: 'sm-heading' },
         h('div', { className: 'sm-title' }, '会话归档'),
-        h('div', { className: 'sm-desc' }, '恢复放回会话列表;删除移入系统回收站(无回收站环境移入插件回收区),可经「已删除」区找回。'),
+        h('div', { className: 'sm-desc' }, '恢复只取消归档；删除会连同派生子会话一起回收，找回方式见「已删除」。'),
       ),
       searchField,
       metaRow,
@@ -880,7 +924,7 @@ function SessionManagerApp(props) {
       ? h(DeleteDialog, {
           row: pendingDelete,
           busy: busyId === pendingDelete.id,
-          onCancel: () => setPendingDelete(null),
+          onCancel: cancelDelete,
           onConfirm: onDialogConfirm,
         })
       : null,
@@ -999,10 +1043,8 @@ function AutoArchiveConfig() {
             // 会话行快照与面板投影同源取 byId,标题映射为通知文案行数据
             const listState = sessions.list.getSnapshot()
             const byId = (listState && listState.byId) || {}
-            const rows = Object.keys(byId)
-              .filter((id) => byId[id].origin !== 'subagent')
-              .map((id) => ({ id, title: byId[id].displayTitle }))
-            toast(archiveToastText(step.added, rows))
+            const added = step.added.filter((id) => byId[id]?.origin !== 'subagent')
+            if (added.length) toast(archiveToastText(added, added.map((id) => ({ id, title: byId[id]?.displayTitle }))))
           }
         })
 

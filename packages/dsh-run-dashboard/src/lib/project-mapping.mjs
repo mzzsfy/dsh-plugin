@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join, posix, resolve } from 'node:path'
 import { projectPaths, projectSnapshot } from './project-snapshot.mjs'
 import { CONTAINER_LOG_ROOT, resolveTarget } from './targets.mjs'
-import { executionPaths, projectRootOf } from './remote-project.mjs'
+import { executionPaths, invalidProjectRelativeCwd, projectRootOf } from './remote-project.mjs'
 
 const hash = fields => createHash('sha256').update(JSON.stringify(fields)).digest('hex')
 const failed = detail => ({ ok: false, code: 'target/unavailable', reason: 'project-unavailable', detail })
@@ -11,9 +11,27 @@ const invalid = '本地文件清单或目的连接已变化，请重新检查并
 const remote = target => ['ssh', 'docker-remote'].includes(target?.type)
 const inside = (root, dir) => dir === root || dir.startsWith(`${root}/`)
 
+function uploadDirectories(target, paths, cwd, stepCwds, rootOverride) {
+  if (!Array.isArray(stepCwds)) return failed('请检查启动前步骤的工作目录。')
+  const root = rootOverride ?? projectRootOf(target, cwd)
+  const directories = new Set()
+  for (const dir of [cwd, ...stepCwds]) {
+    if (target.type === 'ssh' && invalidProjectRelativeCwd(dir)) {
+      return failed('SSH 上传使用独立项目副本，主命令和启动前步骤请使用项目内相对工作目录或 ${workspaceFolder}。')
+    }
+    const actual = executionPaths(target, '', dir, root)
+    if (!actual) return failed('工作目录不能超出项目副本。')
+    const relative = posix.relative(root, actual.cwd)
+    if (!relative) continue
+    if (!paths.some(path => path.startsWith(`${relative}/`))) return failed('工作子目录不在已确认的文件清单内，请检查主命令和启动前步骤。')
+    directories.add(relative)
+  }
+  return { ok: true, directories: [...directories] }
+}
+
 // 运行路径由启动时指定(配置的 options.cwd):目标不带目录。容器项目目录不能与日志区或自定义卷冲突
 // (那会是挂载源,不是工作目录)。
-function destinationOf(target, cwd) {
+export function destinationOf(target, cwd) {
   const server = target?.server
   if (!remote(target) || !server) return null
   // 别名可能在已确认范围之外改指另一台已知主机，不能据其名称复用上传授权。
@@ -36,7 +54,7 @@ export function createProjectMappings(dataDir) {
   const pathOf = (workspace, target) => join(folder, `${keyOf(workspace, target)}.json`)
   const revisionOf = (workspace, target, cwd, paths) => {
     const { name, ...connection } = target.server
-    return hash([keyOf(workspace, target), target.type, connection, cwd ?? null, target.image, paths])
+    return hash([keyOf(workspace, target), target.type, connection, cwd ?? '', target.image, paths])
   }
 
   // 读取时给了 cwd 就核对这次启动的路径是否仍匹配已确认的清单;编辑器按目标列清单时不带 cwd,只看是否已确认。
@@ -53,7 +71,7 @@ export function createProjectMappings(dataDir) {
     return { invalid: true }
   }
 
-  async function edit(settings, { workspace, targetId, action, paths, revision, cwd }) {
+  async function edit(settings, { workspace, targetId, action, paths, revision, cwd = '', stepCwds = [] }) {
     const resolved = resolveTarget(settings, targetId)
     const target = resolved.target
     if (!workspace || !resolved.ok || !remote(target)) return failed('请先选择可用的远程环境。')
@@ -69,6 +87,8 @@ export function createProjectMappings(dataDir) {
     try { snapshot = await projectSnapshot(workspace, paths) }
     catch (error) { return failed(error.message) }
     const approved = snapshot.files.map(file => file.path)
+    const checked = uploadDirectories(target, approved, cwd, stepCwds)
+    if (!checked.ok) return checked
     const current = revisionOf(workspace, target, cwd, approved)
     if (action === 'preview') return { ok: true, paths: approved, bytes: snapshot.bytes, destination, revision: current }
     if (revision !== current) return failed(invalid)
@@ -94,18 +114,8 @@ export function createProjectMappings(dataDir) {
       if (!mapping) continue
       if (mapping.invalid) return failed(invalid)
       if (stages.some(stage => stage.target.targetId !== item.targetId)) return failed('本地文件交付要求启动前步骤和主命令使用同一运行环境。')
-      const directories = new Set()
-      const root = rootOverride ?? projectRootOf(item, launchCwd)
-      for (const [index, { cwd }] of stages.entries()) {
-        const actual = executionPaths(item, '', cwd, root)
-        // 主命令的绝对路径就是项目根;启动前步骤只能用项目内相对目录或 ${workspaceFolder}
-        if (!actual || (index > 0 && typeof cwd === 'string' && cwd.startsWith('/'))) return failed('上传时请使用项目内相对工作目录或 ${workspaceFolder}。')
-        const relative = posix.relative(root, actual.cwd)
-        if (relative === '..' || relative.startsWith('../')) return failed('工作目录不能超出项目副本。')
-        if (relative && !mapping.paths.some(path => path.startsWith(`${relative}/`))) return failed('工作子目录不在已确认的文件清单内，请检查主命令和启动前步骤。')
-        if (relative) directories.add(relative)
-      }
-      return { ok: true, mapping, directories: [...directories] }
+      const checked = uploadDirectories(item, mapping.paths, launchCwd, steps.map(step => step.cwd), rootOverride)
+      return checked.ok ? { ...checked, mapping } : checked
     }
     return { ok: true, mapping: null }
   }

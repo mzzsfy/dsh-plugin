@@ -25,13 +25,15 @@ export function resolveProbeCall(llm, provider, model) {
     provider,
     model,
     api: modelInfoOf(llm, provider, model)?.api,
-    streamSimple: async (options) => {
+    streamSimple: async (options, onSend) => {
+      options?.signal?.throwIfAborted()
       // 识别请求的思考等级强制覆盖:不看模型目录声明是否支持,直接给模型一份
       // thinkingLevelMap 克隆——off 映射到 none(宿主对 off 会不传字段,上游默认思考),
       // 其他等级按原值下发。
       if (options?.reasoningEffort !== undefined) {
-        const forcedStream = await streamWithForcedEffort(adapter, options, provider, model)
+        const forcedStream = await streamWithForcedEffort(adapter, options, provider, model, onSend)
         if (forcedStream !== null) return forcedStream
+        options.signal?.throwIfAborted()
       }
       if (typeof llm.prepareCall === 'function') {
         // 宿主 prepareCall 的 stream(options) 要求 options 与解析后的 config 严格相等;
@@ -44,12 +46,17 @@ export function resolveProbeCall(llm, provider, model) {
           reasoningEffort: options?.reasoningEffort,
         })
         const dispatchOptions = { ...options, ...call.config, provider, model }
+        options?.signal?.throwIfAborted()
+        onSend?.()
         return call.stream(dispatchOptions)
       }
       if (typeof adapter.prepareCall === 'function') {
         const call = await adapter.prepareCall(provider, model)
+        options?.signal?.throwIfAborted()
+        onSend?.()
         return call.stream({ ...options, provider, model })
       }
+      onSend?.()
       return adapter.stream({ ...options, provider, model })
     },
   }
@@ -62,7 +69,7 @@ const FORCED_WIRE_EFFORT = { off: 'none' }
  * 用「思考等级映射到 wire 值」的模型克隆走 adapter 的 streamWithSnapshot;拿不到内部入口时返回 null,
  * 由调用方回退到宿主 prepareCall。
  */
-async function streamWithForcedEffort(adapter, options, provider, model) {
+async function streamWithForcedEffort(adapter, options, provider, model, onSend) {
   if (typeof adapter.current !== 'function' || typeof adapter.streamWithSnapshot !== 'function') return null
   const snapshot = adapter.current()
   if (snapshot?.models?.getModel === undefined) return null
@@ -87,5 +94,6 @@ async function streamWithForcedEffort(adapter, options, provider, model) {
       }
     },
   })
+  onSend?.()
   return adapter.streamWithSnapshot({ ...options, provider, model }, { ...snapshot, models: proxied })
 }

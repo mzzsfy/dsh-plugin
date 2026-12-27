@@ -14,7 +14,9 @@ import { join } from 'node:path'
 
 import { openedState, applyEdit, draftOf, payloadOfDraft, afterSave } from '../src/editor-page.js'
 import { createEditorView } from '../src/client-editor-view.js'
+import { sdkCatalog } from '../src/model/sdk-profile.js'
 import { submitSave } from '../src/client-editor.js'
+import { createWorkspaceStore } from '../src/lib/workspace.mjs'
 import { diffSnapshot, ledgerSemantics } from '../src/editor-util.js'
 import { disableAct, enableAct, installDom, loadReact, loadReactDom, settleOnce } from './helpers/real-dom.mjs'
 
@@ -232,7 +234,7 @@ test('保存：解除实例时请求带显式 sdkId 清空标记与模板解除�
     body = JSON.parse(init.body)
     return { ok: true, configId: 'cfg-a', config }
   } })
-  assert.equal(body.configuration.sdkId, '')
+  assert.equal(body.configuration.sdkId, null)
   assert.equal(body.configuration.sdkProfileId, null)
 })
 
@@ -335,6 +337,31 @@ test('渲染：只读配置仍可点击环境管理入口查看提示', async t 
   assert.ok(hint !== null)
   assert.equal(view.container.querySelectorAll('[data-role="manage-environments-hint"]').length, 1, '重复点击只保留一条提示')
   assert.match(hint.textContent, /先保存当前配置并关闭编辑器/)
+})
+
+test('同步模板：从配置类型选择，在本机填写独立源、SSH 目录和排除项，切错运行环境时有提示', async t => {
+  const state = makeState({ config: { configId: 'sync', label: '同步', command: '' } })
+  state.sdkProfiles = sdkCatalog()
+  const view = await mount()
+  t.after(view.dispose)
+  await view.render(state)
+  assert.match(view.field('sdkProfileId').querySelector('[value="rsync"]').textContent, /同步文件到远程服务器/)
+  await view.drive(view.field('sdkProfileId'), 'rsync')
+  await view.render(state)
+  assert.match(view.container.textContent, /本机.*系统 SSH.*引用/)
+  for (const [id, text] of [['source', './my api/'], ['destination', 'build-box:/srv/api/']]) {
+    await view.drive(view.field(id), text)
+    await view.render(state)
+  }
+  await view.drive(view.container.querySelector('[data-role="sdk-add-optional"]'), 'exclude')
+  await view.drive(view.field('exclude'), '*.log "local files/"')
+  const data = payloadOfDraft(state.drafts.get('sync'))
+  assert.equal(data.command, 'rsync')
+  assert.deepEqual(data.sdkValues, { source: './my api/', destination: 'build-box:/srv/api/', exclude: ['*.log', 'local files/'] })
+  assert.deepEqual(data.args.slice(-5), ['--exclude=*.log', '--exclude=local files/', '--', './my api/', 'build-box:/srv/api/'])
+  await view.drive(view.field('sdkId'), '__system:t-docker')
+  await view.render(state)
+  assert.match(view.container.textContent, /同步配置.*请选择本机/)
 })
 
 test('渲染：同类型版本切换保留已填的模板值', async () => {
@@ -450,13 +477,10 @@ test('端到端：配置 sdkId 保存后重开保留；解除实例后服务端�
     const { writeFile } = await import('node:fs/promises')
     await writeFile(join(workspace, '.vscode', 'tasks.json'), JSON.stringify({ version: '2.0.0', tasks: [] }, null, 2) + '\n', 'utf8')
     const { createConfigEditor } = await import('../src/lib/config-editor.mjs')
-    const editor = createConfigEditor({
-      workspace,
-      settings: async () => ({ ok: true, settings: { targets: [{ targetId: 't-local', type: 'local', name: '本机' }], sdks: SDKS, sdkProfiles: PROFILES } }),
-      orphanIds: () => new Set(),
-    })
+    const settings = async () => ({ ok: true, settings: { targets: [{ targetId: 't-local', type: 'local', name: '本机' }], sdks: SDKS, sdkProfiles: PROFILES } })
+    const editor = createConfigEditor({ workspace, settings, store: createWorkspaceStore({ settings }), orphanIds: () => new Set() })
     const created = await editor.saveConfiguration({
-      configuration: draftOf({ ...BASE_CONFIG, configId: undefined }),
+      configuration: payloadOfDraft(draftOf({ ...BASE_CONFIG, configId: undefined })),
       mode: 'create',
     })
     assert.equal(created.ok, true, JSON.stringify(created))
@@ -485,8 +509,9 @@ test('端到端：配置 sdkId 保存后重开保留；解除实例后服务端�
     })
     assert.equal(saved.ok, true, JSON.stringify(saved))
     assert.equal(requestBody.configuration.sdkProfileId, null)
-    assert.equal(requestBody.configuration.sdkId, '')
+    assert.equal(requestBody.configuration.sdkId, null)
     const afterClear = (await editor.openEditor()).configs.find((item) => item.configId === configId)
+    assert.equal('sdkId' in afterClear, false)
     assert.equal('sdkProfileId' in afterClear, false, '解除后模板清空')
   })
 })

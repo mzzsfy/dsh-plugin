@@ -20,8 +20,6 @@ import { join } from 'node:path'
 import { WS_A, SESSION_A, loadPlugin } from './helpers/panel-harness.mjs'
 import { createWorkspaceStore } from '../src/lib/workspace.mjs'
 
-const MIGRATED = { sourceFingerprint: null, completedAt: '2026-01-01T00:00:00.000Z', globalIds: [] }
-
 const SUPPLEMENT_NAME = 'dsh-tasks.json'
 const TASKS_NAME = 'tasks.json'
 
@@ -29,7 +27,6 @@ const TASKS_NAME = 'tasks.json'
 const ledgerWith = (configs, groups = [{ name: '服务', collapsed: false, lastOrder: null, createdSeq: 0 }]) => ({
   version: 1,
   txn: { seq: 3, state: 'committed', tasksDigest: 'd', configsDigest: 'd' },
-  migration: MIGRATED,
   retiredIds: [],
   groups,
   configs,

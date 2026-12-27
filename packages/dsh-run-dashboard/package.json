@@ -1,7 +1,7 @@
 {
   "name": "@mzzsfy/dsh-run-dashboard",
   "description": "运行看板:管理工作区运行配置、执行目标与 SDK,支持启动前构建、启停/重启服务、一次性命令、实时日志与历史搜索;配置即 VS Code 任务,Agent 通过 runner_run/runner_config 操作",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "main": "src/index.js",
   "exports": {
@@ -15,7 +15,10 @@
     },
     "hostMin": "0.2.2-rc.1",
     "client": {
-      "platform": "web"
+      "platform": "web",
+      "external": [
+        "@mzzsfy/dsh-common-tools/client"
+      ]
     },
     "compatibility": {
       "dshReleases": {
@@ -25,13 +28,14 @@
   },
   "scripts": {
     "pretest": "node scripts/build-client.mjs --check",
-    "test": "node --max-old-space-size=256 --test-concurrency=3 --test \"test/*.test.mjs\"",
+    "test": "node --max-old-space-size=256 --test-concurrency=6 --test \"test/*.test.mjs\"",
     "build:client": "node scripts/build-client.mjs",
     "check:client": "node scripts/build-client.mjs --check",
     "test:containers": "node scripts/test-containers.mjs",
     "test:toolchains": "node scripts/test-sdk-toolchains.mjs"
   },
   "dependencies": {
+    "@mzzsfy/dsh-common-tools": "^0.5.0",
     "ssh2": "^1.17.0"
   },
   "devDependencies": {

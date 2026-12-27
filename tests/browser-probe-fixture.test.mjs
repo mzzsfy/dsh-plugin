@@ -2,30 +2,22 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
-import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { judgeProbeText } from '../scripts/compat/compat-judges.mjs'
+import { browserSkip } from './probe-browser-support.mjs'
 
 /**
  * browser-probe fixture 实测(渲染门槛的探针的探针):本地 fixture 页三变体,
  * spawn 真 browser-probe 断言——默认绿 / 横幅红 / 空白红。锁 M4(WORKSPACE_TEXT 恒真)
  * 与 M5(FAIL_BANNER 漂移):任一常量变坏,三变体判定必然翻转,此处先红。
  * 判定本体走 compat-judges.judgeProbeText 同源(串在 compat-criteria.mjs 单点)。
- * 浏览器不可用环境(CI 未装 playwright chromium)显式跳过。
+ * 没有可用浏览器时显式跳过。
  */
 
 const repo = join(import.meta.dirname, '..')
 const fixturePath = join(repo, 'scripts', 'compat', 'test-fixture', 'index.html')
-
-let browserReady = false
-try {
-  const playwright = await import('playwright')
-  browserReady = existsSync(playwright.chromium.executablePath())
-} catch {
-  browserReady = false
-}
-const browserSkip = { skip: browserReady ? false : '浏览器不可用(未安装 playwright chromium),渲染门槛自测跳过' }
 
 function startFixtureServer(t) {
   const html = readFileSync(fixturePath, 'utf8')

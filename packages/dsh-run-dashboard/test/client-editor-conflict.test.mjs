@@ -9,8 +9,8 @@ import assert from './helpers/dom-assert.mjs'
 
 import { enableAct, installDom, loadReact, loadReactDom, settleOnce } from './helpers/real-dom.mjs'
 import { createEditorView } from '../src/client-editor-view.js'
-import { SAVE_ACTION, openedState, afterOverwriteChoice } from '../src/editor-page.js'
-import { applySaveFailure, bannerOf, recheckBeforeOverwrite } from '../src/client-editor.js'
+import { SAVE_ACTION, openedState } from '../src/editor-page.js'
+import { applySaveFailure, applyOverwriteConflict, bannerOf, reviewConflictForOverwrite, submitOverwrite } from '../src/client-editor.js'
 
 let shared = null
 let root = null
@@ -106,28 +106,17 @@ const conflictFailure = () => ({
 test('冲突轮次:第一次冲突给两个出口,选一次覆盖后再冲突只剩重新加载', async () => {
   const view = await mountEditor()
   try {
-    // 第一次冲突:轮次 0 → 出口是 reload + overwrite
-    let state = stateOf({
-      banner: { kind: 'conflict', actions: ['reload', 'overwrite'] },
-      saveError: conflictFailure(),
+    const { state } = await reviewConflictForOverwrite({
+      state: stateOf({ saveError: conflictFailure() }), action: SAVE_ACTION.UPDATE,
+      request: async () => ({ ok: true, changed: true, ledger: { configs: [] }, tasks: [] }),
     })
     assert.deepEqual(bannerOf(state).actions, ['reload', 'overwrite'], '第一次冲突两个出口都给')
     await view.render(state)
     assert.deepEqual(view.els('.rd-editor__banner-action').map((node) => node.getAttribute('data-action')), ['reload', 'overwrite'])
 
-    // 用户选「覆盖」:记一轮(与 editor-page.afterOverwriteChoice 同一口径)
-    const next = afterOverwriteChoice(state)
-    state = { ...state, conflict: next.conflict }
-    assert.equal(state.conflict.rounds, 1, '选一次覆盖算一轮')
-    // 这一次覆盖又撞上外部修改:横幅出口按轮次重算,仍是两个
-    assert.deepEqual(bannerOf(state).actions, ['reload', 'overwrite'])
-
-    // 再选一次覆盖:轮次到上限,下一次冲突只给重新加载
-    const again = afterOverwriteChoice(state)
-    state = { ...state, conflict: again.conflict }
-    assert.equal(state.conflict.rounds, 2, '连续两次冲突')
-    assert.deepEqual(bannerOf(state).actions, ['reload'], '之后只给重新加载')
-    await view.render(state)
+    const again = applyOverwriteConflict(state, conflictFailure())
+    assert.deepEqual(bannerOf(again).actions, ['reload'], '之后只给重新加载')
+    await view.render(again)
     assert.deepEqual(view.els('.rd-editor__banner-action').map((node) => node.getAttribute('data-action')), ['reload'])
     assert.equal(view.els('.rd-editor__banner-action').some((node) => node.getAttribute('data-action') === 'overwrite'), false, '覆盖出口消失')
   } finally {
@@ -194,32 +183,32 @@ test('保存失败状态机:撞名被拦下时轮次清零,冲突时轮次保留
   assert.equal(kept.conflict.rounds, 1, '冲突时轮次保留')
 })
 
-test('覆盖基准:选择覆盖那一刻重读磁盘,变化算一轮', async () => {
+test('覆盖基准:复核只供同一草稿显式覆盖，保留原编辑基准和认领任务名', async () => {
   const requestWith = (recheck) => async (path) => {
     assert.equal(path, '/editor/recheck', '覆盖前先重读磁盘')
     return recheck
   }
-  const base = stateOf({ conflict: { rounds: 1 } })
-  // 磁盘那一刻有变化:记一轮,并换了新基准
-  const changed = await recheckBeforeOverwrite({
-    state: base,
-    request: requestWith({ ok: true, changed: true, ledger: { version: 1 }, tasks: [] }),
+  const original = stateOf({ saveError: conflictFailure(), base: { ledger: { configs: [] }, tasks: [] } })
+  const reviewed = { ledger: { version: 1, configs: [] }, tasks: [{ label: 'B' }], managedTaskLabels: ['B'] }
+  const changed = await reviewConflictForOverwrite({
+    state: original, action: SAVE_ACTION.UPDATE,
+    request: requestWith({ ok: true, changed: true, ...reviewed, revision: 4 }),
   })
   assert.equal(changed.ok, true)
-  assert.equal(changed.state.conflict.rounds, 2, '变化记一轮')
-  assert.deepEqual(changed.state.base, { ledger: { version: 1 }, tasks: [] }, '基准换成此刻读到的')
-  assert.equal(changed.state.saveError, null, '重读成功不再挂旧横幅')
-
-  // 磁盘那一刻没有变化:不虚记一轮
-  const same = await recheckBeforeOverwrite({
-    state: base,
-    request: requestWith({ ok: true, changed: false, ledger: {}, tasks: [] }),
-  })
-  assert.equal(same.state.conflict.rounds, 1, '没有变化不改轮次')
+  assert.deepEqual(changed.state.base, original.base)
+  assert.equal(changed.state.revision, original.revision)
+  const writes = []
+  const request = async (path, init) => { writes.push([path, JSON.parse(init.body)]); return { ok: true } }
+  await submitOverwrite({ state: { ...changed.state, selectedId: 'other' }, request })
+  assert.equal(writes.length, 0)
+  await submitOverwrite({ state: changed.state, request })
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0][0], '/editor/save')
+  assert.deepEqual(writes[0][1].base, reviewed)
 
   // 重读失败:不进入覆盖
-  const failed = await recheckBeforeOverwrite({
-    state: base,
+  const failed = await reviewConflictForOverwrite({
+    state: original, action: SAVE_ACTION.UPDATE,
     request: requestWith({ ok: false, code: 'config/corrupted', reason: 'tasks-changed' }),
   })
   assert.equal(failed.ok, false)

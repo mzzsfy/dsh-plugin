@@ -353,7 +353,7 @@ test('扩写配置路由:默认开启,开关/提示词/模型可写', async () =
     await handler(makeRequest('GET'), config)
     assert.equal(config.status, 200)
     assert.deepEqual(config.body, {
-      enabled: true, buttonEnabled: true, prompt: DEFAULT_EXPAND_PROMPT, provider: '', model: '',
+      enabled: true, buttonEnabled: true, autoSendEnabled: true, prompt: DEFAULT_EXPAND_PROMPT, provider: '', model: '',
     })
 
     const updated = makeResponse()
@@ -365,7 +365,7 @@ test('扩写配置路由:默认开启,开关/提示词/模型可写', async () =
     }), updated)
     assert.equal(updated.status, 200)
     assert.deepEqual(updated.body, {
-      enabled: true, buttonEnabled: true, prompt: '自定义系统提示词', provider: 'prov', model: 'model-x',
+      enabled: true, buttonEnabled: true, autoSendEnabled: true, prompt: '自定义系统提示词', provider: 'prov', model: 'model-x',
     })
     assert.equal(harness.settingsState.value.expandEnabled, true)
     assert.equal(harness.settingsState.value.expandPrompt, '自定义系统提示词')
@@ -759,6 +759,117 @@ test('扩写模型信息:拒绝非 GET、子会话与不存在的会话', async 
   }
 })
 
+async function post(harness, route, body) {
+  const response = makeResponse()
+  await harness.routes.get('/api/context/' + route)(makeRequest('POST', body), response)
+  return response
+}
+
+const deliveryDelay = hostIndex.EXPAND_AUTO_SEND_DELAY_MS + hostIndex.EXPAND_AUTO_SEND_GRACE_MS
+const expansion = { sessionId: 's1', original: '原文', jobId: 'job-prepare-001', hostAutoSend: true }
+
+test('EXP-01 关闭立即撤销已有任务，重启后不接受旧客户端授权，再开启不追发', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const sent = []
+  const settingsValue = { expandProvider: 'prov', expandModel: 'model', expandButtonEnabled: false }
+  const create = config => makeCtx({
+    settingsValue: config, llm: successLlm([]),
+    sessionController: { prompt: async request => { sent.push(request); return { accepted: true } } },
+  })
+  const first = create(settingsValue)
+  t.after(first.dispose)
+  await post(first, 'expand', expansion)
+  const off = await post(first, 'expand-config', { autoSendEnabled: false })
+  assert.equal(off.status, 200)
+  assert.equal(off.body.autoSendEnabled, false)
+  assert.deepEqual(first.settingsState.value, { ...settingsValue, expandAutoSendEnabled: false })
+  t.mock.timers.tick(deliveryDelay)
+  assert.deepEqual(sent, [])
+  const second = create(first.settingsState.value)
+  t.after(second.dispose)
+  await post(second, 'expand', expansion)
+  const claim = await post(second, 'expand-auto-send/claim', expansion)
+  assert.equal(claim.body.owner, 'none', '旧页面仍开启时不得认领')
+  const on = await post(second, 'expand-config', { autoSendEnabled: true })
+  assert.equal(on.body.autoSendEnabled, true)
+  await post(second, 'expand', { ...expansion, jobId: 'next-job' })
+  t.mock.timers.tick(deliveryDelay)
+  assert.deepEqual(sent.map(item => item.requestId), ['context-expand-auto-send:next-job'])
+})
+
+test('EXP-01 保存失败也先取消本次；错误不冒充已保存', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const sent = []
+  const harness = makeCtx({
+    settingsValue: { expandProvider: 'prov', expandModel: 'model' }, llm: successLlm([]),
+    sessionController: { prompt: async request => { sent.push(request); return { accepted: true } } },
+  })
+  t.after(harness.dispose)
+  await post(harness, 'expand', expansion)
+  Object.freeze(harness.settingsState)
+  const off = await post(harness, 'expand-config', { autoSendEnabled: false })
+  assert.equal(off.status, 400)
+  t.mock.timers.tick(deliveryDelay)
+  assert.deepEqual(sent, [])
+})
+
+test('EXP-05 扩写只在缺来源时按旧字段判断子代理', async t => {
+  const calls = []
+  const harness = makeCtx({
+    headers: [
+      { id: 'main', origin: 'user', parentSession: 'root', delegationDepth: 1 },
+      { id: 'fork', parentSession: 'root' },
+      { id: 'child', parentSession: 'root', delegationDepth: 1 },
+    ],
+    settingsValue: { expandProvider: 'prov', expandModel: 'model' }, llm: successLlm(calls),
+  })
+  t.after(harness.dispose)
+  for (const sessionId of ['fork', 'child', 'main']) {
+    const result = await post(harness, 'expand', { sessionId, original: '原文' })
+    if (sessionId === 'child') assert.match(result.body.error, /子会话/)
+    else assert.equal(result.status, 200, sessionId)
+  }
+  assert.equal(calls.filter(call => call.purpose === 'prompt-expand').length, 2)
+})
+
+for (const action of ['停止', '仅撤销代发', '重接', '卸载']) {
+  test('EXP-02 准备期间' + action + '，迟到的准备结果不得重复生成或越权提交', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const ready = Promise.withResolvers()
+    const entered = Promise.withResolvers()
+    const calls = []
+    const sent = []
+    const harness = makeCtx({
+      settingsValue: { expandProvider: 'prov', expandModel: 'model' },
+      llm: { async prepareCall(config) {
+        entered.resolve()
+        await ready.promise
+        return successLlm(calls).prepareCall(config)
+      } },
+      sessionController: { prompt: async request => { sent.push(request); return { accepted: true } } },
+    })
+    t.after(harness.dispose)
+    const first = post(harness, 'expand', expansion)
+    await entered.promise
+    let second
+    if (action === '停止') await post(harness, 'expand-cancel', expansion)
+    if (action === '仅撤销代发') await post(harness, 'expand-auto-send/cancel', expansion)
+    if (action === '卸载') harness.dispose()
+    if (action === '重接') {
+      second = post(harness, 'expand', expansion)
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    ready.resolve()
+    const result = (await first).events().at(-1)
+    if (second) assert.deepEqual((await second).events().at(-1), result)
+    t.mock.timers.tick(deliveryDelay)
+    assert.equal(sent.length, action === '重接' ? 1 : 0)
+    const stopped = action === '停止' || action === '卸载'
+    assert.equal(calls.filter(call => call.purpose === 'prompt-expand').length, stopped ? 0 : 1)
+    assert.equal(result.type, stopped ? 'stopped' : 'done')
+  })
+}
+
 test('扩写自动发送:页面未认领时宿主在倒计时后提交结果并补齐引用文本', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const jobId = 'job-auto-send-0001'
@@ -848,7 +959,7 @@ test('扩写自动发送:客户端到期认领后宿主取消自己的提交', a
   }
 })
 
-test('扩写自动发送:提交已开始时取消会中止等待中的提交', async (t) => {
+test('EXP-07 提交已开始时中止不等于撤销成功，历史尚未可见也不能再次认领', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const jobId = 'job-auto-cancel-sending-001'
   let promptSignal = null
@@ -881,10 +992,46 @@ test('扩写自动发送:提交已开始时取消会中止等待中的提交', a
       cancel,
     )
     assert.equal(cancel.status, 200)
-    assert.deepEqual(cancel.body, { ok: true, state: 'canceled' })
     assert.equal(promptAborted, true, '取消必须中止等待中的宿主提交')
+    assert.equal(cancel.body.state, 'unknown')
+    for (const mode of [{ peek: true }, { manual: true, clientId: 'first-page' }, {}]) {
+      const claim = await post(harness, 'expand-auto-send/claim', { jobId, sessionId: 's1', ...mode })
+      assert.deepEqual(claim.body, { owner: 'none', state: 'unknown' })
+    }
   } finally {
     harness.dispose()
+  }
+})
+
+for (const mode of ['倒计时中', '已取消', '关闭偏好']) {
+  test('EXP-09 ' + mode + '只给同页独占手发与重试资格，另一页和宿主不能提交', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const sent = []
+    const harness = makeCtx({
+      settingsValue: { expandProvider: 'prov', expandModel: 'model', expandAutoSendEnabled: mode !== '关闭偏好' },
+      llm: successLlm([]), sessionController: { prompt: async request => { sent.push(request); return { accepted: true } } },
+    })
+    t.after(harness.dispose)
+    await post(harness, 'expand', { ...expansion, hostAutoSend: mode !== '关闭偏好' })
+    if (mode === '已取消') await post(harness, 'expand-auto-send/cancel', expansion)
+    const claim = (clientId, manual = true) => post(harness, 'expand-auto-send/claim', { ...expansion, clientId, manual })
+    const pages = ['first-page', 'second-page']
+    const replies = await Promise.all(pages.map(page => claim(page)))
+    const winners = pages.filter((_, index) => replies[index].body.owner === 'client')
+    assert.equal(winners.length, 1)
+    assert.equal((await claim(winners[0])).body.owner, 'client', '原页同步失败可重试')
+    assert.equal((await claim('third-page', false)).body.owner, 'none')
+    t.mock.timers.tick(deliveryDelay)
+    assert.deepEqual(sent, [])
+  })
+}
+
+test('EXP-09 宿主任务丢失且未找到代发记录不代表其他页面没提交', async t => {
+  const harness = makeCtx({})
+  t.after(harness.dispose)
+  for (const manual of [true, false]) {
+    const reply = await post(harness, 'expand-auto-send/claim', { ...expansion, manual, clientId: 'first-page' })
+    assert.equal(reply.body.owner, 'none')
   }
 })
 

@@ -66,7 +66,10 @@ async function mountSdkSettings(t, service) {
     makeDefault: name => click(dom.document.querySelector(`button[aria-label="将 ${name} 设为默认"]`)),
     async remove(name, targetName) {
       await click(dom.document.querySelector(`button[aria-label="删除 SDK ${name}"]`))
-      assert.deepEqual([...field('delete-confirm').querySelectorAll('li')].map(node => node.textContent), [targetName])
+      const dialog = field('delete-confirm')
+      assert.ok(dialog && !dialog.closest('[hidden]'))
+      assert.match(dialog.textContent, /未打开的工作区/)
+      assert.deepEqual([...dialog.querySelectorAll('li')].map(node => node.textContent), targetName ? [targetName] : [])
       await click(field('delete-force'))
     },
   }
@@ -78,10 +81,11 @@ test('ACC-TARGET-12：设置页删除后手动新增同名同路径 SDK，自动
   const workspace = join(dir, 'workspace')
   const binDir = join(dir, 'bin')
   const settingsStore = createSettingsStore({ dataDir })
-  const workspaceStore = createWorkspaceStore({ dataDir, settingsStore })
+  const workspaceStore = createWorkspaceStore({ settingsStore })
   const service = createService({
     dataDir, settingsStore, workspaceStore,
     loadWorkspace: ws => workspaceStore.read(ws),
+    inspectEnvironment: async () => ({ stdout: '' }),
     spawnProcess: () => assert.fail('失效绑定不得拉起进程'),
   })
   t.after(async () => {
@@ -132,7 +136,6 @@ test('ACC-TARGET-12：设置页删除后手动新增同名同路径 SDK，自动
   await view.remove(name, targetName)
   const deleted = await settings()
   assert.deepEqual(deleted.sdks, [])
-  assert.ok(deleted.retiredGlobalIds.includes(oldId))
   await checkBindings('sdk-unavailable')
 
   const newId = await view.add(name, binDir)
@@ -144,8 +147,6 @@ test('ACC-TARGET-12：设置页删除后手动新增同名同路径 SDK，自动
   const recreated = await settings()
   assert.deepEqual(recreated.sdks.map(item => item.sdkId), [newId])
   assert.equal(recreated.sdks[0].isDefault, true)
-  assert.ok(recreated.retiredGlobalIds.includes(oldId))
-  assert.equal(recreated.retiredGlobalIds.includes(newId), false)
   assert.equal(recreated.targets.find(item => item.targetId === targetId).sdkId, oldId)
   const { items } = await service.runAction('sdks', {}, {})
   assert.equal(items[0].id, newId)
@@ -156,4 +157,6 @@ test('ACC-TARGET-12：设置页删除后手动新增同名同路径 SDK，自动
     assert.deepEqual(result, { ok: false, code: 'target/unavailable', reason: 'sdk-unavailable' })
   }
   assert.deepEqual((await service.runAction('list', {}, {})).runs, [])
+  await view.remove(name)
+  assert.deepEqual((await settings()).sdks, [])
 })

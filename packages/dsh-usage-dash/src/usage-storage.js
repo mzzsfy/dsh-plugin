@@ -114,6 +114,10 @@ export class DayShardedTable {
     this.shards = new Map()
     /** @type {Set<string>} 本次会话里被改动的分片 */
     this.dirty = new Set()
+    /** @type {Map<string, number>} 分片写代次:flush 落盘期间的新写入不能被一并清脏 */
+    this.versions = new Map()
+    /** @type {Map<string, Set<string>>} 目标块 → 已并入、待块落盘成功后删除的源日分片 */
+    this.pendingDayCleanup = new Map()
   }
 
   get size() {
@@ -124,10 +128,27 @@ export class DayShardedTable {
 
   /** 全量载入:每个分片文件一次读。 */
   async load() {
-    for (const file of await listFiles(this.dir)) {
+    const entries = []
+    for (const file of (await listFiles(this.dir)).sort()) {
       const shard = file.slice(0, -'.json'.length)
       const rows = await readJson(join(this.dir, file), {})
-      this.shards.set(shard, new Map(Object.entries(rows)))
+      entries.push({ shard, rows: Object.entries(rows) })
+    }
+    // 目标块先占位:合并已落盘但源日文件尚未删除时会同时存在两份,只认块里的行
+    entries.sort((a, b) => Number(a.shard.startsWith(DAY_SHARD_PREFIX)) - Number(b.shard.startsWith(DAY_SHARD_PREFIX)))
+    const owners = new Set()
+    for (const { shard, rows } of entries) {
+      const map = new Map()
+      for (const [key, row] of rows) {
+        if (owners.has(key)) continue
+        owners.add(key)
+        map.set(key, row)
+      }
+      if (map.size > 0) this.shards.set(shard, map)
+      else if (shard.startsWith(DAY_SHARD_PREFIX)) {
+        // 源日文件里的行都已由目标块承载,残留文件可安全回收
+        await rm(join(this.dir, `${shard}.json`), { force: true }).catch(() => {})
+      }
     }
     this.dirty.clear()
     return this
@@ -183,7 +204,7 @@ export class DayShardedTable {
       this.shards.set(shard, rows)
     }
     rows.set(key, value)
-    this.dirty.add(shard)
+    this.#markDirty(shard)
   }
 
   /** 删除一行。 */
@@ -192,7 +213,7 @@ export class DayShardedTable {
     const rows = this.shards.get(shard)
     if (rows === undefined || !rows.has(key)) return false
     rows.delete(key)
-    this.dirty.add(shard)
+    this.#markDirty(shard)
     return true
   }
 
@@ -203,22 +224,37 @@ export class DayShardedTable {
     return removed
   }
 
-  /** 把脏分片各写一次;空分片直接删文件。 */
+  #markDirty(shard) {
+    this.dirty.add(shard)
+    this.versions.set(shard, (this.versions.get(shard) ?? 0) + 1)
+  }
+
+  /** 把脏分片各写一次;空分片直接删文件。失败的分片保留脏标记,下轮重试。 */
   async flush() {
     // 先归并已结束的日文件,再取脏表:归并会新增脏块,顺序反了就漏写
     await this.#closeFinishedDays()
     const pending = [...this.dirty]
-    this.dirty.clear()
+    const failures = []
     for (const shard of pending) {
       const rows = this.shards.get(shard)
       const path = join(this.dir, `${shard}.json`)
-      if (rows === undefined || rows.size === 0) {
-        this.shards.delete(shard)
-        await rm(path, { force: true })
-        continue
+      const version = this.versions.get(shard) ?? 0
+      try {
+        if (rows === undefined || rows.size === 0) {
+          await rm(path, { force: true })
+          if ((this.versions.get(shard) ?? 0) === version) this.shards.delete(shard)
+        } else {
+          await writeJson(path, Object.fromEntries(rows))
+        }
+        // 本代次之后没有新写入才清脏;否则留给下轮,避免 flush 期间的新数据丢标记
+        if ((this.versions.get(shard) ?? 0) === version) this.dirty.delete(shard)
+      } catch (error) {
+        failures.push(error)
       }
-      await writeJson(path, Object.fromEntries(rows))
     }
+    await this.#removeMergedDayFiles()
+    if (failures.length === 1) throw failures[0]
+    if (failures.length > 1) throw new AggregateError(failures, `${this.name} flush failed`)
   }
 
   /**
@@ -245,13 +281,27 @@ export class DayShardedTable {
       for (const [key, row] of rows) target.set(key, row)
       this.shards.delete(shard)
       this.dirty.delete(shard)
-      this.dirty.add(block)
-      // 日文件已并走:删文件,失败也继续(下次启动重试)
-      try {
-        await rm(join(this.dir, `${shard}.json`), { force: true })
-      } catch {
-        this.closedDays.add(shard)
+      this.#markDirty(block)
+      const waiting = this.pendingDayCleanup.get(block)
+      if (waiting === undefined) this.pendingDayCleanup.set(block, new Set([shard]))
+      else waiting.add(shard)
+    }
+  }
+
+  // 目标块已成功落盘(当前不再有未落盘改动)后才删源日文件,失败留下轮重试;
+  // 崩溃在两步之间时 load 的去重负责不双计
+  async #removeMergedDayFiles() {
+    for (const [block, days] of [...this.pendingDayCleanup]) {
+      if (this.dirty.has(block)) continue
+      for (const day of [...days]) {
+        try {
+          await rm(join(this.dir, `${day}.json`), { force: true })
+          days.delete(day)
+        } catch {
+          this.closedDays?.add(day)
+        }
       }
+      if (days.size === 0) this.pendingDayCleanup.delete(block)
     }
   }
 

@@ -28,6 +28,11 @@ test('history:落盘摘要带出,面板快照可见', () => {
   assert.equal(summary.history, '探测失败:无法连接目标,未能确认')
 })
 
+test('history:面板加载已有未确认记录，合并同一探测原因、保留其他诊断', () => {
+  const record = { state: 'stop-unconfirmed-live', history: '旧提示;无法连接目标，未能确认;探测失败:无法连接目标，未能确认;探测失败:probe-timeout' }
+  assert.equal(recordSummary(record, { logPath: '/l' }).history, '旧提示;无法连接目标，未能确认;探测失败:probe-timeout')
+})
+
 // 临时工作区 + 真实 service
 const withService = async (fn) => {
   const { createService } = await import('../src/lib/service.mjs')

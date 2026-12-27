@@ -12,12 +12,10 @@ export const END_NOTICE_KEEP = 3
 export const END_NOTICE_MORE_TEXT = (count) => `还有 ${count} 条已结束`
 export const END_NOTICE_LESS_TEXT = '收起'
 
-// 这四种异常态期间不给结束提示:三种屏上本来就没有正常配置行,一种是记录事件收不到
+// 配置或记录不可读时不发结束提示。
 export const END_NOTICE_BLOCKED_ANOMALIES = Object.freeze([
   ANOMALY.STORE_CORRUPTED,
   ANOMALY.CONFIG_CORRUPTED,
-  ANOMALY.MIGRATION_FAILED,
-  ANOMALY.MIGRATION_COLLISION,
 ])
 
 const RESULT_LABEL = Object.freeze({
@@ -52,8 +50,8 @@ export function endNoticeOf({ before, after, config, showHidden = false, anomaly
   if (before === null) return null
   if (before.workspace !== loadedPath) return null
   if (isConfirmedTerminal(before.state) === true) return null
-  const wasVisible = configRowVisibility({ record: before, config, showHidden, anomaly }).show
-  const nowVisible = configRowVisibility({ record: after, config, showHidden, anomaly }).show
+  const wasVisible = configRowVisibility({ record: before, config, showHidden }).show
+  const nowVisible = configRowVisibility({ record: after, config, showHidden }).show
   if (wasVisible !== true || nowVisible !== false) return null
   const label = config?.label ?? after.configLabel ?? after.configId ?? after.runId
   return {

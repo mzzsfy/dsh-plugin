@@ -10,7 +10,6 @@ import { createWorkspaceStore } from '../src/lib/workspace.mjs'
 
 // ACC-STORE-73：真实临时工作区，仅读写本用例生成的两个工作区文件。
 // 判据：缺失可直接补 seq 1；倒退只按本 store 上次提交的 seq 比较。
-const migration = { sourceFingerprint: null, completedAt: '2026-01-01T00:00:00.000Z', globalIds: [] }
 const row = {
   configId: 'svc',
   label: '服务',
@@ -20,7 +19,7 @@ const row = {
 const task = { label: '服务', type: 'process', command: 'node', args: ['server.js'], options: {} }
 const tasks = (list) => `${JSON.stringify({ version: '2.0.0', tasks: list }, null, 2)}\n`
 const supplement = (txn) => {
-  const value = { version: 1, migration, retiredIds: [], configs: [row] }
+  const value = { version: 1, retiredIds: [], configs: [row] }
   if (txn !== undefined) value.txn = txn
   return `${JSON.stringify(value, null, 2)}\n`
 }

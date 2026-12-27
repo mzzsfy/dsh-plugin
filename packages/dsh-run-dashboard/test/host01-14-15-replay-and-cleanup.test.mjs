@@ -109,7 +109,7 @@ test('ACC-HOST-15 cleanup 记录复用时 start 返回的 runSeq 是旧值', asy
   const started = await service.start({ configId: 'c-host15', workspace })
   assert.equal(started.ok, true, JSON.stringify(started))
   assert.equal(started.runSeq, 2, 'cleanup 复用返回的 runSeq 是旧值(2)')
-  assert.equal(started.runId, 'r-cleanup', '复用同一条记录')
+  assert.notEqual(started.runId, 'r-cleanup')
 })
 
 test('ACC-HOST-14 准备中取消的终结帧不带实例标识键', async (t) => {

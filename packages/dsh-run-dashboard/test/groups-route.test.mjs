@@ -172,12 +172,12 @@ test('SSH 密码通过宿主凭据保存，HTTP 与配置没有明文，删除�
   }, credentials)
 })
 
-test('内置 Node.js：只选实例就能校验字段、保存、重开和投影任务，内置目录不写入设置', async () => {
+test('内置 Node.js：显式模板校验字段、保存、重开和投影任务，内置目录不写入设置', async () => {
   await withRoutes(async ({ base, dataDir, workspaces }) => {
     const post = async (path, body) => (await call(base, path, { method: 'POST', body })).body
     const sdk = { sdkId: 'node-local', type: 'node', name: '本机 Node', binDir: dirname(process.execPath) }
     assert.ok((await post('/sdks', { sdk })).ok)
-    const configuration = { label: 'Node 服务', sdkId: sdk.sdkId }
+    const configuration = { label: 'Node 服务', sdkId: sdk.sdkId, sdkProfileId: 'node' }
     const create = () => post('/editor/save', { mode: 'create', configuration })
     assert.equal((await create()).parameter, 'sdkValues.entry')
     configuration.sdkValues = { entry: 'my app.js', interpreterArgs: ['--no-warnings'], programArgs: ['a b', '', '&'] }
@@ -209,13 +209,14 @@ test('动态类型：编辑器保存和重开保留字段，任务投影只包�
     assert.equal(task.command, 'tool')
     assert.deepEqual(task.args, [sdkValues.entry, ...sdkValues.args])
     assert.equal('sdkProfileId' in task || 'sdkValues' in task, false)
-    const read = async () => (await call(base, '/editor')).body.configs[0]
-    const opened = await read()
+    const read = async () => (await call(base, '/editor')).body
+    const snapshot = await read()
+    const opened = snapshot.configs[0]
     assert.equal(opened.sdkProfileId, 'tool')
     assert.deepEqual(opened.sdkValues, sdkValues)
-    const cleared = await post('/editor/save', { mode: 'update', configuration: { configId: result.configId, sdkProfileId: null, command: 'other' } })
+    const cleared = await post('/editor/save', { mode: 'update', base: snapshot.base, configuration: { configId: result.configId, sdkProfileId: null, command: 'other' } })
     assert.equal(cleared.ok, true, JSON.stringify(cleared))
-    assert.equal((await read()).sdkProfileId, undefined)
+    assert.equal((await read()).configs[0].sdkProfileId, undefined)
   })
 })
 
@@ -266,8 +267,7 @@ const seedGroup = async (workspace, { groupName, configId, committed = false }) 
         hidden: false,
         order: 1000,
         targetId: null,
-        build: null,
-        beforeRun: [],
+        hooks: [],
         task: { taskLabel: `${configId}-任务`, command: 'node', args: ['-e', '1'], options: { cwd: null, env: {} } },
       },
     ],

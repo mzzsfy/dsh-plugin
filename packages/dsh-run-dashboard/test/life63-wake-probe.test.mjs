@@ -91,8 +91,8 @@ test('ACC-LIFE-63 唤醒后对全部 running、stopping 与未确认态记录补
   // running 的进程已退出:按归属表落终态(不是 live)
   const running = service.recordOf(runId)
   assert.equal(running.state, 'exited', JSON.stringify(running.state))
-  // 探测看到的退出码原样落盘(null 也可,由归属表决定是否带失败标记)
-  assert.equal(running.exitCode, null, "fake child 的退出码不强制;状态走归属表")
+  // 探测看到的退出码原样落盘;未拿到时由归一化统一为 -1
+  assert.equal(running.exitCode, 0, '探测返回的退出码 0 原样落盘')
   // stopping 的探测报运行中:保持 stopping 不变
   assert.equal(service.recordOf('r-stopping').state, 'stopping')
 })

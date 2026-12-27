@@ -150,7 +150,9 @@ test('Given 已授权但会话适配缺失 When 派发 Then 501 说明未装配'
   await post(api, { action: 'authorize', taskId: 'task-alpha', commandId: 'cmd-1' })
   const res = await post(api, { action: 'dispatch', taskId: 'task-alpha', workItemId: 'w1', content: '开始吧' })
   assert.equal(res.status, 501)
+  assert.equal(res.payload.code, 'SESSION_ADAPTER_UNAVAILABLE')
   assert.match(res.payload.error, /会话适配/)
+  assert.deepEqual((await store.loadAggregate('task-alpha')).runs, {})
 })
 
 test('Given 跨源 Origin When 创建 Then 403 且不落存储', async () => {
@@ -189,6 +191,21 @@ test('Given 注册表不可用 When 读取工作区 Then 回落到已有任务�
   await makeApi(store).handleWorkspaces({}, res)
   assert.equal(res.status, 200)
   assert.deepEqual(res.payload.items, [{ workspaceId: 'ws-legacy', title: 'ws-legacy', path: null }])
+})
+
+test('BOSS-05 面板派发响应区分待核对与明确拒绝，不靠匹配错误文案', async () => {
+  for (const rejected of [false, true]) {
+    const store = makeStore()
+    const api = makeApi(store, { drive: { sessionAdapter: {
+      async ensureSession({ sessionId }) { return { sessionId } },
+      async dispatchPrompt() { if (rejected) return { accepted: false }; throw new Error('连接断开') },
+    } } })
+    await post(api, createPayload())
+    await post(api, { action: 'authorize', taskId: 'task-alpha', commandId: 'cmd-1' })
+    const res = await post(api, { action: 'dispatch', taskId: 'task-alpha', workItemId: 'w1', runId: 'r1', content: '执行' })
+    assert.equal(res.payload.runId, 'r1')
+    assert.equal(res.payload.code, rejected ? 'DISPATCH_REJECTED' : 'DISPATCH_UNCONFIRMED')
+  }
 })
 
 test('Given 已授权任务 When 派发 Then 交给 Run 服务并返回会话标识', async () => {

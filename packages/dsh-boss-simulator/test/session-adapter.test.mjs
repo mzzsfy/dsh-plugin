@@ -125,7 +125,7 @@ test('Given idle 会话仍有排队输入 When inspectSession Then 返回真实p
   assert.equal(inspected.running, false)
   assert.deepEqual(inspected.pendingItemIds, ['queued-1', 'steer-1'])
   assert.equal(inspected.stopped, false)
-  assert.deepEqual(calls, [['projections', { sessionId: 's1' }], ['list', {}], ['projections', { sessionId: 's1' }]])
+  assert.deepEqual(calls, [['projections', { sessionId: 's1' }], ['list', {}], ['projections', { sessionId: 's1' }], ['list', {}]])
 })
 
 test('Given inbox在list读取期间变化 When inspectSession Then 不接受旧空队列停止证据', async () => {
@@ -135,6 +135,42 @@ test('Given inbox在list读取期间变化 When inspectSession Then 不接受旧
     async list() { return { items: [{ sessionId: 's1', running: false }] } },
   } })
   await assert.rejects(() => adapter.inspectSession({ sessionId: 's1' }), /变化/)
+})
+
+test('Given 两次list运行状态不一致 When inspectSession Then 拒绝判定停止', async () => {
+  let reads = 0
+  const adapter = createSessionAdapter({ sessionController: {
+    async projections() { return { asOfSeq: 9, values: { inbox: { 'next-turn': [], 'next-step': [] } } } },
+    async list() { reads += 1; return { items: [{ sessionId: 's1', running: reads > 1 }] } },
+  } })
+  await assert.rejects(() => adapter.inspectSession({ sessionId: 's1' }), /运行状态/)
+})
+
+test('Given 第二次list会话消失 When inspectSession Then 拒绝判定停止', async () => {
+  let reads = 0
+  const adapter = createSessionAdapter({ sessionController: {
+    async projections() { return { asOfSeq: 9, values: { inbox: { 'next-turn': [], 'next-step': [] } } } },
+    async list() { reads += 1; return { items: reads > 1 ? [] : [{ sessionId: 's1', running: false }] } },
+  } })
+  await assert.rejects(() => adapter.inspectSession({ sessionId: 's1' }), /运行状态/)
+})
+
+test('Given 第二次list运行状态非boolean When inspectSession Then 拒绝判定停止', async () => {
+  let reads = 0
+  const adapter = createSessionAdapter({ sessionController: {
+    async projections() { return { asOfSeq: 9, values: { inbox: { 'next-turn': [], 'next-step': [] } } } },
+    async list() { reads += 1; return { items: [{ sessionId: 's1', running: reads > 1 ? undefined : false }] } },
+  } })
+  await assert.rejects(() => adapter.inspectSession({ sessionId: 's1' }), /运行状态/)
+})
+
+test('Given 第二次list失败 When inspectSession Then 错误向上传播', async () => {
+  let reads = 0
+  const adapter = createSessionAdapter({ sessionController: {
+    async projections() { return { asOfSeq: 9, values: { inbox: { 'next-turn': [], 'next-step': [] } } } },
+    async list() { reads += 1; if (reads > 1) throw new Error('list unavailable'); return { items: [{ sessionId: 's1', running: false }] } },
+  } })
+  await assert.rejects(() => adapter.inspectSession({ sessionId: 's1' }), /list unavailable/)
 })
 
 test('Given inbox投影不可用 When inspectSession Then 拒绝把idle当已停', async () => {

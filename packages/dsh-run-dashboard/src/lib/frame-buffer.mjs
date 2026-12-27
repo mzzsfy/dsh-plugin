@@ -172,6 +172,11 @@ export function createFrameWindow({ file = '', runSeq = 1, capacity = WINDOW_BYT
     // restore 把翻页起点退到行首，但缓存只含真实读入的尾部字节。
     bufferStart: () => endByte - buffered,
 
+    releaseBuffer() {
+      chunks = []
+      buffered = 0
+    },
+
     // 窗口起点所在行(1 基)。窗口为空时是 1
     line: () => lineNo,
 
@@ -316,15 +321,19 @@ async function lineNumberOfFile(file, byte, given) {
  * 读回 [from, to) 的字节:优先取内存窗口,窗口里没有的部分(被淘汰或被重建清了)读文件。
  * 只返回从 from 开始的连续字节，不能用内存后缀冒充缺失的文件前缀。
  */
-export async function readWindowBytes(window, from, to) {
+export async function readWindowBytes(window, from, to, openReader) {
   if (to <= from) return Buffer.alloc(0)
   const middle = to > window.range().endByte ? to : Math.min(to, Math.max(from, window.bufferStart()))
   const inMemory = window.slice(middle, to)
   if (middle === from) return inMemory
   const identity = window.identity()
-  if (identity === null) return Buffer.alloc(0)
+  if (identity === null && !openReader) return Buffer.alloc(0)
   const runSeq = window.runSeq()
-  const disk = await readSlice(window.file(), from, middle, undefined, identity).catch(() => null)
+  // 临时文件的归属还包括创建时间，不能仅凭文件索引按路径重开。
+  const opened = await openReader?.()
+  if (opened?.ok === false) return Buffer.alloc(0)
+  const disk = await readSlice(window.file(), from, middle, opened?.handle, identity)
+    .catch(() => null).finally(() => opened?.handle.close())
   if (disk === null || window.runSeq() !== runSeq || window.identity() !== identity) return Buffer.alloc(0)
   if (disk.end !== middle || inMemory.length === 0) return disk.buffer
   return Buffer.concat([disk.buffer, inMemory])

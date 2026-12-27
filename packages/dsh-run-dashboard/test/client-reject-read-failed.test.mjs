@@ -19,7 +19,7 @@ test('显式重新读取失败时清除旧运行提示并保留新的读取失�
     workspaces: workspacesState(WS_A),
     routes: ({ path, method }) => {
       if (path === '/scan') return scanFails
-        ? { ok: false, code: 'config/corrupted', reason: 'syntax-error', detail: 'JSON 语法错误', workspace: '/work/a', tasksPath: '/work/a/.vscode/tasks.json', supplementPath: '/work/a/.dsh/run/configs.json' }
+        ? { ok: false, code: 'config/corrupted', reason: 'syntax-error', detail: 'JSON 语法错误', workspace: '/work/a', tasksPath: '/work/a/.vscode/tasks.json', supplementPath: '/work/a/.vscode/dsh-tasks.json' }
         : scanOf('/work/a', [config('c1', 1000)], [], [])
       if (path === '/runs' && method === 'POST') return { ok: false, code: 'run/conflict', reason: beacon }
       if (path === '/runs') return { ok: true, runs: [] }

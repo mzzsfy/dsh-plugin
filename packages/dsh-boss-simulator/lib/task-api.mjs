@@ -134,7 +134,7 @@ export function createTaskApi({ store, drive, listWorkspaces = () => [], now = D
     if (!aggregate.authorization || aggregate.authorization.definitionRevision !== aggregate.definitionRevision) {
       throw Object.assign(new Error('当前定义无有效授权'), { code: 'AUTHORIZATION_REQUIRED' })
     }
-    if (!drive?.sessionAdapter) throw Object.assign(new Error('标准会话适配未就绪'), { statusCode: 501 })
+    if (!drive?.sessionAdapter) throw Object.assign(new Error('标准会话适配未就绪'), { statusCode: 501, code: 'SESSION_ADAPTER_UNAVAILABLE' })
     const service = createRunService({
       store,
       sessionAdapter: drive.sessionAdapter,
@@ -166,7 +166,7 @@ export function createTaskApi({ store, drive, listWorkspaces = () => [], now = D
       const result = await handler(body)
       sendJson(res, body.action === 'create' ? 201 : 200, result)
     } catch (error) {
-      sendJson(res, statusOf(error), { error: error.message, code: error.code })
+      sendJson(res, statusOf(error), { error: error.message, code: error.code, runId: error.runId })
     }
   }
 

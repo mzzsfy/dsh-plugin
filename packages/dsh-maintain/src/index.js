@@ -480,6 +480,13 @@ function requestedSafeModeWhitelist(body, safeMode) {
   return value
 }
 
+function requestedIgnorePluginBlocks(body) {
+  if (!Object.hasOwn(body, 'ignorePluginBlocks')) return false
+  const value = body.ignorePluginBlocks
+  if (typeof value !== 'boolean') throw Object.assign(new Error('ignorePluginBlocks 必须是布尔值或缺省'), { status: 400 })
+  return value
+}
+
 // volatile ref 动态解包(get 协议,官方 plainOptions 同构)。
 // Config 为根级 volatile 包装,解析产物是整节单 ref,解包一次即得字段明值
 function unwrapVolatile(value) {
@@ -1216,7 +1223,7 @@ export function apply(ctx, config, dependencies = {}) {
     return (report.plugins ?? []).filter(row => row.status === 'block' && !disabled.has(row.name))
   }
 
-  async function performManagedUpgradeFlow({ targetVersion, registryBase, autoRestart, profileId, safeMode, whitelistOverride, previewPlan }) {
+  async function performManagedUpgradeFlow({ targetVersion, registryBase, autoRestart, profileId, safeMode, whitelistOverride, previewPlan, ignorePluginBlocks = false }) {
     const exitFence = Promise.withResolvers()
     const withCommitLock = (commit) => {
       if (!safeMode) return withProfileSwitchLock({ installAnchor, profileId }, commit)
@@ -1252,7 +1259,7 @@ export function apply(ctx, config, dependencies = {}) {
     }
     let progress = createProgress(startedAt)
     maintenance.upgrade = { running: true, last, progress, profileId }
-    audit('upgrade', 'triggered', 'targetVersion=' + targetVersion)
+    audit('upgrade', 'triggered', 'targetVersion=' + targetVersion + (ignorePluginBlocks ? ' ignorePluginBlocks=true' : ''))
     try {
       const layout = await getLayout()
       assertUpgradeAttached()
@@ -1294,7 +1301,7 @@ export function apply(ctx, config, dependencies = {}) {
           if (!safeMode) await assertNoUnfinishedColdSelection(layout)
           const plan = safeMode ? await coldPlan(layout, profileId, whitelistOverride) : null
           const incompatible = retainedIncompatibilities(scan ?? {}, plan)
-          if (incompatible.length > 0) {
+          if (incompatible.length > 0 && !ignorePluginBlocks) {
             throw new Error('提交窗口发现插件与目标版本不兼容: ' + incompatible.map((plugin) => plugin.name).join(', '))
           }
           if (plan) {
@@ -1659,6 +1666,7 @@ export function apply(ctx, config, dependencies = {}) {
           return
         }
         const whitelistOverride = requestedSafeModeWhitelist(requestBody, safeMode)
+        const ignorePluginBlocks = requestedIgnorePluginBlocks(requestBody)
         const upgradePlugins = requestBody.upgradePlugins === undefined ? false : requestBody.upgradePlugins
         if (typeof upgradePlugins !== 'boolean') {
           sendJson(res, 400, { error: 'upgradePlugins 必须是布尔值或缺省' })
@@ -1755,7 +1763,7 @@ export function apply(ctx, config, dependencies = {}) {
         }
         // 与环境检查消费同一份报告，不能丢弃已知不兼容结果。
         const incompatible = retainedIncompatibilities(environment, previewPlan)
-        if (incompatible.length > 0) {
+        if (incompatible.length > 0 && !ignorePluginBlocks) {
           audit('upgrade', 'rejected', 'reason=plugin-incompatible count=' + incompatible.length)
           sendJson(res, 409, {
             error: '插件与目标版本不兼容,已拒绝升级: ' + incompatible.map((plugin) => plugin.name).join(','),
@@ -1771,7 +1779,7 @@ export function apply(ctx, config, dependencies = {}) {
         assertUpgradeAttached()
         const rescueGuideWritten = await writeRescueGuide(ctx.profileContext?.home, suggestedRescueCommand)
         assertUpgradeAttached()
-        const flow = performManagedUpgradeFlow({ targetVersion, registryBase: readSettings(ctx, config).registryBase, autoRestart, profileId, safeMode, whitelistOverride, previewPlan })
+        const flow = performManagedUpgradeFlow({ targetVersion, registryBase: readSettings(ctx, config).registryBase, autoRestart, profileId, safeMode, whitelistOverride, previewPlan, ignorePluginBlocks })
         sendJson(res, 200, { ok: true, targetVersion, rescueGuideWritten, status: await currentStatus() })
         void flow
         } finally {
@@ -1894,6 +1902,7 @@ export function apply(ctx, config, dependencies = {}) {
           return
         }
         const whitelistOverride = requestedSafeModeWhitelist(requestBody, safeMode)
+        const ignorePluginBlocks = requestedIgnorePluginBlocks(requestBody)
         let layout = null
         let layoutError = managedInstall.error
         if (layoutError === null) {
@@ -1934,7 +1943,7 @@ export function apply(ctx, config, dependencies = {}) {
         }
         let normalBlock = null
         try { await assertNoUnfinishedColdSelection(layout) } catch (error) { normalBlock = error.message }
-        const normalOk = report.ok === true && normalBlock === null
+        const normalOk = (report.ok === true || (ignorePluginBlocks && report.environmentOk === true)) && normalBlock === null
         const checks = [...(report.checks ?? [])]
         if (normalBlock !== null) checks.push({ id: 'cold-record', label: '安全模式记录', status: 'block', detail: normalBlock })
         const retained = retainedIncompatibilities(report, plan)
@@ -1942,9 +1951,12 @@ export function apply(ctx, config, dependencies = {}) {
           if (report.pluginScanAvailable !== true) reason = '当前无法扫描插件兼容性'
           else if (safeMode && retained.length > 0) reason = '保留项与目标版本不兼容: ' + retained.map(row => row.name).join(', ')
         }
-        const okWithSafeMode = Boolean(plan && !plan.capacityError && report.pluginScanAvailable === true && report.environmentOk === true && retained.length === 0)
+        const pluginGateOk = report.pluginScanAvailable === true && (ignorePluginBlocks || retained.length === 0)
+        const okWithSafeMode = Boolean(plan && !plan.capacityError && report.environmentOk === true && pluginGateOk)
         const recoveryBlocked = Boolean(recoveryView && (recoveryView.kind === 'blocked' || recoveryView.kind === 'recoverable'))
         const okWithSafeModeEffective = okWithSafeMode && !recoveryBlocked
+        const pluginCompatibilityBlocked = safeMode ? retained.length > 0 : (report.pluginSummary?.block ?? 0) > 0
+        const pluginBlocksIgnored = ignorePluginBlocks && pluginCompatibilityBlocked
         if (safeMode && plan) {
           const i = checks.findIndex(check => check.id === 'plugins')
           if (i !== -1) checks[i] = { ...checks[i], status: reason === null ? 'warn' : 'block', detail: reason ?? '安全模式将停用 ' + plan.disabled.length + ' 个第三方插件' }
@@ -1959,8 +1971,11 @@ export function apply(ctx, config, dependencies = {}) {
           ok: safeMode ? okWithSafeModeEffective : normalOk && !recoveryBlocked,
           ...(safeMode ? { normalOk: normalOk && !recoveryBlocked } : {}),
           okWithSafeMode: okWithSafeModeEffective,
+          pluginBlocksIgnored,
+          pluginCompatibilityBlocked,
           safeMode: {
             available: Boolean(plan), reason, candidates: plan?.disabled ?? [], options: plan?.options ?? [], protected: [],
+            ...(ignorePluginBlocks ? { ignoredIncompatible: retained.map(row => row.name) } : {}),
             ...(okWithSafeModeEffective && safeMode ? { fingerprint: coldFingerprint(profileId, targetVersion, plan) } : {}),
           },
         })

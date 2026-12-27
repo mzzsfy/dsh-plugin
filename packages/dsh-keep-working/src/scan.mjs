@@ -6,7 +6,7 @@
  */
 
 import { closureVerdict, handledAtStop, matchMarker, tailAssistantText, turnSnapshot } from './closure.mjs'
-import { isHostCancel } from './cancel.mjs'
+import { blocksRecovery, isHostCancel } from './cancel.mjs'
 import { fillTemplate } from './config.mjs'
 import { goalOwnsRecovery, isRecoveryBoundary } from './goal.mjs'
 import { bootBacklog, hasPendingInput, hasUnadmittedInput, RESUME_SOURCE, submitRecovery, wakeBacklog } from './inbox.mjs'
@@ -54,6 +54,7 @@ export function tailVerdict(events, nowTime, config, freshWindow = true) {
   let lastStart
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const item = events[index]
+    if (item?.type === 'session/end-seed' && item.data?.inherited === true) break
     if (lastEnd === undefined && item?.type === 'turn/end') lastEnd = item
     if (lastStart === undefined && item?.type === 'turn/start') lastStart = item
     if (lastEnd !== undefined && lastStart !== undefined) break
@@ -64,7 +65,7 @@ export function tailVerdict(events, nowTime, config, freshWindow = true) {
   const boundaryAt = openTurn ? (events.at(-1)?.time ?? 0) : (lastEnd.time ?? 0)
   if (freshWindow && boundaryAt < nowTime - config.freshMs && declared === undefined) return 'skip:超出时间窗口'
   const reason = openTurn ? {} : (lastEnd.data?.reason ?? {})
-  if (reason.kind === 'aborted' && !isHostCancel(reason)) return 'skip:用户取消'
+  if (blocksRecovery(reason)) return reason.reason?.kind === 'user' ? 'skip:用户取消' : 'skip:取消原因不明'
   if (openTurn || declared !== undefined || reason.kind === 'interrupted' || isHostCancel(reason)) return 'resume:interrupted'
   const snapshot = turnSnapshot(events, lastEnd.data.turn)
   if (handledAtStop(snapshot, reason.kind)) return 'skip:已在回合内续步'
@@ -284,6 +285,7 @@ export async function scanStoredSessions({
   signal = undefined,
   isActive = undefined,
   isRealtimeRecovering = () => false,
+  isRetryStopped = () => false,
   recoverFromScan,
   scanProgress: progress = {},
   /** 指定候选会话:不按修改时间筛,用于测试与按会话定位的重判。 */
@@ -360,7 +362,7 @@ export async function scanStoredSessions({
         throw new Error('提交前会话切面已变化或仍在执行')
       }
       if (!active()) return false
-      return submitRecovery(ctx, agent, message, config) === 'submitted'
+      return submitRecovery(agent, message) === 'submitted'
     }
     // 只有 submitted 才算已投递；pending 归引擎管理，false 表示放弃本轮。
     if (recoverFromScan !== undefined) return recoverFromScan(sessionId, events, message.id, submit)
@@ -631,14 +633,15 @@ export async function scanStoredSessions({
         adjudicated = true
         continue
       }
-      let ownership = !backlog && isRealtimeRecovering(sessionId, recoverableEvents)
+      const owned = backlog ? isRetryStopped : isRealtimeRecovering
+      let ownership = owned(sessionId, recoverableEvents)
       if (ownership) {
         adjudicated = ownership !== 'retry'
         continue
       }
       const materialized = await materialize(ctx, sessionId, candidate.presetId, inFlightResumes, () => {
         if (!active()) return false
-        ownership = !backlog && isRealtimeRecovering(sessionId, recoverableEvents)
+        ownership = owned(sessionId, recoverableEvents)
         return !ownership && !isSessionArchived(ctx, sessionId)
       })
       if (!active()) {
@@ -677,8 +680,9 @@ export async function scanStoredSessions({
       const agent = ctx.agents.get(sessionId)
       if (agent === undefined) throw new Error('物化失败: 未得到 live agent')
       let observedCursor = observation.cursor ?? events.at(-1)?.seq
-      // 边界不可证(无 seq/cursor)时不拿 undefined 当漂移:比对只在两边都可证时才有意义
-      if (Number.isSafeInteger(observedCursor) && Number.isInteger(agent.session?.seq) && agent.session.seq - 1 !== observedCursor) {
+      // 冷读可能合成中断尾；物化后即便序号一致，也要以 live 观察为准。
+      if (observation.source === 'prepared' || (Number.isSafeInteger(observedCursor) &&
+          Number.isInteger(agent.session?.seq) && agent.session.seq - 1 !== observedCursor)) {
         const latest = await query.observeSession(sessionId, { projectionMode: 'none', signal })
         try {
           if (!active()) return stop()
@@ -689,7 +693,7 @@ export async function scanStoredSessions({
             continue
           }
           const latestCursor = latest.cursor ?? latestEvents.at(-1)?.seq
-          if (ctx.agents.get(sessionId) !== agent || agent.session.seq - 1 !== latestCursor) {
+          if (latest.source === 'prepared' || ctx.agents.get(sessionId) !== agent || agent.session.seq - 1 !== latestCursor) {
             throw new Error('物化后会话仍在变化')
           }
           recoverableEvents = latestEvents
@@ -700,7 +704,7 @@ export async function scanStoredSessions({
         }
       }
       if (backlog) {
-        const current = () => active() && !isSessionArchived(ctx, sessionId) &&
+        const current = () => active() && !isRetryStopped(sessionId, recoverableEvents) && !isSessionArchived(ctx, sessionId) &&
           ctx.agents.get(sessionId) === agent && !isDerivedSessionHeader(agent.session?.header) &&
           Number.isSafeInteger(observedCursor) && agent.session?.seq - 1 === observedCursor
         if ((recoverableEvents === events || bootBacklog(recoverableEvents, backlogSince)) &&

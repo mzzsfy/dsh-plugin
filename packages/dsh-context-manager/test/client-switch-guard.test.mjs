@@ -18,16 +18,16 @@ test('switch 状态选择器禁止裸 input 锚定(防误伤 label 内其他 inp
   assert.equal(bare, null, `裸 input 状态选择器: ${bare}`)
 })
 
-test('checkbox 仅允许出现在 switchRow 工厂内,禁止裸 checkbox 直出', () => {
+test('checkbox 仅允许出现在共享 switchControl 内,禁止裸 checkbox 直出', () => {
   const occurrences = [...source.matchAll(/type: 'checkbox'/g)].map((match) => match.index)
   assert.equal(occurrences.length, 1, `checkbox 字面量出现 ${occurrences.length} 次`)
-  const factoryStart = source.indexOf('function switchRow(')
-  assert.ok(factoryStart >= 0, '缺 switchRow 工厂')
+  const factoryStart = source.indexOf('function switchControl(')
+  assert.ok(factoryStart >= 0, '缺 switchControl 工厂')
   const factoryEnd = source.indexOf('cx-switch__label', factoryStart)
-  assert.ok(occurrences[0] > factoryStart && occurrences[0] < factoryEnd, 'checkbox 字面量不在 switchRow 工厂内')
+  assert.ok(occurrences[0] > factoryStart && occurrences[0] < factoryEnd, 'checkbox 字面量不在 switchControl 工厂内')
 })
 
-test('switchRow 产出顺序为 input 在前 track 在后', () => {
-  const factory = source.slice(source.indexOf('function switchRow('))
+test('switchControl 产出顺序为 input 在前 track 在后', () => {
+  const factory = source.slice(source.indexOf('function switchControl('))
   assert.ok(factory.indexOf("h('input'") < factory.indexOf('cx-switch__track'), '工厂内 input 必须先于 track')
 })

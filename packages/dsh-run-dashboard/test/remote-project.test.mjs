@@ -1,8 +1,17 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { executionPaths, projectRootOf } from '../src/lib/remote-project.mjs'
+import { executionPaths, invalidProjectRelativeCwd, projectRootOf } from '../src/lib/remote-project.mjs'
 
 const local = 'D:/work/shop'
+
+test('SSH 副本与 WSL 共享根：只接受不依赖实际根路径的项目内目录', () => {
+  for (const cwd of [undefined, null, '', '.', 'src', 'a/../src', '${workspaceFolder}', '${workspaceFolder}/src']) {
+    assert.equal(invalidProjectRelativeCwd(cwd), false, String(cwd))
+  }
+  for (const cwd of [false, '/src', 'C:/src', 'C:\\src', '..', '../src', 'sub/../../files', '${workspaceFolder}/../src', '${workspaceFolderBasename}', 'sub/${workspaceFolder}']) {
+    assert.equal(invalidProjectRelativeCwd(cwd), true, String(cwd))
+  }
+})
 
 test('本地项目、SSH 主机和远程容器的工作区不交叉，运行路径由启动时指定', () => {
   assert.deepEqual(executionPaths({ type: 'local' }, local, 'src'), { workspace: local, cwd: 'src' })

@@ -1,13 +1,4 @@
-// SDK 实例绑定(sdkId)贯穿编辑器保存、复制、重开与账本的定向测试(tasks=sdk-instance-store)。
-//
-// 守六条口径:
-//   1. 显式 sdkId 在 command 校验之前解析:命中 settings.sdks 时按 sdk.type 对应 profile.id
-//      自动派生 sdkProfileId 与命令;通用实例(type 无模板)不派生,允许手填命令
-//   2. 撤销绑定的三分口径:省略 = 沿用磁盘值;显式 null / 空串 = 解除并清掉派生模板
-//   3. 实例缺失不回退:显式 sdkId 指不到条目按 sdk-unavailable 拒;省略更新保留坏引用可修
-//   4. 显式矛盾拒绝:sdkId 指向的实例 type 与显式 sdkProfileId 不是同一模板即拒,不静默择一
-//   5. 复制:干净复制整块保留;dirty 复制(显式草稿且与磁盘不同)走保存侧同一套解析
-//   6. 事务指纹计入 sdkId;tasks.json 任务对象不泄漏 SDK 字段;旧配置无实例维持原样
+// SDK 安装实例决定环境，显式模板决定命令。两者可独立绑定和解除。
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -17,6 +8,7 @@ import { join, dirname } from 'node:path'
 
 import { configsFingerprintOf, digestOfConfig, taskOfConfig } from '../src/lib/config-task.mjs'
 import { createConfigEditor } from '../src/lib/config-editor.mjs'
+import { createWorkspaceStore } from '../src/lib/workspace.mjs'
 
 const NODE_PROFILE = {
   schemaVersion: 1,
@@ -33,26 +25,21 @@ const GO_PROFILE = {
   fields: [{ id: 'source', name: '源文件', type: 'path', requiredFor: ['run'] }],
 }
 
-// 设置表是可变夹具:实例增删在用例内推进
-const state = { sdks: [], sdkProfiles: [NODE_PROFILE, GO_PROFILE] }
-const settings = async () => ({ ok: true, settings: { targets: [], sdks: state.sdks, sdkProfiles: state.sdkProfiles } })
-const resetSdkDirectory = () => {
-  state.sdks = [
-    { sdkId: 'node-24', type: 'node', name: 'Node 24' },
-    { sdkId: 'node-22', type: 'node', name: 'Node 22' },
-    { sdkId: 'cli', type: 'generic', name: 'My CLI' },
-  ]
-}
-
 const withEditor = async (fn) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-sdk-instance-store-'))
   const workspace = join(dir, 'ws')
   await mkdir(join(workspace, '.vscode'), { recursive: true })
   await writeFile(join(workspace, '.vscode', 'tasks.json'), `${JSON.stringify({ version: '2.0.0', tasks: [] }, null, 2)}\n`, 'utf8')
-  resetSdkDirectory()
-  const editor = createConfigEditor({ workspace, settings, orphanIds: () => new Set() })
+  const binDir = dirname(process.execPath)
+  const state = { targets: [], sdkProfiles: [NODE_PROFILE, GO_PROFILE], sdks: [
+    { sdkId: 'node-24', type: 'node', name: 'Node 24', binDir },
+    { sdkId: 'node-22', type: 'node', name: 'Node 22', binDir },
+    { sdkId: 'cli', type: 'generic', name: 'My CLI', binDir },
+  ] }
+  const settings = async () => ({ ok: true, settings: state })
+  const editor = createConfigEditor({ workspace, settings, store: createWorkspaceStore({ settings }), orphanIds: () => new Set() })
   try {
-    return await fn({ editor, workspace, dir })
+    return await fn({ editor, workspace, state })
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -67,13 +54,12 @@ const reopenedOf = async (editor, configId) => {
   return opened.configs.find((item) => item.configId === configId) ?? null
 }
 
-// ---------- 1. 派生先于 command 校验 ----------
+const nodeConfig = () => ({ label: '服务', sdkId: 'node-24', sdkProfileId: 'node', sdkValues: { entry: 'main.js' } })
 
-test('保存:显式 sdkId 在 command 校验前派生模板与命令,账本带实例引用', async () => {
+test('保存:显式模板决定命令，账本同时保留实例引用', async () => {
   await withEditor(async ({ editor, workspace }) => {
-    // 草稿没有 command:若派生不先于字段校验,这里会红在 command/not-string
     const saved = await editor.saveConfiguration({
-      configuration: { label: '服务', sdkId: 'node-24', sdkValues: { entry: 'main.js' } },
+      configuration: nodeConfig(),
       mode: 'create',
     })
     assert.equal(saved.ok, true, JSON.stringify(saved))
@@ -93,16 +79,16 @@ test('保存:显式 sdkId 在 command 校验前派生模板与命令,账本带�
   })
 })
 
-test('保存:通用实例无模板不派生,手填命令原样落盘且无模板键', async () => {
+for (const sdkId of ['cli', 'node-24']) test(`保存:只绑定 ${sdkId} 实例，手填命令原样落盘且不套模板`, async () => {
   await withEditor(async ({ editor, workspace }) => {
     const saved = await editor.saveConfiguration({
-      configuration: { label: '工具', command: 'my-cli --run', sdkId: 'cli' },
+      configuration: { label: '工具', command: 'my-cli --run', sdkId },
       mode: 'create',
     })
     assert.equal(saved.ok, true, JSON.stringify(saved))
     assert.equal(saved.config.command, 'my-cli --run')
     const disk = await onDisk(workspace, saved.configId)
-    assert.equal(disk.sdkId, 'cli')
+    assert.equal(disk.sdkId, sdkId)
     assert.equal('sdkProfileId' in disk, false)
     assert.equal('sdkValues' in disk, false)
     assert.equal('sdkProfileId' in saved.config, false)
@@ -124,10 +110,10 @@ test('保存:新建传 sdkId null 等于不绑定,按普通命令配置落盘', 
 
 // ---------- 2. 撤销绑定:省略沿用 / 显式解除 ----------
 
-test('保存:更新省略 sdkId 沿用磁盘值,显式 null 与空串解除并清模板', async () => {
+test('保存:更新省略 sdkId 沿用磁盘值，显式清空实例与模板后改回通用命令', async () => {
   await withEditor(async ({ editor, workspace }) => {
     const created = await editor.saveConfiguration({
-      configuration: { label: '服务', sdkId: 'node-24', sdkValues: { entry: 'main.js' } },
+      configuration: nodeConfig(),
       mode: 'create',
     })
     const configId = created.configId
@@ -139,7 +125,7 @@ test('保存:更新省略 sdkId 沿用磁盘值,显式 null 与空串解除并�
     assert.equal(disk.sdkId, 'node-24')
     assert.equal(disk.sdkProfileId, 'node')
 
-    // 显式 null:解除绑定并清掉派生模板
+    // 同时解除安装与模板。
     const cleared = await editor.saveConfiguration({ configuration: { configId, label: '改名', command: 'echo hi', sdkId: null, sdkProfileId: null }, mode: 'update' })
     assert.equal(cleared.ok, true, JSON.stringify(cleared))
     disk = await onDisk(workspace, configId)
@@ -151,7 +137,7 @@ test('保存:更新省略 sdkId 沿用磁盘值,显式 null 与空串解除并�
     assert.equal('sdkProfileId' in reopenedCleared, false)
 
     // 空串与 null 同义:重绑后再用 '' 解除
-    const rebound = await editor.saveConfiguration({ configuration: { configId, label: '改名', sdkId: 'node-22', sdkValues: { entry: 'main.js' } }, mode: 'update' })
+    const rebound = await editor.saveConfiguration({ configuration: { ...nodeConfig(), configId, label: '改名', sdkId: 'node-22' }, mode: 'update' })
     assert.equal(rebound.ok, true, JSON.stringify(rebound))
     assert.equal(rebound.config.sdkProfileId, 'node')
     const clearedAgain = await editor.saveConfiguration({ configuration: { configId, label: '改名', command: 'echo hi', sdkId: '', sdkProfileId: null }, mode: 'update' })
@@ -162,10 +148,10 @@ test('保存:更新省略 sdkId 沿用磁盘值,显式 null 与空串解除并�
   })
 })
 
-test('保存:换绑清掉上一轮派生残留并按新实例重新派生', async () => {
+test('保存:同类型换绑或解除实例不改变已选模板和参数', async () => {
   await withEditor(async ({ editor, workspace }) => {
     const created = await editor.saveConfiguration({
-      configuration: { label: '服务', sdkId: 'node-24', sdkValues: { entry: 'main.js' } },
+      configuration: nodeConfig(),
       mode: 'create',
     })
     const configId = created.configId
@@ -178,6 +164,12 @@ test('保存:换绑清掉上一轮派生残留并按新实例重新派生', asyn
     const disk = await onDisk(workspace, configId)
     assert.equal(disk.sdkId, 'node-22')
     assert.deepEqual(disk.sdkValues, { entry: 'main.js' })
+    const unbound = await editor.saveConfiguration({ configuration: { configId, sdkId: null }, mode: 'update' })
+    assert.equal(unbound.ok, true, JSON.stringify(unbound))
+    const reopened = await reopenedOf(editor, configId)
+    assert.equal('sdkId' in reopened, false)
+    assert.equal(reopened.sdkProfileId, 'node')
+    assert.deepEqual(reopened.args, ['main.js'])
   })
 })
 
@@ -187,7 +179,7 @@ test('保存:显式 sdkId 指不到条目按 sdk-unavailable 拒,不静默回落
   await withEditor(async ({ editor, workspace }) => {
     for (const command of [undefined, 'echo hi']) {
       const rejected = await editor.saveConfiguration({
-        configuration: { label: '幽灵', command, sdkId: 'ghost', sdkValues: { entry: 'x.js' } },
+        configuration: { label: '幽灵', command, sdkId: 'ghost' },
         mode: 'create',
       })
       assert.equal(rejected.ok, false, JSON.stringify(rejected))
@@ -200,9 +192,9 @@ test('保存:显式 sdkId 指不到条目按 sdk-unavailable 拒,不静默回落
 })
 
 test('保存:省略更新保留坏引用可修,重开判 sdk-unavailable 不可运行', async () => {
-  await withEditor(async ({ editor }) => {
+  await withEditor(async ({ editor, state }) => {
     const created = await editor.saveConfiguration({
-      configuration: { label: '服务', sdkId: 'node-24', sdkValues: { entry: 'main.js' } },
+      configuration: nodeConfig(),
       mode: 'create',
     })
     const configId = created.configId
@@ -215,7 +207,7 @@ test('保存:省略更新保留坏引用可修,重开判 sdk-unavailable 不可�
     assert.equal(reopened.runnable, false)
     assert.equal(reopened.reason, 'sdk-unavailable')
     // 修好目录后同一引用恢复可运行
-    state.sdks = [{ sdkId: 'node-24', type: 'node', name: 'Node 24', binDir: process.execPath ? dirname(process.execPath) : null }]
+    state.sdks = [{ sdkId: 'node-24', type: 'node', name: 'Node 24', binDir: dirname(process.execPath) }]
     const healed = await reopenedOf(editor, configId)
     assert.equal(healed.runnable, true, JSON.stringify(healed))
   })
@@ -247,7 +239,7 @@ test('保存:sdkId 指向的实例类型与显式 sdkProfileId 矛盾即拒,磁�
 test('复制:干净复制整块保留实例与模板,写盘形态与原配置同构', async () => {
   await withEditor(async ({ editor, workspace }) => {
     const created = await editor.saveConfiguration({
-      configuration: { label: '服务', sdkId: 'node-24', sdkValues: { entry: 'main.js' } },
+      configuration: nodeConfig(),
       mode: 'create',
     })
     const copied = await editor.duplicateConfiguration({ configId: created.configId })
@@ -263,27 +255,28 @@ test('复制:干净复制整块保留实例与模板,写盘形态与原配置同
   })
 })
 
-test('复制:dirty 换绑按保存侧同一套派生,dirty 解绑清模板', async () => {
+test('草稿另存:换绑与解除实例都保留显式模板，不覆盖原配置', async () => {
   await withEditor(async ({ editor, workspace }) => {
     const created = await editor.saveConfiguration({
-      configuration: { label: '服务', sdkId: 'node-24', sdkValues: { entry: 'main.js' } },
+      configuration: nodeConfig(),
       mode: 'create',
     })
-    const switched = await editor.duplicateConfiguration({ configId: created.configId, label: { sdkId: 'node-22' } })
+    const switched = await editor.saveConfiguration({ mode: 'create', configuration: { ...nodeConfig(), label: '新版本', sdkId: 'node-22' } })
     assert.equal(switched.ok, true, JSON.stringify(switched))
     assert.equal(switched.config.sdkId, 'node-22')
     assert.equal(switched.config.sdkProfileId, 'node')
     assert.equal(switched.config.command, 'node')
     assert.deepEqual(switched.config.args, ['main.js'])
 
-    const unbound = await editor.duplicateConfiguration({ configId: created.configId, label: { sdkId: null } })
+    const unbound = await editor.saveConfiguration({ mode: 'create', configuration: { ...nodeConfig(), label: '走系统', sdkId: null } })
     assert.equal(unbound.ok, true, JSON.stringify(unbound))
-    assert.equal('sdkId' in unbound.config, false, 'dirty 解绑不落实例键')
-    assert.equal('sdkProfileId' in unbound.config, false)
-    assert.equal(unbound.config.command, 'node', '命令沿用原配置')
+    assert.equal('sdkId' in unbound.config, false)
+    assert.equal(unbound.config.sdkProfileId, 'node')
+    assert.equal(unbound.config.command, 'node')
     const copyDisk = await onDisk(workspace, unbound.configId)
     assert.equal('sdkId' in copyDisk, false)
     assert.equal(copyDisk.task.command, 'node')
+    assert.equal((await onDisk(workspace, created.configId)).sdkId, 'node-24')
   })
 })
 

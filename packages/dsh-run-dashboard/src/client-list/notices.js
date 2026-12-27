@@ -43,7 +43,7 @@ export function noticeAreasOf({ state, switchNotice = null, missingCount = 0, fe
   if (state.settingsCorrupted === true && state.storeCorrupted !== true) {
     anomaly.push('全局设置文件损坏')
   }
-  // `.vscode` 不可写不是损坏:只在没有更严重的异常(文件级损坏/迁移失败/目标不可访问)时才显示这一句
+  // `.vscode` 不可写不是损坏:只在没有更严重的异常时才显示这一句
   if (state.notWritable === true && (readFailure === null || readFailure === undefined) && state.targetUnreachable !== true) {
     anomaly.push(`.vscode 目录不可写，修复后重新加载工作区`)
   }

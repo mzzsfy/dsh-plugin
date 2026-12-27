@@ -2,25 +2,24 @@
  * 恢复引擎:消费会话事件,仅在没有待处理输入时请求独立恢复。
  *
  * 判定与发送分离:decide 只读事件给出结论,schedule 管节奏,fire 才落地。
- * 发送额度驻留内存；未完成投递的会话边界和消息 ID 由插件日志跨代保留。
+ * 恢复次数驻留内存；待发项跨代移交时带上已用次数和原期限。
  */
 
 import { handledAtStop, matchMarker, turnSnapshot } from './closure.mjs'
-import { isHostCancel } from './cancel.mjs'
+import { blocksRecovery, isHostCancel } from './cancel.mjs'
 import { cooldownFor, fillTemplate } from './config.mjs'
 import { parseFailureFacts } from './failure.mjs'
-import { goalOwnsRecovery, isRecoveryBoundary } from './goal.mjs'
+import { attachGoalRecovery, goalOwnsRecovery, isRecoveryBoundary } from './goal.mjs'
 import {
   attemptsIn,
   createGoalGate,
   goalGateBlock,
-  markGoalFailure,
-  markGoalProgress,
+  markRecovery,
   messagesIn,
   producedEvidence,
 } from './goal-gate.mjs'
 import {
-  ERROR_WAKE, errorBacklog, hasPendingInput, hasUnadmittedInput, inboxEmpty, passiveAppend,
+  ERROR_WAKE, errorBacklog, hasPendingInput, hasQueuedUserAfter, hasUnadmittedInput, inboxEmpty, passiveAppend,
   submitRecovery, wakeBacklog, RESUME_SOURCE,
 } from './inbox.mjs'
 import { createNotice } from './reminder.mjs'
@@ -36,6 +35,17 @@ const OFFLINE_RELEASE_ATTEMPTS = 20
 
 /** 会话事件读取失败的退避;读不到事件时判定作废,重试才能补上。 */
 const OBSERVE_RETRY_MS = [2_000, 10_000, 30_000]
+
+const ERROR_BACKOFF_FACTOR = 4
+const ERROR_BACKOFF_MAX_MS = 3 * 60_000
+
+// 调度和设置页共用同一张间隔表，超过表长时重复末档。
+function errorDelays() {
+  const delays = []
+  for (let ms = 1_000; ms < ERROR_BACKOFF_MAX_MS; ms *= ERROR_BACKOFF_FACTOR) delays.push(ms)
+  return Object.freeze([...delays, ERROR_BACKOFF_MAX_MS])
+}
+export const ERROR_DELAYS_MS = errorDelays()
 
 /** 内存状态按会话驻留;只保留近期活跃的会话,闲置状态回收。 */
 export const MAX_SESSION_STATES = 256
@@ -75,6 +85,8 @@ export function createEngine({
     const entry = state.recovery
     if (entry === undefined || journal === undefined) return
     const record = { ...entry, pauseId: journalState.pauseId }
+    if (state.goalGate.recoveries) record.recoveries = state.goalGate.recoveries
+    else delete record.recoveries
     // 写入失败时保留最新决定，换代引擎先合并它，再按原边界对账。
     journalChanges.set(entry.id, record)
     journal.put(record)
@@ -116,7 +128,8 @@ export function createEngine({
     log(`${id}: 补发待复核 ${error instanceof Error ? error.message : String(error)}`)
     const delay = retryDelay(attempt)
     if (state.recovery !== undefined) {
-      state.recovery.dueAt = now() + delay
+      // 观察故障的短重试不能把换代后实际补发的期限提前。
+      state.recovery.dueAt = Math.max(state.recovery.dueAt, now() + delay)
       try { saveRecovery(state) } catch (error) { log(`${id}: 保存重试时间失败 ${error.message}`) }
     }
     state.pendingTimer = timers.setTimeout(() => {
@@ -144,9 +157,8 @@ export function createEngine({
     let state = states.get(sessionId)
     if (state === undefined) {
       state = {
-        consecutive: 0,
         lastAttemptAt: 0,
-        // 零产出闸门:连续零产出到顶就停下等人工
+        // 未有新产出时，等待和上限使用同一个恢复次数。
         goalGate: createGoalGate(),
         pendingTimer: undefined,
         /** 因宿主释放 agent 而中止的本回合旧 agent:不得再向它投递。 */
@@ -155,8 +167,6 @@ export function createEngine({
         sentIds: new Set(),
         // 回合事件代际:异步观察返回后据此丢弃过期判定
         version: 0,
-        // 已计过零产出的回合:按回合号去重,观察重试不重复计数
-        zeroCountedTurn: undefined,
         // 已对账作废的回执边界:同边界冷扫不得借同一尾态再发
         reconciledSeq: undefined,
         // 已处理过的真人消息 id:同一真人消息退回后不重复重置计数
@@ -183,7 +193,8 @@ export function createEngine({
     if (state?.reconciledSeq !== undefined && events !== undefined &&
         boundaryOf(events)?.seq === state.reconciledSeq) return true
     const boundary = events && boundaryOf(events)
-    if (cancelled.has(sessionId) && boundary?.seq === cancelled.get(sessionId)) return true
+    if (boundary && (blocksRecovery(boundary.data?.reason) || boundary.seq <= state?.stoppedSeq)) return true
+    if (boundary && boundary.seq === cancelled.get(sessionId)?.seq) return true
     // 普通、撤销及待删回执都只拥有原边界，不能吞掉停机期间更晚的失败。
     if (receipt && boundary?.seq > receipt.seq) return false
     if (!events && (receipt?.cancelled || receipt?.retired)) return false
@@ -229,7 +240,7 @@ export function createEngine({
       const { events, header } = observation
       if (!Array.isArray(events)) return undefined
       if (header?.id !== undefined && header.id !== sessionId) throw new Error('观察返回了不同的会话')
-      return { events, header }
+      return { events, header, prepared: observation.source === 'prepared' }
     } finally {
       observation[Symbol.dispose]?.()
     }
@@ -247,6 +258,57 @@ export function createEngine({
     log(`取消待发送(${why})`)
   }
 
+  // 补发持有回执，停队只持有唤醒权。两者不能靠会话级的连续次数判断是否仍待执行。
+  function retryEntry(id) {
+    const state = states.get(id)
+    if (!state || disposed || config.paused || goalGateBlock(state.goalGate, config)) return
+    const receipt = state.recovery
+    const wake = state.pending?.backlog ? state.pending : state.errorOwner
+    if (!wake && (receipt?.failedAt === undefined || receipt.cancelled || receipt.cold || receipt.open)) return
+    if (isSubagent(ctx.agents.get(id)?.session)) return
+    try { if (isSessionArchived(id)) return } catch { return }
+    if (!wake) return receipt
+    return {
+      seq: wake.end.seq, turn: wake.end.data.turn,
+      dueAt: wake.dueAt ?? state.wakeDueAt ?? receipt?.dueAt ?? now(),
+    }
+  }
+
+  function pendingRetry(id) {
+    const entry = retryEntry(id)
+    if (!entry) return null
+    return {
+      seq: entry.seq,
+      attempt: states.get(id).goalGate.recoveries + 1,
+      limit: config.maxGoalFailures,
+      remainingMs: Math.max(0, Math.ceil(entry.dueAt - now())),
+    }
+  }
+
+  function stopRetry(id, seq) {
+    const entry = retryEntry(id)
+    if (!entry || entry.seq !== seq) return false
+    const state = states.get(id)
+    state.version += 1
+    cancelPending(state, '用户选择不继续')
+    state.cursor = undefined
+    state.recovery = undefined
+    const stopped = { id, seq, turn: entry.turn, dueAt: now(), cancelled: true, userStopped: true }
+    cancelled.set(id, stopped)
+    changeJournal(id, stopped)
+    return true
+  }
+
+  // 原队列通常绕过普通补发回执，唯独用户主动停止的同一次失败不能借重启唤醒。
+  function isRetryStopped(id, events) {
+    let entry = cancelled.get(id)
+    if (!entry && journalTimer !== undefined) {
+      try { entry = journalChanges.get(id) ?? journal.get(id) } catch { return 'retry' }
+    }
+    return entry?.userStopped === true && entry.seq === boundaryOf(events)?.seq &&
+      !hasQueuedUserAfter(events, entry.seq)
+  }
+
   function rememberSent(state, messageId) {
     state.sentIds.add(messageId)
     if (state.sentIds.size <= SENT_ID_MEMORY) return
@@ -257,17 +319,35 @@ export function createEngine({
   const isFreshHuman = (state, id) =>
     typeof id === 'string' && !state.sentIds.has(id) && !state.seenHumanIds.has(id)
 
-  function resetRecoveryCounters(state) {
-    state.consecutive = 0
+  function resetRecovery(state, seq) {
+    if (seq !== undefined) state.progressSeq = Math.max(state.progressSeq ?? -1, seq)
     state.lastAttemptAt = 0
-    markGoalProgress(state.goalGate)
+    state.goalGate = createGoalGate()
   }
 
-  function resetForHuman(sessionId, state, id) {
+  // 宿主可能在提交返回前同步入队、开轮甚至重置额度。入队和正常返回只认一次。
+  function submitCounted(state, id, submit) {
+    const gate = state.goalGate
+    const accept = () => {
+      if (state.submitting?.accept !== accept) return
+      state.submitting = undefined
+      markRecovery(gate)
+    }
+    state.submitting = { id, accept }
+    try {
+      if (submit() === false) return false
+      accept()
+      return true
+    } finally {
+      state.submitting = undefined
+    }
+  }
+
+  function resetForHuman(sessionId, state, id, seq) {
     state.seenHumanIds.add(id)
     state.reconciledSeq = undefined
-    if (state.consecutive > 0) log(`${sessionId}: 用户介入,连续计数清零`)
-    resetRecoveryCounters(state)
+    if (state.goalGate.recoveries) log(`${sessionId}: 用户介入,连续计数清零`)
+    resetRecovery(state, seq)
   }
 
   /** 按 turn/end 的原因给出动作;undefined 表示不恢复,{ closed } 表示正常结案。 */
@@ -351,14 +431,14 @@ export function createEngine({
       const decision = decideByReason({ kind }, snapshot, wasActive)
       if (!decision || decision.closed) return
       const state = stateOf(id)
-      // 先预判本轮是否到顶，实际计数仍由 turn/end 统一结算。
-      if (!hasOutput(snapshot) && state.goalGate.failureStreak + 1 >= config.maxGoalFailures) return
+      if (hasOutput(snapshot)) resetRecovery(state, seq - 1)
+      if (goalGateBlock(state.goalGate, config)) return
       if (config.pauseWhenOffline && probe && !await probe()) return
       if (!current()) return
       const summary = { silent: '继续未回答的步骤', 'max-tokens': '继续截断的输出' }[decision.reason]
       const notice = createNotice(createUserMessage, decision.text, { summary, stopTurn: turn })
       if (active() !== wasActive || !current()) return
-      agent.steer(notice)
+      submitCounted(state, notice.id, () => agent.steer(notice))
     } catch (error) {
       // 监听器抛错会把正常回合变成 error。实际是否入队，由后续持久事件判定。
       if (!signal?.aborted) log(`收尾前续步失败: ${String(error)}`)
@@ -368,6 +448,7 @@ export function createEngine({
   function superseded(events, recovery) {
     const boundary = boundaryOf(events)
     if (boundary === undefined || boundary.seq < recovery.seq) throw new Error('观察切面尚未追到待补发回合')
+    if (blocksRecovery(boundary.data?.reason)) return true
     if (boundary.type !== (recovery.open ? 'turn/start' : 'turn/end') ||
         boundary.seq !== recovery.seq || boundary.data?.turn !== recovery.turn) return true
     if (hasPendingInput(events)) return true
@@ -387,10 +468,14 @@ export function createEngine({
     if (recovery === undefined) return hasPendingInput(events)
     if (!superseded(events, recovery)) {
       if (!recovery.cancelled) return false
-      cancelled.set(recovery.id, recovery.seq)
+      cancelled.set(recovery.id, { seq: recovery.seq })
       state.recovery = undefined
       return true
     }
+    // 提交抛错且没有同步入队事件时，以原边界后的持久记录确认受理。
+    if (recovery.messageId && boundaryOf(events)?.seq === recovery.seq && events.some(({ seq, type, data }) =>
+      seq > recovery.seq && ((type === 'agent/inbox/spliced' && data.inserted?.some(m => m.id === recovery.messageId)) ||
+        (type === 'user/message' && data.id === recovery.messageId)))) markRecovery(state.goalGate)
     state.reconciledSeq = recovery.seq
     finishRecovery(state)
     return true
@@ -505,7 +590,8 @@ export function createEngine({
       const valid = () => current() && eligible() &&
         ctx.agents.get(session.id) === agent && agent.session === session &&
         session.seq - 1 === cursor && !isSubagent(session) && !isSessionArchived(session.id)
-      if (await wakeBacklog(agent, backlog, createUserMessage, valid, ERROR_WAKE)) {
+      const wake = message => submitCounted(state, message.id, () => agent.steer(message))
+      if (await wakeBacklog(agent, backlog, createUserMessage, valid, ERROR_WAKE, wake)) {
         log(`${session.id}: 已唤醒报错前排队输入`)
       }
       finish()
@@ -532,16 +618,14 @@ export function createEngine({
       if (isSessionArchived(session.id) || ctx.agents.get(session.id) !== agent) return
       // 投递可同步触发新回合，先登记消息来源。
       rememberSent(state, message.id)
-      // 提交错误向上传播,由 fire 的 failed 重试接住;目标恢复由入口在投递成功后处理
-      if (submitRecovery(ctx, agent, message, config) !== 'submitted') {
+      if (!submitCounted(state, message.id, () => submitRecovery(agent, message) === 'submitted')) {
         finish()
         return
       }
       // 宿主受理即结束本次恢复；不以开轮作为补投条件。
       finish()
       state.lastAttemptAt = now()
-      state.consecutive += 1
-      log(`${session.id}: 已发送恢复消息(${latest.reason},连续 ${state.consecutive})`)
+      log(`${session.id}: 已发送恢复消息(${latest.reason},连续 ${state.goalGate.recoveries})`)
     }
 
     try {
@@ -556,7 +640,7 @@ export function createEngine({
       const nextSeq = agent?.session?.seq ?? session.seq
       const stale = Number.isSafeInteger(nextSeq) && nextSeq - 1 !== state.cursor
       // agent 不存在时无法比相位,先走重读真分支
-      const needsRead = attempt > 0 || stale || agent === undefined || activeFlipped(agent, decision)
+      const needsRead = attempt > 0 || stale || decision.prepared || agent === undefined || activeFlipped(agent, decision)
       if (agent !== undefined && !needsRead) {
         deliver(agent, decision, state.cursor)
         return
@@ -569,7 +653,6 @@ export function createEngine({
           finish()
           return
         }
-        const boundary = boundaryOf(events)
         if (settleObserved(state, events)) {
           state.pending = undefined
           return
@@ -581,7 +664,13 @@ export function createEngine({
         const live = await resolveRecoverableAgent(session.id, state)
         if (!current()) return
         if (live === undefined) throw new Error('会话 agent 正在释放或未就绪')
-        deliver(live, boundary === undefined ? decision : latestDecision(boundary, state, events), events.at(-1)?.seq ?? -1)
+        const latest = view.prepared ? await observeSession(session.id) : view
+        if (!current()) return
+        if (!latest || latest.prepared) throw new Error('物化后会话观察尚未就绪')
+        if (latest !== view && (isDerivedSessionHeader(latest.header) || hasUnadmittedInput(latest.events) ||
+            settleObserved(state, latest.events))) return finish()
+        const boundary = boundaryOf(latest.events)
+        deliver(live, boundary === undefined ? decision : latestDecision(boundary, state, latest.events), latest.events.at(-1)?.seq ?? -1)
       }).catch(failed)
     } catch (error) {
       failed(error)
@@ -634,26 +723,31 @@ export function createEngine({
     )
   }
 
-  // 预登记只估算；观察后正式调度再按当前额度和配置复算，且只在此时告警。
-  function recoveryDelay(state, session, dueAt) {
-    const capped = state.consecutive >= config.maxConsecutive
+  function errorDelay(state) {
+    return ERROR_DELAYS_MS[state.goalGate.recoveries] ?? ERROR_DELAYS_MS.at(-1)
+  }
+
+  function recoveryDelay(state, session) {
+    const capped = state.goalGate.recoveries >= config.maxConsecutive
     if (capped && session !== undefined) log(`${session.id}: 已超快重试额度 ${config.maxConsecutive},按低频继续`)
     const cooldown = capped
       ? Math.max(config.backoffMaxMs, config.cooldownMs)
-      : cooldownFor(config, state.consecutive)
+      : cooldownFor(config, state.goalGate.recoveries)
     // 墙钟回拨会让 now() - lastAttemptAt 变负,按 0 处理,避免冷却被放大
     const elapsed = Math.max(0, now() - state.lastAttemptAt)
-    return dueAt === undefined ? Math.max(config.graceMs, cooldown - elapsed) : Math.max(0, dueAt - now())
+    return Math.max(config.graceMs, cooldown - elapsed)
   }
 
-  function schedule(session, state, decision, events, dueAt) {
+  function schedule(session, state, decision, events, timing) {
     if (disposed || config.paused) return
     if (isSubagent(session)) return
     if (state.pendingTimer !== undefined || state.pending !== undefined) {
       log(`${session.id}: 已有在途决定,丢弃本次(${decision.reason})`)
       return
     }
-    const delay = recoveryDelay(state, session, dueAt)
+    // 观察若发现漏收的产出，用清零后的次数复算，但仍从原失败时刻开始等。
+    const dueAt = timing?.failedAt === undefined ? timing?.dueAt : timing.failedAt + errorDelay(state)
+    const delay = dueAt === undefined ? recoveryDelay(state, session) : Math.max(0, dueAt - now())
     state.pending = decision
     state.cursor = events.at(-1)?.seq ?? -1
     if (decision.backlog) decision.dueAt = now() + delay
@@ -684,8 +778,8 @@ export function createEngine({
       case 'tool/call':
         if (event.type === 'assistant/message') conclusions.delete(session)
         // 宿主不等待 turn/end 监听；后一轮可以取消旧投递，不能抹掉已发生的进展。
-        if ((state.consecutive || state.goalGate.failureStreak) && hasOutput({ slice: [event] })) {
-          resetRecoveryCounters(state)
+        if ((state.goalGate.recoveries || journalTimer !== undefined) && hasOutput({ slice: [event] })) {
+          resetRecovery(state, event.seq)
         }
         return
       case 'user/message':
@@ -694,7 +788,10 @@ export function createEngine({
           ? [event.data]
           : (event.data?.inserted ?? [])
         for (const message of messages) {
-          if (message?.source?.kind === 'user' && isFreshHuman(state, message.id)) resetForHuman(session.id, state, message.id)
+          if (state.submitting && message?.id === state.submitting.id) state.submitting.accept()
+          if (message?.source?.kind === 'user' && isFreshHuman(state, message.id)) {
+            resetForHuman(session.id, state, message.id, event.seq)
+          }
         }
         // 随步上下文不能单独发起唤醒，也不能抢走已经排队的工作。
         if (event.type === 'agent/inbox/spliced' && (state.pending?.backlog || state.errorOwner) &&
@@ -708,8 +805,11 @@ export function createEngine({
         break
       }
       case 'turn/start':
+        state.currentTurn = event.data?.turn
+        if (state.restoredTurn !== undefined && state.currentTurn > state.restoredTurn + 1) resetRecovery(state, event.seq)
+        state.restoredTurn = undefined
         if (cancelled.has(session.id)) {
-          changeJournal(session.id, { id: session.id, retired: true, seq: cancelled.get(session.id) })
+          changeJournal(session.id, { id: session.id, retired: true, seq: cancelled.get(session.id).seq })
           cancelled.delete(session.id)
         }
         conclusions.delete(session)
@@ -723,25 +823,30 @@ export function createEngine({
         cancelPending(state, '回合结束')
         finishRecovery(state)
         const reason = event.data?.reason
+        const turn = event.data?.turn
         if (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed') {
           const agent = ctx.agents.get(session.id)
           if (agent !== undefined) state.dying = agent
         }
-        if (reason?.kind === 'aborted' && !isHostCancel(reason)) return
+        if (blocksRecovery(reason)) {
+          state.stoppedSeq = event.seq
+          return
+        }
         if (isSubagent(session)) return
-        const turn = event.data?.turn
         // 不等异步观察，防止暂停或换代将工具主动结束误判为可恢复的空答或截断。
         if ((reason?.kind === 'completed' || reason?.kind === 'max-tokens') && conclusions.get(session)?.committed) {
           if (Number.isSafeInteger(event.seq) && Number.isSafeInteger(turn)) {
-            cancelled.set(session.id, event.seq)
+            cancelled.set(session.id, { seq: event.seq })
             changeJournal(session.id, { id: session.id, seq: event.seq, turn, dueAt: now(), cancelled: true })
           }
           return
         }
         if (config.paused) return
         if (Number.isSafeInteger(event.seq) && Number.isSafeInteger(turn)) {
-          const delay = recoveryDelay(state)
-          state.recovery = { id: session.id, seq: event.seq, turn, dueAt: now() + delay }
+          const at = now()
+          const error = reason?.kind === 'error'
+          state.recovery = { id: session.id, seq: event.seq, turn, dueAt: at + (error ? errorDelay(state) : recoveryDelay(state)) }
+          if (error) state.recovery.failedAt = at
         }
         return observeTurnEnd(session, state, event, state.version)
       }
@@ -780,26 +885,26 @@ export function createEngine({
       }
       const { events } = view
       const recovery = state.recovery
+      const observed = boundaryOf(events)
+      if (blocksRecovery(observed?.data?.reason) || observed?.seq <= state.stoppedSeq) return finishRecovery(state)
       if (hasUnadmittedInput(events)) {
         finishRecovery(state)
         try { ctx.logger?.warn?.(`[keep-working] ${session.id}: 宿主已领取原输入但未写入历史，停止自动继续，请核对并重发原请求`) } catch {}
         return
       }
+      const timing = state.wakeDueAt !== undefined ? { dueAt: state.wakeDueAt }
+        : event === undefined || recovery?.failedAt !== undefined ? recovery : undefined
       if (settleObserved(state, events)) {
         if (!event || boundaryOf(events)?.seq !== event.seq) return
         const produced = hasOutput(turnSnapshot(events, event.data?.turn))
-        if (produced) resetRecoveryCounters(state)
+        if (produced) resetRecovery(state, event.seq)
         // 报错跳过宿主正常领取循环。只有实时失败边界可唤醒，不把旧回执转成新唤醒。
         const backlog = errorBacklog(events, event)
         if (!backlog) return
         if (errorAgent?.session !== session || typeof errorAgent.runMaintenance !== 'function' ||
             ctx.agents.get(session.id) !== errorAgent || isSessionArchived(session.id)) return
-        if (!produced && state.zeroCountedTurn !== event.data.turn) {
-          state.zeroCountedTurn = event.data.turn
-          markGoalFailure(state.goalGate)
-        }
         if (!goalGateBlock(state.goalGate, config)) {
-          schedule(session, state, { reason: 'backlog', backlog, agent: errorAgent, end: event }, events, state.wakeDueAt)
+          schedule(session, state, { reason: 'backlog', backlog, agent: errorAgent, end: event }, events, timing)
         }
         return
       }
@@ -808,9 +913,8 @@ export function createEngine({
       const boundary = event ?? boundaryOf(events)
       noteDyingAgent(session, state, boundary, events)
       // 冷扫条目(journal 接管)的判定每次都从当前观察重算,不存在旧裁决残留;
-      // 目标恢复由投递入口在成功后处理,判定本身不再有目标交接分支
-      handleTurnEnd(session, state, boundary, events,
-        event === undefined ? recovery?.dueAt : undefined)
+      handleTurnEnd(session, state, boundary, events, timing)
+      if (view.prepared && state.pending) state.pending.prepared = true
     } catch (error) {
       if (!current()) return
       retryRecovery(session.id, state, attempt, error, (next) => observeTurnEnd(session, state, event, version, next, errorAgent))
@@ -838,42 +942,40 @@ export function createEngine({
     state.dying = live
   }
 
-  // 结案只看末条，产出还看整轮的流式尝试、消息和工具调用。
+  // 续步前的产出已经清过额度，不能再抵消这次续步。
   function hasOutput(snapshot) {
+    const slice = snapshot.steered ? snapshot.slice.slice(snapshot.noticeIndex + 1) : snapshot.slice
     return producedEvidence({
-      tailText: snapshot.tailText,
-      attempts: attemptsIn(snapshot.slice),
-      messages: messagesIn(snapshot.slice),
+      attempts: attemptsIn(slice),
+      messages: messagesIn(slice),
     })
   }
 
-  function handleTurnEnd(session, state, event, events, dueAt) {
+  function handleTurnEnd(session, state, event, events, timing) {
     const turn = event.data?.turn
     const snapshot = turnSnapshot(events, turn)
     // 真人一开口就恢复额度:封顶不能把活人挡在外面。按消息 id 去重:同一 id
     // 的排队/退回/消费重放只算一次,插件自投递消息按 sentIds 排除。
-    for (const message of snapshot.slice) {
+    for (const [index, message] of snapshot.slice.entries()) {
       if (message?.type !== 'user/message' || message.data?.source?.kind !== 'user') continue
       const id = message.data?.id
-      if (isFreshHuman(state, id)) resetForHuman(session.id, state, id)
+      if (!isFreshHuman(state, id)) continue
+      // 接回待发项时，原轮输入已在记录额度前处理；停轮续步前的旧指令也不能抵消这次续步。
+      if (state.recovery?.recoveries || index < snapshot.noticeIndex) state.seenHumanIds.add(id)
+      else resetForHuman(session.id, state, id, message.seq)
     }
     const produced = hasOutput(snapshot)
     const decision = latestDecision(event, state, events, snapshot)
     const closed = decision?.closed === true
     if (closed || produced) {
-      resetRecoveryCounters(state)
-      log(closed ? `${session.id}: 已结案,连续计数清零` : `${session.id}: 本轮有产出,退避与零产出计数清零`)
-    } else if (!state.recovery?.cold && (snapshot.steered || decision !== undefined) &&
-               (turn === undefined || state.zeroCountedTurn !== turn)) {
-      // 已续步后不再补同一提醒，但整轮依然没有产出时仍要计一次。
-      state.zeroCountedTurn = turn
-      markGoalFailure(state.goalGate)
+      resetRecovery(state, event.seq)
+      log(`${session.id}: ${closed ? '已结案' : '本轮有产出'},恢复计数清零`)
     }
     if (decision === undefined || goalGateBlock(state.goalGate, config) !== undefined || closed) {
       finishRecovery(state)
       return
     }
-    schedule(session, state, decision, events, dueAt)
+    schedule(session, state, decision, events, timing)
   }
 
   function restoreRecoveries(attempt = 0) {
@@ -905,6 +1007,10 @@ export function createEngine({
       }
       const existing = states.get(stored.id)
       if (existing?.recovery !== undefined || existing?.pending !== undefined || existing?.pendingTimer !== undefined) continue
+      if (stored.cancelled && stored.userStopped) {
+        cancelled.set(stored.id, stored)
+        continue
+      }
       let entry = stored
       if (!entry.cancelled && (config.paused ||
           (journalState.cancelUnrestored && entry.pauseId !== journalState.pauseId))) {
@@ -914,6 +1020,12 @@ export function createEngine({
       if (config.paused) continue
       const state = stateOf(entry.id)
       state.recovery = entry
+      // 回执可能晚于新一轮输入或产出，旧次数不得覆盖已经重置的额度。
+      if (!entry.cancelled && entry.seq > (state.progressSeq ?? -1) &&
+          (state.currentTurn === undefined || state.currentTurn === entry.turn + 1)) {
+        state.goalGate = createGoalGate(entry.recoveries)
+        if (state.currentTurn === undefined) state.restoredTurn = entry.turn
+      }
       state.version += 1
       const version = state.version
       state.pendingTimer = timers.setTimeout(() => {
@@ -949,7 +1061,7 @@ export function createEngine({
       saveRecovery(state)
       if (disposed || config.paused || state.version !== version) return 'pending'
       if (messageId !== undefined) rememberSent(state, messageId)
-      if (submit() === false) {
+      if (!submitCounted(state, messageId, submit)) {
         if (!disposed && state.version === version) finishRecovery(state)
         return false
       }
@@ -964,6 +1076,8 @@ export function createEngine({
   function attach() {
     if (unregister !== undefined) return unregister
     const offSession = ctx.on('session/event', onSessionEvent)
+    const offGoal = attachGoalRecovery(ctx, id => !disposed && !config.paused &&
+      config.resumeGoals && config.resumePausedGoals && !isSessionArchived(id))
     const offStopping = ctx.on('agent/turn-stopping', onTurnStopping)
     const offDisposed = ctx.on?.('agent/disposed', onAgentDisposed)
     const offResult = ctx.on('tools/result', (exec, result) => {
@@ -976,6 +1090,7 @@ export function createEngine({
     })
     unregister = () => {
       offSession?.()
+      offGoal?.()
       offStopping?.()
       offDisposed?.()
       offResult?.()
@@ -999,8 +1114,8 @@ export function createEngine({
       if (state.recovery && (state.recovery.cancelled || state.recovery.seq !== wake.end.seq)) continue
       cancelPending(state, '接管报错队列')
       state.wakeDueAt = wake.dueAt
-      state.goalGate.failureStreak = wake.streak
-      state.zeroCountedTurn = wake.countedTurn
+      state.goalGate = createGoalGate(wake.recoveries)
+      for (const seenId of wake.queuedHumanIds ?? []) state.seenHumanIds.add(seenId)
       const version = ++state.version
       state.errorOwner = { agent, end: wake.end }
       state.pendingTimer = timers.setTimeout(() => {
@@ -1029,11 +1144,16 @@ export function createEngine({
       if (handoff && owner && !config.paused && !inboxEmpty(owner.agent)) {
         const dueAt = state.pending?.dueAt ?? state.wakeDueAt ?? state.recovery?.dueAt ?? now()
         const { seq, data: { turn } } = owner.end
+        // 原输入在入队时已经清零，换代后领取同一 ID 不得再抵消唤醒。
+        const { nextStep, nextTurn } = owner.agent.inbox
+        const queuedHumanIds = [...(nextStep ?? []), ...(nextTurn ?? [])]
+          .filter(message => message.source?.kind === 'user' && state.seenHumanIds.has(message.id))
+          .map(message => message.id)
         journalState.wakes ??= new Map()
         journalState.wakes.set(id, {
           agent: new WeakRef(owner.agent), session: new WeakRef(owner.agent.session),
           end: { type: 'turn/end', seq, data: { turn, reason: { kind: 'error' } } },
-          dueAt, expiresAt: dueAt + config.freshMs, streak: state.goalGate.failureStreak, countedTurn: state.zeroCountedTurn,
+          dueAt, expiresAt: dueAt + config.freshMs, recoveries: state.goalGate.recoveries, queuedHumanIds,
         })
       }
       cancelPending(state, '插件卸载')
@@ -1064,5 +1184,8 @@ export function createEngine({
     restoreRecoveries()
   }
 
-  return { attach, dispose, updateConfig, onSessionEvent, ownsRecovery, recoverFromScan, stateCount: () => states.size }
+  return {
+    attach, dispose, updateConfig, onSessionEvent, ownsRecovery, recoverFromScan,
+    pendingRetry, stopRetry, isRetryStopped, stateCount: () => states.size,
+  }
 }

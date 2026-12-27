@@ -12,7 +12,7 @@
 | `keep-stop.mjs` | 收尾 `live.json` 记录的宿主/模拟器,幂等 |
 | `prune.mjs` | 回收工位磁盘(默认只删可重建的宿主闭包) |
 | `ci.mjs` / `window.mjs` | 版本窗口解析与逐槽 CI 执行 |
-| `gate-probe.mjs` | 插件路由闸门:无 cookie 401/403、带 cookie 放行 |
+| `gate-probe.mjs` | 期望装载的插件只读入口:无 cookie 401/403、有效 cookie 200 |
 | `activation-probe.mjs` | `/dsh-market/installed` 激活态与 diagnostics 探针 |
 | `browser-probe.mjs` / `l3-probe.mjs` | 真实 chromium 渲染与 UI 步骤探针 |
 | `tunnel-fullchain.mjs` | tunnel 全链路九探针 |
@@ -27,7 +27,8 @@
 - `run.mjs` 用 `mintSessionCookie` 铸一次 cookie,activation 与 gate 探针共用同一来源;
   cookie 未取得或被 401/403 拒绝时回退 token 查询(仅兼容旧宿主),实际认证方式与
   失败取证(`auth`、`status`、`bodySample`)写入 `result.json` 的 activation 字段。
-- `installed.json` 始终落本次探测的原始响应(失败时可为认证页正文),不因认证方式改变。
+- 市场路由连续缺席且尚无有效诊断时，改查宿主插件清单；清单传输中断仅重试一次，不重试明确的拒绝。`installed.json` 保留用于判定的最后有效市场原文，未取到有效响应时记录最终响应或空响应标记。已取得的市场诊断不会被后续断线或缺少诊断的清单覆盖。
+- 浏览器探针和夹具依次尝试 Playwright 自带 Chromium、系统 Chrome、Edge。两次模型对话都从空编辑区整段输入，只有本次输入成功、回车前仍为同一编辑框、焦点和全文都符合预期才按回车；仍须在对应回合中看到用户原文与实际回显才能通过。普通逐键测试不使用对话发送逻辑。
 
 ## 端口与隔离
 

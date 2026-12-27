@@ -57,7 +57,6 @@ const arm = async (fn, { afterTasksReplace = null } = {}) => {
           tasksDigest: taskFileFingerprintOf([taskA]),
           configsDigest: configsFingerprintOf({ configs: [configA], groups: [] }),
         },
-        migration: { sourceFingerprint: null, completedAt: '2026-01-01T00:00:00.000Z', globalIds: [] },
         groups: [],
         retiredIds: [],
         configs: [configA],

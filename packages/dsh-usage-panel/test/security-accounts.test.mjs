@@ -579,3 +579,24 @@ test('跨平台编辑不沿用旧 Key 或旧 Secret', async () => {
   assert.equal(account.hasKey, false)
   assert.equal(account.hasSecret, false)
 })
+
+test('账号 id 必须唯一且不含逗号,拒绝时配置与磁盘不变', async () => {
+  const { ctx, routes } = makeCtx()
+  apply(ctx)
+  const before = await accountsGet(routes)
+  const duplicate = await accountsPost(routes, {
+    accounts: [kimiAccount('same-id'), kimiAccount('same-id')],
+    revision: before.payload.revision,
+  })
+  assert.equal(duplicate.status, 400)
+  assert.match(duplicate.payload.error, /账号 id 重复/)
+  const comma = await accountsPost(routes, {
+    accounts: [kimiAccount('has,comma')],
+    revision: before.payload.revision,
+  })
+  assert.equal(comma.status, 400)
+  assert.match(comma.payload.error, /冒号或逗号/)
+  const after = await accountsGet(routes)
+  assert.equal(after.payload.revision, before.payload.revision, '拒绝保存不推进修订号')
+  assert.deepEqual(after.payload.accounts.map((item) => item.id), before.payload.accounts.map((item) => item.id))
+})

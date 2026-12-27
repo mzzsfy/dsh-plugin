@@ -1,11 +1,12 @@
 // 全局设置:执行目标与 SDK 条目。第 4 节的唯一出处。
 //
 // 存宿主数据目录下的 settings.json,不进任何工作区文件;工作区补充文件只保存 targetId 引用。
-// 目标 ID 由「类型 + 规范化参数」哈希得到,所以同参数必然同 ID,先查后建天然幂等。
+// 新建按「类型 + 规范化参数」去重；原地编辑只改参数，不改变已有引用的目标 ID。
 
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 
 import { validateSdkProfile, sdkProfileOf } from '../model/sdk-profile.js'
 import {
@@ -23,11 +24,10 @@ import {
 export { builtinDockerServer, targetIdOfDockerServer } from './docker-servers.mjs'
 
 export const SETTINGS_FILE = 'settings.json'
-// 目标模型改为不含运行路径(cwd):旧版本号的文件里目标不可信,读入时丢弃不迁移
 export const SETTINGS_VERSION = 2
 
 // SSH 运行环境由 dockerServers 中勾选 asEnvironment 的连接派生(环境 ID 即 serverId),不再是 target 类型
-export const TARGET_TYPES = Object.freeze(['local', 'wsl-bare', 'wslc', 'docker-local', 'docker-remote'])
+export const TARGET_TYPES = Object.freeze(['local', 'wsl-bare', 'wslc', 'docker-local', 'docker-wsl', 'docker-remote'])
 
 // 每种类型参与 ID 哈希的键。名称不参与:同名不同参数是两条独立条目。
 // 运行路径(cwd)不在目标里:目标只决定「在哪执行」,路径由启动时指定,见 targets.mjs。
@@ -36,6 +36,7 @@ export const TARGET_HASH_KEYS = Object.freeze({
   wslc: ['image'],
   'wsl-bare': ['distro', 'user'],
   'docker-local': ['image', 'volumes', 'ports'],
+  'docker-wsl': ['distro', 'image'],
   'docker-remote': ['sshHost', 'image', 'volumes', 'ports'],
 })
 
@@ -45,10 +46,19 @@ export const TARGET_REQUIRED = Object.freeze({
   wslc: ['image'],
   'wsl-bare': ['distro'],
   'docker-local': ['image'],
+  'docker-wsl': ['distro', 'image'],
   'docker-remote': ['sshHost', 'image'],
 })
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
+
+const EDIT_FIELDS = new Map([
+  ['wsl-bare', ['distro']],
+  ['wslc', ['image']],
+  ['docker-wsl', ['distro', 'image']],
+  ['docker', ['serverId', 'image']],
+])
+const invalid = field => ({ ok: false, reason: 'invalid', field })
 
 // 快照附加可选的列表:文件里没有对应键时保持旧快照形状,不补空数组
 const withSdkProfiles = (settings, source) =>
@@ -60,6 +70,33 @@ const withDockerServers = (settings, rows) =>
 // 参数值规范化:去首尾空白、路径分隔符统一成正斜杠,保留大小写
 export const normalizeParam = (value) => String(value).trim().replace(/\\/g, '/')
 
+// 在 trim 前校验，不能把控制符剥掉后命中另一个已安装的发行版。
+export const validDockerDistro = distro =>
+  typeof distro === 'string' && /^ *[\p{L}\p{N}_][\p{L}\p{N}\p{M}_. &-]*$/u.test(distro)
+
+const validImage = image => typeof image === 'string' && image.trim() !== '' && !/^-|\s/u.test(image.trim()) && !/\p{Cc}/u.test(image)
+
+function dockerWslInvalidField({ distro, image }) {
+  if (!validDockerDistro(distro)) return 'distro'
+  if (!validImage(image)) return 'image'
+  return null
+}
+
+function validateTargetEdit(current, candidate) {
+  if (!isPlainObject(candidate)) return invalid('target')
+  const fields = EDIT_FIELDS.get(candidate.type)
+  if (!fields || current.type === 'local' || (current.type === 'wsl-bare') !== (candidate.type === 'wsl-bare')) return invalid('type')
+  if (candidate.sshHost !== undefined) return { ok: false, reason: 'docker-server-credential', field: 'sshHost' }
+  for (const key of Object.keys(candidate)) {
+    if (key !== 'type' && key !== 'name' && !fields.includes(key)) return invalid(key)
+  }
+  if (candidate.name !== undefined && (typeof candidate.name !== 'string' || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(candidate.name))) return invalid('name')
+  if (fields.includes('distro') && !validDockerDistro(candidate.distro)) return invalid('distro')
+  if (fields.includes('image') && !validImage(candidate.image)) return invalid('image')
+  if (candidate.serverId === 'wslc') return invalid('serverId')
+  return { ok: true }
+}
+
 // 哈希用的键值列表:volumes/ports 排序后拼接,保证顺序不影响结果
 function hashValueOf(type, key, value) {
   if (key === 'volumes' || key === 'ports') {
@@ -69,8 +106,11 @@ function hashValueOf(type, key, value) {
   return value === undefined || value === null ? '' : normalizeParam(value)
 }
 
+const targetDigest = payload => createHash('sha256').update(payload, 'utf8').digest('hex').slice(0, 16)
+const validTargetId = id => typeof id === 'string' && /^[0-9a-f]{16}$/.test(id)
+
 /**
- * 目标 ID:sha256(类型 + 换行 + 按 UTF-8 字节序排序的规范化参数键值列表) 的前 16 个十六进制字符。
+ * 目标参数指纹，兼作首次分配的首选 ID。
  * 参数键按类型固定,列表之外的字段不参与。
  */
 export function targetIdOf(type, params) {
@@ -78,12 +118,7 @@ export function targetIdOf(type, params) {
   if (keys === undefined) return null
   const lines = [...keys].sort().map((key) => `${key}=${hashValueOf(type, key, params?.[key])}`)
   if (type === 'docker-remote' && params?.serverId) lines.push(`serverId=${params.serverId}`)
-  const payload = `${type}\n${lines.join('\n')}`
-  return createHash('sha256').update(payload, 'utf8').digest('hex').slice(0, 16)
-}
-
-export function retiredGlobalIdsOf(settings) {
-  return Array.isArray(settings?.retiredGlobalIds) ? settings.retiredGlobalIds.filter((id) => typeof id === 'string') : []
+  return targetDigest(`${type}\n${lines.join('\n')}`)
 }
 
 // 运行环境全集:显式目标 + 勾选「作为运行目标」的 SSH 连接(环境 ID 即 serverId)
@@ -101,13 +136,14 @@ export function environmentTargetsOf(settings) {
   return [...targets, ...sshEnvironments]
 }
 
-// 规范化一条目标:只保留该类型用到的承载参数
-export function normalizeTarget(raw) {
+// 原 ID 只能由读盘或锁内编辑传入，不从新建请求中取。
+export function normalizeTarget(raw, storedId) {
   const type = TARGET_TYPES.includes(raw?.type) ? raw.type : null
   if (type === null) return null
+  if (type === 'docker-wsl' && dockerWslInvalidField(raw)) return null
   const params = {}
   if (type === 'docker-remote' && raw.serverId !== undefined) {
-    if (!/^[0-9a-f]{16}$/.test(raw.serverId)) return null
+    if (!validTargetId(raw.serverId)) return null
     params.serverId = raw.serverId
   }
   for (const key of TARGET_HASH_KEYS[type]) {
@@ -118,12 +154,37 @@ export function normalizeTarget(raw) {
     }
     if (typeof raw?.[key] === 'string' && raw[key].trim() !== '') params[key] = normalizeParam(raw[key])
   }
-  const id = targetIdOf(type, params)
+  const id = validTargetId(storedId) ? storedId : targetIdOf(type, params)
   return {
     targetId: id,
     type,
     name: typeof raw?.name === 'string' && raw.name.trim() !== '' ? raw.name.trim() : `${type}-${id.slice(0, 6)}`,
     ...params,
+  }
+}
+
+function createTargetResolver(settings) {
+  const byParams = new Map()
+  const taken = new Set((settings?.dockerServers ?? []).map(serverIdOf))
+  // 编辑会让 ID 和参数指纹分离。删除后只能按最后保存的参数恢复原来的绑定。
+  const retired = new Map(Object.entries(settings?.retiredTargetKeys ?? {}))
+  const previousId = new Map([...retired].map(([id, key]) => [key, id]))
+  for (const target of settings?.targets ?? []) {
+    byParams.set(targetIdOf(target.type, target), target)
+    taken.add(target.targetId)
+  }
+  return raw => {
+    const candidate = normalizeTarget(raw)
+    if (!candidate) return null
+    const key = candidate.targetId
+    const existing = byParams.get(key)
+    if (existing) return { target: existing, existing: true }
+    let id = previousId.get(key) ?? key
+    for (let seq = 1; taken.has(id) || (retired.has(id) && retired.get(id) !== key); seq++) id = targetDigest(`${key}\n${seq}`)
+    const target = id === key ? candidate : normalizeTarget(raw, id)
+    byParams.set(key, target)
+    taken.add(id)
+    return { target, existing: false }
   }
 }
 
@@ -184,15 +245,14 @@ export async function readSettings(dataDir) {
   } catch {
     return { ok: false, reason: 'settings-corrupted' }
   }
-  if (!isPlainObject(parsed)) return { ok: false, reason: 'settings-corrupted' }
-  // 不能把新版本不认识的字段在下一次保存时静默丢掉。
-  if (Number.isInteger(parsed.version) && parsed.version > SETTINGS_VERSION) return { ok: false, reason: 'settings-corrupted' }
-  // 旧版本文件里的目标是旧模型数据,直接丢弃不迁移;列表为空也不影响设置读取
-  const targetsCurrent = !(Number.isInteger(parsed.version) && parsed.version < SETTINGS_VERSION)
-  if (targetsCurrent && Array.isArray(parsed.targets) === false && parsed.targets !== undefined) return { ok: false, reason: 'settings-corrupted' }
+  if (!isPlainObject(parsed) || parsed.version !== SETTINGS_VERSION) return { ok: false, reason: 'settings-corrupted' }
+  if (Array.isArray(parsed.targets) === false && parsed.targets !== undefined) return { ok: false, reason: 'settings-corrupted' }
   if (Array.isArray(parsed.sdks) === false && parsed.sdks !== undefined) return { ok: false, reason: 'settings-corrupted' }
-  if (Array.isArray(parsed.retiredGlobalIds) === false && parsed.retiredGlobalIds !== undefined) return { ok: false, reason: 'settings-corrupted' }
-  if (Array.isArray(parsed.retiredGlobalIds) && parsed.retiredGlobalIds.some((id) => typeof id !== 'string' || id === '')) return { ok: false, reason: 'settings-corrupted' }
+  const { retiredTargetKeys } = parsed
+  if (retiredTargetKeys !== undefined && (!isPlainObject(retiredTargetKeys) ||
+      Object.entries(retiredTargetKeys).some(([id, key]) => !validTargetId(id) || !validTargetId(key)))) {
+    return { ok: false, reason: 'settings-corrupted' }
+  }
   if (Array.isArray(parsed.sdkProfiles) === false && parsed.sdkProfiles !== undefined) return { ok: false, reason: 'settings-corrupted' }
   if (Array.isArray(parsed.dockerServers) === false && parsed.dockerServers !== undefined) return { ok: false, reason: 'settings-corrupted' }
   const profileIds = new Set()
@@ -200,15 +260,28 @@ export async function readSettings(dataDir) {
     if (!validateSdkProfile(profile).ok || profileIds.has(profile.id)) return { ok: false, reason: 'settings-corrupted' }
     profileIds.add(profile.id)
   }
-  const targets = targetsCurrent ? (parsed.targets ?? []).map(normalizeTarget).filter((item) => item !== null) : []
+  const targetsById = new Map()
+  for (const raw of parsed.targets ?? []) {
+    const target = normalizeTarget(raw, raw?.targetId)
+    if (!target) continue
+    const prior = targetsById.get(target.targetId)
+    if (!prior) targetsById.set(target.targetId, target)
+    else if (targetIdOf(prior.type, prior) !== targetIdOf(target.type, target)) {
+      return { ok: false, reason: 'settings-corrupted' }
+    }
+  }
+  const targets = [...targetsById.values()]
   const sdks = (parsed.sdks ?? []).map(normalizeSdk).filter((item) => item !== null)
   const dockerServers = (parsed.dockerServers ?? []).map(row => normalizeDockerServer(row)).filter(Boolean)
-  // 不合法(越界、非整数、缺失)一律回落默认值,不当作损坏:旧文件里没有这个键
+  // 非法或缺失的容量不影响其他设置。
   const logMemory = isValidLogMemory(parsed[LOG_MEMORY_KEY]) ? parsed[LOG_MEMORY_KEY] : LOG_MEMORY_DEFAULT_MIB
   return {
     ok: true,
     settings: withDockerServers(
-      withSdkProfiles({ version: SETTINGS_VERSION, targets, sdks, [LOG_MEMORY_KEY]: logMemory, ...(parsed.retiredGlobalIds === undefined ? {} : { retiredGlobalIds: [...new Set(parsed.retiredGlobalIds)] }) }, parsed),
+      withSdkProfiles({
+        version: SETTINGS_VERSION, targets, sdks, [LOG_MEMORY_KEY]: logMemory,
+        ...(retiredTargetKeys === undefined ? {} : { retiredTargetKeys }),
+      }, parsed),
       parsed.dockerServers === undefined ? undefined : dockerServers,
     ),
     revision: Number.isInteger(parsed.revision) ? parsed.revision : 0,
@@ -227,7 +300,6 @@ export async function writeSettings(dataDir, settings) {
 
 /**
  * 全局设置写入器:一把进程内的锁串行所有写入,采用先查后建。
- * 多工作区同时迁移时也走这里,所以不会建出重复条目。
  */
 export function createSettingsStore({ dataDir, credentials = () => null }) {
   let chain = Promise.resolve()
@@ -241,8 +313,20 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
     return task
   }
 
+  // 列表和写入共享同一份目录；存量别名只由盘上的无认证目标派生。
+  const dockerServersById = settings => {
+    const rows = (settings.dockerServers ?? []).map(dockerServerFromRow).filter(Boolean)
+    const byId = new Map(rows.map(item => [item.serverId, item]))
+    for (const target of settings.targets ?? []) {
+      if (target.type !== 'docker-remote' || target.serverId || !target.sshHost) continue
+      const serverId = targetIdOfDockerServer(target.sshHost)
+      if (!byId.has(serverId)) byId.set(serverId, { serverId, name: target.sshHost, transport: 'ssh', sshHost: target.sshHost })
+    }
+    return byId
+  }
+
   // 容器目标共用连接目录，不能通过提交目标改写主机。
-  const resolveDockerCandidate = (dockerServers, raw) => {
+  const resolveDockerCandidate = (settings, raw) => {
     const { serverId, sshHost, ...rest } = raw ?? {}
     if (typeof serverId !== 'string' || serverId.trim() === '') {
       return { ok: false, reason: 'docker-server-required', field: 'serverId' }
@@ -259,7 +343,7 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
       }
       return { ...rest, type: 'docker-local' }
     }
-    const server = dockerServers.find(item => serverIdOf(item) === serverId)
+    const server = dockerServersById(settings).get(serverId)
     if (server === undefined) return { ok: false, reason: 'docker-server-not-found', field: 'serverId' }
     if (typeof sshHost === 'string' && normalizeParam(sshHost) !== server.sshHost) {
       return { ok: false, reason: 'docker-server-credential', field: 'sshHost' }
@@ -279,14 +363,8 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
     } catch { return null }
   }
   const listOf = async settings => {
-    const rows = (settings.dockerServers ?? []).map(dockerServerFromRow).filter(Boolean)
-    const byId = new Map(rows.map(item => [item.serverId, item]))
-    for (const target of settings.targets ?? []) {
-      if (target.type !== 'docker-remote' || target.serverId || !target.sshHost) continue
-      const serverId = targetIdOfDockerServer(target.sshHost)
-      if (!byId.has(serverId)) byId.set(serverId, { serverId, name: target.sshHost, transport: 'ssh', sshHost: target.sshHost })
-    }
-    for (const server of rows) {
+    const byId = dockerServersById(settings)
+    for (const server of byId.values()) {
       if (server.auth !== 'password') continue
       try {
         server.passwordConfigured = (await vault().describeRecord(credentialIdOf(server)))?.configured === true
@@ -300,28 +378,65 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
     passwordOf,
     dockerServersOf: listOf,
 
-    // 先查后建:同 ID 已有就复用,没有才建
+    // 先查后建:同参数已有就复用,没有才建
     upsertTargets: (candidates) =>
       withLock(async () => {
         const loaded = await readSettings(dataDir)
         if (loaded.ok === false) return { ok: false, reason: loaded.reason }
         const targets = [...loaded.settings.targets]
+        const resolve = createTargetResolver(loaded.settings)
         const ids = []
         for (const raw of candidates) {
           let effective = raw
           if (raw?.type === 'docker') {
-            const resolved = resolveDockerCandidate(loaded.settings.dockerServers ?? [], raw)
+            const resolved = resolveDockerCandidate(loaded.settings, raw)
             if (resolved.ok === false) return resolved
             effective = resolved
           }
-          const target = normalizeTarget(effective)
-          if (target === null) continue
-          const existing = targets.find((item) => item.targetId === target.targetId)
-          if (existing === undefined) targets.push(target)
-          ids.push(target.targetId)
+          const entry = resolve(effective)
+          if (entry === null && effective?.type === 'docker-wsl') {
+            return { ok: false, reason: 'invalid', field: dockerWslInvalidField(effective) }
+          }
+          if (entry === null) continue
+          if (!entry.existing) targets.push(entry.target)
+          ids.push(entry.target.targetId)
         }
         await writeSettings(dataDir, { ...loaded.settings, targets })
         return { ok: true, targetIds: ids, targets }
+      }),
+
+    editTarget: (base, candidate) =>
+      withLock(async () => {
+        if (!isPlainObject(base) || !validTargetId(base.targetId)) return invalid('base')
+        if (base.type === 'ssh') return invalid('type')
+        const loaded = await readSettings(dataDir)
+        if (!loaded.ok) return { ok: false, reason: loaded.reason, field: 'settings' }
+        const { settings } = loaded
+        const { targets } = settings
+        const index = targets.findIndex(item => item.targetId === base.targetId)
+        const current = targets[index]
+        if (!isDeepStrictEqual(current, base)) return { ok: false, reason: 'target-conflict', field: 'base' }
+        const validation = validateTargetEdit(current, candidate)
+        if (!validation.ok) return validation
+        const effective = candidate.type === 'docker' ? resolveDockerCandidate(settings, candidate) : candidate
+        if (effective.ok === false) return effective
+
+        // 不能把表单未展示的卷或端口悄悄移到另一台主机。
+        const sameEngine = current.type === effective.type && current.sshHost === effective.sshHost && current.serverId === effective.serverId
+        if ((current.volumes || current.ports) && !sameEngine) {
+          return { ok: false, reason: 'target-options-incompatible', field: 'type' }
+        }
+        const { user, volumes, ports } = current
+        const target = normalizeTarget({ ...effective, user, volumes, ports }, current.targetId)
+        const key = targetIdOf(target.type, target)
+        if (targets.some(item => item !== current && targetIdOf(item.type, item) === key)) {
+          return { ok: false, reason: 'target-duplicate', field: 'target' }
+        }
+        targets[index] = target
+        try { await writeSettings(dataDir, settings) } catch {
+          return { ok: false, reason: 'settings-unwritable', field: 'settings' }
+        }
+        return { ok: true, targetIds: [current.targetId], targets }
       }),
 
     // Docker 服务器目录:内建本机项恒在,目录行与存量 docker-remote 主机按 ID 合并去重
@@ -371,7 +486,7 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
         return { ok: true, serverId, servers: await listOf(next) }
       }),
 
-    removeDockerServer: (serverId) =>
+    removeDockerServer: (serverId, inUse) =>
       withLock(async () => {
         if (serverId === DOCKER_SERVER_BUILTIN_ID) return { ok: false, reason: 'builtin', field: 'serverId' }
         const loaded = await readSettings(dataDir)
@@ -381,7 +496,7 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
         const referenced =
           candidate !== undefined &&
           (loaded.settings.targets ?? []).some(item => item.type === 'docker-remote' && (item.serverId ?? targetIdOfDockerServer(item.sshHost)) === serverId)
-        if (referenced) return { ok: false, reason: 'in-use', field: 'serverId' }
+        if (referenced || inUse?.()) return { ok: false, reason: 'in-use', field: 'serverId' }
         if (candidate === undefined) return { ok: true, servers: await listOf(loaded.settings) }
         const nextRows = rows.filter((row) => row !== candidate)
         const next = { ...loaded.settings, dockerServers: nextRows }
@@ -412,13 +527,18 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
         return { ok: true, sdks }
       }),
 
-    removeTarget: (targetId) =>
+    removeTarget: (targetId, base) =>
       withLock(async () => {
         const loaded = await readSettings(dataDir)
         if (loaded.ok === false) return { ok: false, reason: loaded.reason }
-        const targets = loaded.settings.targets.filter((item) => item.targetId !== targetId)
-        const retiredGlobalIds = targets.length === loaded.settings.targets.length ? loaded.settings.retiredGlobalIds : [...new Set([...(loaded.settings.retiredGlobalIds ?? []), targetId])]
-        await writeSettings(dataDir, { ...loaded.settings, targets, ...(retiredGlobalIds === undefined ? {} : { retiredGlobalIds }) })
+        const removed = loaded.settings.targets.find(item => item.targetId === targetId)
+        if (base !== undefined && !isDeepStrictEqual(removed, base)) return { ok: false, reason: 'target-conflict', field: 'base' }
+        if (!removed) return { ok: true }
+        const targets = loaded.settings.targets.filter(item => item !== removed)
+        const retiredTargetKeys = { ...loaded.settings.retiredTargetKeys }
+        delete retiredTargetKeys[targetId]
+        retiredTargetKeys[targetId] = targetIdOf(removed.type, removed)
+        await writeSettings(dataDir, { ...loaded.settings, targets, retiredTargetKeys })
         return { ok: true }
       }),
 
@@ -427,8 +547,7 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
         const loaded = await readSettings(dataDir)
         if (loaded.ok === false) return { ok: false, reason: loaded.reason }
         const sdks = loaded.settings.sdks.filter((item) => item.sdkId !== sdkId)
-        const retiredGlobalIds = sdks.length === loaded.settings.sdks.length ? loaded.settings.retiredGlobalIds : [...new Set([...(loaded.settings.retiredGlobalIds ?? []), sdkId])]
-        await writeSettings(dataDir, { ...loaded.settings, sdks, ...(retiredGlobalIds === undefined ? {} : { retiredGlobalIds }) })
+        await writeSettings(dataDir, { ...loaded.settings, sdks })
         return { ok: true }
       }),
 
@@ -463,47 +582,6 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
         if (next.length === sdkProfiles.length) return { ok: true, sdkProfiles }
         await writeSettings(dataDir, { ...loaded.settings, sdkProfiles: next })
         return { ok: true, sdkProfiles: next }
-      }),
-
-    /**
-     * 迁移补建:在同一把锁里、一次落盘内补齐缺失的目标与 SDK。
-     * 与 upsertTargets / upsertSdks 的区别是**只补不覆盖**——同 ID 已存在的条目原样保留
-     * (用户改过的 SDK、改过名的目标都不会被迁移冲掉),只有缺失的才追加。
-     * 返回值列出每一项的去向,便于调用方核对与测试断言。
-     * @returns {ok:true, targets:Array<{targetId,created}>, sdks:Array<{sdkId,created}>, applied:boolean}
-     *   | {ok:false, reason}
-     */
-    ensureEntries: (candidates = {}) =>
-      withLock(async () => {
-        const loaded = await readSettings(dataDir)
-        if (loaded.ok === false) return { ok: false, reason: loaded.reason }
-        const retiredGlobalIds = new Set(loaded.settings.retiredGlobalIds ?? [])
-        const targets = [...loaded.settings.targets]
-        const sdks = [...loaded.settings.sdks]
-        const targetResults = []
-        const sdkResults = []
-        for (const raw of candidates.targets ?? []) {
-        const target = normalizeTarget(raw)
-          if (target === null) continue
-          const exists = targets.some((item) => item.targetId === target.targetId)
-          const created = exists === false && retiredGlobalIds.has(target.targetId) === false
-          if (created) targets.push(target)
-          targetResults.push({ targetId: target.targetId, created })
-        }
-        for (const raw of candidates.sdks ?? []) {
-          const sdk = normalizeSdk(raw)
-          if (sdk === null) continue
-          const exists = sdks.some((item) => item.sdkId === sdk.sdkId)
-          if (exists === false && retiredGlobalIds.has(sdk.sdkId)) {
-            sdkResults.push({ sdkId: raw.sdkId, created: false })
-            continue
-          }
-          if (exists === false) sdks.push(sdk)
-          sdkResults.push({ sdkId: sdk.sdkId, created: exists === false })
-        }
-        const applied = targetResults.some((item) => item.created) || sdkResults.some((item) => item.created)
-        if (applied) await writeSettings(dataDir, { ...loaded.settings, targets, sdks })
-        return { ok: true, targets: targetResults, sdks: sdkResults, applied }
       }),
 
     // 日志内存上限:同一把锁内先查后写,非法值不落盘

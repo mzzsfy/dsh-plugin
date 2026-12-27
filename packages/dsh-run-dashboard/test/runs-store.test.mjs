@@ -59,14 +59,13 @@ test('runs 文件:单条记录的 runId 不是字符串时只丢这一条并计�
   })
 })
 
-test('runs 文件:runId 重复时保留书写顺序最前的一条,其余只丢这一条', async () => {
+test('runs 文件:重复运行编号不能选取其中一个归属继续覆盖', async () => {
   await withDataDir(async (dir) => {
     await writeRaw(dir, { version: RUNS_VERSION, runs: [recordOf('r1', 'c1'), recordOf('r1', 'c2')] })
     const read = await readRuns(dir)
-    assert.equal(read.ok, true, JSON.stringify(read))
-    assert.equal(read.records.length, 1)
-    assert.equal(read.records[0].configId, 'c1', '保留最前的那一条')
-    assert.equal(read.droppedCount, 1)
+    assert.equal(read.ok, false)
+    assert.equal(read.reason, 'store/corrupted')
+    assert.equal(read.detail, 'runId-duplicate')
   })
 })
 

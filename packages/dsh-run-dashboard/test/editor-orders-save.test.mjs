@@ -163,6 +163,22 @@ test('POST /editor/save:不带 orders 只保存自身,既有配置次序不变',
   })
 })
 
+test('POST /editor/save:更新已有内容或批量调整已有顺序必须提交编辑快照', async () => {
+  await withRoutes(async ({ base, workspace }) => {
+    await twoConfigs(workspace)
+    const before = await readBoth(workspace)
+    for (const body of [
+      { mode: 'update', configuration: { configId: 'cfg-a', hidden: true } },
+      { mode: 'create', configuration: { label: 'new', command: 'node' }, orders: [{ configId: 'cfg-a', order: 500 }] },
+    ]) {
+      const reply = await call(base, '/editor/save', { method: 'POST', body })
+      assert.equal(reply.body.code, 'config/invalid')
+      assert.equal(reply.body.parameter, 'base')
+    }
+    assert.deepEqual(await readBoth(workspace), before)
+  })
+})
+
 test('POST /editor/save:orders 不合法时拒绝,取消/失败前两个文件原字节不变', async () => {
   await withRoutes(async ({ base, workspace }) => {
     await twoConfigs(workspace)

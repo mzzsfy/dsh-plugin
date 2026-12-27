@@ -3,7 +3,7 @@
 // 守的是 r24 的四条硬口径:
 //   1. `configs[].task` 是任务副本,任务字段只在副本里,顶层不再有 command/args/options
 //   2. `taskLabel` 只在副本里,缺失时按等于 label 读(唯一的旧形状读取)
-//   3. 空字段省略:空 args、缺省 cwd、空 env、未分组 group、hidden:false、非空 beforeRun 之外全不写
+//   3. 空字段省略:空 args、缺省 cwd、空 env、未分组 group、hidden:false
 //   4. `groups[].lastOrder` 键一定在,零成员分组写 null
 
 import { test } from 'node:test'
@@ -34,8 +34,7 @@ const diskConfig = () => ({
   group: '组一',
   order: 1000,
   hidden: true,
-  build: { command: 'npm', args: ['run', 'build'] },
-  beforeRun: ['echo hi'],
+  hooks: [{ kind: 'build', command: 'npm', args: ['run', 'build'] }, { kind: 'script', command: 'echo hi' }],
 })
 
 test('落盘:configs[].task 是任务副本,顶层不再写 command/args/options/taskLabel', async () => {
@@ -102,8 +101,6 @@ test('落盘:空 args、缺省 cwd、空 env、未分组、hidden:false 全部�
         group: null,
         hidden: false,
         order: 0,
-        beforeRun: [],
-        build: null,
       },
     ]
     await writeSupplement(workspace, ledger)
@@ -156,7 +153,7 @@ test('读取:configs[].task 必须是对象,command 必须是字符串', async (
   assert.equal(badCommand.reason, 'shape-invalid')
 })
 
-test('读取:迁移降级写出的空命令配置可以读(空串合法,拒绝空命令是保存侧的规则)', () => {
+test('读取:外部清空命令仍可读，拒绝新空命令是保存侧的规则', () => {
   const read = validateLedgerShape({ version: 1, configs: [{ configId: 'a', label: 'A', task: { command: '' }, order: 0 }] })
   assert.equal(read.ok, true, JSON.stringify(read))
   assert.equal(read.ledger.configs[0].command, '')

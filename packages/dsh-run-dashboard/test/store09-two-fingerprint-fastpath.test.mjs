@@ -11,7 +11,6 @@ import { createWorkspaceStore, digestsMatch } from '../src/lib/workspace.mjs'
 import { createSettingsStore } from '../src/lib/settings.mjs'
 import { configsFingerprintOf, taskFileFingerprintOf } from '../src/lib/config-task.mjs'
 
-const MIGRATED = { sourceFingerprint: null, completedAt: '2026-01-01T00:00:00.000Z', globalIds: [] }
 const diskConfig = (configId, label, args = []) => ({
   configId, label, task: { taskLabel: label, command: 'echo', args }, order: 0,
 })
@@ -35,7 +34,7 @@ const ledgerWith = (configs, groups, tasksList, overrides = {}) => {
     configsDigest: configsFingerprintOf({ configs, groups }),
     ...overrides,
   }
-  return { version: 1, txn, migration: MIGRATED, retiredIds: [], groups, configs }
+  return { version: 1, txn, retiredIds: [], groups, configs }
 }
 
 test('ACC-STORE-09 两个指纹都相等时跳过对账:直接采用账本,不出对账提示', async (t) => {
@@ -80,7 +79,7 @@ test('ACC-STORE-09 tasksDigest 不等 → 进对账;configsDigest 不等 → 进
   assert.notEqual(read2.notes.length === 0 && read2.configs[0].args[0] === 'a', true, 'configsDigest 不等时进对账')
 
   // txn 不存在:进对账
-  ledger = { version: 1, txn: null, migration: MIGRATED, retiredIds: [], groups: [], configs }
+  ledger = { version: 1, txn: null, retiredIds: [], groups: [], configs }
   await writeFile(join(workspace, '.vscode', 'dsh-tasks.json'), `${JSON.stringify(ledger, null, 2)}\n`, 'utf8')
   await writeFile(join(workspace, '.vscode', 'tasks.json'), `${JSON.stringify({ version: '2.0.0', tasks: tasksFile }, null, 2)}\n`, 'utf8')
   assert.equal(digestsMatch({ ledger, tasks: tasksFile }), false, 'txn 不存在不进快路径')

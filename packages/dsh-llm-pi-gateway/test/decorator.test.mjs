@@ -66,6 +66,32 @@ test('被动观测器缺席时返回值原样透传', () => {
   assert.equal(consumed.length, 1)
 })
 
+test('被动观测器: 官方形态 provider 仅在外层 options, streamSimple 第三参不含 provider', () => {
+  const seen = []
+  const models = {
+    streamSimple: (model, _context, options) => {
+      assert.equal(options.provider, undefined, '官方第三参不携带 provider')
+      return 'stream'
+    },
+  }
+  class Adapter {
+    streamWithSnapshot(options, snapshot) {
+      return snapshot.models.streamSimple({ api: 'anthropic-messages', id: 'claude-x' }, [], {
+        sessionId: options.sessionId, headers: {},
+      })
+    }
+  }
+  const adapter = new Adapter()
+  assert.equal(patchAdapterPrototype(adapter, baseInject(), () => true, (req, value) => {
+    seen.push({ req, value })
+    return value
+  }), true)
+  adapter.streamWithSnapshot({ sessionId: 'session-a', provider: 'echo-anthropic', api: 'anthropic-messages' }, { models })
+  assert.equal(seen.length, 1)
+  assert.deepEqual(seen[0].req, { provider: 'echo-anthropic', model: 'claude-x', api: 'anthropic-messages' })
+  assert.equal(seen[0].value, 'stream')
+})
+
 test('原型级一次覆盖存量与未来实例;同 Models 实例幂等', () => {
   const { Adapter, models } = makeParts()
   const adapter = new Adapter()

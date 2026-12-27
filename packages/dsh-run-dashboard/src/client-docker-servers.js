@@ -14,6 +14,13 @@ const selectionOptions = (candidates, current) => {
 export const DOCKER_TARGET_TYPE = 'docker'
 export const DOCKER_WORK_DEFAULT = '/work'
 
+// 本机引擎不依赖 SSH 目录。下拉值沿用内建连接标识，类型用于探测和识别已保存的目标。
+export const WINDOWS_ENGINES = Object.freeze([
+  { serverId: 'wslc', type: 'wslc', label: 'WSLC' },
+  { serverId: 'local', type: 'docker-local', label: 'Docker Desktop' },
+  { serverId: 'docker-wsl', type: 'docker-wsl', label: 'WSL Docker' },
+])
+
 export const SSH_AUTH_PASSWORD = 'password'
 export const SSH_AUTH_KEY = 'key'
 export const SSH_AUTH_AGENT = 'agent'
@@ -160,7 +167,7 @@ const SSH_FAILURE_TEXT = Object.freeze({
   'invalid-identity-file': '私钥路径不合法',
   'invalid-certificate-file': '证书路径不合法',
   'server-not-found': '所选 Docker 服务器不存在，请重新选择',
-  'server-in-use': 'Docker 服务器仍被目标引用，暂不能删除',
+  'server-in-use': 'Docker 服务器仍被目标引用或有任务正在使用，请先解除引用并停止相关任务',
 })
 
 export function dockerServerFailureText(reply) {
@@ -187,6 +194,30 @@ export function dockerTargetPayloadOf(draft) {
     if (text !== '') payload[key] = text
   }
   return payload
+}
+
+// 执行目标的三个页签共用整行入口，删除只在编辑区内确认。
+export function environmentRow(h, { name, detail, icon, editorId, expanded, current = expanded, ...button }) {
+  return h('button', {
+    ...button, type: 'button', className: 'rd-server-row',
+    'aria-current': current ? 'true' : undefined, 'aria-expanded': expanded, 'aria-controls': editorId,
+  }, icon, h('span', { className: 'rd-server-name' }, name),
+  detail && h('span', { className: 'rd-settings-tag' }, detail))
+}
+
+export function confirmEnvironmentRemoval(h, { prefix, kind, name, cancel, confirm }) {
+  const dismiss = event => {
+    const editor = event.currentTarget.closest('.rd-settings-editor')
+    cancel()
+    globalThis.queueMicrotask(() => editor?.querySelector(`[data-settings="${prefix}-remove"]`)?.focus())
+  }
+  return h('div', {
+    key: 'confirm', className: 'rd-server-actions rd-server-confirm', role: 'alertdialog', 'aria-label': `删除${kind} ${name}`,
+    onKeyDown: event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); dismiss(event) } },
+  },
+  h('span', null, `确认删除${kind}「${name}」？`),
+  h('button', { type: 'button', className: 'rd-button', autoFocus: true, 'data-settings': `${prefix}-cancel-remove`, onClick: dismiss }, '取消'),
+  h('button', { type: 'button', className: 'rd-button', 'data-settings': `${prefix}-confirm-remove`, onClick: confirm }, '确认删除'))
 }
 
 // Docker 服务器管理器:由设置页在表单「管理」按钮下挂载;只有 SSR 的客户端与接口由外部注入。
@@ -382,19 +413,13 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
 
     const listed = visible(servers)
     const rows = listed.length === 0 ? h('div', { key: 'empty', className: 'rd-empty', 'data-settings': 'docker-servers-empty' }, direct ? '还没有 SSH 连接' : '还没有 Docker 服务器') : h('ul', { key: 'rows', className: 'rd-settings-list rd-server-list', 'data-settings': 'docker-servers-list' },
-      listed.map(item => {
-        const { name, detail } = serverDetails(item)
-        return h('li', { key: item.serverId, 'data-docker-server-id': item.serverId },
-          h('button', {
-            type: 'button', className: 'rd-server-row', disabled: busy,
-            'data-settings': `docker-server-${item.serverId}`,
-            'aria-current': editorOpen && selected === item.serverId ? 'true' : undefined,
-            'aria-expanded': editorOpen && selected === item.serverId ? 'true' : 'false',
-            'aria-controls': 'rd-docker-server-editor',
-            onClick: (event) => pick(item.serverId, event.currentTarget),
-          }, toolIcon?.('console'), h('span', { className: 'rd-server-name' }, name),
-          detail && h('span', { className: 'rd-settings-tag' }, detail)))
-      }))
+      listed.map(item => h('li', { key: item.serverId, 'data-docker-server-id': item.serverId },
+        environmentRow(h, {
+          ...serverDetails(item), icon: toolIcon?.('console'), disabled: busy,
+          'data-settings': `docker-server-${item.serverId}`,
+          expanded: editorOpen && selected === item.serverId, editorId: 'rd-docker-server-editor',
+          onClick: event => pick(item.serverId, event.currentTarget),
+        }))))
 
     const systemHost = locked && !builtin && usesHostConfig(draft)
     const savedName = listed.find(item => item.serverId === selected)?.name
@@ -465,7 +490,7 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
             h('button', {
               key: 'new', type: 'button', className: editorOpen ? 'rd-button' : 'rd-button rd-button-primary',
               disabled: busy, 'data-settings': 'docker-server-new',
-              'aria-expanded': editorOpen ? 'true' : 'false', 'aria-controls': 'rd-docker-server-editor',
+              'aria-expanded': editorOpen && selected === '', 'aria-controls': 'rd-docker-server-editor',
               onClick: (event) => openNew(event.currentTarget),
             }, toolIcon?.('add') ?? '+', direct === true ? '新增连接' : '新增服务器'),
           ]),
@@ -509,13 +534,10 @@ export function createDockerServers({ h, hooks, request, toolIcon }) {
           : null,
         testStatus,
         error === null ? null : h('div', { key: 'error', className: 'rd-warn', role: 'alert', 'data-settings': 'docker-server-error' }, error),
-        confirmRemove ? h('div', {
-          key: 'confirm', className: 'rd-server-actions rd-server-confirm', role: 'alertdialog', 'aria-label': `删除连接 ${savedName}`,
-          onKeyDown: event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setConfirmRemove(false) } },
-        },
-        h('span', null, `确认删除连接「${savedName}」？`),
-        h('button', { type: 'button', className: 'rd-button', autoFocus: true, 'data-settings': 'docker-server-cancel-remove', onClick: () => setConfirmRemove(false) }, '取消'),
-        h('button', { type: 'button', className: 'rd-button', 'data-settings': 'docker-server-confirm-remove', onClick: () => { setConfirmRemove(false); void remove() } }, '确认删除'))
+        confirmRemove ? confirmEnvironmentRemoval(h, {
+          prefix: 'docker-server', kind: '连接', name: savedName,
+          cancel: () => setConfirmRemove(false), confirm: () => { setConfirmRemove(false); void remove() },
+        })
         : h('div', { key: 'actions', className: 'rd-server-actions' }, [
           h('button', { key: 'remove', type: 'button', className: 'rd-button rd-delete', hidden: !savedName || builtin, disabled: busy || builtin || !savedName, 'data-settings': 'docker-server-remove', onClick: () => setConfirmRemove(true) }, toolIcon?.('trash'), '删除'),
           h('button', { key: 'test', type: 'button', className: 'rd-button', disabled: busy || builtin, 'data-settings': 'docker-server-test', onClick: () => void testConnection() }, '测试连接'),

@@ -2,8 +2,10 @@
 // 别处不得自行增删;`logPath` 是派生的(只出现在 `list` 响应里,不落盘)。
 // `badge` 与 `failureMark` 由 state 派生,不单独落盘。
 
+import { validateConfigId } from './ledger.mjs'
 import {
   badgeOf,
+  exitCodeOf,
   hasFailureMark,
   interruptedFromOf,
   isConfirmedTerminal,
@@ -140,7 +142,7 @@ export function recordFromDisk(raw, { workspace } = {}) {
     return { ok: false, reason: 'record-shape-invalid' }
   }
   if (typeof raw.runId !== 'string' || raw.runId === '') return { ok: false, reason: 'record-shape-invalid' }
-  if (typeof raw.configId !== 'string' || raw.configId === '') return { ok: false, reason: 'record-shape-invalid' }
+  if (!validateConfigId(raw.configId).ok) return { ok: false, reason: 'record-shape-invalid' }
 
   // 磁盘上的状态认不出来:按 stop-unconfirmed-live 处理,并且把依赖原状态的那几个字段一起按契约收口
   // —— 宁可让用户多看一眼,也不把一个可能还在跑的进程藏起来(r24 L85)
@@ -176,10 +178,11 @@ export function recordFromDisk(raw, { workspace } = {}) {
     order: Number.isSafeInteger(raw.order) ? raw.order : null,
     // 历史提示:非空字符串原样保留,其余一律 null(详情区第 4 项「有值就显示」)
     history: typeof raw.history === 'string' && raw.history !== '' ? raw.history : null,
-    // 详情区第 3 项的失败阶段/原因与退出码:只用于展示,不认识的值一律 null
+    // 详情区第 3 项的失败阶段/原因:只用于展示,不认识的值一律 null
     failureStage: typeof raw.failureStage === 'string' && raw.failureStage !== '' ? raw.failureStage : null,
     failureDetail: typeof raw.failureDetail === 'string' && raw.failureDetail !== '' ? raw.failureDetail : null,
-    exitCode: Number.isInteger(raw.exitCode) ? raw.exitCode : null,
+    // 退出码只属于已确认终态,未知值统一归一为 UNKNOWN_EXIT_CODE
+    exitCode: stateKnown === true && isTerminal(state) ? exitCodeOf(raw.exitCode) : null,
     // 未确认态不带失败标记:失败与否是「停止之后才确定」的事
     failureMark: stateKnown === true && hasFailureMark(state) ? (typeof raw.failureMark === 'string' ? raw.failureMark : state) : null,
     readyAt: null,
@@ -205,7 +208,17 @@ function isIsoTimestamp(value) {
 
 // 面板 `/runs` 的摘要:落盘字段 + 派生 logPath(r24 L760 的 list 口径十八个字段不吃 configLabel,由 service 减)
 export function recordSummary(record, { logPath }) {
-  return { ...recordToDisk(record), logPath }
+  // 承载程序已纳入停止管理，但目标里的命令尚未开始。面板快照和订阅均显示准备中。
+  if (record.state === 'running' && record.environmentPending) record = { ...record, state: 'starting' }
+  const summary = { ...recordToDisk(record), logPath }
+  // 历史记录可能同时保存了原始原因和同一原因的复核提示。只在展示时合并。
+  const prefix = '探测失败:'
+  if (summary.history?.includes(prefix)) {
+    const entries = summary.history.split(';')
+    const reasons = new Set(entries)
+    summary.history = entries.filter(entry => !entry.startsWith(prefix) || !reasons.has(entry.slice(prefix.length))).join(';')
+  }
+  return summary
 }
 
 // Agent list 与 scan.runs 的减集:去掉只给面板的展示字段(配置名、分组/排序、history 与失败详情);
@@ -249,7 +262,7 @@ export const ZEROED_WRITE_FAILURE = Object.freeze({
 
 // 落终态时这一代已经结束:写失败的那几个字段随同一次落盘归零。
 // runSeq/cleared/文件都不动——落终态不是清空点,换代只由清空点决定
-export function applyTerminal(record, { state, failureMark = null }) {
+export function applyTerminal(record, { state, failureMark = null, exitCode = undefined }) {
   return {
     ...record,
     state,
@@ -258,6 +271,9 @@ export function applyTerminal(record, { state, failureMark = null }) {
     restartTransaction: RESTART_TRANSACTION.NONE,
     stopDeadline: null,
     failureMark: hasFailureMark(state) ? (failureMark ?? state) : null,
+    failureStage: hasFailureMark(state) ? record.failureStage : null,
+    failureDetail: hasFailureMark(state) ? record.failureDetail : null,
+    exitCode: exitCodeOf(exitCode),
     ...ZEROED_WRITE_FAILURE,
   }
 }
@@ -321,10 +337,10 @@ export function applyHostInterrupt(record) {
 
 // 推进到已确认终态:按归属表取 state 与失败标记,并把 interruptedFrom 清空。
 // 复用的记录落终态时历史提示里不写中断前状态,由调用方用 interruptedFrom 的现值决定
-export function applyPromotion(record) {
-  const promoted = promotedTerminalOf(record.interruptedFrom)
+export function applyPromotion(record, { exitCode, stopAccepted } = {}) {
+  const promoted = promotedTerminalOf(record.interruptedFrom, exitCode, stopAccepted)
   return {
-    ...applyTerminal(record, promoted),
+    ...applyTerminal(record, { ...promoted, exitCode }),
     interruptedFrom: null,
   }
 }

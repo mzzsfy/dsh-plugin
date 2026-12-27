@@ -1,8 +1,8 @@
-// 回收站命令构造测试:平台分支与参数、执行失败传播;Windows 上补一条真实执行。
+// 回收站命令构造测试:平台分支与参数、执行失败传播。真实回收只供人工显式运行。
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, readFile, rm, access } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, readFile, rm, access, rename } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -39,29 +39,23 @@ test('Windows 脚本按 PSIsContainer 分派 DeleteDirectory / DeleteFile', () =
   assert.ok(script.includes('$env:' + TRASH_ENV_NAME))
 })
 
-test('trashPath 真实执行:文件进入回收站且原路径消失(仅 Windows)', { skip: process.platform !== 'win32' }, async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'dsh-trash-test-'))
-  const file = path.join(dir, 'a.jsonl')
-  try {
+for (const filename of ['a.jsonl', 'a b.jsonl']) {
+  test(`SES-05 Windows 注入回收执行器: ${filename}`, async (t) => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'dsh trash test '))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    const file = path.join(dir, filename)
+    const target = path.join(dir, 'recycled')
     await writeFile(file, '{"header":1}\n')
-    await trashPath(file)
-    await assert.rejects(access(file))
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
-test('trashPath 真实执行:含空格路径完整回收(-Command 空格重拼接不再破坏路径)', { skip: process.platform !== 'win32' }, async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'dsh trash test '))
-  const file = path.join(dir, 'a b.jsonl')
-  try {
-    await writeFile(file, '{"header":1}\n')
-    await trashPath(file)
-    await assert.rejects(access(file))
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-})
+    await trashPath(file, { platform: 'win32', async run(command, args, { env }) {
+      assert.equal(command, 'powershell.exe')
+      assert.equal(env.DSH_TRASH_PATH, file)
+      assert.ok(!args.join(' ').includes(file))
+      await rename(env.DSH_TRASH_PATH, target)
+    } })
+    await assert.rejects(access(file), { code: 'ENOENT' })
+    assert.equal(await readFile(target, 'utf8'), '{"header":1}\n')
+  })
+}
 
 test('trashPath 向执行器传递超时配置', async () => {
   const captured = []
@@ -70,6 +64,55 @@ test('trashPath 向执行器传递超时配置', async () => {
   assert.equal(captured[0].timeout, 60 * 1000)
   await trashPath('C:\\x\\a.jsonl', { platform: 'linux', run, timeoutMs: 5 * 1000 })
   assert.equal(captured[1].timeout, 5 * 1000)
+})
+
+test('SES-03 同时戳同名目录互不覆盖；还原到已有空目录也必须拒绝', async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), 'sm-occupied-'))
+  t.after(() => rm(base, { recursive: true, force: true }))
+  const original = path.join(base, 's1')
+  async function stage(text) {
+    await mkdir(original)
+    await writeFile(path.join(original, 'log'), text)
+    return moveToQuarantine(original, path.join(base, 'held'), { now: () => 123 })
+  }
+  const first = await stage('first')
+  const second = await stage('second')
+  await mkdir(original)
+  await assert.rejects(restoreFromQuarantine(first, original))
+  assert.equal(await readFile(path.join(first, 'log'), 'utf8'), 'first')
+  assert.equal(await readFile(path.join(second, 'log'), 'utf8'), 'second')
+})
+
+test('SES-03 跨盘复制中日志新增内容，必须保留更新的原目录', async t => {
+  const base = await mkdtemp(path.join(tmpdir(), 'sm-cross-'))
+  t.after(() => rm(base, { recursive: true, force: true }))
+  const from = path.join(base, 's1')
+  const log = path.join(from, 'session.jsonl')
+  await mkdir(from)
+  await writeFile(log, 'before')
+  const fs = await import('node:fs/promises')
+  await assert.rejects(moveToQuarantine(from, path.join(base, 'held'), { fs: { ...fs,
+    async rename() { throw Object.assign(new Error('cross device'), { code: 'EXDEV' }) },
+    async cp(...args) { await fs.cp(...args); await writeFile(log, 'new content') },
+  } }), /源目录变化/)
+  assert.equal(await readFile(log, 'utf8'), 'new content')
+})
+
+test('SES-03 跨盘复制目标已存在，保留原位置与暂存两份，不合并', async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), 'sm-cross-'))
+  t.after(() => rm(base, { recursive: true, force: true }))
+  const held = path.join(base, 'held')
+  const original = path.join(base, 'original')
+  await mkdir(held)
+  await writeFile(path.join(held, 'log'), 'held')
+  const fs = { ...await import('node:fs/promises'), async rename() {
+    await mkdir(original)
+    await writeFile(path.join(original, 'log'), 'current')
+    throw Object.assign(new Error('cross device'), { code: 'EXDEV' })
+  } }
+  await assert.rejects(restoreFromQuarantine(held, original, { fs }))
+  assert.equal(await readFile(path.join(original, 'log'), 'utf8'), 'current')
+  assert.equal(await readFile(path.join(held, 'log'), 'utf8'), 'held')
 })
 
 // Given 回收区目录不存在与同名基名, When moveToQuarantine, Then 目录整体搬入回收区
@@ -91,26 +134,22 @@ test('moveToQuarantine:目录整体搬入回收区并返回暂存路径(真实 r
   }
 })
 
-// Given rename 因跨设备失败(EXDEV), When moveToQuarantine, Then 回退为复制后删除原路径
-test('moveToQuarantine:EXDEV 回退复制+删除(注入 fs)', async () => {
-  const calls = []
-  const fakeFs = {
-    rename: async (from, to) => {
-      calls.push(['rename', from, to])
-      throw Object.assign(new Error('cross-device'), { code: 'EXDEV' })
-    },
-    cp: async (from, to) => { calls.push(['cp', from, to]) },
-    rm: async (target) => { calls.push(['rm', target]) },
-    mkdir: async () => { calls.push(['mkdir']) },
-  }
-  const heldPath = await moveToQuarantine('/data/sess-1', '/home/.dsh/held', { fs: fakeFs, now: () => 1234 })
-  assert.equal(heldPath, path.join('/home/.dsh/held', 'sess-1-1234'))
-  assert.deepEqual(calls, [
-    ['mkdir'],
-    ['rename', '/data/sess-1', heldPath],
-    ['cp', '/data/sess-1', heldPath],
-    ['rm', '/data/sess-1'],
-  ])
+test('moveToQuarantine:EXDEV 模拟跨盘，真实复制并整组移回', async t => {
+  const base = await mkdtemp(path.join(tmpdir(), 'sm-exdev-'))
+  t.after(() => rm(base, { recursive: true, force: true }))
+  const source = path.join(base, 's1')
+  const nested = path.join('nested', 'log')
+  await mkdir(path.join(source, 'nested'), { recursive: true })
+  await writeFile(path.join(source, nested), 'original')
+  const fs = { ...await import('node:fs/promises'), async rename() {
+    throw Object.assign(new Error('cross-device'), { code: 'EXDEV' })
+  } }
+  const held = await moveToQuarantine(source, path.join(base, 'held'), { fs })
+  await assert.rejects(access(source))
+  assert.equal(await readFile(path.join(held, nested), 'utf8'), 'original')
+  await restoreFromQuarantine(held, source, { fs })
+  await assert.rejects(access(held))
+  assert.equal(await readFile(path.join(source, nested), 'utf8'), 'original')
 })
 
 // Given 回收区暂存的目录与空缺的原位置, When restoreFromQuarantine, Then 目录回到原位置且暂存消失
@@ -135,6 +174,7 @@ test('restoreFromQuarantine:移回原位置且暂存消失(真实 rename)', { sk
 test('restoreFromQuarantine:原位置已存在时失败上抛(注入 fs)', async () => {
   const occupied = Object.assign(new Error('not empty'), { code: 'ENOTEMPTY' })
   const fakeFs = {
+    lstat: async () => undefined,
     rename: async () => { throw occupied },
     cp: async () => { throw new Error('不应回退复制') },
     rm: async () => { throw new Error('不应删除') },

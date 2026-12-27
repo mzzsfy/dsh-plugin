@@ -16,7 +16,7 @@ globalThis.document = {
 new Function(readFileSync(new URL('../src/client.js', import.meta.url), 'utf8'))()
 
 const PANEL_DEFAULTS = panelDefaults()
-const GOAL_LABEL = '发送后恢复暂停目标'
+const GOAL_LABEL = '开轮时恢复目标'
 
 /** 收集树中的文本与控件类型,便于断言面板内容。 */
 function walk(node, out = { texts: [], inputs: [], textareas: [], switches: 0, groups: [] }) {
@@ -72,10 +72,10 @@ function button(node, label) {
   return (node.children ?? []).map((child) => button(child, label)).find(Boolean)
 }
 
-async function openPanel(t, { value = CONFIG, defaults = PANEL_DEFAULTS, saved, firstFailure } = {}) {
+async function openPanel(t, { value = CONFIG, defaults = PANEL_DEFAULTS, retryDelaysMs, saved, firstFailure } = {}) {
   const posts = []
   t.mock.method(globalThis, 'fetch', async (_url, options) => {
-    if (options.method !== 'POST') return Response.json({ ok: true, value, defaults })
+    if (options.method !== 'POST') return Response.json({ ok: true, value, defaults, retryDelaysMs })
     const patch = JSON.parse(options.body)
     posts.push(patch)
     if (posts.length === 1 && firstFailure) return firstFailure
@@ -281,7 +281,7 @@ for (const [label, invalid, reason] of [
   ['发现时间窗', ['-1', '10080.01', 'abc'], /10080.*分钟/],
   ['扫描成功上限', ['0', '1.5', '9007199254740992'], /请填写正整数/],
   ['快速补发次数', ['-1', '1.5', '9007199254740992'], /请填写正整数/],
-  ['最大连续失败次数', ['0', '1.5', '9007199254740992'], /请填写正整数/],
+  ['最大自动恢复次数', ['0', '1.5', '9007199254740992'], /请填写正整数/],
 ]) {
   test(`${label}非法时指出字段和范围，阻止整个提交，改正后可保存`, async (t) => {
     const panel = await openPanel(t)
@@ -321,7 +321,7 @@ test('常用开关置顶，另三组默认折叠且原生标题下所有字段�
     return [walk(summary).texts.join(''), controls(group)]
   })
   assert.deepEqual(labels, [
-    ['重试节奏', ['等待时间', '连续补发后的冷却', '快速补发次数', '最大连续失败次数']],
+    ['重试节奏', ['等待时间', '连续补发后的冷却', '快速补发次数', '最大自动恢复次数']],
     ['启动扫描', ['重启后接着跑', '扫描成功上限', '发现时间窗']],
     ['补发文案', ['出错后', '中断后', 'dsh 重启后', '空回合', '输出截断', '未结案提醒']],
   ])
@@ -355,6 +355,31 @@ test('运行中注入提示词开关默认关闭', () => {
   assert.equal(on.inputs.find((props) => props['aria-label'] === '运行中注入提示词')?.checked, true, '开启后必须显示为开')
 })
 
+test('重试节奏区分普通补发与报错等待，恢复次数不含首次请求且按原值保存', async (t) => {
+  const panel = await openPanel(t, {
+    value: { ...CONFIG, maxGoalFailures: 3 }, defaults: { ...PANEL_DEFAULTS, maxGoalFailures: 6 },
+    retryDelaysMs: [2000, 7000, 27500],
+  })
+  const text = walk(walk(panel.render()).groups[0]).texts.join(' ')
+  assert.match(text, /报错.*2、7、27\.5.*不受.*冷却.*不继续/)
+  assert.match(text, /默认.*6 次/)
+  assert.doesNotMatch(text, /1、4、16、64|180 秒|默认.*4 次/)
+  assert.match(text, /未结案.*中断/)
+  assert.doesNotMatch(text, /首次报错后的等待时间/)
+  assert.match(text, /首次请求不计/)
+  assert.equal(panel.input('最大自动恢复次数').value, 3)
+  panel.change('连续补发后的冷却', '7')
+  await panel.save()
+  assert.deepEqual(panel.posts, [{ cooldownMs: 7000 }])
+  panel.change('最大自动恢复次数', '1')
+  await panel.save()
+  assert.deepEqual(panel.posts.at(-1), { maxGoalFailures: 1 })
+  button(panel.render(), '恢复默认').onClick()
+  assert.equal(panel.input('最大自动恢复次数').value, 6)
+  assert.equal(panel.input('等待时间').value, 3)
+  assert.equal(panel.input('连续补发后的冷却').value, 20)
+})
+
 test('数值项按秒换算展示', () => {
   const Panel = loadPanel()
   const tree = walk(Panel())
@@ -363,7 +388,7 @@ test('数值项按秒换算展示', () => {
   assert.ok(values.includes(CONFIG.graceMs / 1000), '等待时间应按秒显示')
   assert.ok(values.includes(CONFIG.cooldownMs / 1000), '冷却时间应按秒显示')
   assert.ok(values.includes(CONFIG.maxConsecutive), '最大次数应原样显示')
-  assert.ok(values.includes(CONFIG.maxGoalFailures), '最大连续失败次数应原样显示')
+  assert.ok(values.includes(CONFIG.maxGoalFailures), '最大自动恢复次数应原样显示')
 })
 
 test('文案项全部渲染', () => {

@@ -1,16 +1,11 @@
-// Agent 工具的宿主注册面:把 toolface.mjs 的动作定义变成 defineTool 并注册。
-//
-// defineTool 的契约(dsh-tools):
-//   parameters  是「属性名 → 值 schema」的映射;定义期编译成 enforced 子集,
-//               吃不下 minLength/minimum/additionalProperties 这类关键字
-//   output      必须同时给 schema 与 render,render 把执行结果转成 ContentBlock[]
-//   execute     之前宿主自己按 parameters 跑一遍校验,违规抛 ToolArgsError(INVALID_ARGS)
-// execute 返回的是 output.schema 声明的规范值。
-
+// 宿主校验工具的顶层类型；这里按动作限定参数、解析查询并投影业务结果。
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
-import { ACTIONS, SPEC, argErrorCodeOf, helpPayload, validateArgs } from './lib/toolface.mjs'
-import { isKnownState } from './lib/state.mjs'
+import { AI_ONCE_GROUP } from './lib/agent-tasks.mjs'
+import {
+  ARG_ERROR, CONFIG_GROUP_RULE, DEFAULT_GROUP_RULE, LOG_MINIMUM, UPDATE_GROUP_RULE, validateLogArgs,
+} from './lib/toolface.mjs'
+import { isKnownState, isUnconfirmed } from './lib/state.mjs'
 
 export const TOOL_NAME = 'runner_run'
 export const CONFIG_TOOL_NAME = 'runner_config'
@@ -21,87 +16,13 @@ export const QUERY_PARAM = 'query'
 export const DATA_PARAM = 'data'
 
 // 两个注入工具按动作类别分工:运行程序与配置不混在同一张动作表里。
-// params 是每个工具唯一的 URL 参数格式可变参数;配置内容对象走 data,顶层参数严格不超过 7 个。
+// query 只放 URL 查询串，命令和配置对象走 data。
 export const RUN_TOOL_ACTIONS = Object.freeze([
-  'help', 'list', 'start', 'exec', 'stop', 'restart', 'log', 'scan', 'sdks', 'environments', 'run.clear', 'run.abandon',
+  'help', 'scan', 'list', 'run.recover', 'start', 'log', 'stop', 'restart', 'exec', 'sdks', 'environments', 'run.clear', 'run.abandon',
 ])
 export const CONFIG_TOOL_ACTIONS = Object.freeze([
-  'help', 'scan', 'sdks', 'environments', 'config.save', 'config.delete', 'config.duplicate',
+  'help', 'scan', 'sdks', 'environments', 'config.save', 'config.delete', 'config.duplicate', 'config.plan', 'config.reinit',
 ])
-
-const DESCRIPTION = [
-  '运行看板:在 DSH 宿主里启停工作区中的长驻服务,读它们的原始日志;exec 可在当前工作区本机一次性执行命令并直接取回输出。',
-  `动作:${ACTIONS.join(' / ')}。`,
-  '要反复运行的服务:先 config.save（configuration 是配置内容，至少含 label 与 command，参数放 args），再用 start（configId 填保存后返回的配置 id）启动，之后用 log（runId 填 start 返回的运行记录 id）读日志；只想执行一次且不保存配置用 exec（configuration 填一次性命令对象）。',
-  '长期或常驻任务优先使用 runner_run:保存配置后用 start 管理并读日志,不要用 shell 工具的 run_in_background 后台运行参数代替。',
-  '工作区由工具从当前会话自动获取,不需要也不接受 workspace 参数。',
-  '被拒绝的请求不产生 runId、不改变徽章、不触碰日志文件。',
-].join('')
-
-// 参数说明:字段名 → 含义。哪些动作用它、必填与否一律由 SPEC 决定,这里不重复书写。
-// 放宽成任意 JSON 的字段不带类型约束,所以每一条都写明取值与下限。
-const PARAM_DOCS = Object.freeze({
-  action: `要执行的动作名(字符串),取值见 description 的动作清单;不认识的动作名与参数名一律按 internal 拒绝。用 help 看每个动作的参数与示例。`,
-  runId: '运行记录 id(非空字符串)。stop/restart/log/run.clear/run.abandon 用它定位。',
-  configId: '配置 id(非空字符串)。start/config.delete/config.duplicate 用它定位。',
-  configuration: '配置或一次性命令的对象:config.save 时是配置内容(至少含 label 与 command，参数放 args)；exec 时是一次性命令(command 必填，args/options/timeoutMs 可选)。',
-  confirm: 'run.clear 与 run.abandon 只认布尔 true;没传或传了别的值按 run/clear-rejected、run/abandon-rejected 拒绝。',
-  force: 'stop 传布尔 true 直接强制停止。',
-  expectedRevision: 'config.save/config.delete/config.duplicate 的乐观锁版本号(非负整数)。',
-  label: 'config.duplicate 的新名字(字符串)。',
-  afterByte: 'log 的字节游标(整数),从该位置往后读;至少 0。与 beforeLine 互斥。',
-  beforeLine: 'log 的行游标(整数),向上翻页用,以该行结尾但不含该行;至少 1。与 afterByte 互斥。',
-  limitLines: 'log 单页最多多少行(整数,至少 1)。省略时的默认值按组不同:打开日志为 100,向上翻页为 200,向后跟随为 3200。超过 3200 按 3200 处理,不报错。',
-  runSeq: 'log 期望的代次(整数),用来识别清空点;至少 1。向上翻页与向后跟随必须带,打开日志时取值被忽略。',
-})
-
-// 参数表只声明「字段名 → 说明」,不声明值类型:
-//   defineTool 在 execute 之前就按这张表跑校验,任何不合它认得的类型/取值的入参都会抛
-//   ToolArgsError(INVALID_ARGS),插件再没机会把它换成 §12 的错误码。而 §12 要求
-//   类型不对、空串、下限、不认识的名字全部由第 0 步按域报——
-//     不认识的动作名与参数名          → internal(L776)
-//     运行与工作区类动作的参数错误    → run/invalid(L777)
-//     配置类动作的参数错误            → config/invalid(L777)
-//     日志读取类的参数错误            → log/invalid-argument(L793)
-//   所以 type 与 required 都不下发,真实类型与限制写在每条 description 里,判定以 SPEC 为准。
-//
-// 不限类型用宿主 DSL 的 json 节点:它对调用方传什么值都放行,
-// 编译结果是 annotation-only 的「任意 JSON」节点,assertSupportedJsonSchema 认它。
-const FREE_VALUE = Object.freeze({ type: 'json' })
-
-// action 是分发键,不属于任何动作的参数表,所以名字与类型单独登记
-const ACTION_PARAM = 'action'
-const ACTION_PARAM_TYPE = 'json'
-
-const PARAMETER_TYPES_BY_NAME = buildParameterTypes()
-
-function buildParameterTypes() {
-  const types = new Map([[ACTION_PARAM, ACTION_PARAM_TYPE]])
-  for (const spec of Object.values(SPEC)) {
-    for (const item of [...spec.required, ...spec.optional, ...spec.runtime]) {
-      // action 既在已知清单里,又在某个动作的 SPEC 里:两处必须是同一个类型
-      if (item.name === ACTION_PARAM && item.type !== ACTION_PARAM_TYPE) {
-        throw new Error(`参数 ${ACTION_PARAM} 的类型与动作表不一致: ${ACTION_PARAM_TYPE} 与 ${item.type}`)
-      }
-      const previous = types.get(item.name)
-      if (previous !== undefined && previous !== item.type) {
-        throw new Error(`参数 ${item.name} 在动作表里出现了两种类型: ${previous} 与 ${item.type}`)
-      }
-      types.set(item.name, item.type)
-    }
-  }
-  return types
-}
-
-function parametersOf() {
-  const properties = {}
-  for (const name of PARAMETER_TYPES_BY_NAME.keys()) {
-    properties[name] = { type: FREE_VALUE.type, description: PARAM_DOCS[name] }
-  }
-  return properties
-}
-
-const PARAMETERS = parametersOf()
 
 // 输出 schema:所有动作共用一个宽松对象,具体字段见第 12 节动作表
 const OUTPUT_SCHEMA = { type: 'json' }
@@ -142,16 +63,29 @@ export function projectAgentLog(result) {
   return projected
 }
 
-/**
- * 把执行结果转成给模型看的文本。
- * 结果本身就是结构化对象,直接序列化;失败时把错误码放前面。
- */
+function followUp(args, result) {
+  if (args?.action === 'start' && result.code === 'run/conflict' && result.runId) {
+    const action = isUnconfirmed(result.state) ? 'run.recover' : 'log'
+    return `已有实例，勿重复启动：${TOOL_NAME} action=${action}，id=${JSON.stringify(result.runId)}。`
+  }
+  if (result.code === 'run/not-found' && args?.action !== 'run.recover') {
+    return `旧编号不跳转。按配置找回当前记录：${TOOL_NAME} action=run.recover，query="${RECOVER_BY_CONFIG.query}"。`
+  }
+  if (result.code === 'config/conflict' || result.code === 'config/not-found' || ['label-taken', 'label-collision'].includes(result.reason)) {
+    return `先复查已有配置和 revision，勿换名新建或覆盖：${CONFIG_TOOL_NAME} action=scan，query="${FIND_CONFIG.query}"。`
+  }
+  return null
+}
+
 const renderResult = (args, value) => {
+  if (args?.action === 'help' && value?.ok && value.tool) {
+    return [{ type: 'text', text: renderHelp(value, new URLSearchParams(args.query?.trim()).has('target')) }]
+  }
   if (value !== null && typeof value === 'object' && value.ok === false) {
     const head = `失败: ${value.code ?? 'unknown'}`
     const detail = value.reason !== undefined ? ` (${value.reason})` : ''
     const rest = JSON.stringify(value, null, 2)
-    return [{ type: 'text', text: `${head}${detail}\n${rest}` }]
+    return [{ type: 'text', text: [head + detail, followUp(args, value), rest].filter(Boolean).join('\n') }]
   }
   return [{ type: 'text', text: JSON.stringify(value, null, 2) }]
 }
@@ -162,15 +96,16 @@ const AGENT_PAGE_MIN = 1
 const FIELD = (name, type, description, extra = {}) => Object.freeze({ name, type, description, ...extra })
 const LIMIT_FIELD = FIELD('limit', 'integer', `分页条数（整数，范围 ${AGENT_PAGE_MIN} 到 ${AGENT_PAGE_MAX}），默认 ${AGENT_PAGE_DEFAULT}。`, { min: AGENT_PAGE_MIN, max: AGENT_PAGE_MAX, default: AGENT_PAGE_DEFAULT })
 const OFFSET_FIELD = FIELD('offset', 'integer', '分页起点（非负整数），默认 0。', { min: 0, default: 0 })
-const LANG_FIELD = FIELD('lang', 'lang', '语言筛选（如 go、node、python）。part=configs 按配置的 sdkProfileId 匹配，part=suggestions 按扫描建议的 kind 匹配。')
+const LANG_FIELD = FIELD('lang', 'lang', '按配置的 sdkProfileId 筛选（如 go、node、python）；扫描建议按 kind 筛选。')
 
 const EMPTY_QUERY_FIELDS = Object.freeze({})
-const TARGET_DESCRIPTION = '要查看的动作名；all 表示本工具全部动作。省略时等价于 all。'
+const TARGET_DESCRIPTION = '省略看使用模式和动作索引，传动作名看单项，all 看完整手册。'
 const targetField = (actions) => FIELD('target', 'enum', TARGET_DESCRIPTION, { values: Object.freeze([...actions, 'all']), default: 'all' })
 
 const SCAN_QUERY_FIELDS = Object.freeze({
-  part: FIELD('part', 'enum', '分段：summary（默认）只给计数；configs/groups/unowned/suggestions 给分页列表。', { values: Object.freeze(['summary', 'configs', 'groups', 'unowned', 'suggestions']), default: 'summary' }),
-  group: FIELD('group', 'string', '仅 part=configs 使用：按配置的 group 精确筛选（空组名用空串不支持，按 group 字段匹配）。'),
+  part: FIELD('part', 'enum', '默认 summary 看计数和 revision；传 q 默认 configs。configs/groups/unowned/suggestions 分页。', { values: Object.freeze(['summary', 'configs', 'groups', 'unowned', 'suggestions']), default: 'summary' }),
+  q: FIELD('q', 'string', '仅 configs：按名称、配置 ID、命令、参数、目录、分组、模板、目标和准备步骤搜索。空格分词，全部命中，忽略大小写。'),
+  group: FIELD('group', 'string', '仅 configs：按返回的 group 精确匹配。'),
   lang: LANG_FIELD,
   limit: LIMIT_FIELD,
   offset: OFFSET_FIELD,
@@ -187,14 +122,14 @@ const ENVIRONMENTS_QUERY_FIELDS = Object.freeze({
   limit: LIMIT_FIELD,
   offset: OFFSET_FIELD,
 })
-const FORCE_FIELD = FIELD('force', 'boolean', '传 true 强制停止。', { legacy: true })
-const CONFIRM_FIELD = FIELD('confirm', 'boolean', '只认 true；省略或不是 true 时由业务拒绝确认。', { legacy: true })
-const EXPECTED_REVISION_FIELD = FIELD('expectedRevision', 'integer', '乐观锁版本号（非负整数）。', { min: 0, legacy: true })
+const FORCE_FIELD = FIELD('force', 'boolean', '传 true 强制停止。')
+const CONFIRM_FIELD = FIELD('confirm', 'boolean', '只认 true；省略或传 false 时由业务拒绝确认。')
+const EXPECTED_REVISION_FIELD = FIELD('expectedRevision', 'integer', '乐观锁版本号（非负整数）。', { min: 0 })
 const LOG_QUERY_FIELDS = Object.freeze({
-  afterByte: FIELD('afterByte', 'integer', '字节游标，至少 0；与 beforeLine 互斥。', { min: 0, legacy: true }),
-  beforeLine: FIELD('beforeLine', 'integer', '向上翻页的行游标，至少 1；与 afterByte 互斥。', { min: 1, legacy: true }),
-  limitLines: FIELD('limitLines', 'integer', '单页最多行数，至少 1；超过上限按上限处理。', { min: 1, legacy: true }),
-  runSeq: FIELD('runSeq', 'integer', '期望的运行代次，至少 1。', { min: 1, legacy: true }),
+  afterByte: FIELD('afterByte', 'integer', '字节游标，至少 0；与 beforeLine 互斥。', { min: LOG_MINIMUM.afterByte }),
+  beforeLine: FIELD('beforeLine', 'integer', '向上翻页的行游标，至少 1；与 afterByte 互斥。', { min: LOG_MINIMUM.beforeLine }),
+  limitLines: FIELD('limitLines', 'integer', '单页最多行数，至少 1；超过上限按上限处理。', { min: LOG_MINIMUM.limitLines }),
+  runSeq: FIELD('runSeq', 'integer', '当前日志代次，至少 1；传 afterByte 或 beforeLine 时必填，首次读取时可省略。', { min: LOG_MINIMUM.runSeq }),
 })
 
 const RUN_QUERY_FIELDS = Object.freeze({
@@ -211,6 +146,9 @@ const RUN_QUERY_FIELDS = Object.freeze({
   stop: Object.freeze({ force: FORCE_FIELD }),
   restart: EMPTY_QUERY_FIELDS,
   log: LOG_QUERY_FIELDS,
+  'run.recover': Object.freeze({
+    configId: FIELD('configId', 'string', '忘记 runId 时，按当前工作区的持久配置 ID 精确找回当前记录；与 id 二选一。'),
+  }),
   'run.clear': Object.freeze({ confirm: CONFIRM_FIELD }),
   'run.abandon': Object.freeze({ confirm: CONFIRM_FIELD }),
   scan: SCAN_QUERY_FIELDS,
@@ -228,8 +166,8 @@ const CONFIG_QUERY_FIELDS = Object.freeze({
   'config.duplicate': Object.freeze({ expectedRevision: EXPECTED_REVISION_FIELD }),
 })
 
-const RUN_ID_ACTIONS = new Set(['start', 'stop', 'restart', 'log', 'run.clear', 'run.abandon'])
-const CONFIG_ID_ACTIONS = new Set(['config.delete', 'config.duplicate'])
+const RUN_ID_ACTIONS = new Set(['start', 'stop', 'restart', 'log', 'run.recover', 'run.clear', 'run.abandon'])
+const CONFIG_ID_ACTIONS = new Set(['config.delete', 'config.duplicate', 'config.plan', 'config.reinit'])
 const CONFIG_DATA_ACTIONS = new Set(['config.save', 'config.duplicate'])
 const RUN_DATA_ACTIONS = new Set(['exec'])
 const RUN_ACTIONS = new Set(RUN_TOOL_ACTIONS)
@@ -248,7 +186,8 @@ function domainError(code, parameter, message) {
 }
 
 function queryCode(tool, action) {
-  return tool === 'config' ? 'config/invalid' : argErrorCodeOf(action)
+  if (tool === 'config') return ARG_ERROR.CONFIG_INVALID
+  return action === 'log' ? ARG_ERROR.LOG_INVALID_ARGUMENT : ARG_ERROR.RUN_INVALID
 }
 
 function queryFieldTable(tool, action) {
@@ -263,20 +202,14 @@ function parseQueryField(field, value, code) {
       const parsed = Number(value)
       if (Number.isSafeInteger(parsed)) number = parsed
     }
-    if (number === null) {
-      if (field.legacy === true) return { value }
-      return fail(`${field.name} 必须是整数`)
-    }
-    if (field.legacy !== true) {
-      if (field.min !== undefined && number < field.min) return fail(`${field.name} 不能小于 ${field.min}`)
-      if (field.max !== undefined && number > field.max) return fail(`${field.name} 不能大于 ${field.max}`)
-    }
+    if (number === null) return fail(`${field.name} 必须是整数`)
+    if (field.min !== undefined && number < field.min) return fail(`${field.name} 不能小于 ${field.min}`)
+    if (field.max !== undefined && number > field.max) return fail(`${field.name} 不能大于 ${field.max}`)
     return { value: number }
   }
   if (field.type === 'boolean') {
     if (value === 'true') return { value: true }
     if (value === 'false') return { value: false }
-    if (field.legacy === true) return { value }
     return fail(`${field.name} 必须是 true 或 false`)
   }
   if (field.type === 'enum') {
@@ -291,7 +224,7 @@ function parseQueryField(field, value, code) {
     if (!/^[a-z][a-z0-9-]*$/i.test(value)) return fail(`${field.name} 必须是语言标识符（如 go、node、python）`)
     return { value: value.toLowerCase() }
   }
-  if (value.length === 0) return fail(`${field.name} 不能为空`)
+  if (!value.trim()) return fail(`${field.name} 不能为空`)
   return { value }
 }
 
@@ -308,9 +241,13 @@ function parseQuery(tool, action, raw) {
   const values = new Map()
   for (const [key, value] of new URLSearchParams(text).entries()) {
     if (values.has(key)) return { error: internalError(key, `query 字段重复: ${key}`) }
-    const field = fields[key]
-    if (field === undefined) return { error: unknownParameter(key) }
-    const parsed = parseQueryField(field, value, code)
+    if (!Object.hasOwn(fields, key)) return { error: unknownParameter(key) }
+    values.set(key, value)
+  }
+  const order = action === 'log' ? Object.keys(LOG_MINIMUM) : values.keys()
+  for (const key of order) {
+    if (!values.has(key)) continue
+    const parsed = parseQueryField(fields[key], values.get(key), code)
     if (parsed.error !== undefined) return parsed
     values.set(key, parsed.value)
   }
@@ -325,10 +262,10 @@ function firstUnknownKey(args, allowed) {
 }
 
 function scanArgsOf(values, tool) {
-  const part = values.get('part') ?? 'summary'
+  const part = values.get('part') ?? (values.has('q') ? 'configs' : 'summary')
   const allowedByPart = {
     summary: [],
-    configs: ['group', 'lang', 'limit', 'offset'],
+    configs: ['q', 'group', 'lang', 'limit', 'offset'],
     groups: ['limit', 'offset'],
     unowned: ['limit', 'offset'],
     suggestions: ['lang', 'limit', 'offset'],
@@ -344,9 +281,7 @@ function scanArgsOf(values, tool) {
     args.limit = values.get('limit') ?? AGENT_PAGE_DEFAULT
     args.offset = values.get('offset') ?? OFFSET_FIELD.default
   }
-  if (values.has('group')) args.group = values.get('group')
-  if (values.has('lang')) args.lang = values.get('lang')
-  return { args }
+  return { args: { ...args, ...presenceArgs(values, ['q', 'group', 'lang']) } }
 }
 
 function environmentsArgsOf(values, tool) {
@@ -373,20 +308,25 @@ function presenceArgs(values, keys) {
   return args
 }
 
-function remapLegacyInvalid(invalid) {
-  const parameter = invalid.parameter === 'configId' || invalid.parameter === 'runId'
-    ? 'id'
-    : invalid.parameter === 'label'
-      ? 'data.label'
-      : invalid.parameter === 'configuration'
-        ? DATA_PARAM
-        : invalid.parameter
-  const message = invalid.message
-    .replaceAll('configId', 'id')
-    .replaceAll('runId', 'id')
-    .replaceAll('label', 'data.label')
-    .replaceAll('configuration', DATA_PARAM)
-  return { ok: false, code: invalid.code, parameter, message }
+function argumentHint(tool, action, args, invalid) {
+  const { parameter } = invalid
+  if (action === 'run.recover') return '传 id=runId；忘记编号时改传 query="configId=<configId>"，两者不能并用。'
+  if (action === 'help' && parameter === 'target') {
+    const targets = new URLSearchParams(args.query?.trim()).getAll('target')
+    if (targets.length > 1) return '每次只传一个 target。'
+    const [target] = targets
+    const other = tool === 'run' ? CONFIG_ACTIONS : RUN_ACTIONS
+    if (other.has(target) && !queryFieldTable(tool, action).target.values.includes(target)) {
+      return `该动作属于 ${tool === 'run' ? CONFIG_TOOL_NAME : TOOL_NAME}，请在那里调用 action=help，query="target=${target}"。`
+    }
+  }
+  if (['id', 'configId', 'runId'].includes(parameter)) {
+    if (action === 'config.save') return '先 scan 查已有配置；只运行无需保存，明确更新时传 data.configId，不传顶层 id。'
+    if (action === 'start' || CONFIG_ID_ACTIONS.has(action)) return 'id 取自 scan（query="part=configs"）的 items[].configId。'
+    if (RUN_ID_ACTIONS.has(action)) return 'id 取自 start 的 runId 或 list 的 runs[].runId。'
+  }
+  if (action === 'log' && ['beforeLine', 'afterByte', 'runSeq'].includes(parameter)) return LOG_CURSOR_RULE + '。'
+  return `查看参数和示例：${JSON.stringify({ action: 'help', query: `target=${action}` })}`
 }
 
 function normalizeActionCall(tool, action, args) {
@@ -405,36 +345,43 @@ function normalizeActionCall(tool, action, args) {
   if (args.data !== undefined && !dataActions.has(action)) {
     return { invalid: internalError(DATA_PARAM, `动作 ${action} 不接受 data`) }
   }
+  if (idActions.has(action) && !args.id?.trim() && (action !== 'run.recover' || args.id !== undefined)) {
+    return { invalid: domainError(queryCode(tool, action), 'id', '请提供非空 id') }
+  }
+  if ((action === 'exec' || action === 'config.save') && args.data === undefined) {
+    return { invalid: domainError(queryCode(tool, action), DATA_PARAM, `缺少必填参数 data（${action} 的对象）`) }
+  }
 
   const parsed = parseQuery(tool, action, args[QUERY_PARAM])
   if (parsed.error !== undefined) return { invalid: parsed.error }
   const values = parsed.values
   if (action === 'help') return { helpTarget: values.get('target') ?? 'all' }
+  if (action === 'run.recover') {
+    if ((args.id !== undefined) === values.has('configId')) {
+      return { invalid: domainError('run/invalid', 'id', '需要且只接受一个恢复目标') }
+    }
+    return { call: args.id !== undefined ? { runId: args.id } : { configId: values.get('configId') } }
+  }
 
   if (action === 'list') {
     return { call: { ...presenceArgs(values, ['state', 'configId', 'lang']), limit: values.get('limit') ?? AGENT_PAGE_DEFAULT, offset: values.get('offset') ?? OFFSET_FIELD.default } }
   }
-  if (action === 'start') return { call: { configId: args.id }, validateLegacy: true }
-  if (action === 'exec') {
-    const data = args[DATA_PARAM]
-    if (data === undefined) {
-      return { invalid: domainError(argErrorCodeOf(action), DATA_PARAM, '缺少必填参数 data（exec 的一次性命令对象，至少含 command）') }
-    }
-    if (data === null || typeof data !== 'object' || Array.isArray(data)) {
-      return { invalid: domainError(argErrorCodeOf(action), DATA_PARAM, 'data 必须是对象') }
-    }
-    return { call: { configuration: data }, validateLegacy: true }
+  if (action === 'start' || action === 'config.plan' || action === 'config.reinit' || action === 'config.delete') {
+    return { call: { configId: args.id, ...Object.fromEntries(values) } }
   }
-  if (action === 'stop') return { call: { runId: args.id, ...presenceArgs(values, ['force']) }, validateLegacy: true }
-  if (action === 'restart') return { call: { runId: args.id }, validateLegacy: true }
-  if (action === 'log') return { call: { runId: args.id, ...presenceArgs(values, ['afterByte', 'beforeLine', 'limitLines', 'runSeq']) }, validateLegacy: true }
-  if (action === 'run.clear' || action === 'run.abandon') {
-    return { call: { runId: args.id, ...presenceArgs(values, ['confirm']) }, validateLegacy: true }
+  if (action === 'exec') return { call: { configuration: args.data } }
+  if (RUN_ID_ACTIONS.has(action)) {
+    const call = { runId: args.id, ...Object.fromEntries(values) }
+    if (action === 'log') {
+      const invalid = validateLogArgs(call)
+      if (invalid) return { invalid: { ok: false, ...invalid } }
+    }
+    return { call }
   }
   if (action === 'scan') {
     const scan = scanArgsOf(values, tool)
     if (scan.error !== undefined) return { invalid: scan.error }
-    return { call: scan.args, validateLegacy: false }
+    return { call: scan.args }
   }
   if (action === 'sdks') {
     return { call: { ...presenceArgs(values, ['type', 'source', 'available']), limit: values.get('limit') ?? AGENT_PAGE_DEFAULT, offset: values.get('offset') ?? OFFSET_FIELD.default } }
@@ -442,57 +389,66 @@ function normalizeActionCall(tool, action, args) {
   if (action === 'environments') {
     const env = environmentsArgsOf(values, tool)
     if (env.error !== undefined) return { invalid: env.error }
-    return { call: env.args, validateLegacy: false }
+    return { call: env.args }
   }
   if (action === 'config.save') {
-    if (args[DATA_PARAM] === undefined) return { invalid: domainError('config/invalid', DATA_PARAM, '缺少必填参数 data（config.save 的配置内容对象）') }
-    if (args[DATA_PARAM] === null || typeof args[DATA_PARAM] !== 'object' || Array.isArray(args[DATA_PARAM])) {
-      return { invalid: domainError('config/invalid', DATA_PARAM, 'data 必须是对象') }
+    for (const key of ['build', 'beforeRun']) {
+      if (Object.hasOwn(args.data, key)) return { invalid: domainError('config/invalid', `data.${key}`, `不支持 data.${key}，请用 data.hooks 设置启动前步骤`) }
     }
-    return { call: { configuration: args[DATA_PARAM], ...presenceArgs(values, ['expectedRevision']) }, validateLegacy: true }
-  }
-  if (action === 'config.delete') {
-    return { call: { configId: args.id, ...presenceArgs(values, ['expectedRevision']) }, validateLegacy: true }
+    if (Object.hasOwn(args.data, 'envVars')) {
+      return { invalid: domainError('config/invalid', 'data.envVars', '不支持 data.envVars，请用 data.options.env 设置本配置的环境变量') }
+    }
+    return { call: { configuration: args.data, ...Object.fromEntries(values) } }
   }
   if (action === 'config.duplicate') {
     let label
     if (args[DATA_PARAM] !== undefined) {
       const data = args[DATA_PARAM]
-      if (data === null || typeof data !== 'object' || Array.isArray(data)) return { invalid: domainError('config/invalid', DATA_PARAM, 'data 必须是对象') }
       for (const key of Object.keys(data)) {
         if (key !== 'label') return { invalid: domainError('config/invalid', `data.${key}`, `data 不支持字段: ${key}`) }
       }
       if (Object.hasOwn(data, 'label')) {
-        if (typeof data.label !== 'string' || data.label.length === 0) return { invalid: domainError('config/invalid', 'data.label', 'data.label 必须是非空字符串') }
+        if (typeof data.label !== 'string' || !data.label.trim()) return { invalid: domainError('config/invalid', 'data.label', 'data.label 必须是非空字符串') }
         label = data.label
       }
     }
-    return { call: { configId: args.id, ...(label !== undefined ? { label } : {}), ...presenceArgs(values, ['expectedRevision']) }, validateLegacy: true }
+    return { call: { configId: args.id, ...(label !== undefined ? { label } : {}), ...Object.fromEntries(values) } }
   }
   return { invalid: internalError('action', `不认识的动作名: ${action}`) }
 }
 
-const QUERY_DESCRIPTION_RUN = 'URL 查询串：key=value&key2=value2（URLSearchParams 解析）。每个动作只接受白名单字段；start/restart/exec 不接受任何字段（exec 的命令对象放 data）；help 只接受 target；list 支持 state/configId/lang/limit/offset；log 支持 afterByte/beforeLine/limitLines/runSeq；stop 支持 force；run.clear/run.abandon 支持 confirm；scan 支持 part/group/lang/limit/offset；sdks 支持 type/source/available/limit/offset；environments 支持 section/limit/offset。未声明的字段、重复字段与非法值会被拒绝；详情以 action=help 为准。'
-const QUERY_DESCRIPTION_CONFIG = 'URL 查询串：key=value&key2=value2（URLSearchParams 解析）。每个动作只接受白名单字段；help 只接受 target；scan 支持 part/group/lang/limit/offset；sdks 支持 type/source/available/limit/offset；environments 支持 section/limit/offset；config.save/config.delete/config.duplicate 支持 expectedRevision。配置文件内容与命令字段必须放 data，不放 query；未声明的字段、重复字段与非法值会被拒绝；详情以 action=help 为准。'
+const LOG_CURSOR_RULE = 'afterByte 与 beforeLine 互斥，使用任一游标必须带当前运行的 runSeq'
+const QUERY_FORMAT = 'URLSearchParams 查询串 key=value&key2=value2，不重复字段。'
+const SEARCH_QUERY = 'scan 用 q=web+dev，多词同时匹配；未命中去掉筛选查 part=configs，nextOffset 作 offset 续页。'
+const QUERY_DESCRIPTION_RUN = `${QUERY_FORMAT}${SEARCH_QUERY}list 用 configId=…；log 用 limitLines=50，${LOG_CURSOR_RULE}。stop 可用 force=true；清理或放弃须确认后传 confirm=true。`
+const QUERY_DESCRIPTION_CONFIG = `${QUERY_FORMAT}${SEARCH_QUERY}保存、复制、删除可用 expectedRevision=版本号，取自 scan 的 revision。`
 
+const EXEC_RULE = `exec 不保存配置、不产生持久运行记录；宿主重启清除 ${AI_ONCE_GROUP} 临时任务及日志文件。exec 成功返回临时 runId：log（id=runId）读日志，确需终止才用 stop，确认结束后 run.clear（id=runId，query=confirm=true）清理。`
+const RESTART_RULE = 'restart 返回 previousRunId 和新 runId。用 list 等待切换，再用新编号无游标读 log。'
+const SERVICE_RULE = '长期或常驻任务优先用 runner_run，不用 shell 工具的 run_in_background 后台运行参数代替。'
+const REUSE_RULE = '优先复用已有配置：先 scan（part=configs）核对命令、参数、cwd、目标和 hooks。按 nextAction：log 跟进原 runId，失联用 run.recover，start 用 configId；不可用查 reason，勿另存。'
+const CREATE_RULE = '确无匹配才用 runner_config 的 config.save（data: label、command、可选 args）→ start（id=config.configId）→ log（id=runId）。'
 const RUN_TOOL_DESCRIPTION = [
-  '运行看板：在 DSH 宿主里启动、停止、重启当前会话工作区的长驻服务，读取原始日志，查看工作区运行状态；exec 在本机以当前会话工作区为默认目录一次性执行命令并直接返回输出。',
-  `动作: ${RUN_TOOL_ACTIONS.join(' / ')}。`,
-  '长期或常驻任务优先使用 runner_run 管理，不要用 shell 工具的 run_in_background 后台运行参数代替。',
-  '添加并运行常驻配置：先用 runner_config 的 config.save（data 至少 { label, command }，参数放 args），再用本工具 start（id=返回的 config.configId），最后用 start 返回的 runId 作为 log 的 id 读日志。',
-  'exec 一次性命令：data={ command(必填，非空字符串), args?(字符串数组), options?({ cwd?, env? }), timeoutMs?(正整数) }；默认工作目录为工作区根，options.cwd 可覆盖（不构成文件系统沙箱），省略 timeoutMs 使用默认超时。只在本机发起，不保存配置、不产生运行记录、不改变看板列表；超时后请求宿主终止托管范围并等待确认，确认失败返回 internal。仅用于一次性命令；长期或常驻任务改用 runner_config 的 config.save 保存后由本工具 start 管理，不要用 shell 工具的 run_in_background 后台运行参数代替。',
-  '顶层只保留 action、id、query、data：data 只用于 exec；id 是主目标（start 填配置 id；stop/restart/log/run.clear/run.abandon 填运行记录 id），query 是动作筛选/游标/控制参数，不接受 params、configId、runId 等旧字段。',
-  '工作区由当前会话自动获取，不接受 workspace 参数；只能操作当前工作区。被拒绝的请求不产生 runId、不改变徽章、不触碰日志文件。',
-].join('')
+  '运行看板｜启停服务、恢复状态、查日志、执行命令。仅限当前会话工作区。',
+  REUSE_RULE,
+  SERVICE_RULE + CREATE_RULE,
+  RESTART_RULE,
+  '本机一次性 exec 等待结束，检查 exitCode、timedOut。' + EXEC_RULE,
+  'action=help 看示例；query="target=scan" 查单项。',
+].join('\n')
+
+const GROUP_FILTER_RULE = 'scan 精确筛选时用返回的 config.group。'
+const DELETE_CLEANUP_RULE = '删除配置会清理已确认结束的记录和日志，不停止活动进程。ok:true 表示配置已删除；若有 cleanupFailures，复核原因和 runId，确认后用 runner_run 的 run.clear（id=runId，query=confirm=true）重试清理，勿重删配置。'
 
 const CONFIG_TOOL_DESCRIPTION = [
-  '运行看板：查看当前会话工作区的扫描分段、SDK 条目与环境探测，并保存、删除、复制配置。',
-  `动作: ${CONFIG_TOOL_ACTIONS.join(' / ')}。`,
-  '新增并运行配置：用 config.save；data 必填对象至少 { label, command }（均为非空字符串），命令参数放 args（字符串数组）；options 可带 cwd、env；configId 可省略，自动生成。保存成功后把返回的 config.configId 作为 id，调用 runner_run 的 start 启动，再用 start 返回的 runId 作为 id 调 runner_run 的 log 读日志。',
-  '只要一次性执行、不保存配置时，改用 runner_run 的 exec。',
-  '顶层只保留 action、id、query、data：id 是配置目标（config.delete/config.duplicate），query 是动作控制/筛选参数，data 只承载写负载（config.save 的配置内容对象、config.duplicate 的 {label}）。不接受 params、configId、runId 等旧字段。',
-  '工作区由当前会话自动获取，不接受 workspace 参数；只能操作当前工作区。',
-].join('')
+  '运行看板｜查配置、SDK 和环境，管理当前会话工作区的配置。保存不启动。',
+  REUSE_RULE + '运行操作交给 runner_run。',
+  '明确修改才用 config.save 传 data.configId 和改动字段；确无匹配才新建（label、command，可选 args）。',
+  '一次性用 runner_run。' + EXEC_RULE,
+  CONFIG_GROUP_RULE + GROUP_FILTER_RULE,
+  'config.delete：' + DELETE_CLEANUP_RULE,
+  'action=help 看示例；query="target=config.save" 查字段。',
+].join('\n')
 
 function runParameterSpec() {
   return {
@@ -500,14 +456,14 @@ function runParameterSpec() {
       type: 'string',
       required: true,
       enum: [...RUN_TOOL_ACTIONS],
-      description: `操作: ${RUN_TOOL_ACTIONS.join(' / ')}`,
+      description: '先 scan 查已有配置；list 查记录，run.recover 找回状态。',
     },
-    id: { type: 'string', description: '主目标 id（非空字符串）：start 填配置 id（来自 runner_config 的 config.save 返回的 config.configId）；stop/restart/log/run.clear/run.abandon 填运行记录 id；其他动作不接受 id。' },
+    id: { type: 'string', description: 'start 填 configId；其他运行操作填 runId。run.recover 可改传 query="configId=…"。' },
     [QUERY_PARAM]: { type: 'string', description: QUERY_DESCRIPTION_RUN },
     [DATA_PARAM]: {
       type: 'object',
       additionalProperties: true,
-      description: '一次性命令负载（exec 必填，其他动作不接受 data）：{ command(非空字符串，必填), args?(字符串数组), options?({ cwd?, env? }), timeoutMs?(正整数) }。只在本机发起，以当前工作区为默认目录（options.cwd 可覆盖，不构成文件系统沙箱），不保存配置、不产生运行记录；超时终止确认失败返回 internal。',
+      description: '仅 exec 必填：{command,args?,options?:{cwd,env},timeoutMs?}。默认工作区根目录，cwd 不是沙箱；不保存配置、不产生持久运行记录。',
     },
   }
 }
@@ -518,14 +474,14 @@ function configParameterSpec() {
       type: 'string',
       required: true,
       enum: [...CONFIG_TOOL_ACTIONS],
-      description: `操作: ${CONFIG_TOOL_ACTIONS.join(' / ')}。`,
+      description: 'scan 查配置；suggestions 是项目建议，不是已有配置。',
     },
-    id: { type: 'string', description: '主目标 id（非空字符串）：config.delete/config.duplicate 填配置 id；其他动作不接受 id。' },
+    id: { type: 'string', description: '仅 config.delete/config.duplicate/config.plan/config.reinit 填 configId。' },
     [QUERY_PARAM]: { type: 'string', description: QUERY_DESCRIPTION_CONFIG },
     [DATA_PARAM]: {
       type: 'object',
       additionalProperties: true,
-      description: '写操作负载：config.save 的配置内容对象（必填，至少含 label 与 command，命令参数放 args，省略 configId 自动生成；成功后把返回的 config.configId 作为 runner_run start 的 id）；config.duplicate 的 { label }（可选）；其他动作不接受 data。',
+      description: `config.save 必填：更新传 {configId,改动字段}。${UPDATE_GROUP_RULE}新建用 {label,command,args?,options?} 或 {label,sdkProfileId,sdkValues}。config.duplicate 可选 {label}。`,
     },
   }
 }
@@ -543,31 +499,72 @@ function queryFieldDocs(fields) {
   })
 }
 
+const FIND_CONFIG = { action: 'scan', query: 'part=configs' }
+const SEARCH_CONFIG = { action: 'scan', query: 'q=web+dev' }
+const FIND_RUN = { action: 'list', query: 'configId=<configId>' }
+const EXEC_ONCE = { action: 'exec', data: { command: 'node', args: ['--version'] } }
+const SAVE_SERVICE = { action: 'config.save', data: { label: 'web-dev', command: 'node', args: ['server.js'] } }
+const START = { action: 'start', id: '<configId>' }
+const RECOVER = { action: 'run.recover', id: '<runId>' }
+const RECOVER_BY_CONFIG = { action: 'run.recover', query: 'configId=<configId>' }
+const STOP = { action: 'stop', id: '<runId>' }
+const DUPLICATE = { action: 'config.duplicate', id: '<configId>', data: { label: 'copy' }, query: 'expectedRevision=2' }
+const LOG = { action: 'log', id: '<runId>', query: 'limitLines=100' }
+const REMOTE = { action: 'environments', query: 'section=remote&limit=20' }
+const SAVE_SYNC = { action: 'config.save', data: {
+  label: '同步 API', sdkProfileId: 'rsync',
+  sdkValues: { source: './api/', destination: 'user@build-box:/srv/api/', exclude: ['*.log'] },
+} }
+const SAVE_SSH = { action: 'config.save', data: {
+  label: '运行 API', command: './server', targetId: '<sshTargetId>', options: { cwd: '/srv/api' },
+  hooks: [{ kind: 'reference', configId: '<syncConfigId>' }, { kind: 'script', command: 'go build -o server .' }],
+} }
+
+const SCAN_DOC = {
+  errors: ['workspace/unavailable', 'store/corrupted', 'internal'],
+  description: `${REUSE_RULE} 查 items[].configId、runnable、reason 和当前记录。exec 行的临时 runId 不能 start 或 restart。${SEARCH_QUERY}概览和配置页均返回 revision。part=suggestions 按 lang 查项目建议，不是已保存配置。`,
+  examples: [
+    SEARCH_CONFIG,
+    FIND_CONFIG,
+    { action: 'scan', query: 'part=summary' },
+    { action: 'scan', query: `part=configs&group=${AI_ONCE_GROUP}` },
+    { action: 'scan', query: 'part=configs&lang=go&limit=20' },
+    { action: 'scan', query: 'part=suggestions&lang=go&limit=20' },
+  ],
+}
+
+const SDK_DOC = {
+  errors: ['store/corrupted'],
+  description: '按类型、来源或可用性筛选 SDK。把选中项的 items[].id 填入 config.save 的 data.sdkId。',
+  examples: [{ action: 'sdks', query: 'type=node&available=true&limit=20' }],
+}
+const ENV_DOC = {
+  errors: ['store/corrupted'],
+  description: '默认只查概览，不连接远端。section=wsl/docker 分别查看本机环境；section=remote 会探测 SSH 和远程 Docker，只有这段支持分页。核对 items[].targetLabel、targetId 和 available。',
+  examples: [{ action: 'environments', query: 'section=summary' }, REMOTE],
+}
+const helpDoc = target => ({
+  description: TARGET_DESCRIPTION,
+  examples: [{ action: 'help' }, { action: 'help', query: `target=${target}` }, { action: 'help', query: 'target=all' }],
+})
 const ACTION_DOCS = Object.freeze({
-  tool: {
-    help: {
-      description: '查看本工具动作的完整用法：指定 target 查看一个动作，target=all 或省略时查看全部动作。',
-      examples: [{ action: 'help' }, { action: 'help', query: 'target=start' }],
-    },
-  },
   run: {
-    help: {
-      description: '查看 runner_run 动作的完整用法：指定 target 查看一个动作，target=all 或省略时查看全部动作。',
-      examples: [{ action: 'help' }, { action: 'help', query: 'target=start' }],
-    },
+    help: helpDoc('scan'),
     list: {
-      description: '按当前工作区列出运行记录，支持按状态、配置、语言筛选和分页；默认只返回一页。',
-      examples: [{ action: 'list', query: 'state=running&limit=20' }, { action: 'list', query: 'lang=go&limit=20' }],
+      errors: ['workspace/unavailable', 'store/corrupted'],
+      description: '列出当前工作区的运行记录和终止未确认的 exec 临时任务。按 runs[].configId 和 state 找 runId；用 nextOffset 续页。查全部临时任务用 scan（part=configs）。',
+      examples: [FIND_RUN, { action: 'list', query: 'state=stop-unconfirmed-live' }, { action: 'list', query: 'state=running&limit=20' }],
     },
     start: {
+      errors: ['config/not-found', 'config/corrupted', 'target/unavailable', 'run/conflict'],
       id: { required: true, description: '要启动的配置 id（非空字符串）。' },
-      description: '在当前工作区启动一个已保存的配置；长期或常驻任务优先用本工具的 start 管理，不要用 shell 工具的 run_in_background 后台运行参数代替。id 填 runner_config 的 config.save 返回的 config.configId，之后把 start 返回的 runId 作为 id 调 log 读日志。',
-      examples: [{ action: 'start', id: '<configId>' }, { action: 'start', id: 'demo-service' }],
+      description: `先 scan 核对，匹配且 nextAction=start 才启动。run-active 跟进原 runId，状态未确认先 run.recover；确无匹配才用 runner_config 的 config.save。受理不代表就绪：取 runId 查 log，用 list 核实状态。${SERVICE_RULE}`,
+      examples: [START],
     },
     exec: {
       data: {
         required: true,
-        description: '一次性命令对象（必填）：command 必填非空字符串；args 可选字符串数组；options 可选 { cwd, env }；timeoutMs 可选正整数。在本机以当前工作区为默认目录执行（options.cwd 可覆盖，不构成文件系统沙箱），不保存配置、不产生运行记录。',
+        description: '一次性命令对象（必填）：command 必填非空字符串；args 可选字符串数组；options 可选 { cwd, env }；timeoutMs 可选正整数。',
         fields: [
           { name: 'command', type: 'string', required: true, description: '必填，非空命令行或可执行文件；可直接写 shell 语法。' },
           { name: 'args', type: 'string-array', required: false, description: '可选，命令参数字符串数组。' },
@@ -575,133 +572,211 @@ const ACTION_DOCS = Object.freeze({
           { name: 'timeoutMs', type: 'positive-integer', required: false, description: '可选，超时毫秒数；省略使用默认超时；超时后请求宿主终止托管进程范围并等待确认，确认成功返回 timedOut=true，确认失败返回 internal。' },
         ],
       },
-      description: '在当前会话工作区（默认工作目录为工作区根；options.cwd 可覆盖，不构成文件系统沙箱）本机一次性执行命令，阻塞到结束并返回退出码、stdout、stderr、耗时与截断标记；不保存配置、不产生运行记录，不改变看板列表。非零退出仍成功返回并给 exitCode；超时后请求宿主终止托管进程范围并等待确认，确认成功返回 timedOut=true，确认失败返回 ok:false + code=internal（reason=stop-unconfirmed 或 exit-unconfirmed）并保留已收集输出。仅用于一次性命令；长期或常驻任务改用 runner_config 的 config.save 保存后由本工具的 start 管理，不要用 shell 工具的 run_in_background 后台运行参数代替。',
+      description: `本机执行并等待结束，仅用于一次性命令。ok:true 不保证命令成功，检查 exitCode、timedOut、stdout、stderr；输出截断后用 log。超时终止未确认返回 internal（stop-unconfirmed 或 exit-unconfirmed）。${EXEC_RULE}${SERVICE_RULE}`,
       examples: [
+        EXEC_ONCE,
         { action: 'exec', data: { command: 'npm', args: ['test'] } },
         { action: 'exec', data: { command: 'node', args: ['-e', 'console.log(process.cwd())'], options: { cwd: 'packages/app', env: { NODE_ENV: 'test' } }, timeoutMs: 120000 } },
       ],
-      errors: ['run/invalid'],
+      errors: ['run/invalid', 'workspace/unavailable', 'internal'],
     },
     stop: {
-      id: { required: true, description: '要停止的运行记录 id（非空字符串）。' },
-      description: '停止当前工作区的一条运行记录；force=true 时强制停止。',
-      examples: [{ action: 'stop', id: '<runId>' }, { action: 'stop', id: '<runId>', query: 'force=true' }],
+      errors: ['run/not-found', 'workspace/unavailable', 'store/corrupted'],
+      id: { required: true, description: '运行记录 id 或 exec 返回的临时 runId（非空字符串）。' },
+      description: '停止当前工作区的运行或重试终止未确认的 exec 临时任务；force=true 时强制停止。',
+      examples: [STOP, { ...STOP, query: 'force=true' }],
     },
     restart: {
+      errors: ['config/not-found', 'config/corrupted', 'run/not-found', 'run/not-restartable', 'target/unavailable', 'run/conflict'],
       id: { required: true, description: '要重启的运行记录 id（非空字符串）。' },
-      description: '重启当前工作区的一条运行记录。',
+      description: RESTART_RULE,
       examples: [{ action: 'restart', id: '<runId>' }],
     },
     log: {
-      id: { required: true, description: '要读取日志的运行记录 id（非空字符串）。' },
-      description: '读取指定运行记录的日志页，默认只返回一页；游标、翻页方向与行数上限放在 query。',
-      examples: [{ action: 'log', id: '<runId>', query: 'limitLines=100&runSeq=2' }],
+      errors: ['run/not-found', 'log/invalid-cursor', 'log/invalid-argument', 'log/unreadable', 'log/deleted', 'store/corrupted'],
+      id: { required: true, description: '运行记录 id 或 exec 返回的临时 runId（非空字符串）。' },
+      description: `首次读取不带游标。续读时在 query 中用 nextByte 作为 afterByte，向上翻页用 firstLine 作为 beforeLine；${LOG_CURSOR_RULE}。遇到 log/invalid-cursor 时重新无游标读取。`,
+      examples: [
+        LOG,
+        { action: 'log', id: '<runId>', query: 'afterByte=1024&runSeq=2' },
+        { action: 'log', id: '<runId>', query: 'beforeLine=101&runSeq=2' },
+      ],
+    },
+    'run.recover': {
+      errors: ['run/invalid', 'run/not-found', 'workspace/unavailable', 'store/corrupted', 'internal'],
+      id: { required: false, description: '原 runId（含临时任务）；与 query 中的 configId 二选一。' },
+      description: '找回原记录并重试失败的观察。不启动、不发停止信号、不放弃确认。看 outcome：tracked 仍受跟踪但不保证就绪，settled 已有终态，unconfirmed 仍缺证据（含已放弃管理），先在目标上核实，勿重跑。按返回的 runId 无游标读 log；排队时日志可能属于上一轮。旧编号不跳转，找不到记录不代表进程已退出。临时任务重启后无法找回。',
+      examples: [RECOVER, RECOVER_BY_CONFIG],
     },
     'run.clear': {
-      id: { required: true, description: '要清理的运行记录 id（非空字符串）。' },
-      description: '清理已结束的运行记录；只有 query=confirm=true 时才执行。',
+      errors: ['run/not-found', 'run/clear-rejected'],
+      id: { required: true, description: '运行记录 id 或 exec 返回的临时 runId（非空字符串）。' },
+      description: '仅在运行结束后且 query=confirm=true 时清理。删除运行记录或 exec 临时任务，并删除对应的日志文件。',
       examples: [{ action: 'run.clear', id: '<runId>', query: 'confirm=true' }],
     },
     'run.abandon': {
+      errors: ['run/not-found', 'run/abandon-rejected'],
       id: { required: true, description: '要放弃的运行记录 id（非空字符串）。' },
-      description: '放弃未确认的运行记录；只有 query=confirm=true 时才执行。',
+      description: '先 run.recover 核实。仅在 stop-unconfirmed-live 且确认放弃管理后传 confirm=true。此操作不是停止，进程可能仍在运行。',
       examples: [{ action: 'run.abandon', id: '<runId>', query: 'confirm=true' }],
     },
-    scan: {
-      description: '读取当前工作区的分段快照。part=summary（默认）只给计数与整体状态；configs/groups/unowned/suggestions 分段返回分页列表，可按 group/lang 筛选；不一次返回全部。',
-      examples: [{ action: 'scan', query: 'part=summary' }, { action: 'scan', query: 'part=configs&lang=go&limit=20' }, { action: 'scan', query: 'part=suggestions&lang=go&limit=20' }],
-    },
-    sdks: {
-      description: '列出可用 SDK 条目，支持按类型、来源、可用性筛选和分页；默认只返回一页。',
-      examples: [{ action: 'sdks', query: 'type=node&available=true&limit=20' }],
-    },
-    environments: {
-      description: '查看运行环境。默认 section=summary 只返回三段概览；section=wsl/docker/remote 只查对应段，remote 支持分页。',
-      examples: [{ action: 'environments', query: 'section=summary' }, { action: 'environments', query: 'section=remote&limit=20' }],
-    },
+    scan: SCAN_DOC,
+    sdks: SDK_DOC,
+    environments: ENV_DOC,
   },
   config: {
-    help: {
-      description: '查看 runner_config 动作的完整用法：指定 target 查看一个动作，target=all 或省略时查看全部动作。',
-      examples: [{ action: 'help' }, { action: 'help', query: 'target=config.save' }],
+    help: helpDoc('config.save'),
+    scan: SCAN_DOC,
+    sdks: SDK_DOC,
+    environments: ENV_DOC,
+    'config.plan': {
+      id: { required: true, description: '当前工作区的运行配置 id。' },
+      description: '只读查看已确认的计划、文件范围和初始化策略。未配置返回 plan:null；plan.stale=true 时需用户重新预览确认。',
+      errors: ['config/not-found', 'config/invalid', 'target/unavailable'],
+      examples: [{ action: 'config.plan', id: '<configId>' }],
     },
-    scan: {
-      description: '读取当前工作区的分段快照。part=summary（默认）只给计数与整体状态；configs/groups/unowned/suggestions 分段返回分页列表，可按 group/lang 筛选；不一次返回全部。',
-      examples: [{ action: 'scan', query: 'part=summary' }, { action: 'scan', query: 'part=configs&lang=go&limit=20' }, { action: 'scan', query: 'part=suggestions&lang=go&limit=20' }],
-    },
-    sdks: {
-      description: '列出可用 SDK 条目，支持按类型、来源、可用性筛选和分页；默认只返回一页。',
-      examples: [{ action: 'sdks', query: 'type=node&available=true&limit=20' }],
-    },
-    environments: {
-      description: '查看运行环境。默认 section=summary 只返回三段概览；section=wsl/docker/remote 只查对应段，remote 支持分页。',
-      examples: [{ action: 'environments', query: 'section=summary' }, { action: 'environments', query: 'section=remote&limit=20' }],
+    'config.reinit': {
+      id: { required: true, description: '当前工作区的运行配置 id。' },
+      description: '先用 config.plan 确认已启用初始化且方案未过期。仅标记下次启动或重启时重新初始化，不立即执行，不接受命令或文件授权。',
+      errors: ['config/not-found', 'config/invalid', 'target/unavailable'],
+      examples: [{ action: 'config.reinit', id: '<configId>' }],
     },
     'config.save': {
+      errors: ['config/invalid', 'config/conflict', 'config/corrupted'],
       data: {
         required: true,
-        description: '配置内容对象（必填）：至少 label（非空显示名）与 command（非空命令/可执行文件）；参数放 args（字符串数组）；options 可放 cwd、env；configId 可省略，自动生成。',
+        description: '配置对象必填。以下必填标记针对新建通用配置；模板可由 sdkProfileId 和 sdkValues 生成命令。更新传原 configId 和改动字段。',
         fields: [
-          { name: 'configId', type: 'string', required: false, description: '可选；省略时自动生成，创建后不可改。' },
+          { name: 'configId', type: 'string', required: false, description: '新建时省略由看板生成；更新填原配置 ID。指定不存在的 ID 会新建。' },
           { name: 'label', type: 'string', required: true, description: '必填，非空，看板显示名称；重名会被拒绝。' },
-          { name: 'command', type: 'string', required: true, description: '必填，非空命令或可执行文件。' },
-          { name: 'args', type: 'string-array', required: false, description: '可选，命令参数字符串数组；不要把参数并进 command，也不要另造字段。' },
+          { name: 'command', type: 'string', required: true, description: '通用命令必填。选用模板时由 sdkProfileId 与 sdkValues 生成命令和参数。' },
+          { name: 'args', type: 'string-array', required: false, description: '通用命令的参数数组。模板请改 sdkValues，单改 args 会被模板生成的参数覆盖。' },
           { name: 'options', type: 'object', required: false, description: '可选：{ cwd?: 工作目录, env?: { 名称: 字符串值 } }。' },
-          { name: 'targetId', type: 'string', required: false, description: '可选，运行目标 id；省略为本机。' },
-          { name: 'group', type: 'string', required: false, description: '可选，看板分组。' },
+          { name: 'targetId', type: 'string', required: false, description: '新建时默认本机。绑定 sdkId 后由实例决定环境，单改 targetId 不生效。查远端目标用 environments 的 section=remote。' },
+          { name: 'group', type: 'string', required: false, description: `可选，看板分组。新建省略时${DEFAULT_GROUP_RULE}${UPDATE_GROUP_RULE}${GROUP_FILTER_RULE}` },
           { name: 'hidden', type: 'boolean', required: false, description: '可选，是否在看板隐藏。' },
           { name: 'order', type: 'integer', required: false, description: '可选，排序值。' },
-          { name: 'build', type: 'object', required: false, description: '可选，构建步骤。' },
-          { name: 'beforeRun', type: 'string-array', required: false, description: '可选，启动前依次执行的脚本文本数组（每项为字符串）。' },
           { name: 'sdkId', type: 'string', required: false, description: '可选，绑定的 SDK id。' },
           { name: 'sdkProfileId', type: 'string', required: false, description: '可选，SDK profile id。' },
           { name: 'sdkValues', type: 'object', required: false, description: '可选，SDK 变量值。' },
-          { name: 'envVars', type: 'object', required: false, description: '可选，随配置保存的附加变量对象；启动环境请用 options.env，该字段不直接注入运行环境。' },
-          { name: 'hooks', type: 'array', required: false, description: '可选，启动前钩子数组；元素为对象，kind 取 build、reference 或 script，字段随 kind 不同。' },
+          { name: 'hooks', type: 'array', required: false, description: '按顺序执行，失败中止；传 [] 清空。引用 {kind:"reference",configId} 使用被引用配置的环境。脚本 {kind:"script",command} 或 {kind:"script",file,interpreter,interpreterArgs?,args?}。构建最多一次：自定义 {kind:"build",command,args?,cwd?,timeoutMs?}（超时为正整数毫秒），或使用支持编译的 SDK 模板 {kind:"build"}。' },
         ],
       },
-      description: '新增或更新一个可反复运行的配置。配置内容对象放 data，不用 params 或 configuration；expectedRevision 放 query。成功后从返回的 config.configId 取 id，调用 runner_run 的 start 启动，之后把 start 返回的 runId 作为 id 调 runner_run 的 log 读日志。',
+      description: `只运行已有配置不调用 config.save。先 scan 查重，明确修改才传 data.configId 与改动字段。用同页 revision 填 query 的 expectedRevision，冲突后重新核对；确无匹配才新建。新建省略 group 时${DEFAULT_GROUP_RULE}${UPDATE_GROUP_RULE}${GROUP_FILTER_RULE}保存不启动。需运行时交给 runner_run 的 start（id=config.configId），再用 log（id=runId）。`,
       examples: [
-        { action: 'config.save', data: { label: 'web-dev', command: 'npm', args: ['run', 'dev'] } },
-        { action: 'config.save', data: { configId: 'demo', label: 'demo-service', command: 'node', args: ['server.js'], options: { cwd: 'packages/app' } }, query: 'expectedRevision=0' },
+        SAVE_SERVICE,
+        { action: 'config.save', data: { label: '前端开发', command: 'npm', args: ['run', 'dev'], options: { cwd: 'packages/app' } } },
+        { action: 'config.save', data: { label: '构建后运行', command: 'node', args: ['dist/main.js'], hooks: [{ kind: 'build', command: 'npm', args: ['run', 'build'], timeoutMs: 120000 }] } },
+        { action: 'config.save', data: { label: 'Go 服务', sdkProfileId: 'go', sdkValues: { source: '.', output: 'server' }, hooks: [{ kind: 'build' }] } },
+        { action: 'config.save', data: { configId: '<configId>', args: ['app.js'] }, query: 'expectedRevision=3' },
+        SAVE_SYNC, SAVE_SSH,
       ],
     },
     'config.delete': {
+      errors: ['config/not-found', 'config/conflict', 'config/corrupted'],
       id: { required: true, description: '要删除的配置 id（非空字符串）。' },
-      description: '删除配置；expectedRevision 放 query，不接受 data。',
+      description: `${DELETE_CLEANUP_RULE}expectedRevision 放 query，不接受 data。`,
       examples: [{ action: 'config.delete', id: '<configId>', query: 'expectedRevision=1' }],
     },
     'config.duplicate': {
+      errors: ['config/not-found', 'config/invalid', 'config/conflict', 'config/corrupted'],
       id: { required: true, description: '要复制的配置 id（非空字符串）。' },
       data: {
         required: false,
         description: '可选负载对象，只允许 label 字段（新名称）；其他字段会被拒绝。',
         fields: [{ name: 'label', type: 'string', required: false, description: '可选，复制后的新名称。' }],
       },
-      description: '复制配置；新名称放 data.label，expectedRevision 放 query。',
-      examples: [{ action: 'config.duplicate', id: '<configId>', data: { label: 'copy' }, query: 'expectedRevision=2' }],
+      description: `复制配置；新名称放 data.label，expectedRevision 放 query。副本${DEFAULT_GROUP_RULE}${GROUP_FILTER_RULE}`,
+      examples: [DUPLICATE],
     },
   },
 })
+
+// 每步的工具名和调用参数分开，示例与单动作参考共用同一份参数。
+const runStep = args => ({ tool: TOOL_NAME, args })
+const configStep = args => ({ tool: CONFIG_TOOL_NAME, args })
+const NEW_SERVICE = {
+  title: '仅在去掉筛选并查完所有页仍无匹配时新建（例：已有 server.js）。用保存返回的 config.configId 启动。',
+  steps: [configStep(SAVE_SERVICE), runStep(START), runStep(LOG)],
+}
+const reuseModes = step => [
+  { title: '先查已有配置（例：web 和 dev）。核对命令、参数、cwd、目标和 hooks。若 nextOffset 非空，保留筛选用 offset 续查。无匹配去掉筛选改用 part=configs。', steps: [step(SEARCH_CONFIG)] },
+  { title: '匹配后按 nextAction 选一个分支。log：run-active 跟进原 runId，不重复启动；临时命令也可读日志。', steps: [runStep(LOG)] },
+  { title: 'run.recover：状态失联时按原 runId 恢复；若编号也丢失，改用 query="configId=<configId>"。unconfirmed 时核实目标，不重跑。', steps: [runStep(RECOVER)] },
+  { title: 'start：用匹配项的 configId 直接启动，无需保存。用返回的 runId 查日志；nextAction=null 时先处理 reason。', steps: [runStep(START), runStep(LOG)] },
+]
+const MODES = {
+  run: [
+    ...reuseModes(runStep),
+    { title: '按配置查当前记录，不限定 running，避免漏掉排队、停止中和失联的任务。', steps: [runStep(FIND_RUN)] },
+    { title: '本机一次性执行：等待结束，检查 exitCode、timedOut 和输出。', steps: [runStep(EXEC_ONCE)] },
+    NEW_SERVICE,
+  ],
+  config: [
+    ...reuseModes(configStep),
+    NEW_SERVICE,
+    { title: '仅明确要独立副本时复制：用已有 configId 和当前 revision（例为 2），冲突后重新核对。',
+      steps: [configStep(FIND_CONFIG), configStep(DUPLICATE)] },
+    { detailed: true, title: '仅在两项均不存在时新建同步与 SSH 配置。核对目标和目录，把首次保存的 config.configId 填入引用，用第二次返回的 ID 启动。',
+      steps: [configStep(REMOTE), configStep(SAVE_SYNC), configStep(SAVE_SSH), runStep(START), runStep(LOG)] },
+  ],
+}
+const SYNC_NOTE = '同步示例：两端须有 rsync，本机系统 SSH 需非交互登录（不用看板密码）。<sshTargetId> 取自已核对的 SSH 目标 items[].targetId；<syncConfigId> 取自同步配置返回的 config.configId。替换示例地址，先建好 /srv/api。核对上传范围，不套用 Git 忽略规则；覆盖同名文件，不清理旧文件。'
+
+function renderHelp(help, detailed) {
+  const lines = [help.tool + ' · 当前会话工作区。每行工具名后是完整参数；将 <…> 和示例值换成实际值。']
+  if (help.modes) {
+    lines.push('使用模式（按需选择，不要全部执行）')
+    for (const mode of help.modes) {
+      if (mode.detailed && !detailed) continue
+      lines.push('', mode.title, ...mode.steps.map(step => `${step.tool} ${JSON.stringify(step.args)}`))
+    }
+    lines.push('', `动作：${help.actions.map(row => row.action).join(' / ')}`)
+    lines.push(`单项帮助：${help.tool} {"action":"help","query":"target=scan"}；完整手册用 query="target=all"。`)
+  }
+  if (detailed) {
+    for (const { action, description, parameters, examples, errors } of help.actions) {
+      lines.push('', `${action} — ${description}`)
+      if (parameters.id) lines.push(`id（${parameters.id.required ? '必填' : '可选'}）：${parameters.id.description}`)
+      if (parameters.query.fields.length) lines.push(`query：${QUERY_FORMAT}`)
+      if (parameters.data) lines.push(`data：${parameters.data.description}`)
+      for (const name of ['query', 'data']) {
+        for (const field of parameters[name]?.fields ?? []) {
+          const options = field.allowed ? `，可选 ${field.allowed.join('/')}` : ''
+          lines.push(`  ${name}.${field.name}（${field.type}${field.required ? '，必填' : ''}${options}）：${field.description}`)
+        }
+      }
+      for (const example of examples) lines.push(`${help.tool} ${JSON.stringify(example)}`)
+      if (errors.length) lines.push(`常见错误：${errors.join('、')}`)
+    }
+  }
+  return detailed ? [...lines, '', ...help.notes].join('\n') : lines.join('\n')
+}
 
 function helpResult(tool, target) {
   const toolName = tool === 'config' ? CONFIG_TOOL_NAME : TOOL_NAME
   const actions = tool === 'config' ? CONFIG_TOOL_ACTIONS : RUN_TOOL_ACTIONS
   const fieldsTable = tool === 'config' ? CONFIG_QUERY_FIELDS : RUN_QUERY_FIELDS
   const docs = ACTION_DOCS[tool]
-  const base = helpPayload()
-  const rows = new Map(base.actions.map((row) => [row.name, row]))
   const chosen = target === 'all' ? actions : [target]
+  const notes = []
+  if (target === 'all') {
+    if (tool === 'run') notes.push(SERVICE_RULE + '一次性命令用 exec。')
+    notes.push(CREATE_RULE, CONFIG_GROUP_RULE + GROUP_FILTER_RULE, EXEC_RULE)
+  } else if (['exec', 'start', 'config.save'].includes(target)) {
+    notes.push(REUSE_RULE, CREATE_RULE)
+  }
+  if (tool === 'config' && chosen.includes('config.save')) notes.push(SYNC_NOTE)
   return {
     ok: true,
     tool: toolName,
     target,
+    ...(target === 'all' ? { modes: structuredClone(MODES[tool]) } : {}),
     actions: chosen.map((action) => {
       const doc = docs[action]
-      const row = rows.get(action)
       const queryFields = queryFieldDocs(fieldsTable[action] ?? EMPTY_QUERY_FIELDS)
       const parameters = {
-        action: { type: 'string', required: true, description: `取值: ${actions.join(' / ')}` },
+        action: { type: 'string', required: true, description: `取值: ${action}` },
         id: doc?.id === undefined ? null : { type: 'string', required: doc.id.required === true, description: doc.id.description },
         query: { type: 'string', required: false, description: 'URL 查询串（key=value&key2=value2）；只允许 fields 列出的字段，未知字段与重复字段会被拒绝。', fields: queryFields },
       }
@@ -722,66 +797,30 @@ function helpResult(tool, target) {
         action,
         description: doc?.description ?? '',
         parameters,
-        examples: doc?.examples ?? [],
-        errors: row?.errors ?? [],
+        examples: structuredClone(doc.examples),
+        errors: [...(doc.errors ?? [])],
       }
     }),
-    notes: [
-      ...(tool === 'config'
-        ? []
-        : ['长期或常驻任务优先使用 runner_run（保存配置后 start 管理并读日志），不要用 shell 工具的 run_in_background 后台运行参数代替；一次性命令用 exec。']),
-      '顶层字段只有 action、id、query、data；data 用于 runner_run 的 exec（一次性命令对象）与 runner_config 的 config.save/config.duplicate。旧字段 params、configId、runId、force、confirm、expectedRevision、label、options、configuration 一律拒绝。',
-      tool === 'config'
-        ? '新增并运行常驻配置：config.save 的 data 至少 { label: 非空字符串, command: 非空字符串 }，参数放 args 字符串数组；成功后取返回的 config.configId 作为 id，调用 runner_run 的 start，之后把 start 返回的 runId 作为 log 的 id 读日志。只想一次性执行用 runner_run 的 exec。'
-        : '添加并运行常驻配置：先用 runner_config 的 config.save（data 至少 { label, command }，参数放 args），再把返回的 config.configId 作为 id 调用 start，之后把 start 返回的 runId 作为 log 的 id 读日志。一次性执行用 exec，不保存配置、不产生运行记录。',
-      'query 用 URL 参数格式；每个动作的白名单以本帮助的 query.fields 为准，未声明的字段、重复字段、格式错误与非法值会被拒绝。',
-      '工作区由工具从当前会话自动获取，不接受 workspace 参数；只能操作当前工作区。',
-      '被拒绝的请求不产生 runId、不改变徽章、不触碰日志文件；通用业务错误: store/corrupted、workspace/unavailable、internal。',
-    ],
+    notes,
   }
 }
 
-function createRunActionTool(call) {
-  const parameters = runParameterSpec()
+function createActionTool(tool, call) {
+  const run = tool === 'run'
   return defineTool({
-    name: TOOL_NAME,
+    name: run ? TOOL_NAME : CONFIG_TOOL_NAME,
     deferLoading: true,
-    description: RUN_TOOL_DESCRIPTION,
-    parameters,
+    description: run ? RUN_TOOL_DESCRIPTION : CONFIG_TOOL_DESCRIPTION,
+    parameters: run ? runParameterSpec() : configParameterSpec(),
     output: { schema: OUTPUT_SCHEMA, render: renderResult },
     execute: async (args, exec) => {
       const action = args?.action
-      const normalized = normalizeActionCall('run', action, args)
-      if (normalized.helpTarget !== undefined) return helpResult('run', normalized.helpTarget)
-      if (normalized.invalid !== undefined) return normalized.invalid
-      if (normalized.validateLegacy === true) {
-        const invalid = validateArgs(action, normalized.call)
-        if (invalid !== null) return remapLegacyInvalid(invalid)
-      }
+      const normalized = normalizeActionCall(tool, action, args)
+      if (normalized.helpTarget !== undefined) return helpResult(tool, normalized.helpTarget)
+      const { invalid } = normalized
+      if (invalid) return { ...invalid, message: `${invalid.message}。${argumentHint(tool, action, args, invalid)}` }
       const result = await call(action, normalized.call, exec)
       return action === 'log' ? projectAgentLog(result) : result
-    },
-  })
-}
-
-function createConfigActionTool(call) {
-  const parameters = configParameterSpec()
-  return defineTool({
-    name: CONFIG_TOOL_NAME,
-    deferLoading: true,
-    description: CONFIG_TOOL_DESCRIPTION,
-    parameters,
-    output: { schema: OUTPUT_SCHEMA, render: renderResult },
-    execute: async (args, exec) => {
-      const action = args?.action
-      const normalized = normalizeActionCall('config', action, args)
-      if (normalized.helpTarget !== undefined) return helpResult('config', normalized.helpTarget)
-      if (normalized.invalid !== undefined) return normalized.invalid
-      if (normalized.validateLegacy === true) {
-        const invalid = validateArgs(action, normalized.call)
-        if (invalid !== null) return remapLegacyInvalid(invalid)
-      }
-      return call(action, normalized.call, exec)
     },
   })
 }
@@ -790,38 +829,7 @@ function createConfigActionTool(call) {
  * 注入面使用的两个 action 模式工具定义(运行程序 / 配置),严格返回 2 个。
  */
 export function createActionTools({ call }) {
-  return [createRunActionTool(call), createConfigActionTool(call)]
-}
-
-/**
- * 建工具定义。
- * @param call (action, args, exec) => Promise<结果对象>
- */
-export function createTool({ call }) {
-  return defineTool({
-    name: TOOL_NAME,
-    // 默认折叠:说明与参数不常驻上下文,需要时调 action=help
-    deferLoading: true,
-    description: DESCRIPTION,
-    parameters: PARAMETERS,
-    output: {
-      schema: OUTPUT_SCHEMA,
-      render: renderResult,
-    },
-    execute: async (args, exec) => {
-      const action = args?.action
-      // 第 0 步先校验再分发:help 也一样走这里,带别的参数名照样按 internal 拒绝(§12 L777)
-      const invalid = validateArgs(action, args)
-      if (invalid !== null) {
-        // 参数层的问题与业务错误分开:调用方写错了参数,不是一个业务结果
-        return { ok: false, code: invalid.code, parameter: invalid.parameter, message: invalid.message }
-      }
-      if (action === 'help') return helpPayload()
-      const result = await call(action, args, exec)
-      // log 走 Agent 投影:行只给文本,字节坐标不下发给模型;其余动原样返回
-      return action === 'log' ? projectAgentLog(result) : result
-    },
-  })
+  return [createActionTool('run', call), createActionTool('config', call)]
 }
 
 /**

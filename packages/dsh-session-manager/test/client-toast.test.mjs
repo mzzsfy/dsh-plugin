@@ -76,6 +76,15 @@ function loadClient() {
 
 const READY = (ids) => ({ phase: 'ready', archivedSessionIds: ids })
 
+test('SES-02 归档通知过滤子代理，不计入新增数也不回退显示子 ID', () => {
+  const client = loadClient()
+  client.setSessions({ ids: ['p'], byId: { p: { displayTitle: '主' }, c: { origin: 'subagent' }, g: { origin: 'subagent' } } })
+  client.emit(READY([]))
+  client.emit(READY(['c']))
+  client.emit(READY(['c', 'p', 'g']))
+  assert.deepEqual(client.shown.map(item => item.text), ['会话「主」已归档'])
+})
+
 test('apply:external require specifier 锁定为 @mzzsfy/dsh-common-tools/client', () => {
   const client = loadClient()
   assert.ok(client.required.includes('@mzzsfy/dsh-common-tools/client'),

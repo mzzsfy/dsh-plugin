@@ -28,6 +28,8 @@ window.__ModuleLoader__.load({
       restartCoalesce: { enabled: true, windowMs: 100 },
       terminalWatchdog: { enabled: true, checkMs: 2000, stallMs: 8000, cooldownMs: 60000 },
       terminalCoalesce: { enabled: true, windowMs: 8 },
+      terminalSnapshot: { enabled: true, budgetKiB: 512 },
+      terminalWidthMeasure: { enabled: true },
       socketKeepAlive: { enabled: true, intervalMs: 1500 },
       stuckSession: { enabled: true, checkMs: 3000, stallMs: 60000, reconnect: true, maxReconnectAttempts: 2, reconnectIntervalMs: 120000 },
       jobStreamLimit: { enabled: true, base: 32, max: 48 },
@@ -43,6 +45,7 @@ window.__ModuleLoader__.load({
         cooldownMs: { min: 1000, max: 3600000 },
       },
       terminalCoalesce: { windowMs: { min: 4, max: 500 } },
+      terminalSnapshot: { budgetKiB: { min: 64, max: 8 * 1024 } },
       socketKeepAlive: { intervalMs: { min: 500, max: 60000 } },
       stuckSession: {
         checkMs: { min: 250, max: 60000 },
@@ -77,6 +80,8 @@ window.__ModuleLoader__.load({
       const restart = sectionOf(input.restartCoalesce)
       const watchdog = sectionOf(input.terminalWatchdog)
       const coalesce = sectionOf(input.terminalCoalesce)
+      const snapshot = sectionOf(input.terminalSnapshot)
+      const widthMeasure = sectionOf(input.terminalWidthMeasure)
       const keepAlive = sectionOf(input.socketKeepAlive)
       const stuck = sectionOf(input.stuckSession)
       const jobLimit = sectionOf(input.jobStreamLimit)
@@ -99,6 +104,13 @@ window.__ModuleLoader__.load({
           enabled: booleanOr(coalesce.enabled, DEFAULT_CONFIG.terminalCoalesce.enabled),
           windowMs: numberWithin(coalesce.windowMs, LIMITS.terminalCoalesce.windowMs, DEFAULT_CONFIG.terminalCoalesce.windowMs),
         },
+        terminalSnapshot: {
+          enabled: booleanOr(snapshot.enabled, DEFAULT_CONFIG.terminalSnapshot.enabled),
+          budgetKiB: integerWithin(snapshot.budgetKiB, LIMITS.terminalSnapshot.budgetKiB, DEFAULT_CONFIG.terminalSnapshot.budgetKiB),
+        },
+        terminalWidthMeasure: {
+          enabled: booleanOr(widthMeasure.enabled, DEFAULT_CONFIG.terminalWidthMeasure.enabled),
+        },
         socketKeepAlive: {
           enabled: booleanOr(keepAlive.enabled, DEFAULT_CONFIG.socketKeepAlive.enabled),
           intervalMs: numberWithin(keepAlive.intervalMs, LIMITS.socketKeepAlive.intervalMs, DEFAULT_CONFIG.socketKeepAlive.intervalMs),
@@ -106,10 +118,10 @@ window.__ModuleLoader__.load({
         jobStreamLimit: {
           enabled: booleanOr(jobLimit.enabled, DEFAULT_CONFIG.jobStreamLimit.enabled),
           base: Math.min(
-            numberWithin(jobLimit.base, LIMITS.jobStreamLimit.base, DEFAULT_CONFIG.jobStreamLimit.base),
-            numberWithin(jobLimit.max, LIMITS.jobStreamLimit.max, DEFAULT_CONFIG.jobStreamLimit.max),
+            integerWithin(jobLimit.base, LIMITS.jobStreamLimit.base, DEFAULT_CONFIG.jobStreamLimit.base),
+            integerWithin(jobLimit.max, LIMITS.jobStreamLimit.max, DEFAULT_CONFIG.jobStreamLimit.max),
           ),
-          max: numberWithin(jobLimit.max, LIMITS.jobStreamLimit.max, DEFAULT_CONFIG.jobStreamLimit.max),
+          max: integerWithin(jobLimit.max, LIMITS.jobStreamLimit.max, DEFAULT_CONFIG.jobStreamLimit.max),
         },
         stuckSession: {
           enabled: booleanOr(stuck.enabled, DEFAULT_CONFIG.stuckSession.enabled),
@@ -597,6 +609,678 @@ window.__ModuleLoader__.load({
       }
     }
 
+    const TERMINAL_WIDTH_MARKER = Symbol.for('@mzzsfy/dsh-bug-perf/terminal-width-measure')
+    const TERMINAL_WIDTH_CLASS = 'xterm-char-measure-element'
+    const TERMINAL_WIDTH_IFRAME_ID = 'dsh-bug-perf-terminal-width-measure'
+    const TERMINAL_WIDTH_CACHE_LIMIT = 8192
+    const TERMINAL_WIDTH_IFRAME_WIDTH_PX = 1200
+    const TERMINAL_WIDTH_IFRAME_HEIGHT_PX = 200
+    const TERMINAL_WIDTH_IFRAME_OFFSET_PX = 10000
+    const TERMINAL_WIDTH_IFRAME_STYLE = [
+      'display:block!important',
+      'position:fixed!important',
+      `left:-${TERMINAL_WIDTH_IFRAME_OFFSET_PX}px!important`,
+      'top:0!important',
+      `width:${TERMINAL_WIDTH_IFRAME_WIDTH_PX}px!important`,
+      `height:${TERMINAL_WIDTH_IFRAME_HEIGHT_PX}px!important`,
+      'border:0!important',
+      'visibility:hidden!important',
+      'pointer-events:none!important',
+    ].join(';')
+    // 只复制文本宽度依赖的样式; 不复制 width/min-width 等已计算尺寸属性, 避免把源元素宽度带入镜像
+    const WIDTH_STYLE_PROPERTIES = Object.freeze([
+      'font-family', 'font-size', 'font-weight', 'font-style', 'font-stretch',
+      'font-kerning', 'font-optical-sizing', 'font-size-adjust',
+      'font-feature-settings', 'font-variation-settings',
+      'font-variant-caps', 'font-variant-ligatures', 'font-variant-numeric',
+      'font-variant-east-asian', 'font-variant-position', 'font-variant-alternates',
+      'letter-spacing', 'word-spacing', 'text-transform', 'text-rendering', 'text-indent',
+      'direction', 'white-space', 'display', 'box-sizing',
+      'padding-top', 'padding-right', 'padding-bottom', 'padding-left',
+      'border-top-width', 'border-right-width', 'border-bottom-width', 'border-left-width',
+      'border-top-style', 'border-right-style', 'border-bottom-style', 'border-left-style',
+    ])
+    // 镜像脱离文档流且宽度自动, 复刻 xterm 测量元素(absolute + 自适应宽度)的内容宽度语义
+    const TERMINAL_WIDTH_MIRROR_LAYOUT = Object.freeze([
+      ['position', 'absolute'],
+      ['left', '0px'],
+      ['top', '0px'],
+      ['right', 'auto'],
+      ['bottom', 'auto'],
+      ['width', 'auto'],
+      ['min-width', '0px'],
+      ['max-width', 'none'],
+    ])
+    const FONT_LOADING_EVENTS = Object.freeze(['loading', 'loadingdone', 'loadingerror'])
+    const TERMINAL_WIDTH_STORAGE_KEY = 'dsh-bug-perf.terminal-width-measure'
+    const TERMINAL_WIDTH_STORAGE_VERSION = 1
+    const TERMINAL_WIDTH_PERSIST_DELAY_MS = 1000
+    const TERMINAL_WIDTH_MEASURE_REPEAT = 32
+    const TERMINAL_WIDTH_PREWARM_SLICE = 128
+    const TERMINAL_WIDTH_MAX_OFFSET_WIDTH = 2 ** 31 - 1
+    const TERMINAL_WIDTH_HASH_PRIMARY_SEED = 0x811c9dc5
+    const TERMINAL_WIDTH_HASH_SECONDARY_SEED = 0xc2b2ae35
+    const TERMINAL_WIDTH_HASH_PRIMARY_PRIME = 0x01000193
+    const TERMINAL_WIDTH_HASH_SECONDARY_PRIME = 0x85ebca6b
+    // 首次轻载只预热常见终端字符; 终端实际出现的新字符仍按需测宽并持久化
+    const TERMINAL_WIDTH_PREWARM_RANGES = Object.freeze([
+      [0x20, 0x7e],
+      [0xa0, 0xff],
+      [0x2000, 0x206f],
+      [0x2190, 0x21ff],
+      [0x2500, 0x257f],
+      [0x2580, 0x25ff],
+      [0x2600, 0x27bf],
+    ])
+    const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+    // 只接纳 xterm 的单字重复测量。两组字形可能使用不同的回退字体，必须分别校验。
+    const terminalWidthProbes = (text) => {
+      if (text.length !== TERMINAL_WIDTH_MEASURE_REPEAT || text !== text[0].repeat(TERMINAL_WIDTH_MEASURE_REPEAT)) return undefined
+      if (/[!-~]/.test(text[0])) return 'Wi0@'
+      if (/[\u4e00-\u9fa5]/.test(text[0])) return '一中漢'
+      return undefined
+    }
+    const createWidthCanvas = (win, meta) => {
+      if (typeof win.OffscreenCanvas !== 'function' || !Number.isFinite(meta.dpr) || meta.dpr <= 0) return null
+      const css = Object.fromEntries(meta.properties)
+      const size = Number.parseFloat(css['font-size'])
+      if (!(size > 0) || !css['font-size'].endsWith('px') || !/(?:^|,)\s*monospace$/i.test(css['font-family'])
+        || !['normal', 'italic'].includes(css['font-style']) || !['400', '700'].includes(css['font-weight'])
+        || css.display !== 'block' || css.direction !== 'ltr' || css['white-space'] !== 'pre'
+        || css['font-kerning'] !== 'none' || css['font-stretch'] !== '100%' || css['font-size-adjust'] !== 'none'
+        || css['font-optical-sizing'] !== 'auto' || css['text-transform'] !== 'none' || css['text-rendering'] !== 'auto'
+        || !['normal', '0px'].includes(css['letter-spacing']) || !['normal', '0px'].includes(css['word-spacing'])
+        || ['text-indent', 'padding-left', 'padding-right', 'border-left-width', 'border-right-width'].some(name => css[name] !== '0px')
+        || meta.properties.some(([name, value]) => /^font-(variant-|feature-|variation-)/.test(name) && value !== 'normal')) return null
+
+      const ctx = new win.OffscreenCanvas(1, 1).getContext('2d')
+      if (!ctx || !('fontKerning' in ctx) || (meta.lang && !('lang' in ctx))) return null
+      if (meta.lang) ctx.lang = meta.lang
+      ctx.direction = css.direction
+      ctx.fontKerning = css['font-kerning']
+      // 按设备像素设字号，最后再还原 CSS 像素。不同环境取整策略不同，仍须和镜像比对。
+      ctx.font = `${css['font-style']} ${css['font-weight']} ${size * meta.dpr}px ${css['font-family']}`
+      return { ctx, verified: new Map() }
+    }
+
+    // xterm WidthCache 对每个新字符/样式设置测量文本并读测量元素 offsetWidth,
+    // 在生产大会话页上每次都会强制主文档布局。这里拦截该测量元素:
+    // 虚拟化测量文本避免写主文档，冷字符由校验过的 Canvas 或同源镜像计算，按样式/文本跨实例复用。
+    const installTerminalWidthMeasure = ({ win, options, doc: providedDoc }) => {
+      if (options?.enabled === false) return { installed: false, reason: 'disabled' }
+      const proto = win?.HTMLElement?.prototype
+      if (proto === undefined || proto === null) return { installed: false, reason: 'HTMLElement unavailable' }
+      if (proto[TERMINAL_WIDTH_MARKER] !== undefined) return { installed: false, reason: 'already installed' }
+      const descriptor = Object.getOwnPropertyDescriptor(proto, 'offsetWidth')
+      if (descriptor === undefined || typeof descriptor.get !== 'function') {
+        return { installed: false, reason: 'HTMLElement.offsetWidth getter missing' }
+      }
+      const doc = providedDoc ?? win?.document
+      if (doc === undefined || doc === null || typeof doc.createElement !== 'function' || doc.body === undefined || doc.body === null) {
+        return { installed: false, reason: 'document unavailable' }
+      }
+      if (typeof win.getComputedStyle !== 'function') {
+        return { installed: false, reason: 'getComputedStyle unavailable' }
+      }
+      const nodeProto = win.Node?.prototype
+      const textDescriptor = nodeProto === undefined || nodeProto === null
+        ? undefined
+        : Object.getOwnPropertyDescriptor(nodeProto, 'textContent')
+      if (textDescriptor === undefined || typeof textDescriptor.get !== 'function' || typeof textDescriptor.set !== 'function') {
+        return { installed: false, reason: 'Node.textContent accessor missing' }
+      }
+      const nativeGet = descriptor.get
+      const nativeTextGet = textDescriptor.get
+      const nativeTextSet = textDescriptor.set
+      const getComputedStyleImpl = win.getComputedStyle
+      const token = {}
+      let active = true
+      let failed = false
+      let bridge
+      let currentMeta
+      let styleVersion = 0
+      const metas = new WeakMap()
+      const virtualTexts = new Map()
+      const widthCache = new Map()
+      const widthCacheKey = (meta, text) => `${meta.styleKey}\u0000${text}`
+      const readCachedWidth = (meta, text) => {
+        const key = widthCacheKey(meta, text)
+        const cached = widthCache.get(key)
+        if (cached === undefined) return undefined
+        widthCache.delete(key)
+        widthCache.set(key, cached)
+        return cached
+      }
+      const writeCachedWidth = (meta, text, width) => {
+        const key = widthCacheKey(meta, text)
+        if (widthCache.has(key)) widthCache.delete(key)
+        widthCache.set(key, width)
+        while (widthCache.size > TERMINAL_WIDTH_CACHE_LIMIT) {
+          widthCache.delete(widthCache.keys().next().value)
+        }
+      }
+      // 跨刷新持久化只保存样式签名/DPR 与文本哈希对应的宽度,存储不可用时退回本页内存缓存。
+      let stopPrewarm = () => { }
+      let prewarmFinished = false
+      let pageHideBound = false
+      const textHash = (text) => {
+        let first = TERMINAL_WIDTH_HASH_PRIMARY_SEED
+        let second = TERMINAL_WIDTH_HASH_SECONDARY_SEED
+        for (let index = 0; index < text.length; index += 1) {
+          const code = text.charCodeAt(index)
+          first = Math.imul(first ^ code, TERMINAL_WIDTH_HASH_PRIMARY_PRIME)
+          second = Math.imul(second ^ code, TERMINAL_WIDTH_HASH_SECONDARY_PRIME)
+        }
+        return `${(first >>> 0).toString(36)}:${(second >>> 0).toString(36)}:${text.length.toString(36)}`
+      }
+      const persisted = {
+        loaded: false,
+        storageResolved: false,
+        storage: undefined,
+        styles: new Map(),
+        entries: 0,
+        dirty: false,
+        timer: undefined,
+      }
+      const resolveStorage = () => {
+        if (persisted.storageResolved) return persisted.storage
+        persisted.storageResolved = true
+        try {
+          const storage = win.localStorage
+          if (storage !== null && storage !== undefined
+            && typeof storage.getItem === 'function' && typeof storage.setItem === 'function') {
+            persisted.storage = storage
+          }
+        } catch { }
+        return persisted.storage
+      }
+      // offsetWidth 为 32 位有符号整型; 拒绝非整数/越界值, 避免损坏条目长期遮蔽重测。
+      const isValidPersistedWidth = (width) => Number.isSafeInteger(width) && width >= 0 && width <= TERMINAL_WIDTH_MAX_OFFSET_WIDTH
+      const persistedStyleEntries = (styleSignature) => {
+        let entries = persisted.styles.get(styleSignature)
+        if (entries === undefined) {
+          entries = new Map()
+          persisted.styles.set(styleSignature, entries)
+        }
+        return entries
+      }
+      const trimPersisted = () => {
+        while (persisted.entries > TERMINAL_WIDTH_CACHE_LIMIT) {
+          const styleSignature = persisted.styles.keys().next().value
+          const entries = persisted.styles.get(styleSignature)
+          entries.delete(entries.keys().next().value)
+          persisted.entries -= 1
+          if (entries.size === 0) persisted.styles.delete(styleSignature)
+        }
+      }
+      const loadPersisted = () => {
+        if (persisted.loaded) return
+        persisted.loaded = true
+        const storage = resolveStorage()
+        if (storage === undefined) return
+        let raw
+        try {
+          raw = storage.getItem(TERMINAL_WIDTH_STORAGE_KEY)
+        } catch {
+          persisted.storage = undefined
+          return
+        }
+        if (typeof raw !== 'string' || raw === '') return
+        let parsed
+        try {
+          parsed = JSON.parse(raw)
+        } catch {
+          return
+        }
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return
+        if (parsed.version !== TERMINAL_WIDTH_STORAGE_VERSION) return
+        const styles = parsed.styles
+        if (styles === null || typeof styles !== 'object' || Array.isArray(styles)) return
+        for (const [styleSignature, entries] of Object.entries(styles)) {
+          if (persisted.entries >= TERMINAL_WIDTH_CACHE_LIMIT) return
+          if (typeof styleSignature !== 'string' || styleSignature === ''
+            || entries === null || typeof entries !== 'object' || Array.isArray(entries)) continue
+          for (const [hash, width] of Object.entries(entries)) {
+            if (persisted.entries >= TERMINAL_WIDTH_CACHE_LIMIT) return
+            if (typeof hash !== 'string' || hash === '' || !isValidPersistedWidth(width)) continue
+            const styleEntries = persistedStyleEntries(styleSignature)
+            if (styleEntries.has(hash)) continue
+            styleEntries.set(hash, width)
+            persisted.entries += 1
+          }
+        }
+      }
+      const flushPersisted = () => {
+        if (persisted.timer !== undefined) {
+          try { win.clearTimeout?.(persisted.timer) } catch { }
+          persisted.timer = undefined
+        }
+        if (!persisted.dirty || persisted.storage === undefined) return
+        const styles = {}
+        for (const [styleSignature, entries] of persisted.styles) {
+          if (entries.size > 0) styles[styleSignature] = Object.fromEntries(entries)
+        }
+        try {
+          persisted.storage.setItem(TERMINAL_WIDTH_STORAGE_KEY, JSON.stringify({
+            version: TERMINAL_WIDTH_STORAGE_VERSION,
+            styles,
+          }))
+          persisted.dirty = false
+        } catch {
+          persisted.storage = undefined
+          persisted.dirty = false
+        }
+      }
+      const schedulePersistedFlush = () => {
+        if (persisted.timer !== undefined || persisted.storage === undefined) return
+        if (typeof win.setTimeout !== 'function') {
+          flushPersisted()
+          return
+        }
+        persisted.timer = win.setTimeout(() => {
+          persisted.timer = undefined
+          flushPersisted()
+        }, TERMINAL_WIDTH_PERSIST_DELAY_MS)
+      }
+      const readPersistedWidth = (meta, text) => {
+        loadPersisted()
+        const entries = persisted.styles.get(meta.styleSignature)
+        return entries === undefined ? undefined : entries.get(textHash(text))
+      }
+      const rememberPersistedWidth = (meta, text, width) => {
+        loadPersisted()
+        if (persisted.storage === undefined) return
+        const entries = persistedStyleEntries(meta.styleSignature)
+        const hash = textHash(text)
+        if (entries.has(hash)) return
+        entries.set(hash, width)
+        persisted.entries += 1
+        trimPersisted()
+        persisted.dirty = true
+        schedulePersistedFlush()
+      }
+      const handlePageHide = () => { flushPersisted() }
+
+      // 只拦截测量元素自身的 textContent: xterm 写入的临时测量文本留在虚拟状态,
+      // 不再触碰主文档节点, 否则随后读取 iframe 仍会连带刷新主文档布局。
+      const releaseVirtualText = (element) => {
+        const state = virtualTexts.get(element)
+        if (state === undefined) return
+        virtualTexts.delete(element)
+        try { nativeTextSet.call(element, state.text) } catch { }
+        try { delete element.textContent } catch { }
+      }
+      const releaseAllVirtualTexts = () => {
+        for (const element of [...virtualTexts.keys()]) releaseVirtualText(element)
+      }
+      const installVirtualText = (element) => {
+        if (virtualTexts.has(element)) return
+        for (const tracked of [...virtualTexts.keys()]) {
+          if (tracked.isConnected === false) releaseVirtualText(tracked)
+        }
+        if (Object.prototype.hasOwnProperty.call(element, 'textContent')) return
+        let initial
+        try { initial = nativeTextGet.call(element) } catch { return }
+        const state = { text: initial }
+        try {
+          Object.defineProperty(element, 'textContent', {
+            configurable: true,
+            enumerable: true,
+            get: () => state.text,
+            set: (value) => { state.text = value === null ? '' : String(value) },
+          })
+        } catch {
+          return
+        }
+        virtualTexts.set(element, state)
+      }
+      const fail = (error) => {
+        if (failed) return
+        failed = true
+        stopPrewarm()
+        currentMeta = undefined
+        widthCache.clear()
+        releaseAllVirtualTexts()
+        const reason = error instanceof Error ? error.message : String(error)
+        console.warn(`${LOG_PREFIX} terminal width proxy disabled: ${reason}`)
+        try { bridge?.iframe?.remove?.() } catch { }
+        bridge = undefined
+      }
+      const invalidateStyles = () => {
+        styleVersion += 1
+        currentMeta = undefined
+        widthCache.clear()
+        prewarmFinished = false
+        // 字体加载前后的计算样式可能完全相同，不能从持久层重新取回本页刚失效的宽度。
+        if (persisted.entries > 0) {
+          persisted.styles.clear()
+          persisted.entries = 0
+          persisted.dirty = true
+          schedulePersistedFlush()
+        }
+      }
+      const fonts = doc.fonts
+      let fontsBound = false
+      if (fonts !== undefined && fonts !== null && typeof fonts.addEventListener === 'function') {
+        try {
+          for (const event of FONT_LOADING_EVENTS) fonts.addEventListener(event, invalidateStyles)
+          fontsBound = true
+        } catch { }
+      }
+
+      const usesDocumentFontFace = (fontFamily) => {
+        if (fonts === undefined || fonts === null) return false
+        let faces
+        try { faces = [...fonts] } catch { return true }
+        for (const face of faces) {
+          const family = String(face?.family ?? '').trim().replace(/^["']|["']$/g, '').toLowerCase()
+          if (family === '') continue
+          const pattern = new RegExp(`(?:^|,)\\s*["']?${escapeRegExp(family)}["']?\\s*(?:,|$)`, 'i')
+          if (pattern.test(fontFamily)) return true
+        }
+        return false
+      }
+      const readMeta = (element, key) => {
+        const computed = getComputedStyleImpl.call(win, element)
+        if (computed === undefined || computed === null) throw new Error('computed style unavailable')
+        const whiteSpace = computed.getPropertyValue('white-space').trim()
+        if (whiteSpace !== 'pre' && whiteSpace !== 'nowrap') return { key, unsupported: 'white-space' }
+        const writingMode = computed.getPropertyValue('writing-mode').trim()
+        if (writingMode !== '' && writingMode !== 'horizontal-tb') return { key, unsupported: 'writing-mode' }
+        const zoom = computed.getPropertyValue('zoom').trim()
+        if (zoom !== '' && zoom !== '1' && zoom !== 'normal') return { key, unsupported: 'zoom' }
+        const position = computed.getPropertyValue('position').trim()
+        if (position !== 'absolute') return { key, unsupported: 'position' }
+        const minWidth = computed.getPropertyValue('min-width').trim()
+        if (minWidth !== '' && minWidth !== '0px' && minWidth !== 'auto') return { key, unsupported: 'min-width' }
+        const maxWidth = computed.getPropertyValue('max-width').trim()
+        if (maxWidth !== '' && maxWidth !== 'none' && maxWidth !== 'auto') return { key, unsupported: 'max-width' }
+        const fontFamily = computed.getPropertyValue('font-family')
+        if (usesDocumentFontFace(fontFamily)) return { key, unsupported: 'document-font' }
+        const properties = WIDTH_STYLE_PROPERTIES.map((name) => [name, computed.getPropertyValue(name)])
+        const dpr = win.devicePixelRatio
+        const lang = doc.documentElement?.lang ?? ''
+        const styleSignature = `${properties.map(([name, value]) => `${name}:${value}`).join('\u001f')}\u001e${dpr ?? ''}\u001e${lang}`
+        const styleKey = `${styleSignature}\u001e${styleVersion}`
+        return { key, properties, styleKey, styleSignature, dpr, lang }
+      }
+      const metaKeyOf = (element) => `${styleVersion}\u0000${win.devicePixelRatio ?? ''}\u0000${doc.documentElement?.lang ?? ''}\u0000${element.getAttribute?.('style') ?? ''}\u0000${element.parentElement?.getAttribute?.('style') ?? ''}`
+      const resolveMeta = (element) => {
+        const key = metaKeyOf(element)
+        let meta = metas.get(element)
+        if (meta === undefined || meta.key !== key) {
+          meta = readMeta(element, key)
+          metas.set(element, meta)
+        }
+        return meta
+      }
+      const createBridge = () => {
+        if (bridge !== undefined) {
+          if (bridge.iframe.isConnected !== false) return bridge
+          try { bridge.iframe.remove?.() } catch { }
+          bridge = undefined
+          currentMeta = undefined
+        }
+        const iframe = doc.createElement('iframe')
+        try {
+          iframe.setAttribute('id', TERMINAL_WIDTH_IFRAME_ID)
+          iframe.setAttribute('aria-hidden', 'true')
+          iframe.setAttribute('tabindex', '-1')
+          iframe.setAttribute('data-plugin', PKG_ID)
+          iframe.setAttribute('style', TERMINAL_WIDTH_IFRAME_STYLE)
+          doc.body.appendChild(iframe)
+          const frameDoc = iframe.contentDocument ?? iframe.contentWindow?.document
+          if (frameDoc === undefined || frameDoc === null || frameDoc === doc || frameDoc.body === undefined || frameDoc.body === null) {
+            throw new Error('iframe document unavailable')
+          }
+          const mirror = frameDoc.createElement('span')
+          mirror.setAttribute('aria-hidden', 'true')
+          for (const [name, value] of TERMINAL_WIDTH_MIRROR_LAYOUT) mirror.style.setProperty(name, value)
+          frameDoc.body.appendChild(mirror)
+          bridge = { iframe, frameDoc, mirror }
+          return bridge
+        } catch (error) {
+          try { iframe.remove?.() } catch { }
+          throw error
+        }
+      }
+      const measureWithMirror = (meta, text) => {
+        const currentBridge = createBridge()
+        if (currentMeta !== meta) {
+          if (currentMeta?.lang !== meta.lang) currentBridge.frameDoc.documentElement.lang = meta.lang
+          for (const [name, value] of meta.properties) currentBridge.mirror.style.setProperty(name, value)
+          currentMeta = meta
+        }
+        currentBridge.mirror.textContent = text
+        return currentBridge.mirror.offsetWidth
+      }
+      const canvasWidth = (meta, text) => {
+        try {
+          if (meta.canvas === undefined) meta.canvas = createWidthCanvas(win, meta)
+          if (meta.canvas === null) return undefined
+          const width = Math.round(meta.canvas.ctx.measureText(text).width / meta.dpr)
+          if (width > 0 && isValidPersistedWidth(width)) return width
+        } catch { }
+        // 仅停用这一份样式的 Canvas，镜像自身的异常仍交原有熔断逻辑处理。
+        meta.canvas = null
+        return undefined
+      }
+      const measureColdWidth = (meta, text) => {
+        const probes = terminalWidthProbes(text)
+        if (probes === undefined || meta.canvas === null) return measureWithMirror(meta, text)
+        const expected = meta.canvas?.verified.get(probes)
+        if (expected === null) return measureWithMirror(meta, text)
+        const candidate = canvasWidth(meta, text)
+        if (candidate === undefined) return measureWithMirror(meta, text)
+        if (expected !== undefined) return candidate === expected ? candidate : measureWithMirror(meta, text)
+
+        // 首次总是返回真实宽度。代表字不等宽或任一项与镜像不符，本类不走快速路径。
+        const { verified } = meta.canvas
+        const width = measureWithMirror(meta, text)
+        verified.set(probes, null)
+        if (candidate !== width) return width
+        for (const char of probes) {
+          if (char === text[0]) continue
+          const sample = char.repeat(TERMINAL_WIDTH_MEASURE_REPEAT)
+          if (canvasWidth(meta, sample) !== width || measureWithMirror(meta, sample) !== width) return width
+        }
+        verified.set(probes, width)
+        return width
+      }
+      const measureAndCache = (meta, text) => {
+        const width = measureColdWidth(meta, text)
+        writeCachedWidth(meta, text, width)
+        rememberPersistedWidth(meta, text, width)
+        return width
+      }
+      // 首次成功测宽后在空闲回调中分片预热常见字符;预热不写终端测量元素,也不默认覆盖全量 CJK。
+      let prewarmHandle
+      let prewarmRun
+      let prewarmCharacters
+      const idleRequest = typeof win.requestIdleCallback === 'function'
+        ? {
+          request: (callback) => win.requestIdleCallback(callback),
+          cancel: (id) => { try { win.cancelIdleCallback?.(id) } catch { } },
+        }
+        : typeof win.setTimeout === 'function'
+          ? {
+            request: (callback) => win.setTimeout(() => callback({ timeRemaining: () => Number.POSITIVE_INFINITY }), 0),
+            cancel: (id) => { try { win.clearTimeout?.(id) } catch { } },
+          }
+          : undefined
+      const buildPrewarmCharacters = () => {
+        if (prewarmCharacters !== undefined) return prewarmCharacters
+        prewarmCharacters = []
+        for (const [start, end] of TERMINAL_WIDTH_PREWARM_RANGES) {
+          for (let codePoint = start; codePoint <= end; codePoint += 1) {
+            prewarmCharacters.push(String.fromCodePoint(codePoint))
+          }
+        }
+        return prewarmCharacters
+      }
+      const collectPrewarmStyles = () => {
+        if (typeof doc.querySelectorAll !== 'function') return []
+        let elements
+        try {
+          elements = [...doc.querySelectorAll(`.${TERMINAL_WIDTH_CLASS}`)]
+        } catch {
+          return []
+        }
+        const styles = []
+        const seen = new Set()
+        for (const element of elements) {
+          if (element?.isConnected === false) continue
+          const meta = resolveMeta(element)
+          if (meta.unsupported !== undefined || seen.has(meta.styleKey)) continue
+          seen.add(meta.styleKey)
+          styles.push(meta)
+        }
+        return styles
+      }
+      const cancelPrewarm = () => {
+        if (prewarmHandle !== undefined) {
+          idleRequest?.cancel(prewarmHandle)
+          prewarmHandle = undefined
+        }
+        prewarmRun = undefined
+      }
+      const schedulePrewarm = () => {
+        if (!active || failed || prewarmFinished || prewarmHandle !== undefined || idleRequest === undefined) return
+        try {
+          prewarmHandle = idleRequest.request((deadline) => {
+            prewarmHandle = undefined
+            runPrewarm(deadline)
+          })
+        } catch {
+          prewarmHandle = undefined
+        }
+      }
+      const runPrewarm = (deadline) => {
+        if (!active || failed) return
+        try {
+          if (prewarmRun === undefined) {
+            prewarmRun = {
+              version: styleVersion,
+              styles: collectPrewarmStyles(),
+              styleIndex: 0,
+              charIndex: 0,
+              chars: buildPrewarmCharacters(),
+            }
+          }
+          const run = prewarmRun
+          if (run.version !== styleVersion || run.styles.some(meta => meta.dpr !== win.devicePixelRatio || meta.lang !== (doc.documentElement?.lang ?? ''))) {
+            prewarmRun = undefined
+            schedulePrewarm()
+            return
+          }
+          if (run.styles.length === 0) {
+            // 此时可能只是测量元素暂未挂载, 保留后续成功测宽后的重试机会。
+            prewarmRun = undefined
+            return
+          }
+          let measured = 0
+          while (run.styleIndex < run.styles.length) {
+            const meta = run.styles[run.styleIndex]
+            while (run.charIndex < run.chars.length) {
+              const timeRemaining = typeof deadline?.timeRemaining === 'function' ? deadline.timeRemaining() : Number.POSITIVE_INFINITY
+              if (measured >= TERMINAL_WIDTH_PREWARM_SLICE || timeRemaining <= 0) {
+                schedulePrewarm()
+                return
+              }
+              const text = run.chars[run.charIndex].repeat(TERMINAL_WIDTH_MEASURE_REPEAT)
+              run.charIndex += 1
+              if (widthCache.has(widthCacheKey(meta, text))) continue
+              if (readPersistedWidth(meta, text) !== undefined) continue
+              measureAndCache(meta, text)
+              measured += 1
+            }
+            run.styleIndex += 1
+            run.charIndex = 0
+          }
+          prewarmRun = undefined
+          prewarmFinished = true
+        } catch (error) {
+          fail(error)
+        }
+      }
+      stopPrewarm = cancelPrewarm
+      const wrapped = function terminalWidthMeasureOffsetWidth() {
+        if (!active) return nativeGet.call(this)
+        const element = this
+        if (typeof element?.classList?.contains !== 'function' || !element.classList.contains(TERMINAL_WIDTH_CLASS)) {
+          return nativeGet.call(this)
+        }
+        if (failed) return nativeGet.call(this)
+        try {
+          const meta = resolveMeta(element)
+          if (meta.unsupported !== undefined) {
+            releaseVirtualText(element)
+            return nativeGet.call(this)
+          }
+          const text = element.textContent ?? ''
+          const cached = readCachedWidth(meta, text)
+          if (cached !== undefined) {
+            installVirtualText(element)
+            schedulePrewarm()
+            return cached
+          }
+          const persistedWidth = readPersistedWidth(meta, text)
+          if (persistedWidth !== undefined) {
+            writeCachedWidth(meta, text, persistedWidth)
+            installVirtualText(element)
+            schedulePrewarm()
+            return persistedWidth
+          }
+          const width = measureAndCache(meta, text)
+          installVirtualText(element)
+          schedulePrewarm()
+          return width
+        } catch (error) {
+          fail(error)
+          return nativeGet.call(this)
+        }
+      }
+      try {
+        Object.defineProperty(proto, 'offsetWidth', { ...descriptor, get: wrapped })
+      } catch (error) {
+        return { installed: false, reason: `define failed: ${error instanceof Error ? error.message : String(error)}` }
+      }
+      proto[TERMINAL_WIDTH_MARKER] = token
+      if (typeof win.addEventListener === 'function') {
+        try {
+          win.addEventListener('pagehide', handlePageHide)
+          pageHideBound = true
+        } catch { }
+      }
+      const dispose = () => {
+        if (!active) return
+        active = false
+        stopPrewarm()
+        if (pageHideBound) {
+          try { win.removeEventListener?.('pagehide', handlePageHide) } catch { }
+          pageHideBound = false
+        }
+        flushPersisted()
+        currentMeta = undefined
+        widthCache.clear()
+        releaseAllVirtualTexts()
+        if (fontsBound) {
+          for (const event of FONT_LOADING_EVENTS) {
+            try { fonts.removeEventListener?.(event, invalidateStyles) } catch { }
+          }
+          fontsBound = false
+        }
+        try { bridge?.iframe?.remove?.() } catch { }
+        bridge = undefined
+        if (Object.getOwnPropertyDescriptor(proto, 'offsetWidth')?.get === wrapped) {
+          Object.defineProperty(proto, 'offsetWidth', descriptor)
+          if (proto[TERMINAL_WIDTH_MARKER] === token) delete proto[TERMINAL_WIDTH_MARKER]
+        }
+      }
+      return { installed: true, dispose }
+    }
+
     // 与宿主自己的列表项口径一致: 排除分组行、过程行、空行与隐藏子树
     const isMeaningfulRow = (node) => {
       if (node.hasAttribute?.('data-chat-group-key')) return false
@@ -811,7 +1495,7 @@ window.__ModuleLoader__.load({
       const entries = new Map()
       const order = []
       // active: 常驻流总数; windowUsed: 占默认窗口且不是当前视图的条数(派生值); current/clicked: 定向放行新建条数
-      const state = { active: 0, current: 0, clicked: 0, rejected: 0, rejectedArchived: 0, evicted: 0, reclaimed: 0, archived: 0, keys: [] }
+      const state = { active: 0, current: 0, clicked: 0, rejected: 0, rejectedArchived: 0, evicted: 0, reclaimed: 0, archived: null, keys: [] }
       // 判定读取一律 fail-open: 服务缺失或读取抛错时按未归档/非当前视图处理, 不打断宿主调用方
       const read = (probe) => {
         try {
@@ -819,6 +1503,13 @@ window.__ModuleLoader__.load({
         } catch {
           return undefined
         }
+      }
+      // 宿主在空帧、断流时均可删除键。只读指定会话的现有快照，不按父子关系代查。
+      state.roster = (sessionId) => {
+        const key = String(sessionId)
+        if (!entries.has(key)) return { status: 'unwatched' }
+        const rows = read(() => jobs.state.getSnapshot().rows[key])
+        return Array.isArray(rows) ? { status: 'observed', count: rows.length } : { status: 'unknown' }
       }
       const forget = (key) => {
         const entry = entries.get(key)
@@ -846,7 +1537,11 @@ window.__ModuleLoader__.load({
       // 会话头的任务入口只为当前视图的会话订阅一条流: 窗口被名册占满后它也必须拿到
       const isCurrent = (key) => read(() => {
         const uiSession = typeof uiSessionOf === 'function' ? uiSessionOf() : uiSessionOf
-        return uiSession?.isMain?.(key) === true
+        if (typeof uiSession?.isMain === 'function') return uiSession.isMain(key) === true
+        // 宿主公开的当前主视图绑定: uiSession.adapter.current 为可订阅绑定源
+        const binding = uiSession?.adapter?.current
+        const value = typeof binding?.getSnapshot === 'function' ? binding.getSnapshot() : binding?.value
+        return value?.key !== undefined && String(value.key) === String(key)
       }) === true
       // 占窗口的条数按当前视图实时排除: 某行先按窗口放行、之后成为当前视图时自动让出额度
       const windowPressure = () => {
@@ -860,6 +1555,7 @@ window.__ModuleLoader__.load({
       // 归档集合就绪后才生效; 集合变化时回收已归档条目的流(点击与当前视图保留)
       const cache = { snapshot: undefined, archived: undefined }
       let subscription
+      let disposed = false
       const sweep = (archived) => {
         for (const [key, entry] of [...entries]) {
           if (!entry.windowed || !archived.has(key) || isCurrent(key)) continue
@@ -868,7 +1564,7 @@ window.__ModuleLoader__.load({
           state.reclaimed += 1
         }
       }
-      const readArchived = () => read(() => {
+      const archivedSnapshot = () => read(() => {
         const workspaces = typeof workspacesOf === 'function' ? workspacesOf() : workspacesOf
         const list = workspaces?.list
         // 订阅与就绪判定解耦: pending 期间没有其它触发器, 只能靠订阅在转 ready 时收敛
@@ -880,7 +1576,7 @@ window.__ModuleLoader__.load({
             scheduled = true
             const reconcile = () => {
               scheduled = false
-              readArchived()
+              if (!disposed) readArchived()
             }
             if (typeof queueMicrotask === 'function') queueMicrotask(reconcile)
             else Promise.resolve().then(reconcile)
@@ -895,10 +1591,14 @@ window.__ModuleLoader__.load({
         const archived = new Set(snapshot.archivedSessionIds.map((id) => String(id)))
         cache.snapshot = snapshot
         cache.archived = archived
-        state.archived = archived.size
         sweep(archived)
         return archived
       })
+      const readArchived = () => {
+        const archived = archivedSnapshot()
+        state.archived = archived?.size ?? null
+        return archived
+      }
       const isArchived = (key) => readArchived()?.has(key) === true
       const add = (key, windowed) => {
         if (entries.size >= options.max && !evictOldest()) return undefined
@@ -929,6 +1629,7 @@ window.__ModuleLoader__.load({
         return releaser(key, entry)
       }
       const patchedWatchRows = (sessionId) => {
+        if (disposed) return original(sessionId)
         const key = String(sessionId)
         const existing = entries.get(key)
         if (existing !== undefined) {
@@ -969,6 +1670,8 @@ window.__ModuleLoader__.load({
       const marker = { state, dispose: undefined }
       // 卸载: 摘监听、退订、释放全部流并还原 watchRows, 下一代才能重新接管
       const dispose = () => {
+        if (disposed) return
+        disposed = true
         doc?.removeEventListener?.('click', onDocumentClick, true)
         if (typeof subscription === 'function') subscription()
         subscription = undefined
@@ -1023,6 +1726,18 @@ window.__ModuleLoader__.load({
         fields: [{ name: 'windowMs', label: '合并窗口', unit: '毫秒' }],
       },
       {
+        key: 'terminalSnapshot',
+        title: '终端快照瘦身',
+        description: '切回终端时宿主恢复整屏与滚动历史;完整快照超过预算后,滚动历史只保留文本,可视区继续保留颜色与光标位置。',
+        fields: [{ name: 'budgetKiB', label: '样式预算', unit: 'KiB' }],
+      },
+      {
+        key: 'terminalWidthMeasure',
+        title: '终端字宽测量代理',
+        description: '切回终端时复用字宽缓存。未缓存的常用字符经校验后用 Canvas 测宽，其余由隐藏的 iframe 测量；特殊排版或自定义字体保留原生测量。',
+        fields: [],
+      },
+      {
         key: 'socketKeepAlive',
         title: '会话流保活',
         description: '空闲时向会话流连接发送无害帧,避免短心跳把公网连接误判为失联。',
@@ -1043,7 +1758,7 @@ window.__ModuleLoader__.load({
       {
         key: 'jobStreamLimit',
         title: '任务状态流上限',
-        description: '每个会话行常驻一条 job/list 流,会话多时按默认窗口限制;当前视图与点击的会话不占窗口,归档会话与窗口外的行只在点击时订阅。',
+        description: '主会话与子代理分别订阅。窗口外、已归档或被淘汰的会话可能未订阅，没有状态标记不代表没有任务。点击或打开会话查看；当前视图与点击的会话不占默认窗口，仍受总上限约束。',
         fields: [
           { name: 'base', label: '默认窗口', unit: '条' },
           { name: 'max', label: '硬上限', unit: '条' },
@@ -1399,6 +2114,9 @@ window.__ModuleLoader__.load({
         } else {
           report.features.terminalWatchdog = { installed: false, reason: 'disabled' }
         }
+        report.features.terminalWidthMeasure = config.terminalWidthMeasure.enabled
+          ? summarize(lifecycle.track(safely(() => installTerminalWidthMeasure({ win: window, options: config.terminalWidthMeasure }))))
+          : { installed: false, reason: 'disabled' }
         const stuckOptions = config.stuckSession
         const startStuckSession = (connection) => {
           // 服务就绪可能晚于本代卸载: 已卸载就不装, 避免装完立刻还原
@@ -1421,14 +2139,14 @@ window.__ModuleLoader__.load({
         if (readyJobs !== undefined || ctx.inject === undefined) {
           startJobStreamLimit(readyJobs)
         } else {
-          ctx.inject(['jobs'], (jobs) => { startJobStreamLimit(jobs) })
+          ctx.inject(['jobs'], (scope) => { startJobStreamLimit(scope.jobs) })
         }
         const readyConnection = ctx.get?.('connection')
         if (readyConnection !== undefined || ctx.inject === undefined) {
           startStuckSession(readyConnection)
         } else {
           // connection 由核心插件提供; 等它就绪后再装, 避免错过主动重连入口
-          ctx.inject(['connection'], (connection) => { startStuckSession(connection) })
+          ctx.inject(['connection'], (scope) => { startStuckSession(scope.connection) })
         }
         console.info(`${LOG_PREFIX} applied`, JSON.stringify(report.features))
       })().catch((error) => {
@@ -1460,6 +2178,7 @@ window.__ModuleLoader__.load({
         installRestartCoalesceFromRequire,
         watchdogTick,
         installTerminalWatchdog,
+        installTerminalWidthMeasure,
         installSocketKeepAlive,
         installJobStreamLimit,
         installStuckSession,

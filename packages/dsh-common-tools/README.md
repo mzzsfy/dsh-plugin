@@ -102,7 +102,11 @@ presence 只统计有接收订阅的连接，纯发送实例不计在场。对�
 
 订阅帧替换接收空间清单，与发送资格无关。revision 仅协调接收确认，不是业务消息版本。非法帧或二进制上行关闭连接；明确跨源上行写入被拒绝，Origin↔Host 同源比较大写不敏感（与全仓 route-gate 一致），身份认证及可达性由宿主承担，不设插件认证层。
 
-host 的 WS 实现多实体以进程级注册表共享传输，同版不重复安装，较新版本接管传输并保留监听；已有 WS 门面动态转发。upgrade 不经宿主 `/api` prefix 闸门（responder 只按 exact pathname 分发），交付 socket 前调用 `connection.requestRejection` 回问宿主闸门：`undefined` 放行；整数 400-599 按其码（401 用 Unauthorized），其余返回值（null/0/对象/Promise/NaN 等）一律收敛为 403 再写状态行并断 socket，原始返回值不拼进状态行；`connection` 服务或方法缺失时放行。宿主 v0.2.2-rc.2 起已移除 `requestRejection`，该调用在当前宿主恒按缺失放行，尚未迁移 `webserver/authorize` bail，属已知源码缺口。缺少 registerUpgrade 时告警并停用总线，不注册资源；接管时新传输创建失败则回滚注册表为无传输并给本次调用返回 noop 门面（告警，不把消费方 apply 打成失败），后续同版本消费者仍可重建传输，旧门面在重建后恢复转发。loader 上下文缺少包名时明确拒绝，不猜测身份。0.2.0 移除旧 SSE、topic、forPlugin 和 version 接口，无兼容路径。升级须统一更新消费方与依赖，完整重启宿主并刷新旧页面；旧代际 SSE(包 0.1)与 WS 代际(注册版本:0.2-0.3 写死 1.0,0.4.0 起与包版本同锁)同进程混装会发生注册表冲突，不支持跨该代际热接管。
+host 的 WS 实现多实体以进程级注册表共享传输，同版不重复安装，较新版本接管传输并保留监听；已有 WS 门面动态转发。
+
+交付 socket 前以 `upgrade` 和 `required` 回问宿主 `webserver/authorize`。只有携带存活身份的许可才进入握手。无裁决或无法确认身份存活时返回 503，身份已中止返回 401；拒绝使用宿主给出的整数 4xx/5xx 状态码，非法拒绝值或回问异常按 403 处理。只有没有 `bail` 的精简上下文免回问。
+
+缺少 registerUpgrade 时告警并停用总线，不注册资源；接管时新传输创建失败则回滚注册表为无传输并给本次调用返回 noop 门面（告警，不把消费方 apply 打成失败），后续同版本消费者仍可重建传输，旧门面在重建后恢复转发。loader 上下文缺少包名时明确拒绝，不猜测身份。0.2.0 移除旧 SSE、topic、forPlugin 和 version 接口，无兼容路径。升级须统一更新消费方与依赖，完整重启宿主并刷新旧页面；旧代际 SSE(包 0.1)与 WS 代际(注册版本:0.2-0.3 写死 1.0,0.4.0 起与包版本同锁)同进程混装会发生注册表冲突，不支持跨该代际热接管。
 
 ## 兼容窗口与版本协商
 
@@ -116,7 +120,7 @@ host 的 WS 实现多实体以进程级注册表共享传输，同版不重复�
 
 0.5.4 的实际增量：`createSnapshotRefresh` 的 `refresh` 返回 Promise，并新增 `cancel` 入口（返回形状 `{ refresh, cancel, dispose }`）；`cancel` 只取消待发补拉与定时器，不中止在途刷新，在途结果仍会回传，调用方继续负责超时和迟到响应处理。
 
-版本协商：client 连接首帧上报 `{ type: 'hello', protocol: 1, version }`，host 回 `{ type: 'hello', protocol, protocols: [1], version }`。协议无交集时 client 打印一条告警并关闭连接、不再重连（页级总线停用）；旧 host（0.3.x 及以前）把未知帧当非法帧直接关连接，client 在 hello 宽限窗内被关即判定为老帧模式，降级为不报版本重连一次，连接从未 open 就断开不触发降级。帧协议版本集中定义在 `src/protocol.mjs`（host 直接 import）；client 是浏览器单文件模块不能 import 该文件，其字面量由 `test/protocol.test.mjs` 与共享常量互锁——单边抬版会让协商无交集、总线静默停用，故改帧集合必须两端同批递增 `PROTOCOL`；host 侧 `PKG_VERSION` 与包版本同锁（仓库测试守）。
+版本协商：client 首连和断线重连都以 `hello` 上报协议与版本，host 返回支持的协议集合；新连接不沿用上次的成功结论。协议无交集时 client 告警并关闭连接，不再重连（本页总线停用）。旧 host 将未知帧判为非法帧：仅在等待握手回包的宽限窗内收到策略拒绝关闭码时，本页才降级为不报版本重连。连接从未打开、超时或普通断线都不触发降级。帧协议版本集中定义在 `src/protocol.mjs`（host 直接 import）；client 是浏览器单文件模块不能 import 该文件，其字面量由 `test/protocol.test.mjs` 与共享常量互锁——单边抬版会让协商无交集、总线静默停用，故改帧集合必须两端同批递增 `PROTOCOL`；host 侧 `PKG_VERSION` 与包版本同锁（仓库测试守）。
 
 ## 装载与 Toast
 
@@ -141,7 +145,7 @@ toast.show('任务完成\n耗时 12 秒', { appearance: 'panel', holdMs: 6000 })
 
 `progress` 的进度条与自动消失同源：非 `sticky` 条目把展示期经内联 `--dct-hold-ms` 下发，并额外带 `dsh-toast--countdown` 修饰类驱动消退动画；`sticky` 条目没有展示期，因此不带该修饰类，进度条停在满格。`prefers-reduced-motion` 下动画归零、进度条同样停在满格。状态色只经强调边、`accent` 浅底/描边、图标与进度条表达，不覆盖文案颜色，避免状态底色与文字对比失效。
 
-`kind` 支持 info/ok/warn/error（默认为 info，0.5.2 起增补 `warn`），`sticky: true` 常驻并显示“知道了”，`onClick` 点击直达，`holdMs` 指定自动消失时间（默认 4 秒）。
+`kind` 支持 info/ok/warn/error，默认 info。`onClick` 点击直达，`holdMs` 指定自动消失时间。`sticky: true` 只关闭自动计时并显示“知道了”，不保证永久显示。提示栈满时新提示会挤出最早的提示，包括常驻项；挤出后不保留历史，也不会在关闭其他提示后重现。需要追溯的结果请在业务面板查看。
 
 ## 悬浮提示
 

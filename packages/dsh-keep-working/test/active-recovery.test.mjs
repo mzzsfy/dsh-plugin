@@ -128,7 +128,7 @@ function recoveryHost(phase, maxGoalFailures, history = [], journal) {
   }
   const goals = { get: () => ({ ...goal, phase }) }
   for (const action of ['resume', 'create', 'edit', 'clear']) {
-    goals[action] = (_agent, ref) => { writes.push([action, ref]) }
+    goals[action] = () => { writes.push(action) }
   }
   const options = {
     ctx: scanHost(agent, goals, history),
@@ -187,23 +187,23 @@ for (const [phase, limit, queued] of [
       const check = (count) => {
         const delivery = ['followup', 'keep-working:resume']
         assert.deepEqual(h.sent, Array(count).fill(delivery))
-        assert.deepEqual(h.writes, phase === 'paused' ? Array(count).fill(['resume', { id: 'g1', revision: 1 }]) : [])
+        assert.deepEqual(h.writes, [], '投递不变更目标')
       }
       if (queued) await splice(0, input)
       for (let turn = 1; turn <= limit; turn++) await fail(turn)
-      check(queued ? 0 : limit - 1)
+      check(queued ? 0 : limit)
       await h.scan(takeover, 0)
       h.advance()
       await fail(limit + 1)
       await h.scan(takeover, 0)
-      check(queued ? 0 : limit - 1)
+      check(queued ? 0 : limit)
       if (queued) {
         await splice(0, { ...input, id: 'B' })
         await h.scan(takeover, 0)
       } else {
         await fail(limit + 2, true)
       }
-      check(queued ? 0 : limit)
+      check(queued ? 0 : limit + 1)
     })
   }
 }
@@ -257,7 +257,7 @@ for (const state of ['V 仍排队', 'V 已撤回', 'V 已消费', 'O 已撤回�
       append('turn/end', { turn: 3, reason: failure })
       await h.scan(takeover, 1)
       assert.deepEqual(h.sent, [['followup', 'keep-working:resume']])
-      assert.deepEqual(h.writes, [['resume', { id: 'g1', revision: 1 }]])
+      assert.deepEqual(h.writes, [], '新回合补发不变更目标')
     })
   }
 }

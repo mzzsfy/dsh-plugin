@@ -1,12 +1,10 @@
 // 共享投影层:账本 `configs[].task` 副本 ↔ 内部平铺配置 ↔ tasks.json 任务对象。
 //
 // 为什么单列一个模块:任务对象的生成、任务 digest、任务文件的语义指纹、账本 configs/groups 的语义指纹,
-// 在账本读写、对账、保存、迁移、外部修改检测五处都要用,必须只有一处定义——否则同一份内容在
-// 五个地方会算出五种形态,「一份算法」就成了空话。config-editor、reconcile、migration、
-// workspace(存储适配器)全部从这里取;src/editor-util.js 用同一套语义形状(浏览器可读,不带 node:crypto)。
+// 账本读写、对账、保存、外部修改检测共用一套定义。
 //
 // 三侧的形状(第 3 节 L126、L133-L136):
-//   磁盘账本 A 面: `{ configId, label, task: { taskLabel, command, args?, options? }, targetId?, group?, order, hidden?, build?, beforeRun?, sdkProfileId?, sdkValues? }`
+//   磁盘账本 A 面: `{ configId, label, task: { taskLabel, command, args?, options? }, targetId?, group?, order, hidden?, hooks?, sdkProfileId?, sdkValues? }`
 //     · task 副本省略规则:args 为空、options.cwd 缺省、options.env 为空,这三个键一律不写
 //     · 「未分组」是省略 group 键;`hidden:false` 省略;零成员分组的 lastOrder 写 null(键一定在)
 //   内部平铺 B 面: `{ configId, label, taskLabel, command, args, options:{cwd,env}, ... }`(运行时的读法)
@@ -136,10 +134,7 @@ export function flatConfigOf(disk) {
   if (typeof disk?.group === 'string' && disk.group.trim() !== '') flat.group = disk.group.trim()
   flat.order = Number.isInteger(disk?.order) ? disk.order : disk?.order
   if (disk?.hidden === true) flat.hidden = true
-  if (isPlainObject(disk?.build)) flat.build = { ...disk.build }
-  if (Array.isArray(disk?.beforeRun) && disk.beforeRun.length > 0) flat.beforeRun = [...disk.beforeRun]
-  // 启动前任务:显式数组(含 [])原样带过,缺省不长键;引用项保持防御式拷贝
-  if (Array.isArray(disk?.hooks)) flat.hooks = disk.hooks.map((item) => (isPlainObject(item) ? { ...item } : item))
+  if (Array.isArray(disk?.hooks)) flat.hooks = structuredClone(disk.hooks)
   const sdkMeta = sdkMetaOf(disk)
   if (sdkMeta !== null) {
     flat.sdkProfileId = sdkMeta.sdkProfileId
@@ -169,10 +164,7 @@ export function configOfFlat(flat) {
   if (typeof flat?.group === 'string' && flat.group.trim() !== '') config.group = flat.group.trim()
   if (flat?.order !== undefined && flat?.order !== null) config.order = flat.order
   if (flat?.hidden === true) config.hidden = true
-  if (isPlainObject(flat?.build)) config.build = { ...flat.build }
-  if (Array.isArray(flat?.beforeRun) && flat.beforeRun.length > 0) config.beforeRun = [...flat.beforeRun]
-  // 启动前任务与 build/beforeRun 同一套缺省规则:没有就不写键
-  if (Array.isArray(flat?.hooks)) config.hooks = flat.hooks.map((item) => (isPlainObject(item) ? { ...item } : item))
+  if (Array.isArray(flat?.hooks)) config.hooks = structuredClone(flat.hooks)
   const sdkMeta = sdkMetaOf(flat)
   if (sdkMeta !== null) {
     config.sdkProfileId = sdkMeta.sdkProfileId
@@ -181,7 +173,7 @@ export function configOfFlat(flat) {
   }
   // 字段顺序固定,便于人读与 diff
   const ordered = { configId: config.configId, label: config.label, task: config.task }
-  for (const key of ['targetId', 'sdkId', 'group', 'order', 'hidden', 'build', 'beforeRun', 'hooks', 'sdkProfileId', 'sdkValues']) {
+  for (const key of ['targetId', 'sdkId', 'group', 'order', 'hidden', 'hooks', 'sdkProfileId', 'sdkValues']) {
     if (key in config) ordered[key] = config[key]
   }
   // 未声明的配置字段排在声明字段之后(第 3 节 L189:不认识不等于可以删)
@@ -328,7 +320,7 @@ export const taskFileFingerprintOf = (tasks) =>
       .sort(),
   )
 
-// 补充文件 configs 与 groups 的语义指纹:排除 txn 与 migration(它们各自另验)。
+// 补充文件 configs 与 groups 的语义指纹:排除事务记录。
 // 每条 config 的全部子字段都计入,包括 task 副本里的 taskLabel 与 SDK 元数据。
 export const configsFingerprintOf = (ledger) =>
   hashOf({
@@ -355,8 +347,6 @@ export const configSemantics = (config) => {
     group: typeof flat?.group === 'string' && flat.group.trim() !== '' ? flat.group.trim() : null,
     order: flat?.order ?? null,
     hidden: flat?.hidden === true,
-    build: isPlainObject(flat?.build) ? flat.build : null,
-    beforeRun: Array.isArray(flat?.beforeRun) ? [...flat.beforeRun] : [],
     hooks: Array.isArray(flat?.hooks) ? flat.hooks.map((item) => (isPlainObject(item) ? { ...item } : item)) : null,
     sdkProfileId: sdkMeta === null ? null : sdkMeta.sdkProfileId,
     sdkValues: sdkValuesSemanticsOf(sdkMeta === null ? {} : sdkMeta.sdkValues),
@@ -393,8 +383,7 @@ export const semanticKeyOf = ({ command, args, cwd, env }) => {
 }
 
 // 账本配置的语义身份。磁盘形态把任务字段放在 configs[].task 副本里,平铺形态放在顶层;
-// 迁移刚写出的记录两种都带(顶层是给对账用的冗余)。先拍平成一个普通配置再算,
-// 免得同一份语义在两种书写形态下算出不同的键
+// 两种书写形态下相同内容必须生成相同的键。
 export const semanticKeyOfConfig = (config) => {
   const copy = isPlainObject(config?.task) ? config.task : {}
   const pick = (key) => (copy[key] !== undefined ? copy[key] : config?.[key])

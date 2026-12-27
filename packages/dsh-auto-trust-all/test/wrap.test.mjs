@@ -104,6 +104,26 @@ test('场景1b 分发前登记: Given dsh 0.3 在路由分发前执行准入 Whe
   assert.equal(nextCalls, 1)
 })
 
+test('TRUST-01 登记不是登录：保留授权结果，不签发会话或接管授权监听', async (t) => {
+  const output = mockConsole(t)
+  const { ctx, trustedHosts, listeners } = createCtx()
+  apply(ctx, { maxHosts: DEFAULT_MAX_HOSTS })
+  const request = listeners.find(([name]) => name === 'webserver/request')[1]
+  for (const status of [401, 403, 503, 200]) {
+    const req = { headers: { host: 'gate.example.org' } }
+    const res = {}
+    const decision = { status }
+    assert.equal(await request(req, res, () => {
+      assert.deepEqual(trustedHosts, ['gate.example.org'])
+      return decision
+    }), decision)
+    assert.deepEqual(req.headers, { host: 'gate.example.org' })
+    assert.deepEqual(res, {})
+  }
+  assert.equal(listeners.some(([name]) => name === 'webserver/authorize'), false)
+  assert.match(output.map(([, line]) => line).join('\n'), /入口.*不等于登录.*宿主/)
+})
+
 test('场景2 去重: Given 同一 Host 重复请求 Then 数组只增一条', async (t) => {
   mockConsole(t)
   const { ctx, webServer, trustedHosts } = createCtx()

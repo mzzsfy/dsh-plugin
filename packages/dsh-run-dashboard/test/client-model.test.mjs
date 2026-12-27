@@ -461,7 +461,6 @@ test('读取:配置损坏与工作区不可访问分开,code 决定哪一档,详
     workspace: '/a',
     tasksPath: '/a/.vscode/tasks.json',
     supplementPath: '/a/.vscode/dsh-tasks.json',
-    legacyPath: '/a/.dsh/run/configs.json',
   })
   assert.equal(corrupt.ok, false)
   assert.equal(corrupt.corrupted, true, 'config/corrupted 是配置损坏那一档')
@@ -471,7 +470,6 @@ test('读取:配置损坏与工作区不可访问分开,code 决定哪一档,详
     workspace: '/a',
     tasks: '/a/.vscode/tasks.json',
     supplement: '/a/.vscode/dsh-tasks.json',
-    legacy: '/a/.dsh/run/configs.json',
   })
   const unavailable = readScanResponse({ ok: false, code: 'workspace/unavailable', reason: 'directory-unreadable' })
   assert.equal(unavailable.corrupted, false, '工作区不可访问不是配置损坏')

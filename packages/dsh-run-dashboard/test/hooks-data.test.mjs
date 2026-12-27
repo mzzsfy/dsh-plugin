@@ -2,8 +2,7 @@
 //
 // 守四条口径:
 //   1. 显式 hooks:[] 与「没写 hooks」是两种口径:读出 []、写盘带键、指纹不同;
-//      planHooks 判据就是 Array.isArray(config.hooks),空数组走 hooks 空计划
-//   2. 旧数据(无 hooks 键)读、写往返磁盘形状字节不变,不迁移、不补键
+//   2. 无 hooks 键的配置读、写往返磁盘形状字节不变,不补键
 //   3. 非法 hooks 读盘按 shape-invalid 拒,保存按 config/invalid 拒
 //   4. 复制带独立数组;saveConfiguration 持久化 hooks;digestOfConfig 不含 hooks
 //      (它描述 tasks.json 任务内容,任务文件不带 hooks)
@@ -21,6 +20,7 @@ import { configsFingerprintOf, digestOfConfig, flatConfigOf } from '../src/lib/c
 import { emptyLedger, ledgerToDisk, normalizeConfig, readSupplement, validateLedgerShape, writeSupplement } from '../src/lib/ledger.mjs'
 import { createConfigEditor, viewOf } from '../src/lib/config-editor.mjs'
 import { planHooks } from '../src/model/run-hooks.js'
+import { createWorkspaceStore } from '../src/lib/workspace.mjs'
 
 const withWorkspace = async (fn, { seedLedger = null } = {}) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-hooks-data-'))
@@ -28,9 +28,11 @@ const withWorkspace = async (fn, { seedLedger = null } = {}) => {
   const suppPath = join(workspace, '.vscode', 'dsh-tasks.json')
   await mkdir(join(workspace, '.vscode'), { recursive: true })
   if (seedLedger !== null) await writeFile(suppPath, `${JSON.stringify(seedLedger, null, 2)}\n`, 'utf8')
+  const settings = () => ({ ok: true, settings: { targets: [], sdks: [] } })
   const editor = createConfigEditor({
     workspace,
-    settings: () => ({ ok: true, settings: { targets: [], sdks: [] } }),
+    settings,
+    store: createWorkspaceStore({ settings }),
     orphanIds: () => [],
   })
   try {
@@ -92,9 +94,9 @@ test('写入:显式 [] 落盘带 hooks 键;旧配置写回磁盘无 hooks 键', 
   assert.deepEqual(disk.configs[1].hooks, [{ kind: 'script', command: 'x' }])
   // 落盘顺序固定:beforeRun 之后、sdkProfileId 之前
   const withSdk = ledgerToDisk({
-    configs: [{ configId: 'c', label: '丙', task: { command: 'n' }, beforeRun: ['echo'], hooks: [], sdkProfileId: 'p', sdkValues: {} }],
+    configs: [{ configId: 'c', label: '丙', task: { command: 'n' }, hooks: [], sdkProfileId: 'p', sdkValues: {} }],
   })
-  assert.deepEqual(Object.keys(withSdk.configs[0]), ['configId', 'label', 'task', 'beforeRun', 'hooks', 'sdkProfileId'])
+  assert.deepEqual(Object.keys(withSdk.configs[0]), ['configId', 'label', 'task', 'hooks', 'sdkProfileId'])
 })
 
 test('写入:无 hooks 键的旧配置写回字节不变', async () => {
@@ -155,16 +157,14 @@ test('digestOfConfig 不含 hooks:它描述 tasks.json 任务内容', () => {
   assert.equal(digestOfConfig(plain), digestOfConfig(hooked))
 })
 
-// ---------- 模型分支:hooks 路径与旧字段路径的判据 ----------
-
-test('planHooks:显式 [] 走 hooks 空计划,缺省走旧字段转换', () => {
-  const config = { configId: 'c', label: 'C', command: 'node', build: { command: 'npm run build' }, beforeRun: ['echo 1'] }
-  const emptyHooks = planHooks({ ...config, hooks: [] }, [], {})
-  assert.equal(emptyHooks.ok, true)
-  assert.deepEqual(emptyHooks.steps, [])
-  const legacy = planHooks(config, [], {})
-  assert.equal(legacy.ok, true)
-  assert.deepEqual(legacy.steps.map((step) => step.kind), ['build', 'script'])
+test('planHooks:显式 [] 和缺省都不执行准备；顶层准备字段一律拒绝', () => {
+  const config = { configId: 'c', label: 'C', command: 'node' }
+  for (const input of [config, { ...config, hooks: [] }]) {
+    assert.deepEqual(planHooks(input, [], {}), { ok: true, steps: [] })
+    for (const extra of [{ build: { command: 'make' } }, { beforeRun: ['echo'] }]) {
+      assert.equal(planHooks({ ...input, ...extra }, [], {}).ok, false)
+    }
+  }
 })
 
 // ---------- 编辑器:视图、校验、保存、复制 ----------
@@ -203,7 +203,7 @@ test('视图与字段校验:viewOf 带 hooks 原样;坏 hooks 按 FIELD_ORDER �
   })
 })
 
-test('保存:create 带 hooks 持久化,update 清空用显式 [],null 不长键', async () => {
+test('保存:create 带 hooks 持久化,update 清空用显式 [],省略沿用', async () => {
   await withWorkspace(async ({ workspace, suppPath, editor }) => {
     const created = await editor.saveConfiguration({
       configuration: { label: '服务', command: 'node', hooks: [{ kind: 'script', command: 'echo hi' }] },
@@ -272,6 +272,7 @@ test('复制:副本带独立 hooks 数组,盘面两侧各自保留', async () =>
 test('validateLedgerShape:hooks 各类坏形状就地定位', () => {
   const configOf = (hooks) => ({ version: 1, configs: [{ configId: 'c', label: 'c', task: { command: 'n' }, ...(hooks === undefined ? {} : { hooks }) }] })
   const cases = [
+    [configOf(null), /hooks 不合法/],
     [configOf('nope'), /hooks 不合法/],
     [configOf([42]), /hooks\[0\] 不合法/],
     [configOf([{ kind: 'nope' }]), /hooks\[0\]\.kind 不合法/],
@@ -285,8 +286,4 @@ test('validateLedgerShape:hooks 各类坏形状就地定位', () => {
     assert.equal(checked.reason, 'shape-invalid')
     assert.match(checked.detail, matcher)
   }
-  // hooks: null 与「没写」同义:读盘放行,不长键
-  const nulled = validateLedgerShape(configOf(null))
-  assert.equal(nulled.ok, true, JSON.stringify(nulled))
-  assert.equal(Object.hasOwn(nulled.ledger.configs[0], 'hooks'), false)
 })

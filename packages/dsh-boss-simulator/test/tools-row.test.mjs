@@ -100,6 +100,26 @@ test('子会话继承管理员预设也不得调用管理工具', async () => {
   assert.equal(guards[0]({ name: 'boss_simulator', ...fork }), undefined)
 })
 
+test('CROSS-01 显式来源优先于委派旧字段，普通分叉仍单独核对预设', async () => {
+  const { ctx, guards, registered } = makeCtx(runtime(makeStore()))
+  registerToolRow(ctx)
+  for (const [i, header] of [{ origin: 'side', parentSession: 'p', delegationDepth: 2 }, { origin: 'rewind', parentSession: 'p', delegationDepth: 1 }, { delegationDepth: 1 }, { parentSession: '', delegationDepth: 1 }].entries()) {
+    const params = { tool: 'boss_simulator_create_task', args: { taskId: `t${i}`, title: 't', projectWorkspaceId: 'w', definition: { goal: 'g' } } }
+    const execution = executionFor('boss-simulator-admin')
+    execution.agent.session.header = header
+    assert.equal(guards[0]({ name: 'boss_simulator', ...execution }), undefined)
+    assert.equal((await registered[0].execute(params, execution)).ok, true)
+    const ordinary = executionFor('standard')
+    ordinary.agent.session.header = header
+    await assert.rejects(registered[0].execute(params, ordinary), /仅限管理员/)
+  }
+  for (const parentSession of [undefined, 'self', 'another-child']) {
+    const execution = executionFor('boss-simulator-admin')
+    execution.agent.session.header = { id: 'self', origin: 'subagent', parentSession }
+    assert.match(guards[0]({ name: 'boss_simulator', ...execution }), /子会话/)
+  }
+})
+
 test('guard 对非管理员会话拒绝公司管理工具', () => {
   const store = makeStore()
   const { ctx, guards } = makeCtx(runtime(store))

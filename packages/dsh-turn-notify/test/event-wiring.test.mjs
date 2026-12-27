@@ -113,6 +113,37 @@ async function projectionUnits(routes) {
   return res.body.units
 }
 
+test('NOTIFY-01 真实嵌套取消分类、清账与时长门槛', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 })
+  const { ctx, routes, handlers } = makeCtx()
+  apply(ctx)
+  const emit = handlers.get('session/event')
+  const end = (reason, duration = 5000) => {
+    emit(MAIN, { type: 'turn/start' })
+    t.mock.timers.tick(duration)
+    emit(MAIN, { type: 'turn/end', data: { turn: 1, reason } })
+  }
+  for (const kind of ['user', undefined, 'legacy', 'unknown']) end({ kind: 'aborted', ...(kind && { reason: { kind } }) })
+  end({ kind: 'error', error: { message: 'short' } }, 4999)
+  assert.deepEqual(await projectionUnits(routes), [])
+  for (const kind of ['parent', 'hook', 'disposed']) end({ kind: 'aborted', reason: { kind } })
+  end({ kind: 'interrupted' })
+  end({ kind: 'error', error: { message: 'failed' } })
+  assert.deepEqual((await projectionUnits(routes)).map(unit => unit.category),
+    ['interrupted', 'interrupted', 'interrupted', 'interrupted', 'error'])
+})
+
+test('CROSS-01 父历史已归档，显式普通分叉仍收到自身通知', async () => {
+  const { ctx, routes, handlers } = makeCtx({ workspaceRegistry: { archivedSessionIds: ['M'] } })
+  apply(ctx)
+  const emit = handlers.get('session/event')
+  emit(MAIN, { type: 'turn/start' })
+  for (const origin of ['side', 'rewind']) {
+    emit({ id: origin, header: { ...CHILD.header, origin } }, toolCall('ask_user_question'))
+  }
+  assert.deepEqual((await projectionUnits(routes)).map(unit => unit.rootSessionId), ['side', 'rewind'])
+})
+
 test('N1 Given 同名会话与无标题会话 When host事件投影 Then 保留各自sessionId', async () => {
   const { ctx, routes, handlers } = makeCtx({ sessionTitle: { get: () => ({ title: '同名' }) } })
   apply(ctx)

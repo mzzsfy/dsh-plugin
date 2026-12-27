@@ -35,7 +35,7 @@ test('读取旧配置保留正小数与模板空格,只修剪错误模式,忽略
   assert.equal(config.maxConsecutive, 1.5)
   assert.equal(config.scanLimit, 1)
   assert.equal(config.offlineCheckMs, 1_000)
-  assert.equal(config.maxGoalFailures, 3)
+  assert.equal(config.maxGoalFailures, 4)
   assert.equal(config.retryableErrorPatterns, 'timeout')
   assert.equal(config.restartText, '  重启  ')
   assert.equal(Object.hasOwn(config, 'unknown'), false)
@@ -82,10 +82,12 @@ test('运行中注入提示词默认关闭', () => {
   assert.equal(resolveConfig({ closureReminder: true }, {}).closureReminder, true)
 })
 
-test('最大连续失败次数是正整数,低于下限钳到 1', () => {
-  assert.equal(resolveConfig({}).maxGoalFailures, 3)
-  assert.equal(resolveConfig({ maxGoalFailures: 5 }).maxGoalFailures, 5)
+test('最大自动恢复次数是正整数,低于下限钳到 1', () => {
+  assert.equal(resolveConfig({}).maxGoalFailures, 4)
+  assert.equal(resolveConfig({ maxGoalFailures: 3 }).maxGoalFailures, 3)
   assert.equal(resolveConfig({ maxGoalFailures: 0 }).maxGoalFailures, 1)
+  assert.equal(resolveConfig({ maxGoalFailures: 1.5 }).maxGoalFailures, 2)
+  assert.equal(resolveConfig({}, { maxGoalFailures: 2 ** 53 }).maxGoalFailures, Number.MAX_SAFE_INTEGER)
 })
 
 test('所有默认恢复配置文案带来源前缀,避免误认为真人指令', () => {

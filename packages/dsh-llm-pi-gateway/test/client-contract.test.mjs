@@ -15,23 +15,12 @@ test('颜色只引用宿主语义别名,无 var() 字面 fallback', () => {
   assert.doesNotMatch(source, /var\(--dsw-[a-z0-9-]+,\s*(#|rgb)/)
 })
 
-test('编辑卡操作行注入检测按钮,幂等标记 + MutationObserver 补插与卸载清理', () => {
-  assert.match(source, /BUTTON_ATTR = 'data-dsh-llm-pi-gateway-fingerprint'/)
-  assert.match(source, /new MutationObserver\(/)
-  assert.match(source, /querySelectorAll\(`\[\$\{BUTTON_ATTR\}\]`\)/)
-  assert.match(source, /\.remove\(\)/)
-})
-
-test('检测按钮只挂在「取消」「保存」共同容器内', () => {
-  assert.match(source, /ACTION_BUTTON_LABELS = \['取消', '保存'\]/)
-  assert.match(source, /insertBefore\(button, container\.firstElementChild\)/)
-})
-
-test('浮层仍由 provider-card slot 承载,按钮不再渲染在槽位里', () => {
+test('供应商卡片直接承载入口和浮层，不依赖编辑表单和全局 DOM 监听', () => {
   assert.match(source, /SLOT_KEY = 'llm-pi-ai'/)
   assert.match(source, /slots\.inject\('settings\.models\.provider-card'/)
   assert.match(source, /name: 'settings\.models\.provider-card'/)
-  assert.doesNotMatch(source, /h\('button', \{ type: 'button', style: UI\.btn, onClick: \(\) => setOpen\(true\) \}/)
+  assert.doesNotMatch(source, /new MutationObserver|ACTION_BUTTON_LABELS|providerIdOf/)
+  assert.match(source, /data-dsh-llm-pi-gateway-fingerprint/)
 })
 
 test('已移除检测探针,只保留识别', () => {
@@ -54,7 +43,7 @@ test('识别走 SSE:挑战框提示词 + 实时输出 + 多选并发', () => {
 })
 
 test('每模型单独 SSE POST:body 为 {provider,model,stream,reasoningEffort},不再有 targets', () => {
-  assert.doesNotMatch(source, /targets/)
+  assert.doesNotMatch(source, /body: JSON\.stringify\(\{[^}]*targets/)
   assert.match(source, /body: JSON\.stringify\(\{ provider, model, stream: true, reasoningEffort \}\)/)
 })
 
@@ -68,16 +57,16 @@ test('runId 隔离与批次生命周期:登记互斥、重测替换、全部终�
   assert.doesNotMatch(source, /Math\.random\(\)\.toString\(36\)/)
 })
 
-test('浮层只列当前 provider 的模型', () => {
+test('浮层接收当前 provider，供应商分组默认只展开本次入口', () => {
   assert.match(source, /providerId: provider\.provider/)
-  assert.match(source, /entry\.provider === providerId/)
+  assert.match(source, /provider === providerId/)
 })
 
 test('识别历史走宿主后端持久化,不使用浏览器 localStorage', () => {
   assert.doesNotMatch(source, /localStorage/)
   assert.match(source, /HISTORY_PATH = '\/api\/dsh-llm-pi-gateway\/fingerprint\/history'/)
   assert.match(source, /writeHistory\(/)
-  assert.match(source, /history: historyOfProvider\(body\.history, provider\.provider\)/)
+  assert.match(source, /history: flattenHistory\(body\.history\)/)
 })
 
 test('模型列表搜索:按 id 子串过滤,不截断模型数量', () => {

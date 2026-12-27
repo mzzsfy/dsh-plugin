@@ -93,7 +93,7 @@ const observeOf = (owner, req, value) => {
 
 // streamWithSnapshot 每次调用构造绑定来源 adapter 的 Models facade;facade 的
 // streamSimple 每次重新解析活跃 owner,已保存的 facade 在 dispose 后旁路、reapply 后跟随新 owner
-const decorateModels = (models, patch, adapter) => {
+const decorateModels = (models, patch, adapter, provider) => {
   if (models === null || typeof models !== 'object') return models
   const streamSimple = models.streamSimple
   if (typeof streamSimple !== 'function') return models
@@ -105,7 +105,15 @@ const decorateModels = (models, patch, adapter) => {
           const nextOptions = owner === undefined ? options : owner.inject(options, model)
           const stream = streamSimple.call(target, model, context, nextOptions)
           if (owner === undefined) return stream
-          return observeOf(owner, { provider: options?.provider, model: model?.id, api: model?.api }, stream)
+          // 官方 streamWithSnapshot 的 streamSimple 第三参不含 provider; 路由身份来自外层 options,
+          // 只有非官方直调才可能从第三参或模型对象携带
+          return observeOf(owner, {
+            provider: typeof provider === 'string' ? provider
+              : typeof options?.provider === 'string' ? options.provider
+                : typeof model?.provider === 'string' ? model.provider : undefined,
+            model: model?.id,
+            api: model?.api,
+          }, stream)
         }
       }
       const value = Reflect.get(target, property, target)
@@ -147,7 +155,7 @@ export function patchAdapterPrototype(adapter, inject, isActive = ALWAYS_ACTIVE,
   patch ??= { owners: [] }
   const wrapper = function (options, snapshot) {
     if (activeOwnerFor(patch, this) === undefined) return original.call(this, options, snapshot)
-    return original.call(this, options, { ...snapshot, models: decorateModels(snapshot?.models, patch, this) })
+    return original.call(this, options, { ...snapshot, models: decorateModels(snapshot?.models, patch, this, options?.provider) })
   }
   try {
     proto.streamWithSnapshot = wrapper

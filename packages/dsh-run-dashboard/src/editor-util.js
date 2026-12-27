@@ -49,6 +49,9 @@ export function generateCopyName(label, { taskLabels, configLabels }) {
 
 // ---------- 2. 语义比对 ----------
 
+export const isEditorBase = base => Array.isArray(base?.ledger?.configs) && Array.isArray(base?.tasks) &&
+  (base.managedTaskLabels === undefined || (Array.isArray(base.managedTaskLabels) && base.managedTaskLabels.every(label => typeof label === 'string')))
+
 const sortedEntries = (value) => {
   if (!isPlainObject(value)) return []
   return Object.keys(value)
@@ -80,16 +83,12 @@ export function taskSemanticsWithoutLabel(task) {
 
 const sameTask = (a, b) => JSON.stringify(taskSemantics(a)) === JSON.stringify(taskSemantics(b))
 
-/**
- * 补充文件里除 txn 之外的全部语义内容。迁移整段按「存在」计入:
- * 段内任何键的变化都是豁免 (4),所以不比较具体键。
- */
+// 补充文件中影响编辑与执行的语义，不比较事务计数。
 export function ledgerSemantics(ledger) {
   const raw = isPlainObject(ledger) ? ledger : {}
   const configs = Array.isArray(raw.configs) ? raw.configs : []
   return {
     version: raw.version ?? null,
-    migration: isPlainObject(raw.migration) ? 'present' : null,
     groups: Array.isArray(raw.groups)
       ? raw.groups.map((group) => ({
           name: isPlainObject(group) ? group.name : null,
@@ -127,10 +126,8 @@ export function ledgerSemantics(ledger) {
         group: typeof item.group === 'string' && item.group !== '' ? item.group : null,
         order: item.order ?? null,
         hidden: item.hidden === true,
-        build: isPlainObject(item.build) ? item.build : null,
-        beforeRun: Array.isArray(item.beforeRun) ? [...item.beforeRun] : [],
       }
-      if (Array.isArray(item.hooks)) configSemantics.hooks = item.hooks.map((hook) => isPlainObject(hook) ? { ...hook } : hook)
+      if (Array.isArray(item.hooks)) configSemantics.hooks = structuredClone(item.hooks)
       return configSemantics
     }),
   }
@@ -141,7 +138,7 @@ export function ledgerSemantics(ledger) {
  * base 是基准(编辑器打开那一刻),current 是刚刚锁内重读到的那一份。
  * 返回 { changed, files, appended, tasks, configs } —— changed 为假表示没有外部修改。
  */
-export function diffSnapshot(base, current) {
+export function diffSnapshot(base, current, currentManagedLabels = []) {
   const before = { ledger: ledgerSemantics(base?.ledger), tasks: (base?.tasks ?? []).map(taskSemantics) }
   const after = { ledger: ledgerSemantics(current?.ledger), tasks: (current?.tasks ?? []).map(taskSemantics) }
 
@@ -154,6 +151,9 @@ export function diffSnapshot(base, current) {
   const dshNames = new Set()
   for (const config of after.ledger.configs) if (config.taskLabel !== null) dshNames.add(normalizeName(config.taskLabel))
   for (const config of before.ledger.configs) if (config.taskLabel !== null) dshNames.add(normalizeName(config.taskLabel))
+  // 任务可能已被外部改名：两侧实际认领到的名字同样属于 DSH，不能因账本副本尚未写回而当成用户任务豁免。
+  for (const label of base?.managedTaskLabels ?? []) if (typeof label === 'string') dshNames.add(normalizeName(label))
+  for (const label of currentManagedLabels ?? []) if (typeof label === 'string') dshNames.add(normalizeName(label))
   const dshTasks = (list) => sortTasks(list.filter((task) => dshNames.has(normalizeName(task?.label))))
   const dshChanged = JSON.stringify(dshTasks(before.tasks)) !== JSON.stringify(dshTasks(after.tasks))
 
@@ -224,7 +224,7 @@ export const CONFLICT_LIMIT = 2
 
 export const emptyConflictState = () => ({ rounds: 0 })
 
-// 用户每选择一次覆盖算一轮
+// 首次保存冲突和覆盖时再次冲突分别计数。
 export function registerConflict(state) {
   return { rounds: (state?.rounds ?? 0) + 1 }
 }
@@ -302,19 +302,5 @@ export function planOverwrite({ tasks, configs, drafts, digestOf }) {
   return { replace, keep, protectedLabels, dshNames: [...names], draftLabels: [...draftLabels] }
 }
 
-// 草稿转成与任务副本同形的对象,供 digestOf 使用
-/**
- * 覆盖随之带来的两种后果的文案:丢弃期间的外部改动 + 恢复被删除的任务数量。
- * 文本固定,数量为 0 时省略「恢复 N 个被删除的任务」那半句。
- */
-export function overwriteNotice({ restoredCount, syntaxError }) {
-  if (syntaxError === true) {
-    return '磁盘文件当前有语法错误,覆盖将丢弃打开编辑器之后对它的全部外部改动,包括期间新增的用户任务'
-  }
-  const base = '覆盖将丢弃打开编辑器之后对 DSH 任务和运行配置的全部外部改动'
-  const restored = restoredCount > 0 ? `,恢复 ${restoredCount} 个被删除的任务` : ''
-  return `${base}${restored},包括 Agent 的保存`
-}
-
 // 外部保存的对象正是编辑器选中的那条时,横幅多一句
-export const SELECTED_CONFLICT_HINT = '你在编辑器里还有未保存的改动,重新加载会丢掉它,覆盖会丢掉刚才那一次保存'
+export const SELECTED_CONFLICT_HINT = '当前配置也被修改过。重新加载会丢弃未保存的草稿。'

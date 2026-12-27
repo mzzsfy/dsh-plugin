@@ -1,8 +1,4 @@
-// 生命周期字段的两条契约:
-//   1. 读取侧按 r24 L224 / 第 5 节判结构:不合法是 shape-invalid,绝不静默丢字段;
-//      `build` 是 null、`beforeRun` 是 null 或空数组都等于「没写」,不是损坏。
-//   2. `beforeRun` 的空白项是**合法项**(第 5 节只要求每一项是字符串):读写都保留,
-//      执行时逐条交给执行器,不在这里过滤、也不扩展 L224 的封闭缺省清单。
+// 构建和脚本必须在同一有序步骤列表里，脚本文本读写保真。
 //
 // 另附 r24 L143:账本事务(只改 hidden 之类)候选 tasks.json 语义相等时跳过投影写,
 // 所以任务文件的字节与 mtime 都不该变。
@@ -64,31 +60,30 @@ const seed = async (workspace, extra) => {
 
 // ---- 读取侧结构校验(L224 指向第 5 节) ----
 
-test('生命周期:合法的 build 与 beforeRun 读得出来', async () => {
+const scripts = commands => commands.map(command => ({kind:'script', command}))
+test('生命周期:显式构建与脚本顺序读写一致', async () => {
   await withWorkspace(async ({ workspace, dataDir }) => {
     await seed(workspace, {
-      build: { command: 'node', args: ['-e', '1'], cwd: '.', timeoutMs: 2000 },
-      beforeRun: ['echo a', 'echo b'],
+      hooks: [{kind:'build', command: 'node', args: ['-e', '1'], cwd: '.', timeoutMs: 2000 }, ...scripts(['echo a', 'echo b'])],
     })
     const store = createWorkspaceStore({ dataDir, settingsStore: createSettingsStore({ dataDir }) })
     const scan = await store.scan(workspace)
     assert.equal(scan.ok, true, JSON.stringify(scan).slice(0, 200))
     const config = scan.configs.find((item) => item.configId === 'c1')
-    assert.deepEqual(config.build, { command: 'node', args: ['-e', '1'], cwd: '.', timeoutMs: 2000 })
-    assert.deepEqual(config.beforeRun, ['echo a', 'echo b'])
+    assert.deepEqual(config.hooks, [{kind:'build', command: 'node', args: ['-e', '1'], cwd: '.', timeoutMs: 2000 }, {kind:'script',command:'echo a'}, {kind:'script',command:'echo b'}])
   })
 })
 
-test('生命周期:build 为 null、beforeRun 为 null 或空数组都等于没写,不算损坏', async () => {
-  for (const extra of [{ build: null, beforeRun: null }, { build: null, beforeRun: [] }, {}]) {
+test('生命周期:省略步骤与显式空数组均无准备步骤', async () => {
+  for (const extra of [{ hooks: [] }, {}]) {
     await withWorkspace(async ({ workspace, dataDir }) => {
       await seed(workspace, extra)
       const store = createWorkspaceStore({ dataDir, settingsStore: createSettingsStore({ dataDir }) })
       const scan = await store.scan(workspace)
       assert.equal(scan.ok, true, `${JSON.stringify(extra)} 不该被当成损坏`)
       const config = scan.configs.find((item) => item.configId === 'c1')
-      assert.equal(config.build ?? null, null)
-      assert.deepEqual(config.beforeRun ?? [], [])
+      assert.equal(Object.hasOwn(config, 'build'), false)
+      assert.deepEqual(config.hooks ?? [], [])
     })
   }
 })
@@ -108,38 +103,39 @@ test('生命周期:build 的每个字段不合法都按 shape-invalid 报,不静
   ]
   for (const item of cases) {
     await withWorkspace(async ({ workspace, dataDir }) => {
-      await seed(workspace, { build: item.build })
+      const shape = item.field === 'build' ? item.build : {kind:'build', ...item.build}
+      await seed(workspace, { hooks: [shape] })
       const store = createWorkspaceStore({ dataDir, settingsStore: createSettingsStore({ dataDir }) })
       const scan = await store.scan(workspace)
       assert.equal(scan.ok, false, `${JSON.stringify(item.build)} 该被判损坏`)
       assert.equal(scan.reason, 'shape-invalid')
-      assert.match(String(scan.detail ?? ''), new RegExp(item.field.replace('.', '\\.')), `${JSON.stringify(item.build)} 要指出字段`)
+      assert.ok(scan.detail.includes(item.field.replace('build','hooks[0]')), `${JSON.stringify(item.build)} 要指出字段`)
     })
   }
 })
 
-test('生命周期:beforeRun 不是数组或含非字符串项都按 shape-invalid 报', async () => {
+test('生命周期:非法步骤数组按 shape-invalid 报', async () => {
   for (const value of ['echo a', { steps: ['a'] }, ['echo a', 42], ['echo a', null]]) {
     await withWorkspace(async ({ workspace, dataDir }) => {
-      await seed(workspace, { beforeRun: value })
+      await seed(workspace, { hooks: value })
       const store = createWorkspaceStore({ dataDir, settingsStore: createSettingsStore({ dataDir }) })
       const scan = await store.scan(workspace)
       assert.equal(scan.ok, false, `${JSON.stringify(value)} 该被判损坏`)
       assert.equal(scan.reason, 'shape-invalid')
-      assert.match(String(scan.detail ?? ''), /beforeRun/)
+      assert.match(String(scan.detail ?? ''), /hooks/)
     })
   }
 })
 
 // ---- 空白项:合法项,读写都保留 ----
 
-test('生命周期:beforeRun 的空白项是合法项,读盘后原样保留', async () => {
+test('生命周期:脚本空白项读盘后原样保留', async () => {
   await withWorkspace(async ({ workspace, dataDir }) => {
-    await seed(workspace, { beforeRun: ['', '   ', 'echo a', '\t'] })
+    await seed(workspace, { hooks: scripts(['', '   ', 'echo a', '\t']) })
     const store = createWorkspaceStore({ dataDir, settingsStore: createSettingsStore({ dataDir }) })
     const scan = await store.scan(workspace)
     assert.equal(scan.ok, true)
-    assert.deepEqual(scan.configs.find((item) => item.configId === 'c1').beforeRun, ['', '   ', 'echo a', '\t'], '空白项一个都不能少')
+    assert.deepEqual(scan.configs.find((item) => item.configId === 'c1').hooks.map(h=>h.command), ['', '   ', 'echo a', '\t'], '空白项一个都不能少')
   })
 })
 
@@ -148,14 +144,14 @@ test('生命周期:normalizeConfig 不再过滤空白项', () => {
     configId: 'x',
     label: 'X',
     task: { taskLabel: 'X', command: 'node' },
-    beforeRun: ['', '  ', 'echo a'],
+    hooks: scripts(['', '  ', 'echo a']),
   })
-  assert.deepEqual(normalized.beforeRun, ['', '  ', 'echo a'], '写入路径也要保留空白项')
+  assert.deepEqual(normalized.hooks.map(h=>h.command), ['', '  ', 'echo a'], '写入路径也要保留空白项')
 })
 
-test('生命周期:含空白项的 beforeRun 保存后读回不变(读写一致)', async () => {
+test('生命周期:含空白项的脚本步骤保存后读回不变', async () => {
   await withWorkspace(async ({ workspace, dataDir }) => {
-    await seed(workspace, { beforeRun: ['', '   ', 'echo a'] })
+    await seed(workspace, { hooks: scripts(['', '   ', 'echo a']) })
     const settingsStore = createSettingsStore({ dataDir })
     const store = createWorkspaceStore({ dataDir, settingsStore })
     const service = createService({
@@ -173,13 +169,13 @@ test('生命周期:含空白项的 beforeRun 保存后读回不变(读写一致)
       const saved = await service.saveConfigEditor({
         workspace,
         mode: 'update',
-        configuration: { configId: 'c1', label: 'C1', command: 'node', args: ['-e', '1'], beforeRun: ['', '   ', 'echo a'], hidden: true },
+        configuration: { configId: 'c1', label: 'C1', command: 'node', args: ['-e', '1'], hooks: scripts(['', '   ', 'echo a']), hidden: true },
       })
       assert.equal(saved.ok, true, JSON.stringify(saved).slice(0, 200))
       const disk = JSON.parse(await readFile(join(workspace, '.vscode', 'dsh-tasks.json'), 'utf8'))
-      assert.deepEqual(disk.configs[0].beforeRun, ['', '   ', 'echo a'], '写回时空白项仍在')
+      assert.deepEqual(disk.configs[0].hooks.map(h=>h.command), ['', '   ', 'echo a'], '写回时空白项仍在')
       const scan = await store.scan(workspace)
-      assert.deepEqual(scan.configs.find((item) => item.configId === 'c1').beforeRun, ['', '   ', 'echo a'])
+      assert.deepEqual(scan.configs.find((item) => item.configId === 'c1').hooks.map(h=>h.command), ['', '   ', 'echo a'])
     } finally {
       await service.shutdown()
     }
@@ -255,13 +251,13 @@ test('L143:改 build 也是账本事务,同样不重写 tasks.json', async () =>
       const saved = await service.saveConfigEditor({
         workspace,
         mode: 'update',
-        configuration: { configId: 'c1', label: 'C1', command: 'node', args: ['-e', '1'], build: { command: 'node', args: ['-e', '2'] } },
+        configuration: { configId: 'c1', label: 'C1', command: 'node', args: ['-e', '1'], hooks: [{ kind: 'build', command: 'node', args: ['-e', '2'] }] },
       })
       assert.equal(saved.ok, true, JSON.stringify(saved).slice(0, 300))
       assert.equal(await readFile(tasksPath, 'utf8'), bytesBefore, '改 build 不该碰任务文件')
       assert.equal((await stat(tasksPath)).mtimeMs, statBefore.mtimeMs)
       const disk = JSON.parse(await readFile(join(workspace, '.vscode', 'dsh-tasks.json'), 'utf8'))
-      assert.deepEqual(disk.configs[0].build, { command: 'node', args: ['-e', '2'] }, 'build 落在账本里')
+      assert.deepEqual(disk.configs[0].hooks, [{ kind: 'build', command: 'node', args: ['-e', '2'] }], '构建步骤落在账本里')
     } finally {
       await service.shutdown()
     }
@@ -433,13 +429,13 @@ test('L143:混合任务文件的纯 build 保存同样不重写 tasks.json', asy
     const saved = await service.saveConfigEditor({
       workspace,
       mode: 'update',
-      configuration: { configId: 'c1', label: 'C1', command: 'node', args: ['-e', '1'], build: { command: 'node', args: ['-e', '2'] } },
+      configuration: { configId: 'c1', label: 'C1', command: 'node', args: ['-e', '1'], hooks: [{ kind: 'build', command: 'node', args: ['-e', '2'] }] },
     })
     assert.equal(saved.ok, true, JSON.stringify(saved).slice(0, 200))
     assert.equal(await readFile(tasksPath, 'utf8'), before, '改 build 是账本事务,不重写任务文件')
     assert.equal((await stat(tasksPath)).mtimeMs, statBefore.mtimeMs, '连 mtime 都不该变')
     const disk = JSON.parse(await readFile(join(workspace, '.vscode', 'dsh-tasks.json'), 'utf8'))
-    assert.deepEqual(disk.configs.find((item) => item.configId === 'c1').build, { command: 'node', args: ['-e', '2'] }, '账本那边确实改了')
+    assert.deepEqual(disk.configs.find((item) => item.configId === 'c1').hooks, [{ kind: 'build', command: 'node', args: ['-e', '2'] }], '账本那边确实改了')
   }, mixedTasks())
 })
 
@@ -499,7 +495,7 @@ test('L165:账本多出一条任务缺失的配置时,Agent 保存不判损坏,�
   await withAgentService(async ({ service, workspace }) => {
     // Agent/config.save 入口(不是编辑器入口):这里原本会返回 config/corrupted
     const saved = await service.runAction('config.save', {
-      configuration: { configId: 'c1', label: 'C1', command: 'node', build: { command: 'node', args: ['-e', '1'] } },
+      configuration: { configId: 'c1', label: 'C1', command: 'node', hooks: [{ kind: 'build', command: 'node', args: ['-e', '1'] }] },
     }, { workspace })
     assert.equal(saved.ok, true, JSON.stringify(saved).slice(0, 300))
     const tasks = JSON.parse(await readFile(join(workspace, '.vscode', 'tasks.json'), 'utf8'))
@@ -536,7 +532,7 @@ test('L143 反向:type 修回之后,下一次纯 build 保存仍然跳写(字节
     const statBefore = await stat(tasksPath)
     await new Promise((resolve) => setTimeout(resolve, 60))
     const second = await service.runAction('config.save', {
-      configuration: { configId: 'c1', label: 'C1', command: 'node', build: { command: 'node', args: ['-e', '2'] } },
+      configuration: { configId: 'c1', label: 'C1', command: 'node', hooks: [{ kind: 'build', command: 'node', args: ['-e', '2'] }] },
     }, { workspace })
     assert.equal(second.ok, true, JSON.stringify(second).slice(0, 300))
     assert.equal(await readFile(tasksPath, 'utf8'), afterFix, '规范化完成之后,纯账本保存不许再重写任务文件')
