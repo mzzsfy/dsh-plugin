@@ -17,11 +17,17 @@ export function isRecoveryBoundary(boundary) {
   return reason.kind === 'aborted' ? isHostCancel(reason) : ANOMALY_END_KINDS.has(reason.kind)
 }
 
-/** 只在已准入的首步复核当前目标；来源、失败历史和补发额度都不参与。 */
+/** 用户手动发送的消息所在首步不恢复目标。 */
+function hasManualUserMessage(messages) {
+  return messages.some(message => message?.source?.kind === 'user')
+}
+
+/** 只在已准入的非用户首步复核当前目标；失败历史和补发额度不参与。 */
 export function attachGoalRecovery(ctx, enabled) {
   return ctx.on('agent/pre-step', async ({ agent, step, signal }, next) => {
     const decision = await next()
     if (step !== 1 || decision?.kind !== 'enter' || !decision.messages?.length) return decision
+    if (hasManualUserMessage(decision.messages)) return decision
     try {
       const current = () => !signal.aborted && agent.status === 'running' && agent.session &&
         !isDerivedSessionHeader(agent.session.header) && enabled(agent.session.id) && ctx.agents.get(agent.id) === agent

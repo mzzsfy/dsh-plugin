@@ -30,7 +30,7 @@ function harness({ config, header = {} } = {}) {
   return { engine, ctx, hooks, goal, goals, registry, payload, decision, enter, writes, warnings, abort }
 }
 
-for (const kind of ['user', 'retry', 'runtime-context', 'subagent-settled', 'agent-message', 'tool-jobs', 'keep-working:resume', 'goal', 'custom']) {
+for (const kind of ['retry', 'runtime-context', 'subagent-settled', 'agent-message', 'tool-jobs', 'user-question-reply', 'keep-working:resume', 'goal', 'custom']) {
   test(`独立首步：${kind} 不依赖历史、投递或补发额度`, async () => {
     const h = harness({ config: { maxGoalFailures: 1 } })
     h.payload.messages[0].source.kind = kind
@@ -42,6 +42,19 @@ for (const kind of ['user', 'retry', 'runtime-context', 'subagent-settled', 'age
     assert.deepEqual(h.writes, [[h.payload.agent, { id: 'g1', revision: 2 }]])
     assert.deepEqual(h.warnings, [])
     assert.equal(h.engine.stateCount(), 0)
+  })
+}
+
+for (const [name, messages] of [
+  ['仅用户消息', [{ id: 'm1', source: { kind: 'user' } }]],
+  ['用户消息与其他来源合并', [{ id: 'm1', source: { kind: 'tool-jobs' } }, { id: 'm2', source: { kind: 'user' } }]],
+]) {
+  test(`独立首步：${name}时不恢复目标`, async () => {
+    const h = harness()
+    h.decision.messages = messages
+    assert.equal(await h.enter(async () => h.decision), h.decision)
+    assert.deepEqual(h.writes, [])
+    assert.deepEqual(h.warnings, [])
   })
 }
 
