@@ -30,6 +30,7 @@ window.__ModuleLoader__.load({
       terminalCoalesce: { enabled: true, windowMs: 8 },
       terminalSnapshot: { enabled: true, budgetKiB: 512 },
       terminalWidthMeasure: { enabled: true },
+      terminalAutoHandBack: { enabled: true, idleMs: 10 * 1000 },
       socketKeepAlive: { enabled: true, intervalMs: 1500 },
       stuckSession: { enabled: true, checkMs: 3000, stallMs: 60000, reconnect: true, maxReconnectAttempts: 2, reconnectIntervalMs: 120000 },
       jobStreamLimit: { enabled: true, base: 32, max: 48 },
@@ -46,6 +47,7 @@ window.__ModuleLoader__.load({
       },
       terminalCoalesce: { windowMs: { min: 4, max: 500 } },
       terminalSnapshot: { budgetKiB: { min: 64, max: 8 * 1024 } },
+      terminalAutoHandBack: { idleMs: { min: 1000, max: 10 * 60 * 1000 } },
       socketKeepAlive: { intervalMs: { min: 500, max: 60000 } },
       stuckSession: {
         checkMs: { min: 250, max: 60000 },
@@ -82,6 +84,7 @@ window.__ModuleLoader__.load({
       const coalesce = sectionOf(input.terminalCoalesce)
       const snapshot = sectionOf(input.terminalSnapshot)
       const widthMeasure = sectionOf(input.terminalWidthMeasure)
+      const autoHandBack = sectionOf(input.terminalAutoHandBack)
       const keepAlive = sectionOf(input.socketKeepAlive)
       const stuck = sectionOf(input.stuckSession)
       const jobLimit = sectionOf(input.jobStreamLimit)
@@ -110,6 +113,10 @@ window.__ModuleLoader__.load({
         },
         terminalWidthMeasure: {
           enabled: booleanOr(widthMeasure.enabled, DEFAULT_CONFIG.terminalWidthMeasure.enabled),
+        },
+        terminalAutoHandBack: {
+          enabled: booleanOr(autoHandBack.enabled, DEFAULT_CONFIG.terminalAutoHandBack.enabled),
+          idleMs: numberWithin(autoHandBack.idleMs, LIMITS.terminalAutoHandBack.idleMs, DEFAULT_CONFIG.terminalAutoHandBack.idleMs),
         },
         socketKeepAlive: {
           enabled: booleanOr(keepAlive.enabled, DEFAULT_CONFIG.socketKeepAlive.enabled),
@@ -1736,6 +1743,12 @@ window.__ModuleLoader__.load({
         title: '终端字宽测量代理',
         description: '切回终端时复用字宽缓存。未缓存的常用字符经校验后用 Canvas 测宽，其余由隐藏的 iframe 测量；特殊排版或自定义字体保留原生测量。',
         fields: [],
+      },
+      {
+        key: 'terminalAutoHandBack',
+        title: '终端空闲自动交还',
+        description: 'Agent 打开的终端被用户接管后，用户连续一段时间没有输入就自动交还；仅当前台是 shell 时交还，有其它程序运行仍由宿主要求手动确认。',
+        fields: [{ name: 'idleMs', label: '无输入时长', unit: '毫秒' }],
       },
       {
         key: 'socketKeepAlive',

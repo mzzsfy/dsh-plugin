@@ -19,6 +19,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   terminalCoalesce: Object.freeze({ enabled: true, windowMs: 8 }),
   terminalSnapshot: Object.freeze({ enabled: true, budgetKiB: 512 }),
   terminalWidthMeasure: Object.freeze({ enabled: true }),
+  terminalAutoHandBack: Object.freeze({ enabled: true, idleMs: 10 * 1000 }),
   socketKeepAlive: Object.freeze({ enabled: true, intervalMs: 1500 }),
   stuckSession: Object.freeze({ enabled: true, checkMs: 3000, stallMs: 60000, reconnect: true, maxReconnectAttempts: 2, reconnectIntervalMs: 120000 }),
   jobStreamLimit: Object.freeze({ enabled: true, base: 32, max: 48 }),
@@ -37,6 +38,7 @@ export const LIMITS = Object.freeze({
   }),
   terminalCoalesce: Object.freeze({ windowMs: Object.freeze({ min: 4, max: 500 }) }),
   terminalSnapshot: Object.freeze({ budgetKiB: Object.freeze({ min: 64, max: 8 * 1024 }) }),
+  terminalAutoHandBack: Object.freeze({ idleMs: Object.freeze({ min: 1000, max: 10 * 60 * 1000 }) }),
   socketKeepAlive: Object.freeze({ intervalMs: Object.freeze({ min: 500, max: 60000 }) }),
   stuckSession: Object.freeze({
     checkMs: Object.freeze({ min: 250, max: 60000 }),
@@ -84,6 +86,7 @@ export function normalizeConfig(raw) {
   const coalesce = sectionOf(input.terminalCoalesce)
   const snapshot = sectionOf(input.terminalSnapshot)
   const widthMeasure = sectionOf(input.terminalWidthMeasure)
+  const autoHandBack = sectionOf(input.terminalAutoHandBack)
   const keepAlive = sectionOf(input.socketKeepAlive)
   const stuck = sectionOf(input.stuckSession)
   const jobLimit = sectionOf(input.jobStreamLimit)
@@ -112,6 +115,10 @@ export function normalizeConfig(raw) {
     },
     terminalWidthMeasure: {
       enabled: booleanOr(widthMeasure.enabled, DEFAULT_CONFIG.terminalWidthMeasure.enabled),
+    },
+    terminalAutoHandBack: {
+      enabled: booleanOr(autoHandBack.enabled, DEFAULT_CONFIG.terminalAutoHandBack.enabled),
+      idleMs: numberWithin(autoHandBack.idleMs, LIMITS.terminalAutoHandBack.idleMs, DEFAULT_CONFIG.terminalAutoHandBack.idleMs),
     },
     socketKeepAlive: {
       enabled: booleanOr(keepAlive.enabled, DEFAULT_CONFIG.socketKeepAlive.enabled),

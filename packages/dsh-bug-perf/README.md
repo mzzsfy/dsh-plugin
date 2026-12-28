@@ -1,6 +1,6 @@
 # dsh-bug-perf
 
-宿主缺陷兜底与性能补丁集合。补丁大多在浏览器半区执行;宿主半区含会话列表瘦身、历史窗口收敛、终端输出合并与终端快照瘦身(`listSlim` / `sessionWindow` / `terminalCoalesce` / `terminalSnapshot`;分别包装 `sessionController.list`、`sessionController.follow/page/events`、`BrowserTerminal#output` 与终端序列化器),同时负责配置分发,并接收/落盘浏览器上报的采样。每个功能独立开关、独立失败,结构不匹配时记录原因或静默失效/静默等待,不影响页面与其它补丁。
+宿主缺陷兜底与性能补丁集合。补丁大多在浏览器半区执行;宿主半区含会话列表瘦身、历史窗口收敛、终端输出合并、终端快照瘦身与终端空闲自动交还(`listSlim` / `sessionWindow` / `terminalCoalesce` / `terminalSnapshot` / `terminalAutoHandBack`;分别包装 `sessionController.list`、`sessionController.follow/page/events`、`BrowserTerminal#output`、终端序列化器与终端输入流),同时负责配置分发,并接收/落盘浏览器上报的采样。每个功能独立开关、独立失败,结构不匹配时记录原因或静默失效/静默等待,不影响页面与其它补丁。
 
 定位:官方修复落地前的运行期兜底,不是宿主行为的替代实现。升级 dsh 后应复核宿主版本是否已修复,再决定是否保留。
 
@@ -19,6 +19,7 @@
 | 终端输出合并 | `terminalCoalesce` | 宿主对每个 PTY chunk 广播一帧、客户端逐帧 ack 并逐帧提交渲染,吞吐被单帧成本锁死(实测 `seq 1 20000` 仅约 182 行/秒,且内容越多越慢) | 宿主半区包装 `BrowserTerminal#output`:有订阅者时把连续小块按窗口(默认 8ms)合并成一次广播,累积到 32KB 立即刷出;无订阅者直通;开关在每次派发读取,运行中关闭立即排空并直通、重新开启无需重装;启动时关闭也会先装好现有终端,无终端时低频探测补装;进程退出与卸载前排空;逐帧 ack 的根因仍在宿主 |
 | 终端快照瘦身 | `terminalSnapshot` | 切回终端时宿主 `BrowserTerminal.attach` 用 `SerializeAddon.serialize()` 重建整屏与滚动历史;历史含逐格 SGR/光标移动时快照可达数 MB,传输、解析与 xterm 恢复都压在主线程 | 宿主半区在终端首次 attach 前包装该实例的序列化器:完整快照超过预算(默认 512KiB)且存在滚动历史时,把可视区外的历史降为纯文本(关闭自动换行、逐行 CRLF,留在回滚缓冲),再清可视区并追加 `serialize({ scrollback: 0 })` 恢复可视区样式、光标与模式;无历史、优化后不更小或读取异常时回退完整快照。实时输出与输入路径不变;历史样式、超链接与软折行标记会被丢弃 |
 | 终端字宽测量代理 | `terminalWidthMeasure` | 切回带终端的会话时 xterm 重建宽度缓存,逐字写入测量文本再读 `offsetWidth` 会强制布局 | 仅虚拟化 `.xterm-char-measure-element` 的测量文本。先查页面和跨刷新缓存；未命中时，普通等宽样式下的可见 ASCII 和基本汉字经同源 iframe 校验后使用原生 Canvas。复杂字素、校验不符或 Canvas 不可用时使用镜像，镜像无法模拟的排版走原生 DOM。空闲时分片预热常见字符，不预热全量汉字 |
+| 终端空闲自动交还 | `terminalAutoHandBack` | Agent 打开的终端被用户键入接管后,需要再点一次「交还给 Agent」才能继续输入;用户在终端里停下来后,Agent 仍只能读取 | 宿主半区包装 `BrowserTerminal#consumeInput`,只把用户键入写入的空闲计时重置;Agent 打开、未释放、仍运行且当前由用户控制的终端,连续无用户输入达到阈值后调用宿主 `handBack(false)`。前台仍是 shell 时自动交还;有其他程序或前台不可观察时宿主返回 `needs-confirmation`,本补丁不代为确认,保留手动交还。每个空闲窗口最多自动尝试一次,新的用户键入开启下一窗口;开关与阈值由周期检查热读,配置保存后无需刷新页面或重启宿主 |
 | 会话流保活 | `socketKeepAlive` | 公网/反代链路下,宿主短周期心跳把仍可用的连接判为失联 | 在 `/api/remote.mux` 连接空闲(客户端自己没有上行帧)时发送一条随机 streamId 的 `item` 帧;宿主对任意入帧刷新存活标记,未知 streamId 的 item 被忽略;仅覆盖补丁安装之后新建的连接,发过保活帧的连接被协议级关闭码关闭时累计,累计两次即熔断、健康存活后清零 |
 | 任务状态流上限 | `jobStreamLimit` | 会话行、会话头、文件夹运行标记和子会话树等会订阅 `job/list`，同一会话共享流；大量会话同时推送会占用主线程 | 默认窗口先到先得，放行未归档会话前 `base` 条；当前视图及点击放行不占窗口，仍受 `max` 限制。满时优先淘汰最早的普通窗口条目，跳过当前视图。未显示标记不代表没有任务。 |
 | 会话停滞自愈 | `stuckSession` | 连接重建期间会话停在 loading 且长时间无任何进展 | 会话流无有效消息行且直接子节点是加载提示时进入停滞计时;计时期间节点数、有效行数或最后一行文本长度任一变化都视为进展并重新计时,页面不可见或定时器被挂起时作废本轮计时;持续无进展超过阈值才调用宿主 `connection.reconnect()` 主动重建连接(中止当前 generation 并立即重试,不刷新页面、不丢草稿),重建后重新计时;连续多次无效才显示提示条与刷新入口 |
@@ -54,6 +55,9 @@
       budgetKiB: 512
     terminalWidthMeasure:
       enabled: true
+    terminalAutoHandBack:
+      enabled: true
+      idleMs: 10000
     socketKeepAlive:
       enabled: true
       intervalMs: 1500
@@ -94,6 +98,8 @@
 | `terminalSnapshot.enabled` | `true` | 关闭后已安装的序列化器包装保留但每次快照直通,重新开启无需重装 |
 | `terminalSnapshot.budgetKiB` | `512` | 完整快照预算(KiB);未超过时原样保留样式,超过时只把可视区外的滚动历史降为纯文本;下限 64,上限 8192 |
 | `terminalWidthMeasure.enabled` | `true` | 关闭后不安装浏览器半区字宽代理,终端测宽走原生;页面加载时读取配置,修改后刷新页面生效 |
+| `terminalAutoHandBack.enabled` | `true` | 关闭后停止排定和触发空闲自动交还,手动「交还给 Agent」不受影响;周期检查会在重新开启后为已空闲终端排定计时 |
+| `terminalAutoHandBack.idleMs` | `10000` | 用户最后一次键入后连续无输入多久自动交还(毫秒);下限 1000,上限 600000;阈值可热更,周期检查会按新阈值重排当前空闲窗口 |
 | `socketKeepAlive.enabled` | `true` | 关闭后不包装 `WebSocket`,不发送任何保活帧 |
 | `socketKeepAlive.intervalMs` | `1500` | 空闲多久发一条保活帧;下限 500,上限 60000 |
 | `jobStreamLimit.enabled` | `true` | 关闭后不限制 `job/list` 订阅数 |
@@ -113,7 +119,7 @@
 | `diag.enabled` | `false` | 开启后按采样次数把性能摘要写入宿主数据文件;关闭并刷新后内存采样仍运行,但无 diag 上报请求与落盘 |
 | `diag.reportEvery` | `12` | 每多少次采样上报一次(每次采样间隔固定);下限 1,上限 720 |
 
-客户端补丁的配置在页面加载时读取一次,修改保存后刷新页面生效;宿主半区提供 `GET/POST /api/dsh-bug-perf/config`:GET 返回归一化配置,POST 先按节深合并(只改一个字段不会重置同节其它字段)再归一化写回当前 profile 的行配置(经 `configEditor`)。`listSlim`、`sessionWindow`、`terminalCoalesce` 与 `terminalSnapshot` 在宿主半区执行,开关与阈值由对应服务方法或快照调用每次读取行配置,设置保存即热更;`terminalCoalesce` 对已有终端会预先装好包装,无终端时由低频探测在首个终端出现时补装;`terminalSnapshot` 在终端首次 attach 时为其序列化器加包装,同样由低频探测等待首个终端。配置路由不设自有认证,路由首行经共享 route-gate 回问宿主 `webserver/authorize` 事件复用宿主闸门(无 cookie 401;`ctx.bail` 缺失的精简上下文放行)。
+客户端补丁的配置在页面加载时读取一次,修改保存后刷新页面生效;宿主半区提供 `GET/POST /api/dsh-bug-perf/config`:GET 返回归一化配置,POST 先按节深合并(只改一个字段不会重置同节其它字段)再归一化写回当前 profile 的行配置(经 `configEditor`)。`listSlim`、`sessionWindow`、`terminalCoalesce`、`terminalSnapshot` 与 `terminalAutoHandBack` 在宿主半区执行,开关与阈值由对应服务方法、快照调用或终端输入/周期检查每次读取行配置,设置保存即热更;`terminalCoalesce` 对已有终端会预先装好包装,无终端时由低频探测在首个终端出现时补装;`terminalSnapshot` 在终端首次 attach 时为其序列化器加包装,同样由低频探测等待首个终端;`terminalAutoHandBack` 在首个终端出现时包装输入入口并为安装时已由用户接管的 Agent 终端排定计时,周期检查按当前开关与阈值刷新空闲窗口。配置路由不设自有认证,路由首行经共享 route-gate 回问宿主 `webserver/authorize` 事件复用宿主闸门(无 cookie 401;`ctx.bail` 缺失的精简上下文放行)。
 
 迁移说明:旧版 `dsh-session-manager` 的 `listSlimEnabled` 不再读取;开关现在是本插件配置表单中的 `listSlim.enabled`,默认 `true`(之前关闭过该功能的用户升级后会重新开启)。`dsh-session-manager` 0.10.0 及更早版本仍带丢失调用方上下文的列表包装,必须与本次发布同批升级到 0.11.0;只升级本插件不能消除旧包装的鉴权绕过。
 
@@ -301,6 +307,7 @@ tail -n 3 "${DSH_HOME:-$HOME/.dsh}"/dsh-bug-perf/diag-*.jsonl
 - 看门狗只对运行中的终端自愈:已退出/失败的终端不再 `connect()` 重放,避免在切回已退出终端后多出一次重连与快照。
 - 只读旁观视图(本端从未持有写权)不触发自愈,避免多客户端场景抢控制权。
 - 会话切换到带终端的会话会卸载并重新挂载终端;`terminalSnapshot` 只去掉可视区外滚动历史的样式,可视区本身仍按原样渲染。可视区逐格密集着色时 xterm 的 DOM 渲染成本仍在(隔离夹具实测可占总长任务的大部分),这部分需宿主保留终端实例或换渲染器才能消除;历史快照的体积、传输与解析成本由本补丁降低。测量与取舍见[终端会话切换卡顿排查](docs/终端会话切换卡顿排查.md)。
+- `terminalAutoHandBack` 只在宿主 `handBack(false)` 的规则内自动交还:前台有其它程序或无法观察前台时宿主返回 `needs-confirmation`,本补丁不代为确认;一次空闲窗口超时后不会在程序运行期间反复探测,要等用户再次键入开启下一窗口或手动交还。用户创建的终端、已 `agentReleased` 的终端和已退出的终端不参与;周期检查存在低开销后台定时器,卸载后清理,功能关闭后只保留探测而不触发交还。
 - 字宽缓存先查页面内存，再按计算样式、设备像素比、文档语言和文本哈希查 `localStorage`。命中时无需创建镜像或调用 Canvas。两级容量有界，持久化不存终端原文，写入节流并在 pagehide/卸载时同步落盘；存储不可用、损坏或超配额时仍可用内存缓存。字体加载事件使已加载的旧宽度失效。系统字体文件在两次访问之间更换且样式签名不变时仍可能命中旧值；多个标签页并发写入以最后一次快照为准。
 - 前台和空闲预热共用冷测量逻辑。仅当 xterm 按单字重复测量、样式符合要求时，分别对可见 ASCII 和基本汉字用隐藏 iframe 核对首个字符与代表字。整组等宽且与 `OffscreenCanvas` 逐项一致后，后续字符仍逐个测量，只有宽度等于校验值才采用。抽样不能证明每个回退字体的所有字形都等价。未知宽度、组合字符、表情、特殊间距和 Canvas 异常使用镜像；自定义 `@font-face`、不支持的布局及镜像异常沿用原生 DOM。镜像仍可能触发页面布局，优化不消除终端挂载和渲染耗时。
 - 合并窗口内的重复重建被折叠为“首次立即执行 + 窗口内一次尾随执行”,20 次间隔 5ms 的 `restart()` 实测产生约 2-3 次 attach。

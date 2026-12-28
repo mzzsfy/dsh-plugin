@@ -31,7 +31,7 @@ function makeRes() {
   }
 }
 
-function makeCtx({ server, registerError, sessionController, settings, configEditor, fiberEntry } = {}) {
+function makeCtx({ server, registerError, sessionController, terminalController, settings, configEditor, fiberEntry } = {}) {
   const registrations = []
   const disposed = []
   const ctx = {
@@ -39,6 +39,7 @@ function makeCtx({ server, registerError, sessionController, settings, configEdi
     get: (service) => {
       if (service === 'webServer') return server
       if (service === 'sessionController') return sessionController
+      if (service === 'terminalController') return terminalController
       if (service === 'settings') return settings
       if (service === 'configEditor') return configEditor
       return undefined
@@ -440,8 +441,31 @@ test('宿主_Config默认值_与共享默认一致', () => {
   assert.deepEqual(Config.dict.listSlim({}), DEFAULT_CONFIG.listSlim)
   assert.deepEqual(Config.dict.sessionWindow({}), DEFAULT_CONFIG.sessionWindow)
   assert.deepEqual(Config.dict.terminalWidthMeasure({}), DEFAULT_CONFIG.terminalWidthMeasure)
+  assert.deepEqual(Config.dict.terminalAutoHandBack({}), DEFAULT_CONFIG.terminalAutoHandBack)
   assert.deepEqual(Config.dict.diag({}), DEFAULT_CONFIG.diag)
   assert.equal(Config.dict.diag({}).enabled, false)
+})
+
+// Given terminalController 中已有用户接管的 Agent 终端, When 插件激活, Then 包装输入入口并在卸载时还原
+test('宿主_终端空闲自动交还_接入与卸载', () => {
+  class IntegrationTerminal {
+    constructor() {
+      this.info = { origin: 'agent', control: 'user', state: 'running' }
+    }
+    async consumeInput() {}
+    async handBack() { return 'returned' }
+  }
+  const terminal = new IntegrationTerminal()
+  const proto = Object.getPrototypeOf(terminal)
+  const original = proto.consumeInput
+  const ctx = makeCtx({
+    server: {},
+    terminalController: { owners: new Map([['main', { terminals: new Map([['t', terminal]]) }]]) },
+  })
+  apply(ctx, { terminalAutoHandBack: { enabled: true, idleMs: 1000 } })
+  assert.notEqual(proto.consumeInput, original)
+  for (const dispose of ctx.effects) if (typeof dispose === 'function') dispose()
+  assert.equal(proto.consumeInput, original)
 })
 
 // Given sessionController 就绪, When 插件激活并调用列表接口, Then 投影按白名单裁剪且第二次命中缓存

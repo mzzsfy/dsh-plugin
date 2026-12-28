@@ -199,6 +199,20 @@ test('配置_终端字宽代理_默认与开关', () => {
   assert.deepEqual(normalizeConfig({ terminalWidthMeasure: { unknown: 1 } }).terminalWidthMeasure, { enabled: true })
 })
 
+// Given 终端空闲自动交还缺省或显式覆盖, When 归一化, Then 默认开启且无输入阈值按边界收敛
+test('配置_终端空闲自动交还_默认与边界', () => {
+  assert.deepEqual(normalizeConfig(undefined).terminalAutoHandBack, { enabled: true, idleMs: 10 * 1000 })
+  const off = normalizeConfig({ terminalAutoHandBack: { enabled: false, idleMs: 30 * 1000 } })
+  assert.equal(off.terminalAutoHandBack.enabled, false)
+  assert.equal(off.terminalAutoHandBack.idleMs, 30 * 1000)
+  const bad = normalizeConfig({ terminalAutoHandBack: { enabled: 'off', idleMs: '10s' } })
+  assert.equal(bad.terminalAutoHandBack.enabled, true)
+  assert.equal(bad.terminalAutoHandBack.idleMs, 10 * 1000)
+  assert.equal(normalizeConfig({ terminalAutoHandBack: { idleMs: 500 } }).terminalAutoHandBack.idleMs, 10 * 1000)
+  assert.equal(normalizeConfig({ terminalAutoHandBack: { idleMs: 99999999 } }).terminalAutoHandBack.idleMs, LIMITS.terminalAutoHandBack.idleMs.max)
+  assert.deepEqual(normalizeConfig({ terminalAutoHandBack: { unknown: 1 } }).terminalAutoHandBack, { enabled: true, idleMs: 10 * 1000 })
+})
+
 // Given 旧版设置页把当时的默认值落盘, When 读取迁移, Then 旧默认值整节复写为当前默认值
 test('配置_版本迁移_旧默认值复写', () => {
   const legacy = {

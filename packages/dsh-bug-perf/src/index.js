@@ -1,6 +1,6 @@
 // dsh-bug-perf Host 半区:把行配置归一化后经配置路由交给浏览器半区,接收设置页保存,
 // 并接收浏览器定期上报的性能采样(只落宿主数据目录,用于定位“越用越卡”)。
-// 会话列表瘦身在宿主执行(包装 sessionController.list),其余补丁在客户端执行;
+// 列表瘦身、历史窗口、终端输出合并/快照/空闲交还在宿主执行,其余补丁在客户端执行;
 // webServer 是硬注入依赖,缺它时本行不激活;这里不做认证,路由注册失败也不影响宿主。
 import { rejectCrossOrigin, withHostGate, withRouteGate } from './route-gate.mjs'
 import z from '@deepseek-ai/schemastery'
@@ -9,6 +9,7 @@ import { createDiagStore, resolveDiagFile } from './diag-file.mjs'
 import { installListSlim } from './list-slim.mjs'
 import { installSessionWindow } from './session-window.mjs'
 import { installTerminalCoalesce } from './terminal-coalesce.mjs'
+import { installTerminalIdleHandBack } from './terminal-idle-handback.mjs'
 import { installTerminalSnapshot } from './terminal-snapshot.mjs'
 
 export const name = 'dsh-bug-perf'
@@ -49,6 +50,10 @@ const SETTINGS_SCHEMA = z.object({
   terminalWidthMeasure: z.object({
     enabled: z.boolean().default(DEFAULT_CONFIG.terminalWidthMeasure.enabled).description('终端字宽测量代理:跨实例复用字宽缓存，未缓存的常用字符经校验后用 Canvas 测宽，其余使用同源 iframe 镜像；自定义字体或特殊排版保留原生测量'),
   }).description('终端字宽测量代理'),
+  terminalAutoHandBack: z.object({
+    enabled: z.boolean().default(DEFAULT_CONFIG.terminalAutoHandBack.enabled).description('终端空闲自动交还:Agent 终端由用户接管后，连续无用户输入达到阈值时自动交还给 Agent'),
+    idleMs: z.number().default(DEFAULT_CONFIG.terminalAutoHandBack.idleMs).description('用户无输入多久后自动交还(毫秒)'),
+  }).description('终端空闲自动交还'),
   socketKeepAlive: z.object({
     enabled: z.boolean().default(DEFAULT_CONFIG.socketKeepAlive.enabled).description('会话流保活:空闲时向会话流连接发送无害帧,避免宿主短心跳把公网连接误判为失联'),
     intervalMs: z.number().default(DEFAULT_CONFIG.socketKeepAlive.intervalMs).description('保活帧间隔(毫秒)'),
@@ -123,7 +128,7 @@ const readConfig = (ctx, config) => {
   const settings = ctx.get('settings')
   const stored = settings !== undefined && typeof settings.get === 'function' ? settings.get(NAMESPACE) : undefined
   const known = stored !== null && typeof stored === 'object'
-    && ['restartCoalesce', 'terminalWatchdog', 'terminalCoalesce', 'terminalSnapshot', 'terminalWidthMeasure', 'socketKeepAlive', 'stuckSession', 'jobStreamLimit', 'sessionWindow', 'listSlim', 'diag']
+    && ['restartCoalesce', 'terminalWatchdog', 'terminalCoalesce', 'terminalSnapshot', 'terminalWidthMeasure', 'terminalAutoHandBack', 'socketKeepAlive', 'stuckSession', 'jobStreamLimit', 'sessionWindow', 'listSlim', 'diag']
       .some((key) => stored[key] !== null && typeof stored[key] === 'object')
   return migrateConfig(known ? stored : unwrapVolatile(config))
 }
@@ -323,6 +328,10 @@ export function apply(ctx, config) {
   installTerminalSnapshot(ctx, {
     isEnabled: () => normalizeConfig(unwrapVolatile(config)).terminalSnapshot.enabled,
     readBudgetBytes: () => normalizeConfig(unwrapVolatile(config)).terminalSnapshot.budgetKiB * 1024,
+  })
+  installTerminalIdleHandBack(ctx, {
+    isEnabled: () => normalizeConfig(unwrapVolatile(config)).terminalAutoHandBack.enabled,
+    readIdleMs: () => normalizeConfig(unwrapVolatile(config)).terminalAutoHandBack.idleMs,
   })
 
   // 设置页持久化双形:legacy settings 命名空间 / 0.1.7 行配置编辑器
