@@ -6,7 +6,7 @@ import { readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { after } from 'node:test'
 
-import { disableAct, enableAct, installDom, loadReact, loadReactDom, settleOnce, tick } from './real-dom.mjs'
+import { disableAct, enableAct, installDom, loadReact, loadReactDom, settleOnce, tick, waitFor as waitForSettled } from './real-dom.mjs'
 
 export const PACKAGE_ROOT = resolve(import.meta.dirname, '..', '..')
 
@@ -245,6 +245,7 @@ export async function loadPlugin({ sessions, workspaces, routes, initialStorage 
     snapshots,
     get ctxTarget() { const s = exports.__testing?.pageSession; return { hostWorkspace: s?.hostWorkspace, loaded: s?.state.loaded, current: s?.sessions?.list.getSnapshot()?.byId ? Object.keys(s.sessions.list.getSnapshot().byId) : null } },
     refresh,
+    waitFor: (predicate, message) => waitForSettled(refresh, predicate, message, { React }),
     calls,
     sseUrls,
     // 宿主插槽里注册过的渲染函数:设置区就是这样被真的挂起来的

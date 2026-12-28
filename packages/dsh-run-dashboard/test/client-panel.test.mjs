@@ -2319,6 +2319,7 @@ test('ACC-WS-78 外部改盘仅在重载、关闭编辑器和重新展开后更�
   const scans = () => plugin.calls.filter(call => call.path === '/scan').length
   await plugin.refresh()
   await expand()
+  await plugin.waitFor(() => row().includes('version0'), '展开后未加载初始列表')
   const actions = [
     () => plugin.click(buttonByText(doc, '重新加载工作区')),
     () => plugin.click(buttonByText(doc, '取消')),
@@ -2328,10 +2329,10 @@ test('ACC-WS-78 外部改盘仅在重载、关闭编辑器和重新展开后更�
     if (i === 1) {
       await plugin.click(doc.querySelector('[data-role="open-configs"]'))
       const add = () => doc.querySelector('[data-editor-action="new"]:enabled')
-      for (let n = 0; n < 100 && !add(); n++) await plugin.refresh()
+      await plugin.waitFor(() => add() !== null, '等待异步磁盘读取完成，编辑器才能新建')
       assert.ok(add(), '等待异步磁盘读取完成，编辑器才能新建')
       await plugin.click(add())
-      for (let n = 0; n < 100 && !buttonByText(doc, '取消')?.matches(':enabled'); n++) await plugin.refresh()
+      await plugin.waitFor(() => buttonByText(doc, '取消')?.matches(':enabled') === true, '编辑器完成读取后再模拟外部修改')
       assert.ok(buttonByText(doc, '取消')?.matches(':enabled'), '编辑器完成读取后再模拟外部修改')
     }
     const count = scans()
@@ -2340,7 +2341,7 @@ test('ACC-WS-78 外部改盘仅在重载、关闭编辑器和重新展开后更�
     assert.ok(row().includes(`version${i}`), row())
     assert.equal(scans(), count)
     await action()
-    for (let n = 0; n < 100 && !row().includes(`version${i + 1}`); n++) await plugin.refresh()
+    await plugin.waitFor(() => row().includes(`version${i + 1}`), `重新加载后列表未更新到 version${i + 1}`)
     assert.ok(row().includes(`version${i + 1}`), row())
     assert.equal(scans(), count + 1)
   }
@@ -2371,17 +2372,13 @@ test('ACC-WS-13 编辑器打开时结束页面会话，草稿丢弃且不提交'
     await plugin.refresh()
     await plugin.click(plugin.document.querySelector('.rd-ball'))
     const editEntry = () => plugin.document.querySelector('[data-role="open-configs"]')
-    for (let i = 0; i < 100 && !editEntry()?.matches(':enabled'); i++) await plugin.refresh()
+    await plugin.waitFor(() => editEntry()?.matches(':enabled') === true, '运行配置入口可用')
     assert.ok(editEntry()?.matches(':enabled'), '运行配置入口可用')
     await plugin.click(editEntry())
-    for (let i = 0; i < 100 && !plugin.document.querySelector('[data-editor-action="new"]'); i++) await plugin.refresh()
+    await plugin.waitFor(() => plugin.document.querySelector('[data-editor-action="new"]') !== null, '新建配置按钮未出现')
     await plugin.click(plugin.document.querySelector('[data-editor-action="new"]'))
-    for (let i = 0; i < 100; i++) {
-      const field = plugin.document.querySelector('[data-field="label"]')
-      if (field) return field
-      await plugin.refresh()
-    }
-    assert.fail('新建配置未显示名称输入框')
+    await plugin.waitFor(() => plugin.document.querySelector('[data-field="label"]') !== null, '新建配置未显示名称输入框')
+    return plugin.document.querySelector('[data-field="label"]')
   }
   const label = await open()
   const initial = label.value

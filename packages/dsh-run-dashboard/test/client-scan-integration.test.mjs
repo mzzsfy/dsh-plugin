@@ -35,13 +35,7 @@ const SUGGESTIONS = [
   },
 ]
 
-async function waitFor(plugin, predicate, message, attempts = 40) {
-  for (let index = 0; index < attempts; index += 1) {
-    if (predicate()) return
-    await plugin.refresh()
-  }
-  throw new Error(message)
-}
+const waitFor = (plugin, predicate, message) => plugin.waitFor(predicate, message)
 
 function board({ scanFailure = null, importMode = 'normal', importFlags = null, diagnostics = null, scanSuggestions = null } = {}) {
   const state = { configs: [], revision: 3, nextId: 1 }

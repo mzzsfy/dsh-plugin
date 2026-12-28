@@ -15,7 +15,7 @@ import { BUILTIN_SDK_PROFILES } from '../src/model/builtin-sdk-profiles.js'
 
 import { targetDuplicateOf, targetPayloadOf, targetValidationOf, selectionOptions, sdkDraftOf, sdkTypeOptions, logMemoryParse, logMemoryFailureText, sdkTypeLabelOf, sdkEnvironmentLabelOf } from '../src/client-settings-view.js'
 import { eventSourceStub, fakeFetch, observable, workspacesState } from './helpers/panel-harness.mjs'
-import { disableAct, enableAct, installDom, loadReact, loadReactDom, settleOnce } from './helpers/real-dom.mjs'
+import { disableAct, enableAct, installDom, loadReact, loadReactDom, settleOnce, waitFor as waitUntil } from './helpers/real-dom.mjs'
 import { PACKAGE_ROOT } from '../scripts/build-client.mjs'
 
 const DEFAULT_SETTINGS = () => ({ logMemoryLimitMiB: 16, min: 1, max: 256, default: 16 })
@@ -175,7 +175,6 @@ async function mountSettings(state) {
   })
 
   const refresh = () => settleOnce(React, 10)
-  const WAIT_ATTEMPTS = 40
   let disposed = false
   return {
     react: React,
@@ -186,12 +185,9 @@ async function mountSettings(state) {
     refresh,
     // 等某个状态成立:保存到真实存储再回读是异步的,完成时机随机器负载浮动,轮次固定不下来。
     // 谓词须命名:超时信息靠它区分是哪次等待
-    async waitFor(predicate, { attempts = WAIT_ATTEMPTS } = {}) {
-      for (let attempt = 0; attempt < attempts; attempt += 1) {
-        await refresh()
-        if (predicate()) return
-      }
-      throw new Error(`等不到 ${predicate.name}`)
+    async waitFor(predicate) {
+      await refresh()
+      return waitUntil(refresh, predicate, `等不到 ${predicate.name}`, { React })
     },
     text: () => dom.document.body.textContent ?? '',
     button: (label) => [...dom.document.querySelectorAll('button')].find((node) => (node.textContent ?? '').trim() === label),

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { installDom, loadReact, loadReactDom, settleOnce } from './helpers/real-dom.mjs'
+import { installDom, loadReact, loadReactDom, settleOnce, waitFor } from './helpers/real-dom.mjs'
 
 // 锁定 settleOnce 的两条结算契约,它们决定了夹具能否省掉末尾的定时器拍(结论:不能)
 const WAIT_ROUNDS = 10
@@ -56,4 +56,14 @@ test('settleOnce_浏览器式异步任务_已派发并渲染', async () => {
   } finally {
     dom.restore()
   }
+})
+
+test('waitFor_真实定时任务_条件成立才返回且超时报告原因', async () => {
+  let ready = false
+  setTimeout(() => { ready = true }, 20)
+  await waitFor(async () => {}, () => ready, '真实定时任务未完成')
+  await assert.rejects(
+    waitFor(async () => {}, () => false, '等待超时', { timeoutMs: 20 }),
+    { message: '等待超时' },
+  )
 })

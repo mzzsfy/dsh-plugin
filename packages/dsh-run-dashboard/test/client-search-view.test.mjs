@@ -26,13 +26,11 @@ import { join } from 'node:path'
 
 import { setTimeout as delay } from 'node:timers/promises'
 
-import { disableAct, enableAct, installDom, loadReact, loadReactDom, settleOnce } from './helpers/real-dom.mjs'
+import { disableAct, enableAct, installDom, loadReact, loadReactDom, settleOnce, waitFor as waitUntil } from './helpers/real-dom.mjs'
 
 const VIEW_PATH = new URL('../src/client-search-view.js', import.meta.url)
 
 const ROUTES_PATH = new URL('../src/routes.mjs', import.meta.url)
-// 等待预算:每轮结算后检查一次,超出即判失败
-const WAIT_ATTEMPTS = 40
 
 // ---------- 真实 React 挂载 ----------
 
@@ -157,29 +155,30 @@ async function mount() {
     // 等某个节点出现:真实路由与文件读取都是异步的,轮次固定不下来。
     // 传选择器等它出现;传谓词则等到它返回节点,用来等「已出现节点的内容变化」。
     // 谓词须命名:超时信息靠它区分是哪次等待
-    async waitFor(target, { attempts = WAIT_ATTEMPTS } = {}) {
-      for (let attempt = 0; attempt < attempts; attempt += 1) {
-        await refresh()
-        const node = typeof target === 'function' ? target() : dom.document.querySelector(target)
-        if (node !== null && node !== undefined) return node
-      }
-      throw new Error(`等不到 ${typeof target === 'function' ? target.name : target}`)
+    async waitFor(target) {
+      const resolveNode = typeof target === 'function' ? target : () => dom.document.querySelector(target)
+      const label = typeof target === 'function' ? target.name : target
+      let node
+      await refresh()
+      await waitUntil(refresh, () => {
+        node = resolveNode()
+        return node !== null && node !== undefined
+      }, `等不到 ${label}`, { React })
+      return node
     },
     // 等界面静止:真实路由是异步的,draw/click 之后的结果要等它画出来。
     // 无在途路由且连续两轮结算之间 DOM 不再变化才算静止;比固定轮次可靠,也不多等
-    async settled({ attempts = WAIT_ATTEMPTS } = {}) {
+    async settled() {
       // 先等在途路由归零:响应到达前 DOM 为空且不变,只看 DOM 会把「还没画」误判成「已静止」
-      for (let attempt = 0; attempt < attempts && pending.routes > 0; attempt += 1) await refresh()
-      if (pending.routes > 0) throw new Error('路由未在预算内归零')
-      // 归零后的提交可能落在上一轮 act 之外:再按固定轮次结算一遍,然后比容器 DOM 是否稳定
-      let last = container.innerHTML
-      for (let attempt = 0; attempt < attempts; attempt += 1) {
-        await refresh()
+      await waitUntil(refresh, () => pending.routes === 0, '路由未在预算内归零', { React })
+      // 归零后的提交可能落在上一轮 act 之外:再结算一轮,然后比容器 DOM 是否稳定
+      let last = null
+      await waitUntil(refresh, () => {
         const next = container.innerHTML
-        if (next === last) return
+        const stable = next === last
         last = next
-      }
-      throw new Error('界面未在预算内静止')
+        return stable
+      }, '界面未在预算内静止', { React })
     },
     async unmount() {
       await unmount()

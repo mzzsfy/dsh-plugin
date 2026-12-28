@@ -78,6 +78,7 @@ const ioTick = () => new Promise((done) => setTimeout(done, 0))
 const THREADPOOL_RESOURCE_PREFIXES = ['FSReq', 'GetAddrInfoReq', 'GetNameInfoReq', 'DNSChannel']
 // 在途 IO 的等待上限:完成时机随负载浮动,上限只防夹具挂死,不是正常路径
 const MAX_IO_WAIT_ROUNDS = 1_000
+const WAIT_TIMEOUT_MS = 5 * 1000
 
 const pendingThreadpoolIO = () => getActiveResourcesInfo()
   .some((resource) => THREADPOOL_RESOURCE_PREFIXES.some((prefix) => resource.startsWith(prefix)))
@@ -99,7 +100,20 @@ export async function settleOnce(React, rounds = 10) {
       await ioTick()
       await tick()
     }
+    // 线程池句柄归零可能早于完成回调派发一轮,再走一圈事件循环让 promise 链接收
+    await tick()
   })
+}
+
+export async function waitFor(refresh, predicate, message, { React = null, timeoutMs = WAIT_TIMEOUT_MS } = {}) {
+  const deadline = Date.now() + timeoutMs
+  const pause = () => new Promise((done) => setTimeout(done, 0))
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error(message ?? `等待条件超时: ${predicate.name || '未命名谓词'}`)
+    if (React === null) await pause()
+    else await React.act(async () => { await pause() })
+    await refresh()
+  }
 }
 
 // 等 React 把这次更新刷到 DOM 上。
