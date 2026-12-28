@@ -1037,14 +1037,15 @@ test('ACC-AGENT-54 start 受理返回代次，scan 概览只做计数，配置�
   }
 })
 
-test('ACC-AGENT-56 两份帮助与宿主动作枚举一致，均不公开面板深搜', async () => {
+test('ACC-AGENT-56 仅运行工具提供 log.search，两份帮助与动作枚举一致，不公开面板内部动作', async () => {
   const fx = await makeFixture()
   try {
     for (const tool of [fx.run, fx.config]) {
       const help = await tool.execute({ action: 'help' })
       const actions = help.actions.map(row => row.action)
       assert.deepEqual(actions, tool.parameters.properties.action.enum)
-      for (const action of ['log.search', 'log.page', 'deepsearch']) assert.equal(actions.includes(action), false)
+      assert.equal(actions.includes('log.search'), tool === fx.run)
+      for (const action of ['log.page', 'deepsearch']) assert.equal(actions.includes(action), false)
     }
   } finally {
     await fx.teardown()

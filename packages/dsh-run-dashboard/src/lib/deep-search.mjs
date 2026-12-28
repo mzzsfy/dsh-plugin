@@ -197,7 +197,9 @@ export function createDeepSearch({
   limitBytes,
   windowOfResolved,
   deletedOf = () => false,
+  agent = null,
 }) {
+  const lineBytes = agent?.lineBytes ?? PAGE_BYTE_BUDGET
   /** @type {Map<string, object>} snapshotId → 条目,条目带 state: 'live' | 'dead' */
   const entries = new Map()
   // 被名额挤掉的快照:记下它属于哪条记录,后来的翻页才分得清「记录还在、快照没了」与「记录没了」
@@ -282,13 +284,10 @@ export function createDeepSearch({
     return count
   }
 
-  // 腾名额:同面板已满 4 个时淘汰最久未使用的那个
+  // 面板各自持有名额；无断连事件的调用方共用同一组名额。
   const reserveSlot = (panel) => {
-    for (;;) {
-      const holding = liveOf(panel).sort((left, right) => left.usedAt - right.usedAt)
-      if (holding.length < MAX_SNAPSHOTS_PER_PANEL) return
-      bury(holding[0])
-    }
+    const holding = agent ? [...entries.values()] : liveOf(panel)
+    if (holding.length >= MAX_SNAPSHOTS_PER_PANEL) bury(holding.sort((a, b) => a.usedAt - b.usedAt)[0])
   }
 
   // 只信窗口服务在身份核验后交付的句柄。没交付时保留它的失败原因，不按路径重开。
@@ -304,6 +303,8 @@ export function createDeepSearch({
       return run(handle, {
         runSeq: resolved.runSeq,
         fileBytes,
+        // 面板报告文件中原行长度，工具只看已写区间。两者都不计入随后追加的字节。
+        lengthBound: agent ? fileBytes : size,
         startByte: Math.min(nonNegative(resolved.windowStartByte), fileBytes),
         identity: await identityOf(handle),
       })
@@ -349,17 +350,29 @@ export function createDeepSearch({
     return read.ok ? read.buffer : null
   }
 
-  // 快照窗口内容的摘要:同 inode 截短后重写到不小于旧长度时,长度与身份都看不出改写
-  async function contentHashOf(handle, start, end) {
+  // 校验包含行号依据的整个冻结前缀。上下文只从参与校验的块截取，不能另读一次文件。
+  async function verifyContent(handle, entry, sections) {
     const hash = createHash('sha256')
-    let cursor = start
-    while (cursor < end) {
-      const chunk = await readChunk(handle, cursor, Math.min(SCAN_CHUNK, end - cursor))
-      if (chunk === null) return null
+    let cursor = 0
+    let index = 0
+    while (cursor < entry.windowEnd) {
+      const chunk = await readChunk(handle, cursor, Math.min(SCAN_CHUNK, entry.windowEnd - cursor))
+      if (entry.state !== 'live') return staleResult(entry.record, lookup, deletedOf)
+      if (chunk === null) return unreadable()
       hash.update(chunk)
+      while (index < sections.length && sections[index].originalStart < cursor + chunk.length) {
+        const section = sections[index]
+        collectSection(section, chunk, cursor)
+        if (section.end > cursor + chunk.length) break
+        index++
+      }
       cursor += chunk.length
     }
-    return hash.digest('hex')
+    if (hash.digest('hex') !== entry.contentHash) {
+      retire(entry)
+      return invalidCursor({ runSeq: entry.runSeq })
+    }
+    return null
   }
 
   /** byte 所在行的行首:向前找最近的换行符。byte 为 0 时就是它自己。 */
@@ -378,65 +391,53 @@ export function createDeepSearch({
     return 0
   }
 
-  /** 行号:from 到 to 之间按步长分段数换行符,读不出来返回 null。 */
-  async function countNewlines(handle, from, to) {
-    let cursor = from
+  /** 按块统计窗口之前的换行，并把已读前缀计入快照摘要。 */
+  async function readPrefix(handle, to, hash, runSeq) {
+    let cursor = 0
     let lines = 0
     while (cursor < to) {
       const size = Math.min(SCAN_CHUNK, to - cursor)
       const chunk = await readChunk(handle, cursor, size)
-      if (chunk === null) return null
+      if (chunk === null) return unreadable()
+      // 反向定位后可能被原位改写；计数时必须仍在真实行首结束。
+      if (cursor + size === to && chunk.at(-1) !== LF) return invalidCursor({ runSeq })
+      hash.update(chunk)
       for (let index = 0; index < chunk.length; index += 1) {
         if (chunk[index] === LF) lines += MIN_POSITIVE
       }
       cursor += size
     }
-    return lines
+    return { ok: true, preceding: lines }
   }
 
-  // 按快照里的偏移读取上下文。
-  // 行尾换行符与它前面的全部回车符都不是内容。
-  // totalBytes 是这一行正文原本的字节数(不含行尾换行符):只在窗口里读到它的一部分时,
-  // 用「整行正文 − 窗口起点之前的字节数」还原,所以窗口截短也能报出原始截短而不是「给出的等于给出的」。
-  async function sectionOf(handle, entry, index) {
-    const originalStart = entry.offsets[index]
-    const start = Math.max(originalStart, entry.windowStart)
-    const skipped = start - originalStart
-    const next = index + MIN_POSITIVE < entry.offsetCount ? entry.offsets[index + MIN_POSITIVE] : null
-    // 这一行在上界之内有没有真正的行尾:有就是完整的一行,行内字节止于那个换行符。
-    // 下一行行首也可能落在上界之内而这一行本身在上界之后才结束——那样这一段里就没有换行符,
-    // 仍然按「没读完」处理,不能拿窗口给的这一段当整行。
-    // 上界本身不进读范围:越界的那个字节不是日志,读它会把下一行错当成这一行的一部分
-    const limit = next === null ? entry.windowEnd : Math.min(next - MIN_POSITIVE, entry.windowEnd)
-    const span = Math.max(0, limit - start)
-    const prefix = Math.min(span, PAGE_BYTE_BUDGET + MAX_CODE_POINT_BYTES)
-    const chunk = await readChunk(handle, start, prefix)
-    if (chunk === null) return unreadable()
-    if (span > prefix) {
-      // 只解码预算前缀。切点附近的 CR 未必是行尾，分块量到真正的内容末尾。
-      const visible = await lineLengthOf(handle, start, limit)
-      if (visible === null) return unreadable()
-      const totalBytes = next === null ? await lineLengthOf(handle, originalStart) : skipped + visible
-      if (totalBytes === null) return unreadable()
-      return { ok: true, bytes: chunk.subarray(0, visible), totalBytes }
+  // 每行只暂存可显示前缀和切口附近的码点；正文长度按真实行首计，包含窗口裁掉的部分。
+  function contextSections(entry, first, last) {
+    const sections = []
+    for (let index = first; index <= last; index++) {
+      const originalStart = entry.offsets[index]
+      const start = Math.max(originalStart, entry.windowStart)
+      const end = entry.offsets[index + 1] ?? entry.windowEnd
+      sections.push({ originalStart, start, end, bodyEnd: originalStart,
+        bytes: Buffer.alloc(Math.min(end - start, lineBytes + MAX_CODE_POINT_BYTES)) })
     }
-    const newline = chunk.indexOf(LF)
-    if (newline >= 0) {
-      const bytes = contentOf(chunk.subarray(0, newline))
-      return { ok: true, bytes, totalBytes: skipped + bytes.length }
+    return sections
+  }
+
+  function collectSection(section, chunk, cursor) {
+    const from = Math.max(0, section.originalStart - cursor)
+    const to = Math.min(chunk.length, section.end - cursor)
+    const body = contentOf(chunk.subarray(from, chunk[to - 1] === LF ? to - 1 : to))
+    // 连续回车可能跨块；只有后面出现正文，之前的回车才算行内字符。
+    if (body.length) section.bodyEnd = cursor + from + body.length
+    const visible = Math.max(section.start, cursor)
+    if (visible < cursor + to && visible - section.start < section.bytes.length) {
+      chunk.copy(section.bytes, visible - section.start, visible - cursor, to)
     }
-    // 上界之内没见到换行符:要么这一行没写完,要么整行的行尾在上界之外。
-    // 整行的原文还在文件里,按原始行首量到它真正的行尾,才能报出原始截短。
-    // 这一行若正好在上界处结束(上界就在行尾之后),它就是完整的,不算被截短
-    const bytes = contentOf(chunk)
-    const lineBytes = next === null ? await lineLengthOf(handle, originalStart) : skipped + bytes.length
-    return { ok: true, bytes, totalBytes: lineBytes ?? skipped + bytes.length }
   }
 
   // 分块量长，连续多个回车跨块时也不算入行尾正文。
-  async function lineLengthOf(handle, start, limit) {
+  async function lineLengthOf(handle, start, size) {
     let cursor = start
-    const size = limit ?? (await handle.stat()).size
     let bodyEnd = start
     while (cursor < size) {
       const chunk = await readChunk(handle, cursor, Math.min(SCAN_CHUNK, size - cursor))
@@ -467,16 +468,23 @@ export function createDeepSearch({
         // 起点恰在行首(少数情况:窗口起点被退到了行首)时不需要这一行
         const baseByte = opened.startByte === 0 ? 0 : await lineStartOf(handle, opened.startByte)
         if (baseByte === null) return unreadable()
-        const preceding = baseByte === 0 ? 0 : await countNewlines(handle, 0, baseByte)
-        if (preceding === null) return unreadable()
+        const hash = createHash('sha256')
+        const prefix = await readPrefix(handle, baseByte, hash, entry.runSeq)
+        if (!prefix.ok) return prefix
         Object.assign(entry, {
           windowStart: opened.startByte,
           baseByte,
           // 窗口起点之前那些行的行数:行号 = 表内下标 + preceding + 1
-          preceding,
+          preceding: prefix.preceding,
         })
-        const scanned = await scanLines(handle, entry, matcher)
+        const scanned = await scanLines(handle, entry, matcher, hash)
         if (scanned.ok === false) return scanned
+        // 面板还报告写入边界截去的末行长度；只冻结长度，不将界外内容交给匹配或上下文。
+        if (entry.hits.length && !scanned.endsWithLF && entry.windowEnd < opened.lengthBound) {
+          const tail = await lineLengthOf(handle, entry.windowEnd, opened.lengthBound)
+          if (tail === null) return unreadable()
+          if (tail > 0) entry.lastBodyEnd = entry.windowEnd + tail
+        }
         entry.offsets = entry.offsets.slice(0, entry.offsetCount)
         entry.truncated = scanned.truncated
         // 常驻的只有行首表、命中与摘要;行的字节只是扫描时的临时占用,不按日志字节数拒绝
@@ -535,7 +543,7 @@ export function createDeepSearch({
    * 逐行读文件是每行一次异步读,太慢:按块把字节读进来就地切行,行内字节与逐行读完全一致。
    * 行首偏移表在切行的同时填:表内下标即行序。
    */
-  async function scanLines(handle, entry, matcher) {
+  async function scanLines(handle, entry, matcher, contentHash) {
     // 窗口起点落在行中间时,表里第一格是这一行在窗口起点之前的行首;起点恰在行首时它才是第一行
     entry.offsetCount = 0
     let from = entry.baseByte
@@ -543,7 +551,6 @@ export function createDeepSearch({
     const parts = []
     let lineSize = 0
     let atLineStart = true
-    const contentHash = createHash('sha256')
     // 命中的扫描停下之后,剩下只补行首:上下文要按发起那一刻的整个窗口来取
     let offsetsOnly = false
     while (from < entry.windowEnd) {
@@ -555,6 +562,8 @@ export function createDeepSearch({
       while (start < chunk.length) {
         if (atLineStart && !recordOffset(entry, from + start)) return searchRejected('snapshot-limit')
         const newline = chunk.indexOf(LF, start)
+        // 定位后新增的换行会把已淘汰的行误纳入窗口。
+        if (newline >= 0 && from + newline < entry.windowStart) return invalidCursor({ runSeq: entry.runSeq })
         const end = newline < 0 ? chunk.length : newline
         atLineStart = newline >= 0
         if (!offsetsOnly) {
@@ -575,7 +584,7 @@ export function createDeepSearch({
       from += chunk.length
     }
     entry.contentHash = contentHash.digest('hex')
-    return { ok: true, truncated: offsetsOnly }
+    return { ok: true, truncated: offsetsOnly, endsWithLF: atLineStart }
   }
 
   // 页面只返回行首字节，不需要行内字节表。截短判定只需把码点下标与可见前缀比较。
@@ -590,10 +599,12 @@ export function createDeepSearch({
     const want = TRUNCATED_AT + MIN_POSITIVE - entry.hits.length
     const hits = findHits(text, matcher, undefined, want)
     if (hits.length === 0) return false
-    entry.summaries.set(index, summaryOf(raw))
-    const kept = budgetEndOf(bytes, skipped, raw, text)
+    // 面板按行展示摘要；工具需要区分同一长行中的多个位置。
+    if (agent) agent.summarizeHits(text, hits, entry.summaries, entry.hits.length)
+    else entry.summaries.set(index, summaryOf(raw))
+    const kept = budgetEndOf(bytes, skipped, raw, text, lineBytes)
     for (const hit of hits) {
-      entry.hits.push({ line: index, inTruncatedTail: hit.end > kept })
+      entry.hits.push({ line: index, inTruncatedTail: hit.end > kept, ...(agent && { column: hit.start + 1 }) })
     }
     return hits.length === want
   }
@@ -617,23 +628,21 @@ export function createDeepSearch({
     return true
   }
 
+  const itemsOf = (entry, from, limit) => entry.hits.slice(from, Math.min(from + limit, TRUNCATED_AT)).map((hit, offset) => ({
+    index: from + offset + MIN_POSITIVE,
+    line: hit.line + entry.preceding + MIN_POSITIVE,
+    byte: entry.offsets[hit.line],
+    ...(agent && { column: hit.column }),
+    summary: entry.summaries.get(agent ? from + offset : hit.line),
+    inTruncatedTail: hit.inTruncatedTail,
+  }))
+
   const pageOf = (entry, pageIndex) => {
     const from = (pageIndex - MIN_POSITIVE) * SEARCH_PAGE_SIZE
-    // 可翻范围止于 TRUNCATED_AT:停下时的第 1001 条只用来告诉调用方「还有更多」,不出现在结果里
-    const items = entry.hits.slice(from, from + SEARCH_PAGE_SIZE).filter((hit, offset) => from + offset < TRUNCATED_AT)
     return {
       pageIndex,
       pageSize: SEARCH_PAGE_SIZE,
-      items: items.map((hit, offset) => ({
-        index: from + offset + MIN_POSITIVE,
-        // 行号是整份文件里的 1 基绝对行号。表内下标从 0 起、行号从 1 起,
-        // 窗口起点落在行中间时这一行是窗口之前那些行之后的第一行,不再额外加一
-        line: hit.line + entry.preceding + MIN_POSITIVE,
-        // byte 是命中所在行的行首字节位置:同一行里的多处命中给同一个值
-        byte: entry.offsets[hit.line],
-        summary: entry.summaries.get(hit.line),
-        inTruncatedTail: hit.inTruncatedTail,
-      })),
+      items: itemsOf(entry, from, SEARCH_PAGE_SIZE),
       // 「下一页」有没有东西:可翻范围固定为第 1 到第 1000 条(L648),
       // 所以第 10 页之后一律置灰,哪怕扫描时已经数到了第 1001 条
       hasNext: pageIndex * SEARCH_PAGE_SIZE < playableOf(entry),
@@ -670,8 +679,8 @@ export function createDeepSearch({
     const panel = panelKeyOf(panelId)
     // 同一面板对同一记录再次发起:先释放它原来的快照
     invalidateRun(runId, panel)
-    // 腾名额放在读文件之前:名额不够时淘汰最久未使用的那个,而不是先付一次建快照的代价
-    reserveSlot(panel)
+    // 共用名额只在发布时回收，避免零命中或失败时挤掉其他会话的快照。
+    if (!agent) reserveSlot(panel)
     // 发起票据:同一面板同一记录并发发起时只有最新的那次生效。
     // 票据是唯一对象身份,不是可复用的序号:释放、换代、记录删除之后同面板重搜会拿到一张新票据,
     // 旧任务回来时按引用比对必然不等,不会因为号被重置成同一个值而误认(ABA)
@@ -778,10 +787,9 @@ export function createDeepSearch({
   /**
    * 认快照并读它。
    *
-   * use(handle, entry) 在同一个句柄上做这次调用的全部读取,返回值原样交给调用方:
-   * 它跑在 resolve 的回调里,句柄不逸出,也就不会被并发释放提前关掉。
+   * 在同一窗口句柄上核验全部字节，按需截取上下文。核验后同步投影，不再读取文件。
    */
-  async function resolveSnapshot(snapshotId, panelId, use) {
+  async function resolveSnapshot(snapshotId, panelId, use, range) {
     if (isCorrupted()) return corrupted()
     const entry = entries.get(snapshotId)
     if (entry === undefined) {
@@ -826,25 +834,21 @@ export function createDeepSearch({
           retire(entry)
           return invalidCursor({ runSeq: record.runSeq })
         }
-        // 同 inode 的截短重写可能把长度补回甚至超过旧长度:按窗口内容摘要识别改写
-        if (entry.contentHash !== undefined) {
-          const currentHash = await contentHashOf(handle, entry.baseByte, entry.windowEnd)
-          if (currentHash === null) return unreadable()
-          if (currentHash !== entry.contentHash) {
-            retire(entry)
-            return invalidCursor({ runSeq: record.runSeq })
-          }
-        }
-        // 全部读取都在这一层里完成:同句柄适配器返回之后句柄就关了
-        return await use(handle, entry)
+        const sections = range ? contextSections(entry, range.first, range.last) : []
+        const failure = await verifyContent(handle, entry, sections)
+        if (failure) return failure
+        if (entries.get(snapshotId) !== entry) return staleResult(record, lookup, deletedOf)
+        entry.usedAt = nextUse()
+        return use(entry, sections)
       } catch (error) {
+        if (entries.get(snapshotId) !== entry) return staleResult(record, lookup, deletedOf)
         return unreadable(unreadableReasonOf(error))
       }
     })
   }
   /**
    * 翻页。page 不是正整数归 log/invalid-argument,超出可翻范围才是 bad-page。
-   * 只读快照里的命中表与行首偏移,不读文件内容。
+   * 校验文件后只使用已有的命中表与行首偏移，不重新匹配。
    *
    * 判序按 L660:参数 → 全局损坏/记录/未清空点 → 越界 → 快照失效 → 读文件。
    * 所以先要一个只查到「前置条件都通过」的阶段,再用页号判越界,最后才认失效。
@@ -868,10 +872,7 @@ export function createDeepSearch({
     if ((pageIndex - MIN_POSITIVE) * SEARCH_PAGE_SIZE >= playableOf(entry)) return searchRejected('bad-page')
     // 翻页的字节来自快照,但「文件还在、还是同一个文件、没被截短」仍要成立:
     // 否则翻到的行坐标已经指向不存在的内容。这一层与开上下文同一套
-    return resolveSnapshot(snapshotId, panelId, async (handle, current) => {
-      current.usedAt = nextUse()
-      return { ok: true, page: pageOf(current, pageIndex) }
-    })
+    return resolveSnapshot(snapshotId, panelId, current => ({ ok: true, page: pageOf(current, pageIndex) }))
   }
 
   /**
@@ -880,7 +881,7 @@ export function createDeepSearch({
    *
    * 判序同 page:参数 → 全局损坏/记录/未清空点 → 越界 → 快照失效 → 读文件。
    */
-  async function context(args) {
+  async function context(args, { radius = CONTEXT_RADIUS } = {}) {
     const extra = unknownKeyOf(args, CONTEXT_KEYS)
     if (extra !== null) return invalidArgument(extra)
     const { snapshotId, matchIndex, panelId } = args
@@ -897,50 +898,36 @@ export function createDeepSearch({
     // 命中序号只有前 1000 条可开上下文(L648)。序号越界与命中数越界都在这一步
     if (matchIndex > TRUNCATED_AT) return searchRejected('bad-match-index')
     if (matchIndex > playableOf(entry)) return searchRejected('bad-match-index')
-    // 读完与句柄同一段生命周期:读取整个放进 use,同句柄适配器在 use 返回后才关文件
-    return resolveSnapshot(snapshotId, panelId, async (handle, entry) => {
-      entry.usedAt = nextUse()
-      const hit = entry.hits[matchIndex - MIN_POSITIVE]
-      const loaded = await readContext(handle, entry, hit.line)
-      if (loaded.ok === false) return loaded
+    // 被回收的条目只保留越界判定需要的命中数，不能再访问命中表。
+    if (entry.state !== 'live') return invalidCursor({ runSeq: entry.runSeq })
+    const hit = entry.hits[matchIndex - MIN_POSITIVE]
+    const first = Math.max(0, hit.line - radius)
+    const last = Math.min(entry.offsetCount - MIN_POSITIVE, hit.line + radius)
+    return resolveSnapshot(snapshotId, panelId, (current, sections) => {
+      const lines = []
+      const truncated = []
+      for (const { originalStart, start, end, bodyEnd, bytes } of sections) {
+        const visible = bytes.subarray(0, Math.max(0, bodyEnd - start))
+        const { text, shownBytes } = decodeLine(visible, lineBytes)
+        const fullEnd = end === current.windowEnd ? current.lastBodyEnd ?? bodyEnd : bodyEnd
+        const totalBytes = fullEnd - originalStart
+        if (shownBytes < totalBytes) truncated.push({ lineIndex: lines.length, byteOffset: originalStart, shownBytes, totalBytes })
+        lines.push(text)
+      }
       return {
         ok: true,
-        runSeq: entry.runSeq,
+        runSeq: current.runSeq,
         matchIndex,
-        lines: loaded.lines,
-        matchLine: loaded.matchLine,
-        truncated: loaded.truncated,
+        ...(agent && { match: itemsOf(current, matchIndex - 1, 1)[0] }),
+        lines,
+        matchLine: hit.line - first,
+        truncated,
         // 只描述命中行:它在单页预算截掉的尾部里为真,那一刻 truncated 必有 lineIndex 等于 matchLine
         inTruncatedTail: hit.inTruncatedTail,
       }
-    })
+    }, { first, last })
   }
 
-  /**
-   * 取命中行前后各至多 20 行。行尾一律取发起那一刻的位置(下一个换行符或上界),
-   * 所以发起之后追加的字节不会被读进来。文件头尾以快照里实际存在的行为准。
-   */
-  async function readContext(handle, entry, hitIndex) {
-    const first = Math.max(0, hitIndex - CONTEXT_RADIUS)
-    // 表尾那一行没收尾时表里也有它的行首;表本身就是全部可读行
-    const last = Math.min(entry.offsetCount - MIN_POSITIVE, hitIndex + CONTEXT_RADIUS)
-    const lines = []
-    const truncated = []
-    for (let index = first; index <= last; index += 1) {
-      const section = await sectionOf(handle, entry, index)
-      if (section.ok === false) return section
-      const totalBytes = section.totalBytes
-      const { text: shown, shownBytes } = decodeLine(section.bytes, PAGE_BYTE_BUDGET)
-      // 截短的两种来源各自成立:单页预算(给出的比整行原文少)与保留窗口(整行不在窗口里开始,或没写完)。
-      // 只要不是整行原样给出就必须报截短,不能拿「给出的字节数等于给出的字节数」自证完整
-      const short = shownBytes < totalBytes
-      if (short) truncated.push({ lineIndex: lines.length, byteOffset: entry.offsets[index], shownBytes, totalBytes })
-      lines.push(shown)
-    }
-    return { ok: true, lines, truncated, matchLine: hitIndex - first }
-  }
-
-  // 释放:不读日志文件,所以不会返回 log/unreadable;快照不存在也当成功
   // 释放:不读日志文件,所以不会返回 log/unreadable;快照不存在也当成功。
   // 面板一律标准化到与 start/page/context 相同的默认桶(L662:跨面板各自持有、互不释放)。
   // 缺省头也归默认桶,所以缺头的调用释放不掉一个显式面板名下的快照——对它来说那快照等于不存在,照样幂等成功
@@ -970,6 +957,15 @@ export function createDeepSearch({
     page,
     context,
     release,
+    // 工具按偏移取任意一段，跨面板页边界也只核验一次文件。
+    range: ({ snapshotId, panelId, offset, limit }) => resolveSnapshot(snapshotId, panelId, entry => {
+      return { ok: true, runSeq: entry.runSeq, fileBytes: entry.fileBytes, windowStart: entry.preceding + 1,
+        totalMatches: entry.truncated ? null : entry.hits.length, items: itemsOf(entry, offset, limit) }
+    }),
+    owns: (snapshotId, runId, panelId) => {
+      const entry = entries.get(snapshotId)
+      return entry !== undefined && entry.runId === runId && entry.panel === panelKeyOf(panelId)
+    },
     noteRunSeq,
     invalidateRun,
     releasePanel,
@@ -993,9 +989,9 @@ export function createDeepSearch({
 }
 
 // 页预算按窗口内原文计；命中按从行首剥去 ANSI 后的码点计。只换算一个切口。
-const budgetEndOf = (bytes, skipped, raw, text) => {
-  if (bytes.length === raw.length && raw === text && isUtf8(bytes)) return skipped + PAGE_BYTE_BUDGET
-  const { shownBytes } = decodeLine(bytes.subarray(skipped), PAGE_BYTE_BUDGET)
+const budgetEndOf = (bytes, skipped, raw, text, lineBytes) => {
+  if (bytes.length === raw.length && raw === text && isUtf8(bytes)) return skipped + lineBytes
+  const { shownBytes } = decodeLine(bytes.subarray(skipped), lineBytes)
   const cut = skipped + shownBytes
   if (cut === bytes.length) return Infinity
   return plainPointsBefore(raw, decodeLine(bytes.subarray(0, cut)).text.length)

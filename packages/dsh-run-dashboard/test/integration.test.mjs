@@ -96,6 +96,7 @@ test('宿主工具从执行 Agent 的会话头解析已登记的工作区，不�
       { action: 'run.recover', id: 'r-x' },
       { action: 'run.recover', query: 'configId=api' },
       { action: 'log', id: 'r-x' },
+      { action: 'log.search', id: 'r-x', query: 'q=error' },
       { action: 'run.clear', id: 'r-x', query: 'confirm=true' },
       { action: 'run.abandon', id: 'r-x', query: 'confirm=true' },
     ]) {
@@ -151,6 +152,8 @@ test('宿主工具只能访问执行会话当前工作区，不能读取或操�
 
     const crossCalls = [
       { action: 'log', id: runId },
+      { action: 'log.search', id: runId, query: 'q=error' },
+      { action: 'log.search', id: runId, query: 'snapshotId=unknown&matchIndex=1' },
       { action: 'run.recover', id: runId },
       { action: 'stop', id: runId },
       { action: 'restart', id: runId },
@@ -169,6 +172,27 @@ test('宿主工具只能访问执行会话当前工作区，不能读取或操�
     assert.equal(stillThere.runs.some(run => run.runId === runId), true, '被拒绝的跨区操作不得改变对方记录')
     const stopped = await runTool.execute({ action: 'stop', id: runId }, execOf('s-2'))
     assert.equal(stopped.ok, true, JSON.stringify(stopped))
+  })
+})
+
+test('宿主工具：同工作区的根会话与子会话各用自己的搜索快照', async () => {
+  await withHarness(async ({ host, workspace }) => {
+    const tool = host.services.get('runner_run')
+    const root = { id: 's-1' }
+    const child = { id: 'sub', cwd: workspace, origin: 'subagent', parentSession: 's-1', delegationDepth: 1 }
+    const call = (args, header) => tool.execute(args, { agent: { session: { header } } })
+    const once = await call({ action: 'exec', data: { command: process.execPath, args: ['-e', 'console.log("ready")'] } }, root)
+    const search = (header, query) => call({ action: 'log.search', id: once.runId, query }, header)
+    const first = await search(root, 'q=ready')
+    assert.equal(first.totalMatches, 1, JSON.stringify(first))
+    const query = `snapshotId=${first.snapshotId}&matchIndex=1`
+    for (const caller of [child, { ...child, id: 'grandchild', parentSession: child.id, delegationDepth: 2 },
+      { ...child, id: 'orphan', parentSession: 'absent' }, { ...child, id: 'cycle', parentSession: 'cycle' }]) {
+      assert.equal((await search(caller, query)).code, 'log/invalid-cursor')
+      assert.equal((await search({ ...caller, cwd: dirname(workspace) }, 'q=ready')).code, 'workspace/unavailable')
+    }
+    assert.equal((await search(child, 'q=ready')).totalMatches, 1)
+    assert.deepEqual((await search(root, query)).lines, ['ready'])
   })
 })
 

@@ -115,12 +115,12 @@ export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, curr
      * 不传时行为不变(返回解析结果,句柄在函数内关闭)。
      * 串行是必须的:解析里有换代这种读-改-写,两个并发调用各看到一次「身份变了」就会连加两代。
      */
-    resolve(record, consume) {
+    resolve(record, consume, { countLines = true } = {}) {
       return windows.serialize(() => {
         // 排队期间可能已重跑。先查身份，再取同配置共享的路径，不能为旧编号重建窗口。
         const current = currentRecord ? currentRecord(record.runId) : record
         if (!current) return { clean: false, reason: 'run/not-found', detail: 'file-missing' }
-        return resolveOnce(current, consume)
+        return resolveOnce(current, consume, countLines)
       })
     },
 
@@ -138,7 +138,7 @@ export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, curr
   }
   let resolveChain = Promise.resolve()
 
-  async function resolveOnce(record, consume) {
+  async function resolveOnce(record, consume, countLines) {
     {
       const file = pathOf(record)
       // 临时窗口只在命令拉起时创建；排队期间可能已经手动清理。
@@ -178,7 +178,7 @@ export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, curr
           live.set(record.runId, next)
           await rebaseTo(next, stat.size, opened.handle)
           const total = Math.min(stat.size, next.writtenPosition())
-          const { totalLines } = await measureLog(opened.handle, total)
+          const totalLines = countLines ? (await measureLog(opened.handle, total)).totalLines : undefined
           // 换代通知要等落地:调用方紧接着就会按新代去建快照或重订阅
           await onReplace(record.runId, { oldSeq, newSeq: nextSeq, fileSize: stat.size, identity, reason: 'identity' })
           return await handOff({
@@ -238,7 +238,7 @@ export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, curr
           }
         }
         const total = Math.min(stat.size, window.writtenPosition())
-        const { totalLines } = await measureLog(opened.handle, total)
+        const totalLines = countLines ? (await measureLog(opened.handle, total)).totalLines : undefined
         if (shrink !== null) onShrink(record.runId, shrink)
         // 空窗口的起点就是写入位置;窗口非空时起点截到本次读取的上界之内
         const windowStartByte = window.isEmpty() ? total : Math.min(window.range().startByte, total)

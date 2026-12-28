@@ -68,6 +68,7 @@ import {
 } from './settings.mjs'
 import { createFrameHub, createFrameSource } from './frames.mjs'
 import { createLogWindows } from './log-windows.mjs'
+import { createAgentLogSearch } from './agent-log-search.mjs'
 import { WINDOW_BYTES } from './frame-buffer.mjs'
 import { EventEmitter } from 'node:events'
 import { mkdir, rm, stat } from 'node:fs/promises'
@@ -441,6 +442,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       store.update(runId, { runSeq: nextSeq })
       // 深搜快照按代次失效:换代之后旧快照的坐标不再属于这一代
       deepSearch?.noteRunSeq?.(runId, nextSeq)
+      agentSearch.noteRunSeq(runId, nextSeq)
       frames?.noteReplace?.(runId, { ...info, newSeq: nextSeq, oldSeq: current.runSeq, fileSize: info.fileSize })
       changed(runId)
       return store.persist().catch(() => {})
@@ -503,7 +505,8 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     if (typeof consume === 'function') {
       // 交给 logWindows 在它自己打开的句柄上跑完,close 由它的 finally 负责。
       // 这里不给任何路径信息 —— 回调只能通过 handle 读这一次 resolve 认定的那个文件
-      return await logWindows.resolve(record, consume)
+      // 深搜自行扫描并冻结行号，不为每次翻页再统计一次全文件行数。
+      return await logWindows.resolve(record, consume, { countLines: false })
     }
     const resolved = await logWindows.resolve(record)
     // resolve 期间可能换代(清空点、外部替换):必须按**当下**的记录取窗口,
@@ -774,6 +777,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
   // 消失原因记一笔:之后对同一个 runId 的读取要分得清「被清理」与「被删除」。
   // 消失即回收日志归属冻结,复用到别的目标时重新按新目标判
   function gone(runId, reason, extra) {
+    agentSearch.invalidateRun(runId)
     removedReasons.set(runId, reason)
     while (removedReasons.size > REMOVED_REASONS_MAX) removedReasons.delete(removedReasons.keys().next().value)
     publishEnd(runId, reason, extra)
@@ -787,6 +791,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
 
   // 被 run.clear 清理的记录读取返回 log/deleted;因取消、中断、宿主重启被删除的返回 run/not-found
   const removedAsCleared = (runId) => removedReasons.get(runId) === 'cleared'
+  const agentSearch = createAgentLogSearch({ lookup: logRecords.byRunId, limitBytes: capacityOf, windowOfResolved, deletedOf: removedAsCleared })
 
   // 记录状态变化之后的统一收尾:发状态帧 + 重试上一次失败的落盘。
   // 拉起之后的落盘失败不回滚进程,所以这里不看结果,只留一次机会让它追上
@@ -816,6 +821,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     if (!next) return null
     frames.clearPoint(runId, next.runSeq, file)
     deepSearch?.noteRunSeq?.(runId, next.runSeq)
+    agentSearch.noteRunSeq(runId, next.runSeq)
     return next
   }
 
@@ -3171,7 +3177,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       return editor.recheck({ workspace, base })
     },
 
-    // ---- 深度搜索(第 7 节):面板前端与服务端之间的四个调用,不是 Agent 动作 ----
+    // 面板专用快照；Agent 的 log.search 独立持有快照。
     searchRunId: snapshotId => deepSearch?.runIdOf?.(snapshotId),
     startDeepSearch(args) {
       if (deepSearch === undefined) return errorResult(ERR.INTERNAL, { reason: 'deep-search-unavailable' })
@@ -3410,6 +3416,21 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
             return errorResult(result.code, { state: result.state, reason: result.reason, ...(result.reason === 'project-unavailable' ? { detail: result.detail } : {}) })
           }
           return result
+        }
+        case 'log.search': {
+          const workspace = workspaceOf()
+          if (!workspace || !context.sessionId) return workspaceError()
+          const check = () => {
+            const record = logRecords.byRunId(args.runId)
+            if (store.isCorrupted() && !record?.ephemeral) return errorResult(ERR.STORE_CORRUPTED, { store: 'runs' })
+            if (!record) return errorResult(removedAsCleared(args.runId) ? 'log/deleted' : ERR.RUN_NOT_FOUND)
+            if (record.workspace !== workspace) return errorResult(ERR.WORKSPACE_UNAVAILABLE, { reason: 'workspace-mismatch' })
+            return null
+          }
+          const denied = check()
+          if (denied) return denied
+          const result = await agentSearch.search(args, context)
+          return check() ?? result
         }
         case 'log': {
           if (workspaceScoped) {

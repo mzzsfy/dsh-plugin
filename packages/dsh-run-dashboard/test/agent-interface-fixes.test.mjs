@@ -95,7 +95,7 @@ test('缺陷1:两个工具分别列出封闭动作、参数和示例，工具外
   const fx = await makeFixture()
   try {
     for (const [tool, expected] of [
-      [fx.run, ['help', 'scan', 'list', 'run.recover', 'start', 'log', 'stop', 'restart', 'exec', 'sdks', 'environments', 'run.clear', 'run.abandon']],
+      [fx.run, ['help', 'scan', 'list', 'run.recover', 'start', 'log', 'log.search', 'stop', 'restart', 'exec', 'sdks', 'environments', 'run.clear', 'run.abandon']],
       [fx.config, ['help', 'scan', 'sdks', 'environments', 'config.save', 'config.delete', 'config.duplicate', 'config.plan', 'config.reinit']],
     ]) {
       const help = await tool.execute({ action: 'help' })

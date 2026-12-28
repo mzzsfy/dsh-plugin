@@ -219,8 +219,8 @@ SSH 的标准 Node 安装和 Python `requirements.txt` 方案在目标私有目�
 | `runner_config` | 配置:扫描分段、查看 SDK 与环境、保存/删除/复制配置、查看运行文件和请求重新初始化 | `action` `id` `query` `data` |
 
 - 两个工具都只有 `action` 必填,顶层参数不超过 7 个;两个工具字段不要求对齐.
-- `id` 是主目标 id(非空字符串):`start` 填配置 id,`stop`/`restart`/`log`/`run.clear`/`run.abandon`
-  填运行记录 id，其中 `stop`、`log`、`run.clear` 也接受 `exec` 的临时 `runId`。`run.recover` 传原 `runId`（含临时编号），或省略 `id` 改传 `query="configId=<持久配置ID>"`。`config.delete`/`config.duplicate`/`config.plan`/`config.reinit` 填配置 id；其他动作不接受 `id`。
+- `id` 是主目标 id(非空字符串):`start` 填配置 id,`stop`/`restart`/`log`/`log.search`/`run.clear`/`run.abandon`
+  填运行记录 id，其中 `stop`、`log`、`log.search`、`run.clear` 也接受 `exec` 的临时 `runId`。`run.recover` 传原 `runId`（含临时编号），或省略 `id` 改传 `query="configId=<持久配置ID>"`。`config.delete`/`config.duplicate`/`config.plan`/`config.reinit` 填配置 id；其他动作不接受 `id`。
 - `query` 是 URL 查询串(`URLSearchParams` 解析,`key=value&key2=value2`),只允许动作白名单字段:
   未知字段、重复字段和格式错误都会被拒绝。清理确认由业务层检查，只有 `confirm=true` 生效。
 - `runner_run` 的 `data` 只用于 `exec`：对象中必填非空 `command`，可选 `args` 字符串数组、`options.cwd`、`options.env` 和正整数 `timeoutMs`。命令在本机执行，默认目录为当前工作区；`options.cwd` 可用相对或绝对路径，不是文件系统沙箱。临时任务登记只用内存，不读取配置取号、不读写工作区文件、不写持久运行历史。命令自身仍可读写文件。
@@ -233,9 +233,9 @@ SSH 的标准 Node 安装和 Python `requirements.txt` 方案在目标私有目�
   `target`、`options`、`configuration`、`url` 等旧顶层字段.
 - **分层帮助**：`{"action":"help"}` 默认展示使用模式、调用示例和动作索引。`runner_run` 传 `{"action":"help","query":"target=log"}` 只查日志，`runner_config` 传 `{"action":"help","query":"target=config.save"}` 查看配置字段、局部更新和远程编译钩子。任一工具传 `{"action":"help","query":"target=all"}` 展开本工具完整手册。结构化结果中，默认和 `target=all` 都保留全部 `actions` 并给出 `modes`；单项仅返回选中动作。
 - **工作区隔离**:工具只能操作执行会话当前工作区,不接受显式 `workspace` 或 URL 目标地址参数.
-  `list` 只返回当前工作区的记录,且只探测该工作区的未确认记录;`stop`、`restart`、`log`、`run.recover`、`run.clear`、
+  `list` 只返回当前工作区的记录,且只探测该工作区的未确认记录;`stop`、`restart`、`log`、`log.search`、`run.recover`、`run.clear`、
   `run.abandon` 遇到属于其他工作区的 `runId` 时返回 `workspace/unavailable` + `workspace-mismatch` 且不改变记录.
-  无工作区时 `list`、`scan`、`start`、`exec`、`stop`、`restart`、`log`、`run.recover`、`run.clear`、`run.abandon` 与配置动作都返回
+  无工作区时 `list`、`scan`、`start`、`exec`、`stop`、`restart`、`log`、`log.search`、`run.recover`、`run.clear`、`run.abandon` 与配置动作都返回
   `workspace/unavailable`;`help`、`sdks`、`environments` 不依赖工作区.
 - **长期或常驻任务**优先用 `runner_run` 管理，不要用 shell 工具的 `run_in_background` 后台运行参数代替。先查已有配置，避免重复创建或重复启动。`start` 成功表示已受理，是否就绪还要结合 `list` 状态和 `log` 输出判断。
 - **exec 边界**：标准输出和错误输出各自保留末尾，截断时标记 `stdoutTruncated` 或 `stderrTruncated`。超时后请求终止托管范围并等待确认，成功返回 `timedOut:true`。范围未清空或退出与输出收尾未确认时，返回 `ok:false`、`code=internal`、`reason=stop-unconfirmed` 或 `exit-unconfirmed`，保留临时 `runId` 和已收集输出。先用 `run.recover` 复查，确需再次请求终止才用 `stop`，不要直接清理日志。
@@ -258,6 +258,11 @@ runner_config {"action":"scan","query":"part=configs"}
 已有实例：用原 runId 查日志。续读时用上次返回的 nextByte 和 runSeq 替换示例数字。
 runner_run {"action":"log","id":"<runId>"}
 runner_run {"action":"log","id":"<runId>","query":"afterByte=1024&runSeq=2"}
+
+搜索原任务日志：第一条搜短语 build failed。要续页时直接用返回的非空 nextQuery；要看上下文时填 snapshotId 和所选项的 index。
+runner_run {"action":"log.search","id":"<runId>","query":"q=build+failed&limit=5"}
+runner_run {"action":"log.search","id":"<runId>","query":"<nextQuery>"}
+runner_run {"action":"log.search","id":"<runId>","query":"snapshotId=<snapshotId>&matchIndex=1&context=3"}
 
 丢失状态：下面两种方式只选一种；第二种仅在忘记编号、要找当前记录时用。
 runner_run {"action":"run.recover","id":"<runId>"}
@@ -290,6 +295,7 @@ runner_run {"action":"exec","data":{"command":"npm","args":["test"]}}
 | `stop` | `id`=运行记录 id 或临时 `runId`；普通运行可传 `query` 为 `force=true`。临时任务可重试终止，`outcome=stopUnconfirmedLive` 不代表已经停止 |
 | `restart` | `id`=正在运行的旧编号。受理返回 `previousRunId`（旧）和 `runId`（新）；旧实例确认退出后才切换。用 `list` 等待新编号出现，再无游标打开 `log`。停止未确认时检查旧编号，不要重复启动 |
 | `log` | `id`=运行记录 id 或临时 `runId`；首次不带游标，取返回的 `runSeq`。后续跟读用 `afterByte`，向前翻页用 `beforeLine`，二者互斥，使用任一游标均须带当前 `runSeq`；缺失或过期返回 `log/invalid-cursor`，重新无游标打开。可选 `limitLines` |
+| `log.search` | `id`=原 `runId`，包括临时任务。首次传 `q`，续查传 `snapshotId`；用 `help` 的 `target=log.search` 查示例。见下方「按内容查日志」 |
 | `scan` | 无参为 `summary`；有 `q` 时默认 `configs`。`configs` 支持 `q`、`group`、`lang`、`limit`、`offset`；`suggestions` 支持 `lang`、`limit`、`offset`；`groups`/`unowned` 支持 `limit`、`offset`。`suggestions` 是项目建议，不是已保存配置，`lang` 按建议 `kind` 匹配。 |
 | `sdks` | `query`:可选 `type`、`source`、`available`(true/false)、`limit`(默认 20)、`offset`;返回分页字段. |
 | `environments` | `query.section` 默认 `summary`;可选 `wsl`/`docker`/`remote`;只有 `remote` 接受 `limit`/`offset`(默认 20). 概览不探测远端,不返回全量列表. |
@@ -312,7 +318,16 @@ runner_run {"action":"exec","data":{"command":"npm","args":["test"]}}
 
 工作区由工具从当前会话自动获取,不接受显式 `workspace` 或 URL 目标地址参数;工具的记录与资源范围限于当前工作区,`exec`/配置的 `options.cwd` 可指定工作区外的工作目录(不构成文件系统沙箱).
 参数或工作区校验未通过时不创建新的运行标识与日志。`exec` 在启动前预建临时日志，启动失败时尝试回收；已登记任务的日志删除失败会保留行供重试。超时或取消后终止未确认的任务继续跟踪，收到迟到的退出和收尾确认后才允许清理。临时任务不进入持久运行历史，只有当前工作区处于 `stop-unconfirmed-live` 的临时任务进入 `list`；查运行中的临时任务用 `scan` 的 `part=configs`。临时任务不能拖动、编辑或重新启动；临时分组折叠仅本地生效。
-`log` 不接受 `pattern` 参数:按内容搜索走面板的搜索条与深度搜索,不是 Agent 动作。
+
+### 按内容查日志
+
+`log` 用于读尾页、前翻和跟随；按内容查用 `log.search`，不向 `log` 传 `pattern`。两者都用原 `runId`。若只知道持久配置 ID，先用 `list` 或 `run.recover` 找回编号。新任务排队、尚未清空旧输出时，命中不代表本轮已经就绪。
+
+- **搜索**：`q` 是单行字面量，最长 1024 个 UTF-16 单元。与配置搜索不同，空格不分词，不执行正则。`+` 表示空格；字面 `+`、`&`、`%` 写作 `%2B`、`%26`、`%25`。默认忽略大小写和 ANSI 颜色，`caseSensitive=true` 区分大小写，`wholeWord=true` 要求两侧都不是 ASCII 字母、数字或下划线。
+- **范围和位置**：从保留窗口首行 `windowStart` 的真实行首搜到 `fileBytes`（发起时文件长度与已写位置的较小值），不只搜最后一页。`items` 中 `index` 是命中序号，`line` 是文件绝对行号，`column` 是去色后按 Unicode 码点计的列，三者都从 1 起。`byte` 是从 0 起的行首字节偏移，`summary` 显示命中附近的片段。同一行多处分别计数。`totalMatches=0` 时 `snapshotId=null`；`totalMatches=null` 表示超过 `truncatedAt`，只能查看前 1000 处，请缩小范围。
+- **续页**：首次和续页都可用 `limit`（默认 20，范围 1–100）。把非空 `nextQuery` 原样传入 `query`，或传 `snapshotId=<snapshotId>&offset=20` 跳过前 20 处。`nextQuery=null` 时不再续页。续查不重复传搜索词或匹配选项。
+- **上下文**：传 `snapshotId=<snapshotId>&matchIndex=1`，其中 `matchIndex` 取 `items[].index`，不是行号。`context` 指前后各几行（默认 3，范围 0–20）。`firstLine` 和 `matchLine` 是绝对行号，`lines` 按顺序给出文本。每行最多显示 2 KiB，`truncated[].lineIndex` 是 `lines` 的从零开始的下标。命中落在截短尾部时，列表的 `items[].inTruncatedTail` 和上下文的 `match.inTruncatedTail` 为真，可读 `match.summary`。窗口裁去行首也会标记 `truncated`，不等于命中在尾部。
+- **快照**：同一会话、工作区和运行编号才能续查。新输出不进入旧快照；用 `q` 重搜可刷新，同一会话对该编号的旧快照随之失效。Agent 共用 4 个快照名额，满时淘汰最久未用项，和面板互不占用。可用 `snapshotId=<snapshotId>&release=true` 只释放快照，不删除日志。换代、快照失效或 `log/invalid-cursor` 时核对编号并重搜；`snapshot-limit` 时改用 `log` 分段读取。`not-cleared` 表示尚无可搜日志，`log/deleted` 表示记录已清理。
 
 ## HTTP 路由
 

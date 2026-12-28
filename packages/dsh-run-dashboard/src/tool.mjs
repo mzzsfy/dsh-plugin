@@ -2,6 +2,8 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
 import { AI_ONCE_GROUP } from './lib/agent-tasks.mjs'
+import { DEFAULT_CONTEXT, MAX_SEARCH_UNITS } from './lib/agent-log-search.mjs'
+import { CONTEXT_RADIUS, TRUNCATED_AT } from './lib/deep-search.mjs'
 import {
   ARG_ERROR, CONFIG_GROUP_RULE, DEFAULT_GROUP_RULE, LOG_MINIMUM, UPDATE_GROUP_RULE, validateLogArgs,
 } from './lib/toolface.mjs'
@@ -18,7 +20,7 @@ export const DATA_PARAM = 'data'
 // 两个注入工具按动作类别分工:运行程序与配置不混在同一张动作表里。
 // query 只放 URL 查询串，命令和配置对象走 data。
 export const RUN_TOOL_ACTIONS = Object.freeze([
-  'help', 'scan', 'list', 'run.recover', 'start', 'log', 'stop', 'restart', 'exec', 'sdks', 'environments', 'run.clear', 'run.abandon',
+  'help', 'scan', 'list', 'run.recover', 'start', 'log', 'log.search', 'stop', 'restart', 'exec', 'sdks', 'environments', 'run.clear', 'run.abandon',
 ])
 export const CONFIG_TOOL_ACTIONS = Object.freeze([
   'help', 'scan', 'sdks', 'environments', 'config.save', 'config.delete', 'config.duplicate', 'config.plan', 'config.reinit',
@@ -64,6 +66,12 @@ export function projectAgentLog(result) {
 }
 
 function followUp(args, result) {
+  if (args?.action === 'log.search') {
+    if (result.code === 'log/invalid-cursor') return '快照失效或不属于本次调用。核对原 runId，在同一会话用 q 重新搜索。'
+    if (result.reason === 'not-cleared') return '当前记录尚无可搜索的日志，稍后用原 runId 重试。'
+    if (result.reason === 'bad-match-index') return 'matchIndex 请用搜索结果 items[].index，不是行号。'
+    if (result.reason === 'snapshot-limit') return '快照超出容量，改用 log 分段读取。'
+  }
   if (args?.action === 'start' && result.code === 'run/conflict' && result.runId) {
     const action = isUnconfirmed(result.state) ? 'run.recover' : 'log'
     return `已有实例，勿重复启动：${TOOL_NAME} action=${action}，id=${JSON.stringify(result.runId)}。`
@@ -146,6 +154,17 @@ const RUN_QUERY_FIELDS = Object.freeze({
   stop: Object.freeze({ force: FORCE_FIELD }),
   restart: EMPTY_QUERY_FIELDS,
   log: LOG_QUERY_FIELDS,
+  'log.search': Object.freeze({
+    q: FIELD('q', 'string', `首次必填，单行字面量（最多 ${MAX_SEARCH_UNITS} 个 UTF-16 单元），不分词、不用正则。空格可用 +，字面 +、&、% 分别用 %2B、%26、%25。`),
+    caseSensitive: FIELD('caseSensitive', 'boolean', '仅首次：区分大小写，默认 false。', { default: false }),
+    wholeWord: FIELD('wholeWord', 'boolean', '仅首次：整词匹配，词字符为 ASCII 字母、数字、下划线，默认 false。', { default: false }),
+    limit: LIMIT_FIELD,
+    snapshotId: FIELD('snapshotId', 'string', '续页、看上下文或释放时必填，三者选一。不能再传 q 或匹配选项。'),
+    offset: FIELD('offset', 'integer', '快照内跳过的命中数，默认 0；可带 limit。', { min: 0, max: TRUNCATED_AT - 1 }),
+    matchIndex: FIELD('matchIndex', 'integer', '取 items[].index 看该处上下文，从 1 开始。', { min: 1, max: TRUNCATED_AT }),
+    context: FIELD('context', 'integer', `仅随 matchIndex：前后各取几行，0 到 ${CONTEXT_RADIUS}，默认 ${DEFAULT_CONTEXT}。`, { min: 0, max: CONTEXT_RADIUS, default: DEFAULT_CONTEXT }),
+    release: FIELD('release', 'boolean', '仅传 snapshotId 和 release=true 释放快照，不清日志。'),
+  }),
   'run.recover': Object.freeze({
     configId: FIELD('configId', 'string', '忘记 runId 时，按当前工作区的持久配置 ID 精确找回当前记录；与 id 二选一。'),
   }),
@@ -166,7 +185,7 @@ const CONFIG_QUERY_FIELDS = Object.freeze({
   'config.duplicate': Object.freeze({ expectedRevision: EXPECTED_REVISION_FIELD }),
 })
 
-const RUN_ID_ACTIONS = new Set(['start', 'stop', 'restart', 'log', 'run.recover', 'run.clear', 'run.abandon'])
+const RUN_ID_ACTIONS = new Set(['start', 'stop', 'restart', 'log', 'log.search', 'run.recover', 'run.clear', 'run.abandon'])
 const CONFIG_ID_ACTIONS = new Set(['config.delete', 'config.duplicate', 'config.plan', 'config.reinit'])
 const CONFIG_DATA_ACTIONS = new Set(['config.save', 'config.duplicate'])
 const RUN_DATA_ACTIONS = new Set(['exec'])
@@ -187,7 +206,7 @@ function domainError(code, parameter, message) {
 
 function queryCode(tool, action) {
   if (tool === 'config') return ARG_ERROR.CONFIG_INVALID
-  return action === 'log' ? ARG_ERROR.LOG_INVALID_ARGUMENT : ARG_ERROR.RUN_INVALID
+  return action === 'log' || action === 'log.search' ? ARG_ERROR.LOG_INVALID_ARGUMENT : ARG_ERROR.RUN_INVALID
 }
 
 function queryFieldTable(tool, action) {
@@ -310,6 +329,8 @@ function presenceArgs(values, keys) {
 
 function argumentHint(tool, action, args, invalid) {
   const { parameter } = invalid
+  if (action === 'log.search') return 'id 填原 runId，首次传 query="q=error"，续页直接用返回的 nextQuery。用 help 的 target=log.search 查示例。'
+  if (action === 'log' && ['q', 'pattern'].includes(parameter)) return '按内容查找请改用 log.search，id 填 runId，query="q=error"。'
   if (action === 'run.recover') return '传 id=runId；忘记编号时改传 query="configId=<configId>"，两者不能并用。'
   if (action === 'help' && parameter === 'target') {
     const targets = new URLSearchParams(args.query?.trim()).getAll('target')
@@ -327,6 +348,23 @@ function argumentHint(tool, action, args, invalid) {
   }
   if (action === 'log' && ['beforeLine', 'afterByte', 'runSeq'].includes(parameter)) return LOG_CURSOR_RULE + '。'
   return `查看参数和示例：${JSON.stringify({ action: 'help', query: `target=${action}` })}`
+}
+
+function searchCall(runId, values) {
+  const fail = (key, message) => ({ invalid: domainError(ARG_ERROR.LOG_INVALID_ARGUMENT, key, message) })
+  if (values.has('q') === values.has('snapshotId')) return fail('q', 'q 和 snapshotId 必须且只能选一个')
+  if (values.get('release') === false) return fail('release', '释放快照只接受 true')
+  const allowed = values.has('q') ? ['q', 'caseSensitive', 'wholeWord', 'limit']
+    : values.has('release') ? ['snapshotId', 'release']
+      : values.has('matchIndex') ? ['snapshotId', 'matchIndex', 'context'] : ['snapshotId', 'offset', 'limit']
+  for (const key of values.keys()) {
+    if (!allowed.includes(key)) return fail(key, `${key} 不能用于当前搜索方式`)
+  }
+  if (values.get('q')?.includes('\n')) return fail('q', '搜索词不能跨行')
+  if (values.get('q')?.length > MAX_SEARCH_UNITS) return fail('q', `搜索词最多 ${MAX_SEARCH_UNITS} 个 UTF-16 单元`)
+  const call = { runId, ...Object.fromEntries(values) }
+  if (allowed.includes('limit')) call.limit ??= AGENT_PAGE_DEFAULT
+  return { call }
 }
 
 function normalizeActionCall(tool, action, args) {
@@ -370,6 +408,7 @@ function normalizeActionCall(tool, action, args) {
     return { call: { configId: args.id, ...Object.fromEntries(values) } }
   }
   if (action === 'exec') return { call: { configuration: args.data } }
+  if (action === 'log.search') return searchCall(args.id, values)
   if (RUN_ID_ACTIONS.has(action)) {
     const call = { runId: args.id, ...Object.fromEntries(values) }
     if (action === 'log') {
@@ -420,7 +459,7 @@ function normalizeActionCall(tool, action, args) {
 const LOG_CURSOR_RULE = 'afterByte 与 beforeLine 互斥，使用任一游标必须带当前运行的 runSeq'
 const QUERY_FORMAT = 'URLSearchParams 查询串 key=value&key2=value2，不重复字段。'
 const SEARCH_QUERY = 'scan 用 q=web+dev，多词同时匹配；未命中去掉筛选查 part=configs，nextOffset 作 offset 续页。'
-const QUERY_DESCRIPTION_RUN = `${QUERY_FORMAT}${SEARCH_QUERY}list 用 configId=…；log 用 limitLines=50，${LOG_CURSOR_RULE}。stop 可用 force=true；清理或放弃须确认后传 confirm=true。`
+const QUERY_DESCRIPTION_RUN = `${QUERY_FORMAT}${SEARCH_QUERY}list 用 configId=…；log 用 limitLines=50，${LOG_CURSOR_RULE}。log.search 用 q=error 搜内容，nextQuery 续页。stop 可用 force=true；清理或放弃须确认后传 confirm=true。`
 const QUERY_DESCRIPTION_CONFIG = `${QUERY_FORMAT}${SEARCH_QUERY}保存、复制、删除可用 expectedRevision=版本号，取自 scan 的 revision。`
 
 const EXEC_RULE = `exec 不保存配置、不产生持久运行记录；宿主重启清除 ${AI_ONCE_GROUP} 临时任务及日志文件。exec 成功返回临时 runId：log（id=runId）读日志，确需终止才用 stop，确认结束后 run.clear（id=runId，query=confirm=true）清理。`
@@ -510,6 +549,7 @@ const RECOVER_BY_CONFIG = { action: 'run.recover', query: 'configId=<configId>' 
 const STOP = { action: 'stop', id: '<runId>' }
 const DUPLICATE = { action: 'config.duplicate', id: '<configId>', data: { label: 'copy' }, query: 'expectedRevision=2' }
 const LOG = { action: 'log', id: '<runId>', query: 'limitLines=100' }
+const SEARCH_LOG = { action: 'log.search', id: '<runId>', query: 'q=error' }
 const REMOTE = { action: 'environments', query: 'section=remote&limit=20' }
 const SAVE_SYNC = { action: 'config.save', data: {
   label: '同步 API', sdkProfileId: 'rsync',
@@ -595,12 +635,21 @@ const ACTION_DOCS = Object.freeze({
     log: {
       errors: ['run/not-found', 'log/invalid-cursor', 'log/invalid-argument', 'log/unreadable', 'log/deleted', 'store/corrupted'],
       id: { required: true, description: '运行记录 id 或 exec 返回的临时 runId（非空字符串）。' },
-      description: `首次读取不带游标。续读时在 query 中用 nextByte 作为 afterByte，向上翻页用 firstLine 作为 beforeLine；${LOG_CURSOR_RULE}。遇到 log/invalid-cursor 时重新无游标读取。`,
+      description: `首次读取不带游标。续读时在 query 中用 nextByte 作为 afterByte，向上翻页用 firstLine 作为 beforeLine；${LOG_CURSOR_RULE}。遇到 log/invalid-cursor 时重新无游标读取。按内容查用 log.search。`,
       examples: [
         LOG,
         { action: 'log', id: '<runId>', query: 'afterByte=1024&runSeq=2' },
         { action: 'log', id: '<runId>', query: 'beforeLine=101&runSeq=2' },
       ],
+    },
+    'log.search': {
+      errors: ['run/not-found', 'workspace/unavailable', 'log/invalid-argument', 'log/invalid-cursor', 'log/search-rejected', 'log/unreadable', 'log/deleted', 'store/corrupted'],
+      id: { required: true, description: '原 runId（含 exec 临时编号）；续查必须在同一会话沿用此编号。' },
+      description: `搜索日志保留窗口（从 windowStart 行起），不只查尾页。排队时可能命中上一轮输出，不代表本轮已就绪。忽略颜色，按出现次数计。items 给绝对行 line、列 column（去色后按码点）、命中序号 index，均从 1 起；byte 是行首字节。totalMatches=null 表示超过 ${TRUNCATED_AT} 处。把非空 nextQuery 原样传给 query 续页，或用 snapshotId 和 matchIndex 看上下文。长行截短时看 match.summary。追加不进入旧快照；要看新输出或快照失效时用 q 重搜，同会话同一运行的新搜索替换旧快照。`,
+      examples: [SEARCH_LOG, { ...SEARCH_LOG, query: 'q=build+failed&caseSensitive=true&limit=5' },
+        { ...SEARCH_LOG, query: 'snapshotId=<snapshotId>&offset=5&limit=5' },
+        { ...SEARCH_LOG, query: 'snapshotId=<snapshotId>&matchIndex=1&context=3' },
+        { ...SEARCH_LOG, query: 'snapshotId=<snapshotId>&release=true' }],
     },
     'run.recover': {
       errors: ['run/invalid', 'run/not-found', 'workspace/unavailable', 'store/corrupted', 'internal'],
@@ -708,6 +757,7 @@ const reuseModes = step => [
 const MODES = {
   run: [
     ...reuseModes(runStep),
+    { title: '按内容查原任务日志，非空 nextQuery 直接作 query 续页。看命中附近用 help 的 target=log.search。', steps: [runStep(SEARCH_LOG)] },
     { title: '按配置查当前记录，不限定 running，避免漏掉排队、停止中和失联的任务。', steps: [runStep(FIND_RUN)] },
     { title: '本机一次性执行：等待结束，检查 exitCode、timedOut 和输出。', steps: [runStep(EXEC_ONCE)] },
     NEW_SERVICE,
@@ -738,7 +788,7 @@ function renderHelp(help, detailed) {
     for (const { action, description, parameters, examples, errors } of help.actions) {
       lines.push('', `${action} — ${description}`)
       if (parameters.id) lines.push(`id（${parameters.id.required ? '必填' : '可选'}）：${parameters.id.description}`)
-      if (parameters.query.fields.length) lines.push(`query：${QUERY_FORMAT}`)
+      if (parameters.query.fields.length) lines.push(parameters.query.required ? `query（必填）：${parameters.query.description}` : `query：${QUERY_FORMAT}`)
       if (parameters.data) lines.push(`data：${parameters.data.description}`)
       for (const name of ['query', 'data']) {
         for (const field of parameters[name]?.fields ?? []) {
@@ -778,7 +828,9 @@ function helpResult(tool, target) {
       const parameters = {
         action: { type: 'string', required: true, description: `取值: ${action}` },
         id: doc?.id === undefined ? null : { type: 'string', required: doc.id.required === true, description: doc.id.description },
-        query: { type: 'string', required: false, description: 'URL 查询串（key=value&key2=value2）；只允许 fields 列出的字段，未知字段与重复字段会被拒绝。', fields: queryFields },
+        query: { type: 'string', required: action === 'log.search', fields: queryFields,
+          description: action === 'log.search' ? `${QUERY_FORMAT}首次用 q，续查用 snapshotId，二选一。`
+            : 'URL 查询串（key=value&key2=value2）；只允许 fields 列出的字段，未知字段与重复字段会被拒绝。' },
       }
       if (tool === 'config' || doc?.data !== undefined) {
         const dataDoc = doc?.data

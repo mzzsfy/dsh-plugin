@@ -212,12 +212,14 @@ export async function apply(ctx, options = {}) {
       const service = await ensureService()
       // ToolRunContext 的会话属于执行 Agent；只解析该会话在宿主登记的工作区。
       const header = toolContext?.agent?.session?.header
+      const sessionId = typeof header?.id === 'string' ? header.id : null
       const resolved = await workspaceResolver.resolve({
-        sessionId: typeof header?.id === 'string' ? header.id : null,
+        sessionId,
         cwd: typeof header?.cwd === 'string' ? header.cwd : null,
       })
       if (!canSpawn()) return subprocessUnavailable()
       return service.runAction(action, args, {
+        sessionId,
         workspace: resolved.ok === true ? resolved.workspace : null,
         workspaceReason: resolved.ok === true ? null : resolved.detail ?? null,
         workspaceScoped: true,
