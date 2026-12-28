@@ -100,11 +100,42 @@ function fixture({ money = false, costDisplay = true, currency = '¥', lang = 'z
   return { hover, select, rows, tree: () => tree, tip: () => text(tipBody()), selectRpm, selectRpmWithCtrl, update: changes => { Object.assign(props, changes); render() } }
 }
 
-test('Given 金额视图 When 悬浮 Then 总计和各模型展示估算费用，其他明细按费用排序', () => {
+test('Given 金额视图 When 悬浮 Then 总计、模型与其他子项均按费用降序', () => {
   const f = fixture({ money: true }); f.hover()
-  assert.deepEqual(f.rows().slice(0, 5), ['估算费用: ≈ ¥12.00', 'p/a: ≈ ¥2.00', 'p/b: ≈ ¥9.00', '其他: ≈ ¥1.00', 'p/c: ≈ ¥0.75'])
-  assert.ok(f.rows().includes('p/d: ≈ ¥0.25'))
+  assert.deepEqual(f.rows().slice(0, 6), ['估算费用: ≈ ¥12.00', 'p/b: ≈ ¥9.00', 'p/a: ≈ ¥2.00', '其他: ≈ ¥1.00', 'p/c: ≈ ¥0.75', 'p/d: ≈ ¥0.25'])
   assert.doesNotMatch(f.tip(), /16,000|9,000|6,000/)
+})
+
+test('Given Token 视图 When 悬浮 Then 模型按 Token 降序且其他子项按 Token 降序紧随其他行', () => {
+  const f = fixture(); f.hover()
+  assert.deepEqual(f.rows().slice(0, 6), [
+    '总用量: 16,000 tok', 'p/b: 9,000 tok', '其他: 6,000 tok', 'p/d: 4,000 tok', 'p/c: 2,000 tok', 'p/a: 1,000 tok',
+  ])
+})
+
+test('Given 金额视图 When 其他聚合费用高于部分模型 Then 其他行按聚合金额排位且子项紧随', () => {
+  const data = [{
+    ...slot,
+    byCostModel: { 'p/a': 1, 'p/b': 9, [OTHER]: 5 },
+    otherCostByModel: { 'p/c': 4, 'p/d': 3 },
+  }]
+  const f = fixture({ money: true, data }); f.hover()
+  assert.deepEqual(f.rows().slice(1, 6), [
+    'p/b: ≈ ¥9.00', '其他: ≈ ¥5.00', 'p/c: ≈ ¥4.00', 'p/d: ≈ ¥3.00', 'p/a: ≈ ¥1.00',
+  ])
+})
+
+test('Given 槽内部分模型未定价 When 金额视图悬浮 Then 缺金额模型排后且其他子项紧随其他行', () => {
+  const data = [{
+    ...slot,
+    cost: 3,
+    byCostModel: { 'p/a': 2, [OTHER]: 1 },
+    otherCostByModel: { 'p/c': 0.75 },
+  }]
+  const f = fixture({ money: true, data }); f.hover()
+  assert.deepEqual(f.rows().slice(0, 6), [
+    '估算费用: ≈ ¥3.00', 'p/a: ≈ ¥2.00', '其他: ≈ ¥1.00', 'p/c: ≈ ¥0.75', 'p/d: —', 'p/b: —',
+  ])
 })
 
 test('Given Token 视图 When 单选模型 Then 总计、费用、均价仅包含可见模型', () => {

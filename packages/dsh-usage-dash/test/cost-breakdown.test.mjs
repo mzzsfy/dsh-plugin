@@ -352,6 +352,19 @@ test('Given 两个模型各自多次用量 When 生成视图 Then 行金额四�
   assert.equal(view.totals[0].value, '≈ ¥0.0135')
 })
 
+test('Given 两个模型费用不同 When 生成费用面板视图 Then 当期与子代理两档均按金额降序', () => {
+  const custom = [rule('a/low', price(1, 1, 0, 0)), rule('z/high', price(10, 10, 0, 0))]
+  const hours = [
+    { time: at(9), model: 'a/low', ...bucket({ uncachedInputTokens: 1000 }) },
+    { time: at(9), model: 'z/high', ...bucket({ uncachedInputTokens: 1000 }) },
+  ]
+  const view = costPanelViewOf(costPanelModelOf({
+    usage: null, modelUsage: { hours }, rules: custom, subagentHours: hours, subagentMissing: 0, now: new Date(at(9)),
+  }), zhT, { subagentsAvailable: true })
+  assert.deepEqual(view.sections[0].rows.map((row) => row.model), ['z/high', 'a/low'])
+  assert.deepEqual(view.sections[1].rows.map((row) => row.model), ['z/high', 'a/low'])
+})
+
 test('Given 英文 When 生成视图 Then 文案全英文', () => {
   const view = costPanelViewOf(panelModel(), enT, { subagentsAvailable: true })
   assert.equal(view.title, 'Cost estimate breakdown')

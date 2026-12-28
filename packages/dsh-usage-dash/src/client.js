@@ -2127,17 +2127,38 @@ const trendDefaultVisibleKeys = (modelOrder, hasSpeed) => new Set([
   ...(hasSpeed ? [LEGEND_KEY_SPEED] : []),
 ])
 
+// 悬浮列表按当前度量降序:缺值排后,同值保持原相对序
+const sortDescByMetric = (entries, valueOf) => entries
+  .map((entry, index) => {
+    const value = valueOf(entry)
+    return { entry, index, value: Number.isFinite(value) ? value : -Infinity }
+  })
+  .sort((left, right) => {
+    if (left.value !== right.value) return right.value - left.value
+    return left.index - right.index
+  })
+  .map(({ entry }) => entry)
+
 // 趋势 tooltip 模型行数据:主行 = 可见且当前时段有用量的模型;OTHER 子行 = OTHER 可见
-// 且当前时段有用量的其余模型明细,按 tokens 降序由本函数保证
-const tipModelEntries = (hoverSlot, visibleSet) => {
+// 且当前时段有用量的其余模型明细;两列均按当前显示度量降序(金额视图取费用)
+const tipModelEntries = (hoverSlot, visibleSet, money = false) => {
   if (!hasTipContent(hoverSlot)) return { main: [], other: [] }
   const main = Object.entries(hoverSlot.byModel)
     .filter(([model, tokens]) => visibleSet.has(model) && tokens > 0)
     .map(([model, tokens]) => ({ model, tokens }))
   const other = visibleSet.has(OTHER_MODEL)
-    ? Object.entries(hoverSlot.otherByModel ?? {}).filter(([, tokens]) => tokens > 0).sort((a, b) => b[1] - a[1])
+    ? Object.entries(hoverSlot.otherByModel ?? {}).filter(([, tokens]) => tokens > 0)
     : []
-  return { main, other }
+  if (!money) {
+    return {
+      main: sortDescByMetric(main, (row) => row.tokens),
+      other: sortDescByMetric(other, ([, tokens]) => tokens),
+    }
+  }
+  return {
+    main: sortDescByMetric(main, (row) => hoverSlot.byCostModel?.[row.model]),
+    other: sortDescByMetric(other, ([model]) => hoverSlot.otherCostByModel?.[model]),
+  }
 }
 
 // 悬浮合计与柱形共用可见模型集合,其他子项仅展开、不重复求和。
@@ -3552,7 +3573,7 @@ function subagentDetailOf(byId, rootId, projectionsBySession, rules) {
 // 子代理明细视图:列宽与文案在数据层定稿,组件只做 DOM 映射
 function subagentUsageViewOf(detail, t, currency) {
   const formatBucket = (value) => (value === null || value === undefined ? COST_PLACEHOLDER : formatTokens(value))
-  const rows = detail.rows.map((row) => ({
+  const rows = sortDescByMetric(detail.rows, (row) => row.tokens).map((row) => ({
     key: row.key,
     title: row.title,
     model: row.model ?? COST_PLACEHOLDER,
@@ -3666,12 +3687,13 @@ const costTotalText = (section, currency) =>
 function costPanelViewOf(model, t, options = {}) {
   const currency = model.currency
   const unavailable = options.subagentsAvailable === false
+  const byCostDesc = (rows) => sortDescByMetric(rows, (row) => row.cost)
   const self = {
     key: 'self',
     title: t('costSelfSection'),
     note: model.fallback ? t('costSelfFallback') : null,
     empty: model.self.rows.length === 0 ? t('costSelfEmpty') : null,
-    rows: model.self.rows.map((row) => costPanelRowOf(row, currency, t)),
+    rows: byCostDesc(model.self.rows).map((row) => costPanelRowOf(row, currency, t)),
   }
   const subs = {
     key: 'subagents',
@@ -3683,7 +3705,7 @@ function costPanelViewOf(model, t, options = {}) {
       : model.subs.rows.length === 0 && model.subs.missing === 0 && model.subs.unpricedModels.length === 0
         ? t('costSubagentEmpty')
         : null,
-    rows: unavailable ? [] : model.subs.rows.map((row) => costPanelRowOf(row, currency, t)),
+    rows: unavailable ? [] : byCostDesc(model.subs.rows).map((row) => costPanelRowOf(row, currency, t)),
   }
   const totals = [{ key: 'self', group: 'session', label: t('costSelfLabel'), value: costTotalText(model.self, currency) }]
   if (!unavailable) {
@@ -5135,7 +5157,7 @@ ${HUD_CSS}
           money ? (value) => formatCostCompact(value, costCurrency) : formatTokensCompact)
       const hoverSlot = hover ? tipSlots.find((slot) => slot.day === hover.day) : null
       const selectedSlot = visibleTipSlot(hoverSlot, visibleModels)
-      const tipEntries = tipModelEntries(selectedSlot, visibleSet)
+      const tipEntries = tipModelEntries(selectedSlot, visibleSet, money)
       const hasModels = tipEntries.main.length > 0
       const tipRate = showRate && hoverSlot && cacheRate(hoverSlot.cacheHit, hoverSlot.cacheMiss) !== null
       const tipSpeed = showSpeed && hoverSlot?.speed !== undefined
@@ -5155,7 +5177,22 @@ ${HUD_CSS}
       const clear = () => setHover(null)
       const showCost = hasModels && (money || prefsRef.current.costDisplay) && selectedSlot.cost !== undefined
       const avgPrice = showCost ? tipAvgPriceText(selectedSlot, costCurrency) : null
-      const otherEntries = money ? [...tipEntries.other].sort(([a], [b]) => (hoverSlot.otherCostByModel?.[b] ?? 0) - (hoverSlot.otherCostByModel?.[a] ?? 0)) : tipEntries.other
+      // 其他子项紧随其聚合行,同按当前度量降序
+      const tipModelRows = tipEntries.main.flatMap((row) => {
+        const mainRow = {
+          key: `m-${row.model}`,
+          label: row.model === OTHER_MODEL ? t('other') : row.model,
+          value: formatTipValue(money ? hoverSlot.byCostModel?.[row.model] : row.tokens),
+          swatch: colorFor(row.model),
+        }
+        if (row.model !== OTHER_MODEL) return [mainRow]
+        return [mainRow, ...tipEntries.other.map(([model, tokens]) => ({
+          key: `om-${model}`,
+          label: model,
+          value: formatTipValue(money ? hoverSlot.otherCostByModel?.[model] : tokens),
+          sub: true,
+        }))]
+      })
       return h('div', { className: 'ud-section' },
         h('div', { className: 'ud-section-head' },
           h('span', { className: 'ud-section-title' }, chartTitle),
@@ -5251,18 +5288,7 @@ ${HUD_CSS}
                             value: formatTipValue(money ? selectedSlot.cost : selectedSlot.total),
                           }]
                         : []),
-                      ...tipEntries.main.map((row) => ({
-                        key: `m-${row.model}`,
-                        label: row.model === OTHER_MODEL ? t('other') : row.model,
-                        value: formatTipValue(money ? hoverSlot.byCostModel?.[row.model] : row.tokens),
-                        swatch: colorFor(row.model),
-                      })),
-                      ...otherEntries.map(([model, tokens]) => ({
-                        key: `om-${model}`,
-                        label: model,
-                        value: formatTipValue(money ? hoverSlot.otherCostByModel?.[model] : tokens),
-                        sub: true,
-                      })),
+                      ...tipModelRows,
                       ...(showCost && !money
                         ? [{ key: 'cost', label: t('cost'), value: `≈ ${formatCost(selectedSlot.cost, costCurrency)}` }]
                         : []),

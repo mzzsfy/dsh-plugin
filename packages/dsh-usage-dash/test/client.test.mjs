@@ -1095,19 +1095,33 @@ test('模型输入输出占比构成:缓存/输入/输出 三段各占该模型 
 })
 
 test('趋势 tooltip 模型行:仅含可见且当前时段有用量的模型', () => {
-  // Given 槽内 byModel 含零值与非零值,OTHER 明细含零值与无序多元素 When 取行数据 Then 主行与子行均过滤零用量,子行按 tokens 降序,OTHER 不可见时子行为空
+  // Given 槽内 byModel 含零值与非零值,OTHER 明细含零值与无序多元素 When 取行数据 Then 主行与子行均过滤零用量且按 tokens 降序,OTHER 不可见时子行为空
   const hoverSlot = {
     total: 300,
-    byModel: { 'p/a': 200, 'p/b': 0, [OTHER_MODEL]: 100 },
+    byModel: { 'p/a': 100, 'p/b': 0, 'p/c': 200, [OTHER_MODEL]: 50 },
     otherByModel: { 'p/y': 0, 'p/x': 20, 'p/z': 50 },
   }
-  const visible = new Set(['p/a', 'p/b', OTHER_MODEL])
+  const visible = new Set(['p/a', 'p/b', 'p/c', OTHER_MODEL])
   const rows = tipModelEntries(hoverSlot, visible)
-  assert.deepEqual(rows.main, [{ model: 'p/a', tokens: 200 }, { model: OTHER_MODEL, tokens: 100 }])
+  assert.deepEqual(rows.main, [{ model: 'p/c', tokens: 200 }, { model: 'p/a', tokens: 100 }, { model: OTHER_MODEL, tokens: 50 }])
   assert.deepEqual(rows.other, [['p/z', 50], ['p/x', 20]])
   const hiddenOther = tipModelEntries(hoverSlot, new Set(['p/a']))
-  assert.deepEqual(hiddenOther.main, [{ model: 'p/a', tokens: 200 }])
+  assert.deepEqual(hiddenOther.main, [{ model: 'p/a', tokens: 100 }])
   assert.deepEqual(hiddenOther.other, [])
+})
+
+test('趋势 tooltip 模型行:金额视图按费用降序,缺费用排后,同值保持原序', () => {
+  const hoverSlot = {
+    total: 100,
+    byModel: { 'p/a': 10, 'p/b': 60, 'p/c': 20, 'p/d': 10 },
+    byCostModel: { 'p/a': 1, 'p/b': 9, 'p/c': 1 },
+    otherByModel: { 'p/x': 5, 'p/z': 15 },
+    otherCostByModel: { 'p/x': 0.5, 'p/z': 2 },
+  }
+  const visible = new Set(['p/a', 'p/b', 'p/c', 'p/d', OTHER_MODEL])
+  const rows = tipModelEntries(hoverSlot, visible, true)
+  assert.deepEqual(rows.main.map((row) => row.model), ['p/b', 'p/a', 'p/c', 'p/d'])
+  assert.deepEqual(rows.other, [['p/z', 15], ['p/x', 5]])
 })
 
 test('趋势 tooltip 内容门:仅 total>0 的槽渲染', () => {

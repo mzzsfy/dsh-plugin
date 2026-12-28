@@ -137,3 +137,14 @@ test('Given 英文 When 生成视图 Then 文案全英文', () => {
   // 会话标题是用户数据,不参与语言断言
   assert.doesNotMatch([view.title, view.subtitle, view.rows[1].note, ...view.footnotes].join('|'), /[\u4e00-\u9fff]/)
 })
+
+test('Given 子代理用量不同 When 生成视图 Then 按合计 Token 降序且缺用量排后', () => {
+  const sub = (id, tokens) => ({
+    id, origin: 'subagent', parentId: 'A', displayTitle: id,
+    ...(tokens === null ? {} : { projectionValues: { tokenUsage: { uncachedInputTokens: tokens, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 } } }),
+  })
+  const view = subagentUsageViewOf(subagentDetailOf({
+    A: { id: 'A' }, empty: sub('empty', null), low: sub('low', 10), high: sub('high', 5000),
+  }, 'A', {}, rules), zhT, '¥')
+  assert.deepEqual(view.rows.map((row) => row.key), ['high', 'low', 'empty'])
+})
