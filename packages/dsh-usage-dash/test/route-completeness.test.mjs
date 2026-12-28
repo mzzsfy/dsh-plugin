@@ -23,7 +23,6 @@ const EXPECTED_PATHS = [
   `${ROUTE_PREFIX}/cycle`,
   `${ROUTE_PREFIX}/sentinel`,
   `${ROUTE_PREFIX}/sentinel/ack`,
-  `${ROUTE_PREFIX}/whatif`,
   `${ROUTE_PREFIX}/features`,
 ]
 

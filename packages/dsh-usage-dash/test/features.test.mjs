@@ -1,4 +1,4 @@
-// 三模块开关契约:默认全关、只认显式 true、端点全量替换与非法输入拒收。
+// 两模块开关契约:默认全关、只认显式 true、端点全量替换与非法输入拒收。
 // 开关与各模块自身的额度 / 阈值分开,这里只锁开关语义。
 
 import { test } from 'node:test'
@@ -77,12 +77,14 @@ const setup = (features) => {
 }
 
 test('开关默认全关,且只有显式 true 才算打开', () => {
-  assert.deepEqual(FEATURE_KEYS, ['whatif', 'guard', 'sentinel'])
-  assert.deepEqual(DEFAULT_FEATURES, { whatif: false, guard: false, sentinel: false })
+  assert.deepEqual(FEATURE_KEYS, ['guard', 'sentinel'])
+  assert.deepEqual(DEFAULT_FEATURES, { guard: false, sentinel: false })
   assert.deepEqual(normalizeFeatures(undefined), DEFAULT_FEATURES)
   // 真值字符串、1、"on" 都不该被当成开启
-  assert.deepEqual(normalizeFeatures({ whatif: 'true', guard: 1, sentinel: 'yes' }), DEFAULT_FEATURES)
+  assert.deepEqual(normalizeFeatures({ guard: 1, sentinel: 'yes' }), DEFAULT_FEATURES)
   assert.deepEqual(normalizeFeatures({ sentinel: true }), { ...DEFAULT_FEATURES, sentinel: true })
+  // 已移除的沙盘开关残留在旧配置里时被忽略
+  assert.deepEqual(normalizeFeatures({ whatif: true, guard: false, sentinel: false }), DEFAULT_FEATURES)
 })
 
 test('featureOn 只认布尔真值', () => {
@@ -102,10 +104,10 @@ test('Given 只开了护栏 When GET Then 回当前开关', async () => {
   })
 })
 
-test('Given 提交全量三键 When POST Then 整体替换', async () => {
+test('Given 提交全量两键 When POST Then 整体替换', async () => {
   const { route, writes } = setup({})
   const res = makeRes()
-  const body = { features: { whatif: true, guard: true, sentinel: false } }
+  const body = { features: { guard: true, sentinel: false } }
   await route.handler(makeReq('POST', body), res)
   assert.equal(writes.length, 1)
   assert.deepEqual(writes[0], body.features)
@@ -176,7 +178,7 @@ test('Given 开关变化 When POST Then 立刻重算哨兵状态', async () => {
   assert.equal(sentinelEnabled, false)
 })
 
-// —— 客户端开关写入:全量三键、连续切换不丢改动、失败不改本地态 ——
+// —— 客户端开关写入:全量两键、连续切换不丢改动、失败不改本地态 ——
 // 求值整源后取 __test 暴露的写入函数,fetch 用全局桩接住
 const INJECT_HOOK = "      inject: ['slots', 'locale', 'configForms'],"
 
@@ -200,7 +202,7 @@ function loadClientWriter() {
   return factory((name) => (name === 'react' ? React : {})).__test
 }
 
-test('toggleFeature 每次都提交全量三键,连续切换基于最新值', async () => {
+test('toggleFeature 每次都提交全量两键,连续切换基于最新值', async () => {
   const calls = []
   const origin = globalThis.fetch
   globalThis.fetch = async (url, init) => {
@@ -276,7 +278,7 @@ function componentBodies(source) {
 }
 
 test('用 toggle 的开关卡必须在函数体顶层取 useFeatureToggle', () => {
-  for (const name of ['WhatIfSection', 'GuardSection', 'SentinelSection']) {
+  for (const name of ['GuardSection', 'SentinelSection']) {
     const body = functionBodyOf(CLIENT_SOURCE, name)
     const match = /const \[[^\]]+\] = useFeatureToggle\(t\)/.exec(body)
     assert.ok(match, '缺少 useFeatureToggle 声明')
@@ -318,7 +320,7 @@ test('用到 features 的组件必须自己取 useFeatures', () => {
     assert.ok(!/\b(if|for|while|switch|return|function)\b/.test(head), `${name} 的 features 声明必须无条件且在早退之前`)
     assert.ok(!/=>/.test(head), `${name} 的 features 声明不能在回调或箭头函数里`)
   }
-  assert.ok(checked >= 5, `应至少检查 5 个组件,实际 ${checked}`)
+  assert.ok(checked >= 4, `应至少检查 4 个组件,实际 ${checked}`)
 })
 
 test('Given 只改非哨兵开关 When POST Then 不重算哨兵', async () => {
@@ -342,17 +344,17 @@ test('Given 只改非哨兵开关 When POST Then 不重算哨兵', async () => {
     },
   })
   const route = ctx.routes.get(`${ROUTE_PREFIX}/features`)
-  // 改 whatif:没有查桶的理由
-  await route.handler(makeReq('POST', { features: { whatif: true, guard: false, sentinel: false } }), makeRes())
+  // 只改护栏:没有查桶的理由
+  await route.handler(makeReq('POST', { features: { guard: true, sentinel: false } }), makeRes())
   assert.equal(refreshed, 0)
   // 哨兵已开且结论一致时只改护栏,同样不该重算
   current = { ...DEFAULT_FEATURES, sentinel: true }
   sentinelEnabled = true
-  await route.handler(makeReq('POST', { features: { whatif: true, guard: true, sentinel: true } }), makeRes())
+  await route.handler(makeReq('POST', { features: { guard: true, sentinel: true } }), makeRes())
   assert.equal(refreshed, 0)
   // 结论落后于开关时必须补算(交错写入后就是这种形态)
   sentinelEnabled = false
-  await route.handler(makeReq('POST', { features: { whatif: true, guard: true, sentinel: true } }), makeRes())
+  await route.handler(makeReq('POST', { features: { guard: true, sentinel: true } }), makeRes())
   assert.equal(refreshed, 1)
 })
 

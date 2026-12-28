@@ -12,7 +12,6 @@ import { withRouteGate } from './route-gate.mjs'
 import { MAX_SLOTS, SYNTHETIC_WORKSPACE_MIN_SESSIONS, aggregateRange, attachCosts, bucketWallMs, lastHourOfDay } from './query.js'
 import { CYCLE_DEFAULT, cycleWindowOf } from './cycle.js'
 import { buildBudgetStatus, buildSummary } from './summary.js'
-import { simulateWhatIf } from './whatif.js'
 import { pricingRulesSchema } from './pricing-store.js'
 import { FEATURE_KEYS, normalizeFeatures } from './features.js'
 import {
@@ -147,7 +146,7 @@ function rejectWritableMethod(req) {
   }
 }
 
-// 只读端点(摘要、哨兵、沙盘):参数在查询串,GET-only
+// 只读端点(摘要、哨兵):参数在查询串,GET-only
 function rejectReadMethod(req) {
   if ((req.method ?? METHOD_GET) !== METHOD_GET) {
     throw usageError(HTTP_STATUS_METHOD_NOT_ALLOWED, MESSAGE_METHOD_NOT_ALLOWED)
@@ -348,11 +347,7 @@ const STANDARD_GUARDS = [rejectWrongMethod]
 const WRITABLE_GUARDS = [rejectWritableMethod]
 const READ_GUARDS = [rejectReadMethod]
 
-// —— 成本控制端点:摘要、预算(读 + 写)、异常哨兵、省钱沙盘 ——
-const DEFAULT_WHATIF_DAYS = 30
-
-const clampRangeDays = (value) =>
-  Number.isFinite(value) && value >= 1 ? Math.min(Math.floor(value), MAX_RANGE_SPAN_DAYS) : DEFAULT_WHATIF_DAYS
+// —— 成本控制端点:摘要、预算(读 + 写)、异常哨兵 ——
 
 const INACTIVE_BUDGET = {
   active: false,
@@ -383,30 +378,6 @@ const summaryHandler = (deps) => async (req, res) => {
   writeJson(res, { ok: true, value: { ...summary, concurrency: deps.concurrency?.() } })
 }
 
-// 沙盘输入取天桶聚合结果(含各模型四桶拆分),按当前规则重算,不做写操作
-const whatifHandler = (deps) => async (req, res) => {
-  const params = new URL(req.url ?? '', 'http://localhost').searchParams
-  const days = clampRangeDays(Number(params.get('days')))
-  const nowMs = deps.now()
-  const to = dayKey(nowMs, deps.timeZone)
-  const from = dayKey(nowMs - (days - 1) * MS_PER_DAY, deps.timeZone)
-  const value = await aggregateWithPricing(deps, GRANULARITY_DAILY, from, to)
-  // 聚合不产出币种:费用显示口径取规则表首个非空币种,与面板一致
-  const rules = deps.pricing?.rules?.() ?? []
-  const outcome = simulateWhatIf({
-    models: value.models ?? [],
-    rules,
-    currency: deps.pricing?.active ? (rules.find((rule) => rule.currency)?.currency ?? null) : null,
-    now: deps.now(),
-    options: {
-      targetModel: params.get('targetModel') ?? '',
-      targetHitRate: Number(params.get('targetHitRate')?.trim() || undefined),
-      shiftRatio: Number(params.get('shiftRatio')?.trim() || undefined),
-    },
-  })
-  writeJson(res, { ok: true, value: { ...outcome, from, to } })
-}
-
 // 模块开关:GET 回当前开关与可用性,POST 整体替换(客户端提交全量键)
 const featuresHandler = (deps) => async (req, res) => {
   const features = deps.features ?? INACTIVE_FEATURES
@@ -420,7 +391,6 @@ const featuresHandler = (deps) => async (req, res) => {
   const beforeSentinel = features.current?.()?.sentinel === true
   const saved = await features.replace(parsed.data)
   // 重算条件取并集:请求意图变了(充分条件,不依赖回读时序)或结论与实际开关不一致(兜住交错写入)。
-  // 只有两者都不需要时才是稳态,改 whatif 不该顺手查一遍日/小时/分钟桶
   const want = features.current?.()?.sentinel === true
   if (beforeSentinel !== (parsed.data.sentinel === true) || (deps.sentinel?.status?.()?.config?.enabled === true) !== want) {
     await deps.sentinel?.refresh?.()
@@ -497,7 +467,6 @@ const COST_ENDPOINTS = [
   { path: `${ROUTE_PREFIX}/cycle`, mount: cycleHandler, guards: WRITABLE_GUARDS },
   { path: `${ROUTE_PREFIX}/sentinel`, mount: sentinelHandler, guards: READ_GUARDS },
   { path: `${ROUTE_PREFIX}/sentinel/ack`, mount: sentinelAckHandler },
-  { path: `${ROUTE_PREFIX}/whatif`, mount: whatifHandler, guards: READ_GUARDS },
   { path: `${ROUTE_PREFIX}/features`, mount: featuresHandler, guards: WRITABLE_GUARDS },
 ]
 

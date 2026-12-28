@@ -29,7 +29,6 @@ const COST_ENDPOINTS = {
   cycle: 'cycle',
   sentinel: 'sentinel',
   sentinelAck: 'sentinel/ack',
-  whatif: 'whatif',
   features: 'features',
 }
 
@@ -283,37 +282,6 @@ function parseEnvelope(json) {
 
 // —— 成本控制模块的文案、样式与 UI 门控:并行开发时各模块只改自己这一块 ——
 // 词条经展开并入主词典,样式经插值并入 STYLE_CSS,主词典与主样式保持不动。
-const WHATIF_MESSAGES_ZH = {
-  'whatif.title': '省钱沙盘',
-  'whatif.description': '假设换个模型、提高缓存命中、把用量挪到低价时段,按当前定价重新算一遍要花多少钱。只算不改配置',
-  'whatif.suggestionCount': '{n} 条建议',
-  'whatif.noPricing': '定价不可用',
-  'whatif.noPricingHint': '暂时无法估算费用，请在上方「定价规则」检查价表。',
-  'whatif.days': '统计范围',
-  'whatif.days.30': '30 天',
-  'whatif.days.90': '90 天',
-  'whatif.targetModel': '目标模型',
-  'whatif.targetModelPlaceholder': 'provider/model',
-  'whatif.targetModelHint': '填 服务商/模型(如 deepseek/deepseek-chat),或从下拉选择已定价模型',
-  'whatif.invalidModel': '需两段 provider/model,段可通配',
-  'whatif.loading': '正在计算…',
-  'whatif.rulesLoading': '正在加载定价规则…',
-  'whatif.empty': '所选范围暂无用量',
-  'whatif.error': '沙盘计算失败',
-  'whatif.costFlow': '基线 {baseline} → 场景 {scenario}',
-  'whatif.detail.targetModel': '目标 {model}',
-  'whatif.detail.hitRate': '目标命中率 {rate}%',
-  'whatif.detail.shift': '移动 {ratio}% 用量',
-  'whatif.scenario.modelSwap': '全部换成目标模型',
-  'whatif.scenario.cacheLeverage': '缓存命中率提升',
-  'whatif.scenario.offpeakShift': '用量移到低价时段',
-  'whatif.reason.empty': '暂无用量',
-  'whatif.reason.unpricedModels': '缺少 {models} 的定价',
-  'whatif.reason.targetModelRequired': '请填写目标模型',
-  'whatif.reason.targetModelUnpriced': '目标模型没有定价规则',
-  'whatif.reason.offpeakUnpriced': '缺少 {model} 的差异时段定价',
-  'whatif.reason.offpeakNoDifferential': '没有可用的差异时段价格',
-}
 const GUARD_MESSAGES_ZH = {
   guard: '成本护栏',
   guardSectionDesc: '每次模型请求前按预算判定放行、降级或拦截',
@@ -365,12 +333,9 @@ const SENTINEL_MESSAGES_ZH = {
   sentinelEventCount: '{n} 条异常',
   sentinelEnabled: '启用异常哨兵',
   sentinelEnabledDesc: '关闭后停止检测,已有事件保留在列表中',
-  whatifEnable: '启用省钱沙盘',
-  whatifEnableDesc: '打开后按当前定价模拟三种省钱场景,只读不写',
   dockEnable: '输入区常驻全局用量摘要',
   dockEnableDesc: '在输入区工具行常驻显示全局今日花费与预算额度',
   featureOff: '已关闭',
-  featureDisabledHint: '功能未启用,打开上方开关后生效',
   guardNotEnabled: '未启用,不拦截请求',
   sentinelBurnMultiplier: '燃烧阈值(倍)',
   sentinelBurnMultiplierDesc: '最近 30 分钟的花费,比过去同星期同一时段的高水位(95% 分位)高出多少倍就报警。2 倍 = 花得比平时快一倍',
@@ -462,37 +427,6 @@ const HUD_MESSAGES_ZH = {
   hudTipNoPricing: '请在「使用统计 → 定价规则」检查价格和币种。',
   hudTipRequests: '并发为在途请求数，RPM 为最近 60 秒发起的请求数，含所有工作区和子代理。',
 }
-const WHATIF_MESSAGES_EN = {
-  'whatif.title': 'Savings sandbox',
-  'whatif.description': 'Assume a different model, a higher cache-hit rate, or shifting usage to cheaper hours, then re-price it with your current rules. Calculation only, nothing is changed',
-  'whatif.suggestionCount': '{n} suggestions',
-  'whatif.noPricing': 'Pricing unavailable',
-  'whatif.noPricingHint': 'Cost estimates are unavailable. Check the pricing rules above.',
-  'whatif.days': 'Range',
-  'whatif.days.30': '30 days',
-  'whatif.days.90': '90 days',
-  'whatif.targetModel': 'Target model',
-  'whatif.targetModelPlaceholder': 'provider/model',
-  'whatif.targetModelHint': 'Use provider/model (e.g. deepseek/deepseek-chat), or pick a priced model from the list',
-  'whatif.invalidModel': 'Requires two segments provider/model; segments may be wildcards',
-  'whatif.loading': 'Calculating…',
-  'whatif.rulesLoading': 'Loading pricing rules…',
-  'whatif.empty': 'No usage in the selected range',
-  'whatif.error': 'Sandbox calculation failed',
-  'whatif.costFlow': 'Baseline {baseline} → scenario {scenario}',
-  'whatif.detail.targetModel': 'Target {model}',
-  'whatif.detail.hitRate': 'Target hit rate {rate}%',
-  'whatif.detail.shift': 'Shift {ratio}% of usage',
-  'whatif.scenario.modelSwap': 'Swap all to target model',
-  'whatif.scenario.cacheLeverage': 'Raise cache hit rate',
-  'whatif.scenario.offpeakShift': 'Move usage to off-peak',
-  'whatif.reason.empty': 'No usage',
-  'whatif.reason.unpricedModels': 'Missing pricing for {models}',
-  'whatif.reason.targetModelRequired': 'Enter a target model',
-  'whatif.reason.targetModelUnpriced': 'Target model has no pricing rule',
-  'whatif.reason.offpeakUnpriced': 'Missing off-peak pricing for {model}',
-  'whatif.reason.offpeakNoDifferential': 'No differential time price available',
-}
 const GUARD_MESSAGES_EN = {
   guard: 'Cost guard',
   guardSectionDesc: 'Decide allow, degrade, or block before every model request',
@@ -544,12 +478,9 @@ const SENTINEL_MESSAGES_EN = {
   sentinelEventCount: '{n} anomalies',
   sentinelEnabled: 'Enable anomaly sentinel',
   sentinelEnabledDesc: 'Stops detection when disabled; existing events stay in the list',
-  whatifEnable: 'Enable cost what-if',
-  whatifEnableDesc: 'Simulates three savings scenarios at current pricing; read-only',
   dockEnable: 'Persistent global usage summary in composer',
   dockEnableDesc: 'Shows global today spend and budget in the composer toolbar',
   featureOff: 'Off',
-  featureDisabledHint: 'Not enabled — turn on the switch above',
   guardNotEnabled: 'Off; requests are not intercepted',
   sentinelBurnMultiplier: 'Burn threshold (x)',
   sentinelBurnMultiplierDesc: 'How many times the recent 30-minute spend may exceed its high-water mark (95th percentile) for the same weekday and hour before alerting. 2x means spending twice as fast as usual',
@@ -641,28 +572,6 @@ const HUD_MESSAGES_EN = {
   hudTipNoPricing: 'Check prices and currency under Settings → Usage → Pricing rules.',
   hudTipRequests: 'In-flight requests and requests started in the last 60 seconds (RPM) include all workspaces and subagents.',
 }
-const WHATIF_CSS = `
-.ud-whatif-toolbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}
-.ud-whatif-field{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
-.ud-whatif-label{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);white-space:nowrap}
-.ud-whatif-input{width:200px;height:32px;box-sizing:border-box;border:1px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;padding:0 10px}
-.ud-whatif-input::placeholder{color:var(--dsw-alias-label-tertiary)}
-.ud-whatif-input:focus{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:-1px;border-color:var(--dsw-alias-state-business-primary)}
-.ud-whatif-input--invalid{border-color:var(--dsw-alias-state-error-primary)}
-.ud-whatif-hint{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
-.ud-whatif-error-text{font-size:11px;line-height:16px;color:var(--dsw-alias-state-error-primary)}
-.ud-whatif-list{display:flex;flex-direction:column;gap:8px}
-.ud-whatif-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 12px;border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-1)}
-.ud-whatif-name{font-size:13px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary);white-space:nowrap}
-.ud-whatif-detail{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);min-width:0;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ud-whatif-flow{margin-left:auto;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums;white-space:nowrap}
-.ud-whatif-delta{font-size:12px;line-height:18px;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
-.ud-whatif-delta--save{color:var(--dsw-alias-state-success-primary)}
-.ud-whatif-delta--cost{color:var(--dsw-alias-state-error-primary)}
-.ud-whatif-unavailable{margin-left:auto;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
-.ud-whatif-loading{padding:8px 0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-tertiary)}
-@media (max-width:560px){.ud-whatif-input{width:100%}.ud-whatif-field{flex:1 1 100%}.ud-whatif-flow,.ud-whatif-unavailable{margin-left:0;width:100%}}
-`
 const GUARD_CSS = `
 .ud-guard-block{display:flex;flex-direction:column;gap:12px}
 .ud-guard-status{display:flex;align-items:center;flex-wrap:wrap;gap:8px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}
@@ -687,8 +596,8 @@ const GUARD_CSS = `
 `
 // 与 host sentinel.js 的默认阈值同源;客户端只作首帧回退,持久化仍走宿主 settings
 const SENTINEL_DEFAULT_CONFIG = { burnMultiplier: 3, cacheDropPoints: 20, quietBurnMinutes: 20 }
-// 三模块开关镜像:与宿主 features 契约同源,默认全关
-const FEATURE_KEYS = ['whatif', 'guard', 'sentinel']
+// 两模块开关镜像:与宿主 features 契约同源,默认全关
+const FEATURE_KEYS = ['guard', 'sentinel']
 const FEATURES_DEFAULT = Object.fromEntries(FEATURE_KEYS.map((key) => [key, false]))
 const SENTINEL_CSS = `
 .ud-sentinel-block{display:flex;flex-direction:column;gap:8px}
@@ -1158,7 +1067,6 @@ const MESSAGES_ZH = {
   modelFormat: '请输入「平台/型号」，例如 deepseek/deepseek-chat。',
   'duration.compactSeconds': '{seconds}秒',
   'duration.compactMinutes': '{minutes}分{seconds}秒',
-  ...WHATIF_MESSAGES_ZH,
   ...GUARD_MESSAGES_ZH,
   ...SENTINEL_MESSAGES_ZH,
   ...HUD_MESSAGES_ZH,
@@ -1559,7 +1467,6 @@ const MESSAGES_EN = {
   modelFormat: 'Enter a provider/model name, for example deepseek/deepseek-chat.',
   'duration.compactSeconds': '{seconds}s',
   'duration.compactMinutes': '{minutes}m{seconds}s',
-  ...WHATIF_MESSAGES_EN,
   ...GUARD_MESSAGES_EN,
   ...SENTINEL_MESSAGES_EN,
   ...HUD_MESSAGES_EN,
@@ -4934,7 +4841,6 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 @media (max-width:360px){.ud-request-summary{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:640px){.ud-request-backdrop{padding:12px}.ud-request-modal{max-height:88vh}.ud-request-head{padding:12px 16px 10px}.ud-request-detail{grid-template-columns:1fr;padding:12px 16px;position:sticky;left:0;width:calc(100vw - 48px);box-sizing:border-box}.ud-request-table th:first-child,.ud-request-table td:first-child{padding-left:16px}.ud-request-table th:last-child,.ud-request-table td:last-child{padding-right:16px}}
 @media (prefers-reduced-motion:reduce){.ud-request-dot--live{animation:none}.ud-request-chevron{transition:none}}
-${WHATIF_CSS}
 ${GUARD_CSS}
 ${SENTINEL_CSS}
 ${HUD_CSS}
@@ -7803,11 +7709,6 @@ ${HUD_CSS}
       return rows
     }
 
-    // 沙盘目标模型候选:沿用规则里的具体型号,按名称排序便于下拉定位
-    function whatifModelCandidates(rules) {
-      return pricingRuleModels(rules).map((row) => row.model).sort((a, b) => a.localeCompare(b))
-    }
-
     // 模型视图要覆盖「已配置」和「已观察」两类来源:规则先配好、尚无用量时也要能看价
     function pricingModelRows(observed, rules) {
       const rows = Array.isArray(observed) ? [...observed] : []
@@ -8558,89 +8459,15 @@ ${HUD_CSS}
         h('div', { className: 'ud-settings-stack' },
           h(StatsLineOptions, { key: 'prefs', t }),
           h(PricingSection, { key: 'pricing', t, rules: pricingRules, observed: cardsStats?.models, timeZone: serverTimeZone }),
-          // 成本控制四卡:用量摘要 / 成本护栏 / 异常哨兵 / 省钱沙盘(沙盘用得少,排在最后)
+          // 成本控制三卡:用量摘要 / 成本护栏 / 异常哨兵
           h(HudSummarySection, { key: 'hud', t }),
           h(GuardSection, { key: 'guard', t }),
-          h(SentinelSection, { key: 'sentinel', t }),
-          h(WhatIfSection, { key: 'whatif', t })))
+          h(SentinelSection, { key: 'sentinel', t })))
     }
 
     // —— 成本控制模块:设置页内各卡由面板统一渲染,HUD 走自己的 slot ——
 
-    // —— 省钱沙盘卡:折叠态默认收起,标题汇总可省建议数;展开后按当前定价只读模拟 ——
-    const WHATIF_DAY_OPTIONS = [30, 90]
-    const WHATIF_DEFAULT_TARGET_HIT_RATE = 0.8
-    const WHATIF_DEFAULT_SHIFT_RATIO = 0.3
-    const WHATIF_FETCH_DELAY_MS = 400
-
-    const WHATIF_REASON_KEYS = {
-      empty: 'whatif.reason.empty',
-      unpricedModels: 'whatif.reason.unpricedModels',
-      targetModelRequired: 'whatif.reason.targetModelRequired',
-      targetModelUnpriced: 'whatif.reason.targetModelUnpriced',
-      offpeakUnpriced: 'whatif.reason.offpeakUnpriced',
-      offpeakNoDifferential: 'whatif.reason.offpeakNoDifferential',
-    }
-
-    // 比例展示:整数省小数位,非整数保留一位;负数符号由调用方按差额方向给出
-    const whatIfPercentText = (value) => {
-      if (!Number.isFinite(value)) return '0'
-      const percent = Math.round(value * 1000) / 10
-      return Number.isInteger(percent) ? String(percent) : percent.toFixed(1)
-    }
-
-    const whatIfSignedMoney = (value, currency) => {
-      if (value === 0) return formatCost(0, currency)
-      return `${value < 0 ? '-' : '+'}${formatCost(Math.abs(value), currency)}`
-    }
-
-    const whatIfSignedPercent = (value) => {
-      const sign = value < 0 ? '-' : '+'
-      return `${sign}${whatIfPercentText(Math.abs(value))}%`
-    }
-
-    const whatIfReasonText = (detail, t) => {
-      const key = detail && WHATIF_REASON_KEYS[detail.code]
-      if (!key) return ''
-      const models = Array.isArray(detail.models) ? detail.models : []
-      return t(key, {
-        models: models.join(', '),
-        model: detail.model ?? '',
-      })
-    }
-
-    const whatIfDetailText = (scenario, t) => {
-      const detail = scenario.detail ?? {}
-      if (scenario.id === 'model-swap') {
-        return t('whatif.detail.targetModel', { model: detail.targetModel ?? '' })
-      }
-      if (scenario.id === 'cache-leverage') {
-        return t('whatif.detail.hitRate', { rate: whatIfPercentText(detail.targetHitRate) })
-      }
-      return t('whatif.detail.shift', { ratio: whatIfPercentText(detail.shiftRatio) })
-    }
-
-    function WhatIfRow({ scenario, baseline, currency, t = defaultT }) {
-      const ok = scenario.status === 'ok'
-      const detailText = ok ? whatIfDetailText(scenario, t) : whatIfReasonText(scenario.detail, t)
-      const deltaClass = scenario.delta < 0 ? 'ud-whatif-delta--save' : 'ud-whatif-delta--cost'
-      const ratioText = scenario.ratio === null ? '' : ` (${whatIfSignedPercent(scenario.ratio)})`
-      return h('div', { className: 'ud-whatif-row' },
-        h('span', { className: 'ud-whatif-name' }, t(scenario.label)),
-        detailText ? h('span', { className: 'ud-whatif-detail', title: detailText }, detailText) : null,
-        ok
-          ? h(React.Fragment, null,
-              h('span', { className: 'ud-whatif-flow' }, t('whatif.costFlow', {
-                baseline: formatCost(baseline ?? 0, currency),
-                scenario: formatCost(scenario.cost, currency),
-              })),
-              h('span', { className: cx('ud-whatif-delta', deltaClass) },
-                `${whatIfSignedMoney(scenario.delta, currency)}${ratioText}`))
-          : h('span', { className: 'ud-whatif-unavailable' },
-              `${COST_PLACEHOLDER} ${detailText}`.trim()))
-    }
-
-    // —— 三模块开关:模块级单源 + 监听,设置页各卡与摘要面板共用同一份读数 ——
+    // —— 两模块开关:模块级单源 + 监听,设置页各卡与摘要面板共用同一份读数 ——
     let featuresValue = null
     const featuresListeners = new Set()
 
@@ -8713,134 +8540,6 @@ ${HUD_CSS}
         return ok
       })
       return [failure, toggle]
-    }
-
-    function WhatIfSection({ t = defaultT }) {
-      const { rules } = usePricing()
-      const features = useFeatures()
-      const [toggleFailure, toggle] = useFeatureToggle(t)
-      const enabled = features.whatif
-      const [open, setOpen] = useState(false)
-      const [days, setDays] = useState(WHATIF_DAY_OPTIONS[0])
-      const [targetModel, setTargetModel] = useState('')
-      const [remote, setRemote] = useState({ status: 'idle', value: null, error: '' })
-      const modelInputId = React.useId()
-      const modelListId = `${modelInputId}-models`
-      const modelCandidates = whatifModelCandidates(rules)
-      const rulesReady = Array.isArray(rules)
-      const hasRules = rulesReady && rules.length > 0
-      const trimmedModel = targetModel.trim()
-      const modelInvalid = trimmedModel !== '' && !isTwoSegmentModel(trimmedModel)
-      const queryModel = modelInvalid ? '' : trimmedModel
-      const scenarios = Array.isArray(remote.value?.scenarios) ? remote.value.scenarios : null
-      const suggestions = scenarios === null
-        ? 0
-        : scenarios.filter((scenario) => scenario.status === 'ok' && scenario.delta < 0).length
-      const allEmpty = scenarios !== null && scenarios.every((scenario) => scenario.status === 'empty')
-      const currency = aggregateCurrencyOf(rules)
-        || (typeof remote.value?.currency === 'string' ? remote.value.currency : '')
-
-      useEffect(() => {
-        if (!enabled || !hasRules || modelInvalid) return undefined
-        let alive = true
-        const timer = setTimeout(() => {
-          setRemote((previous) => ({ ...previous, status: 'loading' }))
-          const query = `?days=${days}&targetModel=${encodeURIComponent(queryModel)}`
-            + `&targetHitRate=${WHATIF_DEFAULT_TARGET_HIT_RATE}&shiftRatio=${WHATIF_DEFAULT_SHIFT_RATIO}`
-          // 沙盘只读:GET + 查询串
-          void requestGet(COST_ENDPOINTS.whatif + query).then((result) => {
-            if (!alive) return
-            if (!result.ok || !Array.isArray(result.value?.scenarios)) {
-              setRemote({ status: 'error', value: null, error: result.message ?? '' })
-              return
-            }
-            setRemote({ status: 'ready', value: result.value, error: '' })
-          })
-        }, WHATIF_FETCH_DELAY_MS)
-        return () => {
-          alive = false
-          clearTimeout(timer)
-        }
-      }, [enabled, hasRules, modelInvalid, days, queryModel, rules])
-
-      const summary = !enabled
-        ? t('featureOff')
-        : !rulesReady
-        ? ''
-        : !hasRules
-          ? t('whatif.noPricing')
-          : scenarios === null
-            ? ''
-            : t('whatif.suggestionCount', { n: suggestions })
-
-      const toolbar = h('div', { className: 'ud-whatif-toolbar' },
-        h('div', { className: 'ud-whatif-field' },
-          h('span', { className: 'ud-whatif-label' }, t('whatif.days')),
-          h('div', { className: 'ud-group', role: 'group', 'aria-label': t('whatif.days') },
-            WHATIF_DAY_OPTIONS.map((value) => h('button', {
-              key: value,
-              type: 'button',
-              className: cx('ud-seg-item', days === value && 'ud-seg-item--on'),
-              'aria-pressed': days === value,
-              onClick: () => setDays(value),
-            }, t(`whatif.days.${value}`))))),
-        h('div', { className: 'ud-whatif-field' },
-          h('label', { className: 'ud-whatif-label', htmlFor: modelInputId }, t('whatif.targetModel')),
-          h('input', {
-            id: modelInputId,
-            type: 'text',
-            className: cx('ud-whatif-input', modelInvalid && 'ud-whatif-input--invalid'),
-            value: targetModel,
-            list: modelListId,
-            placeholder: t('whatif.targetModelPlaceholder'),
-            'aria-invalid': modelInvalid,
-            onChange: (event) => setTargetModel(event.target.value),
-          }),
-          h('datalist', { id: modelListId },
-            modelCandidates.map((model) => h('option', { key: model, value: model }))),
-          modelInvalid
-            ? h('span', { className: 'ud-whatif-error-text' }, t('whatif.invalidModel'))
-            : h('span', { className: 'ud-whatif-hint' }, t('whatif.targetModelHint'))))
-
-      let body = null
-      if (!enabled) {
-        body = h('div', { className: 'ud-empty' }, t('featureDisabledHint'))
-      } else if (!rulesReady) {
-        body = h('div', { className: 'ud-whatif-loading' }, t('whatif.rulesLoading'))
-      } else if (!hasRules) {
-        body = h('div', { className: 'ud-empty' }, t('whatif.noPricingHint'))
-      } else {
-        body = h(React.Fragment, null,
-          toolbar,
-          remote.status === 'error'
-            ? h('div', { className: 'ud-error' }, remote.error || t('whatif.error'))
-            : remote.status !== 'ready' || scenarios === null
-              ? h('div', { className: 'ud-whatif-loading' }, t('whatif.loading'))
-              : allEmpty
-                ? h('div', { className: 'ud-empty' }, t('whatif.empty'))
-                : h('div', { className: 'ud-whatif-list' },
-                    scenarios.map((scenario) => h(WhatIfRow, {
-                      key: scenario.id,
-                      scenario,
-                      baseline: remote.value?.baseline,
-                      currency,
-                      t,
-                    }))))
-      }
-
-      return h(SectionFold, {
-        title: t('whatif.title'),
-        description: t('whatif.description'),
-        summary,
-        open,
-        onToggle: () => setOpen((value) => !value),
-      }, h(React.Fragment, null,
-        h(StatsLineOptionRow, {
-          labelKey: 'whatifEnable', descKey: 'whatifEnableDesc',
-          checked: enabled, onToggle: (value) => { void toggle('whatif', value) }, t,
-        }),
-        toggleFailure ? h('div', { className: 'ud-error' }, toggleFailure) : null,
-        body))
     }
 
     // 成本护栏设置卡:预算配置读写 /budget,状态行读同端点的 status(宿主 budget 读数)
@@ -9296,7 +8995,7 @@ ${HUD_CSS}
       }
       const eventTitle = (event) => localized(`sentinelKind.${event.kind}`, event.title || event.kind)
       const eventSuggestion = (event) => localized(`sentinelSuggestion.${event.kind}`, event.suggestion || '')
-      // 关态也要有摘要:和沙盘、护栏一样,折叠头得能看出这张卡当前是关的
+      // 关态也要有摘要:和护栏一样,折叠头得能看出这张卡当前是关的
       const summary = features.sentinel !== true
         ? t('featureOff')
         : loading && !data

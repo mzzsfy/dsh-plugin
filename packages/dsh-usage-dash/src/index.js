@@ -93,10 +93,9 @@ const SETTINGS_SCHEMA = schemastery.object({
   cycle: CYCLE_SCHEMA.description('计费周期:决定「本周期已花」的统计窗口'),
   sentinel: SENTINEL_SCHEMA.description('异常哨兵阈值'),
   features: schemastery.object({
-    whatif: schemastery.boolean().default(false).description('省钱沙盘:只读费用模拟'),
     guard: schemastery.boolean().default(false).description('成本护栏:请求前按预算放行 / 降级 / 拦截'),
     sentinel: schemastery.boolean().default(false).description('异常哨兵:按基线检测费用异常'),
-  }).description('成本控制三模块开关,默认全关'),
+  }).description('成本控制两模块开关,默认全关'),
 })
 
 // 宿主以静态 Config 导出生成设置节表单;根级 volatile 包装:整节 live 表单,
@@ -206,7 +205,7 @@ export function apply(ctx, config) {
       throw new Error('usage-dash: budget settings inactive')
     },
   }
-  // 三模块开关门面:settings 激活前全关(保守),激活后实时读
+  // 两模块开关门面:settings 激活前全关(保守),激活后实时读
   const features = {
     active: false,
     current: () => normalizeFeatures({}),

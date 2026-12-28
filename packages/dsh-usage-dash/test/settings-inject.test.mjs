@@ -244,7 +244,7 @@ test('COST-01d 首装可直接开启护栏且有有效预算读数，无需预�
   const rc = makeRc17({ configStore: { budget: { daily: { limit: 1, action: 'block' } } } })
   apply(rc.ctx, rc.configRef)
   rc.activateSettings()
-  const enabled = await invokeJson(rc.routes, '/api/usage-dash/features', { payload: { features: { guard: true, sentinel: false, whatif: false } } })
+  const enabled = await invokeJson(rc.routes, '/api/usage-dash/features', { payload: { features: { guard: true, sentinel: false } } })
   assert.equal(enabled.statusCode, 200)
   const read = await invoke(rc.routes, '/api/usage-dash/budget', { method: 'GET' })
   const { status } = JSON.parse(read.body).value
@@ -542,24 +542,24 @@ test('降级:定价域打开失败时 GET 和 POST 均为 503', async () => {
 })
 
 
-// —— features 与宿主投影:三个开关默认全关,开关只在 features 一节,投影到预算与哨兵 ——
+// —— features 与宿主投影:两个开关默认全关,开关只在 features 一节,投影到预算与哨兵 ——
 test('Config 形态:features 默认全关,写入落在 features 一节,预算节不落 enabled', async () => {
   const rc = makeRc17({ configStore: { budget: { daily: { limit: 100, action: 'warn' }, monthly: { limit: 0, action: 'warn' } } } })
   apply(rc.ctx, rc.configRef)
   rc.activateSettings()
   // Then 默认全关
   const initial = JSON.parse((await invoke(rc.routes, '/api/usage-dash/features', { method: 'GET' })).body)
-  assert.deepEqual(initial.value.features, { whatif: false, guard: false, sentinel: false })
+  assert.deepEqual(initial.value.features, { guard: false, sentinel: false })
   // Then 额度照常存着,但预算节里没有 enabled:开关只在 features
   assert.deepEqual(rc.configStore.budget, { daily: { limit: 100, action: 'warn' }, monthly: { limit: 0, action: 'warn' } })
   // When 打开护栏
   const saved = await invokeJson(rc.routes, '/api/usage-dash/features', {
-    payload: { features: { whatif: false, guard: true, sentinel: false } },
+    payload: { features: { guard: true, sentinel: false } },
   })
   assert.equal(saved.statusCode, 200)
   assert.equal(JSON.parse(saved.body).value.features.guard, true)
   // Then 开关写进 features 一节,预算配置一字不动
-  assert.deepEqual(rc.configStore.features, { whatif: false, guard: true, sentinel: false })
+  assert.deepEqual(rc.configStore.features, { guard: true, sentinel: false })
   assert.deepEqual(rc.configStore.budget, { daily: { limit: 100, action: 'warn' }, monthly: { limit: 0, action: 'warn' } })
 })
 
@@ -568,9 +568,9 @@ test('Config 形态:开关写回落在 features 一节,不动预算与哨兵阈�
   apply(rc.ctx, rc.configRef)
   rc.activateSettings()
   await invokeJson(rc.routes, '/api/usage-dash/features', {
-    payload: { features: { whatif: true, guard: false, sentinel: false } },
+    payload: { features: { guard: false, sentinel: true } },
   })
-  assert.deepEqual(rc.configStore.features, { whatif: true, guard: false, sentinel: false })
+  assert.deepEqual(rc.configStore.features, { guard: false, sentinel: true })
   assert.deepEqual(rc.configStore.budget, { daily: { limit: 50, action: 'block' } }, '预算配置不被开关写入碰到')
   assert.deepEqual(rc.configStore.sentinel, { burnMultiplier: 4 }, '哨兵阈值不被开关写入碰到')
 })

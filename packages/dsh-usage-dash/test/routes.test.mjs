@@ -701,21 +701,6 @@ const ruleWithInputPrice = (input) => ({
 const FALLBACK_RULE = { ...ruleWithInputPrice(5), model: '*/*' }
 const ZERO_FALLBACK = { ...ruleWithInputPrice(0), model: '*/*' }
 
-test('COST-06 沙盘省略比例采用默认值，明确零比例原样计算', async () => {
-  const store = makeStore({ rows: [makeRow({ inputTokens: 1_000_000 })] })
-  const now = () => new Date(2026, 1, 10, 12).getTime()
-  const pricing = makePricing({ rules: [{ ...PRICING_RULE, model: '*/*' }, FALLBACK_RULE] })
-  const { routes } = mount({ store, pricing, now })
-  const path = `${ROUTE_PREFIX}/whatif`
-  const get = async query => {
-    const res = await invoke(routes, path, { method: 'GET', url: path + query })
-    const [, cache, shift] = JSON.parse(res.body).value.scenarios
-    return [cache.detail.targetHitRate, shift.detail.shiftRatio]
-  }
-  assert.deepEqual(await get(''), [0.8, 0.3])
-  assert.deepEqual(await get('?targetHitRate=0&shiftRatio=0'), [0, 0])
-})
-
 test('pricing GET 区分不可用与零价默认层，不要求 content-type', async () => {
   const unavailable = await invoke(mount().routes, PATH_PRICING, { method: 'GET' })
   assert.equal(unavailable.statusCode, 503)
