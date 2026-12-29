@@ -9,7 +9,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { localSdkProgram, sdkInvocation } from '../src/lib/sdk-launcher.mjs'
+import { localSdkProgram, sdkInvocation, windowsProjectTool } from '../src/lib/sdk-launcher.mjs'
 
 const WINDOWS = process.platform === 'win32'
 const temp = (prefix) => mkdtempSync(join(tmpdir(), prefix))
@@ -59,6 +59,19 @@ test('localSdkProgram:win32 按 .exe/.com/.cmd/.bat 查找', { skip: !WINDOWS },
     assert.equal(localSdkProgram(dir, 'c'), join(dir, 'c.com'))
     assert.equal(localSdkProgram(dir, 'a.cmd'), join(dir, 'a.cmd'))
     assert.equal(localSdkProgram(dir, 'missing'), null)
+  } finally { cleanup(dir) }
+})
+
+test('Windows 工程工具：按最终 PATH 顺序使用准确路径，既支持包装脚本也支持原生程序', { skip: !WINDOWS }, async () => {
+  const dir = temp('sdk project ')
+  try {
+    const bin = join(dir, 'bin')
+    mkdirSync(bin)
+    writeFileSync(join(dir, 'pnpm.cmd'), '')
+    writeFileSync(join(bin, 'pnpm.exe'), '')
+    assert.equal(await windowsProjectTool('pnpm', { Path: `"${dir}";${bin}` }), join(dir, 'pnpm.cmd'))
+    assert.equal(await windowsProjectTool('pnpm', { PATH: `${bin};${dir}` }), join(bin, 'pnpm.exe'))
+    assert.equal(await windowsProjectTool('absent', { PATH: bin }), 'absent')
   } finally { cleanup(dir) }
 })
 

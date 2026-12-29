@@ -1,5 +1,6 @@
 // 账本的 taskLabel 是唯一定位键。摘要只用于比较原名下的内容，不推断归属。
 import { semanticKeyOfConfig, semanticKeyOfTask, taskCopyOf, taskLabelOf } from './config-task.mjs'
+import { sdkProfileOf } from '../model/sdk-profile.js'
 
 const sameContent = (task, config) => semanticKeyOfTask(task) === semanticKeyOfConfig(config)
 
@@ -46,7 +47,7 @@ export const NOTE = Object.freeze({
 })
 
 // 双指纹命中时不再采纳命令，原名缺失和同名手写任务仍须按现状辨认。
-export function reconcile({ configs, tasks, committed = false }) {
+export function reconcile({ configs, tasks, committed = false, settings = {} }) {
   const taskList = tasks.map((task, index) => ({ task, index, claimed: false }))
   const byLabel = Map.groupBy(taskList, entry => entry.task?.label)
   const names = new Set(configs.map(config => config.label))
@@ -72,9 +73,12 @@ export function reconcile({ configs, tasks, committed = false }) {
     }
     if (committed || sameContent(entry.task, config)) return config
     const copy = taskCopyOf({ ...entry.task, taskLabel: original })
+    // 工程参数和任务投影一一对应。外改为不属于该语言的工具时保留新值，由枚举校验阻止误运行。
+    const project = Object.hasOwn(config.sdkValues ?? {}, 'projectTool') && sdkProfileOf(settings, config.sdkProfileId)?.builtin
     notes.push({ type: NOTE.COMMAND_CHANGED, configId: config.configId, label: original, reason: 'command-changed', cleared: copy.command === '' })
     return {
       ...config, task: copy, command: copy.command, args: [...(copy.args ?? [])],
+      ...(project && { sdkValues: { projectTool: copy.command, projectArgs: [...(copy.args ?? [])] } }),
       options: { cwd: copy.options?.cwd ?? null, env: { ...(copy.options?.env ?? {}) } },
     }
   })

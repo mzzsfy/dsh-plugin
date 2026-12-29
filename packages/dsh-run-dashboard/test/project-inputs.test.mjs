@@ -48,13 +48,19 @@ test('P2：入口最近的 Node 项目连同静态资源和外置文件，不含
 })
 
 test('包管理器 run 的脚本名不是文件；锁文件与工具决定安装方式', async t => {
-  for (const [tool, lock, command] of [['npm', '', 'npm install'], ['pnpm', 'pnpm-lock.yaml', 'pnpm install --frozen-lockfile'], ['yarn', 'yarn.lock', 'yarn install --frozen-lockfile']]) {
+  for (const [tool, lock, command] of [['npm', '', 'npm install'], ['pnpm', 'pnpm-lock.yaml', 'pnpm install --frozen-lockfile'], ['yarn', 'yarn.lock', 'yarn install --frozen-lockfile'], ['bun', 'bun.lock', null]]) {
     const folder = await fixture(t, ['pkg/package.json', 'pkg/app.js', ...(lock ? [`pkg/${lock}`] : [])])
     const config = { command: tool, args: ['run', 'dev'], options: { cwd: '${workspaceFolder}/pkg' } }
     const result = await plan(folder, config)
     assert.equal(result.root, 'pkg')
     assert.equal(result.kind, 'node')
-    assert.deepEqual(result.init, { policy: 'auto', command, watch: ['package.json', ...(lock ? [lock] : [])] })
+    assert.deepEqual(result.init, command ? { policy: 'auto', command, watch: ['package.json', ...(lock ? [lock] : [])] } : off)
+    const sdkValues = { projectTool: tool, projectArgs: config.args }
+    assert.deepEqual(await plan(folder, { ...config, sdkProfileId: 'node', sdkValues }, { profile: sdkProfileOf({}, 'node', sdkValues) }), result)
+    const edited = { ...config, args: ['start'], sdkProfileId: 'node', sdkValues: { projectTool: tool, projectArgs: ['start'] } }
+    const profile = sdkProfileOf({}, 'node', edited.sdkValues)
+    assert.deepEqual(await plan(folder, edited, { profile }), result)
+    assert.deepEqual((await plan(folder, edited, { profile, strategy: 'shared' })).init, result.init)
   }
 })
 

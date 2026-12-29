@@ -10,7 +10,7 @@ import { rebuildTasksFile, renameTaskLabels, rewriteTasks } from './config-proje
 import { digestOfConfig, flatConfigOf, sdkIdOf, semanticKeyOfConfig, taskLabelOf, taskOfConfig } from './config-task.mjs'
 import { validateHooks } from '../model/run-hooks.js'
 import { validateReadiness } from '../model/readiness.js'
-import { resolveSdkCommand, sdkCatalog, syncTargetError } from '../model/sdk-profile.js'
+import { resolveSdkCommand, scanSdkFields, sdkCatalog, syncTargetError } from '../model/sdk-profile.js'
 import { resolveTarget } from './targets.mjs'
 import { serverIdOf } from './docker-servers.mjs'
 import { environmentTargetsOf } from './settings.mjs'
@@ -303,7 +303,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
 
   // ---------- 校验 ----------
 
-  // 在字段和操作对象之后检查版本，避免把无效请求误报成可重试的版本冲突。
+  // 锁内比较版本。更新不能先用外改后的模板字段校验旧草稿。
   function revisionConflict(loaded, expectedRevision) {
     const revision = loaded.writeRevision ?? loaded.revision
     if (expectedRevision == null || (loaded.ledger.txn != null && revision === expectedRevision)) return null
@@ -471,6 +471,8 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       // 更新语义(r24 L868):没写的字段保持原值,不是清空;显式 null / 空数组 / 空串 / 空对象才是清掉。
       // 校验前先合:缺 label / command 的更新是「沿用磁盘上那条」,不是 not-string
       if (mode === 'update') {
+        const stale = revisionConflict(loaded, expectedRevision)
+        if (stale) return stale
         draft = mergeUpdateDraft(existing, draft, overwrite)
       }
 
@@ -494,6 +496,11 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
           }
           const profile = settingsLoaded.settings.sdkProfiles?.find(item => item.id === draft.sdkProfileId)
           if (!profile) return { ok: false, code: ERR.CONFIG_INVALID, parameter: 'sdkProfileId', reason: 'sdk-profile-not-found' }
+          // 工程工具和任务投影一一对应。局部更新命令或参数时同步字段，显式模板值仍优先。
+          if (profile.builtin && Object.hasOwn(draft.sdkValues ?? {}, 'projectTool') && configuration.sdkValues === undefined
+              && (configuration.command !== undefined || configuration.args !== undefined)) {
+            draft = { ...draft, sdkValues: { projectTool: draft.command, projectArgs: draft.args ?? [] } }
+          }
           const targetId = instance?.targetId ?? draft.targetId
           if (targetId) {
             const reason = syncTargetError(profile, environmentTargetsOf(settingsLoaded.settings).find(item => item.targetId === targetId))
@@ -899,7 +906,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
         skipped: 0,
         planned: [],
       }
-      let settingsChecked = false
+      let settingsLoaded
       const failed = (result, label) => ({
         ok: false,
         code: result.code ?? ERR.INTERNAL,
@@ -928,11 +935,11 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
           }
           label = decided.label
         }
-        if (settingsChecked === false) {
-          await loadSettings()
-          settingsChecked = true
+        settingsLoaded ??= await loadSettings()
+        const configuration = {
+          label, command: suggestion.command, args: suggestion.args, options: suggestion.options,
+          ...(settingsLoaded.ok && scanSdkFields(settingsLoaded.settings, suggestion)),
         }
-        const configuration = { label, command: suggestion.command, args: suggestion.args, options: suggestion.options }
         const fields = validateFields(configuration, null)
         if (fields.ok === false) return failed(fields, label)
         const planned = planCommittedConfiguration({

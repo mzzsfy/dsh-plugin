@@ -45,12 +45,13 @@ export async function wslWorkspace(workspace, target, inspect) {
 
 export function goBuildSpec(config, profile) {
   const values = config.sdkValues ?? {}
-  if (config.sdkProfileId === 'go' && profile?.builtin) {
+  const builtin = config.sdkProfileId === 'go' && profile?.builtin
+  if (builtin && !values.projectTool) {
     const flags = values.buildArgs ?? []
     if (!Array.isArray(flags) || flags.some(flag => !/^(?:-trimpath|-v|-tags=[\w.,]+|-ldflags=-[sw](?: -[sw])?|-buildvcs=false)$/.test(flag))) refuse('本机跨平台构建只接受常用纯 Go 编译参数，请去除不兼容参数。')
     return { source: values.source, output: values.output, flags, args: values.programArgs ?? [] }
   }
-  if (!config.sdkProfileId && config.command === 'go' && config.args?.[0] === 'run' && config.args[1] === '.') {
+  if ((!config.sdkProfileId || builtin) && config.command === 'go' && config.args?.[0] === 'run' && config.args[1] === '.') {
     return { source: '.', output: 'dsh-app', flags: [], args: config.args.slice(2) }
   }
   return null

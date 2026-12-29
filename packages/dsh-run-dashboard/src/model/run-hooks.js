@@ -117,7 +117,7 @@ function buildStepsOf(item, at, config, ctx, chain) {
     return { ok: true, steps: [{ ...step, explicitBuild: true }] }
   }
   if (!config.sdkProfileId) return failWith(at, 'build-unavailable', chainTextOf(chain))
-  const profile = sdkProfileOf(ctx.settings, config.sdkProfileId)
+  const profile = sdkProfileOf(ctx.settings, config.sdkProfileId, config.sdkValues)
   if (!profile) return failWith('sdkProfileId', 'sdk-profile-not-found', chainTextOf(chain))
   if (profile.build === undefined || profile.build === null) return failWith(at, 'build-unavailable', chainTextOf(chain))
   const resolved = resolveSdkCommand(profile, 'build', config.sdkValues ?? {})

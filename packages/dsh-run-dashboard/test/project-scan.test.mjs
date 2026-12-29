@@ -13,6 +13,7 @@ import {
   SCAN_MAX_SUGGESTIONS,
   SCAN_PROGRESS_INTERVAL_MS,
 } from '../src/lib/project-scan.mjs'
+import { scanSdkFields } from '../src/model/sdk-profile.js'
 
 const JAVA_MAIN_SCAN_DEPTH = 16
 const JAVA_MAIN_SCAN_FILES = 2000
@@ -84,6 +85,7 @@ function assertProjection(result) {
     assert.ok(Array.isArray(suggestion.args))
     assert.equal(typeof suggestion.command, 'string')
     assert.equal(typeof suggestion.label, 'string')
+    assert.equal(scanSdkFields({}, suggestion).sdkProfileId, suggestion.kind, suggestion.label)
     summary[suggestion.kind] = (summary[suggestion.kind] ?? 0) + 1
   }
   assert.deepEqual(result.summary, summary)

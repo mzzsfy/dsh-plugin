@@ -113,6 +113,8 @@ test('原名缺失时账本提交、复制、新建均不重建，保存原配�
   const list = parseTasksText(text).value.tasks
   assert.deepEqual(list.map(task => task.label), ['personal', 'Node.js: dev 副本', 'A', 'Node.js: dev'])
   assert.deepEqual(list.at(-1).args, ['run', 'mine'])
+  assert.deepEqual(JSON.parse((await disk())[1]).configs.find(item => item.configId === configId).sdkValues,
+    { projectTool: 'npm', projectArgs: ['run', 'mine'] })
 })
 
 for (const change of ['外改命令', '同名替换', '外改账本', '删除任务文件', '删除账本']) {
@@ -153,13 +155,14 @@ test('二次外改后旧扫描失效，最新扫描可提交，回执版本仍�
     await writeFile(tasks, JSON.stringify(data))
     return (await scan()).agentRevision
   }
-  const first = await change('edit1')
-  const second = await change('edit2')
+  const first = await change('pnpm')
+  const second = await change('yarn')
   assert.notEqual(second, first)
   const save = expectedRevision => editor.saveConfiguration({ configuration: { configId, hidden: true }, expectedRevision })
   assert.equal((await save(first)).code, 'config/conflict')
   const committed = await save(second)
-  assert.equal(committed.config.command, 'edit2')
+  assert.equal(committed.config.command, 'yarn')
+  assert.equal(committed.config.sdkValues.projectTool, 'yarn')
   assert.equal((await scan()).agentRevision, committed.revision)
   assert.equal((await editor.deleteConfiguration({ configId, expectedRevision: committed.revision })).ok, true)
 })

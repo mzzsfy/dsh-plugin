@@ -5,7 +5,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { BUILTIN_SDK_PROFILES } from '../src/model/builtin-sdk-profiles.js'
-import { validateSdkProfile, resolveSdkCommand, sdkCatalog, syncTargetError } from '../src/model/sdk-profile.js'
+import { validateSdkProfile, validateSdkValues, resolveSdkCommand, scanSdkFields, sdkCatalog, syncTargetError } from '../src/model/sdk-profile.js'
 import { resolveConfigTarget } from '../src/lib/targets.mjs'
 import { draftFromProfile, profileOfDraft } from '../src/client-sdk-profiles.js'
 
@@ -16,7 +16,7 @@ const expectArgs = (id, stage, values, expected) => {
 }
 
 test('目录结构:全部通过同一份模型校验且为冻结的内置条目', () => {
-  assert.equal(BUILTIN_SDK_PROFILES.length, 35)
+  assert.equal(BUILTIN_SDK_PROFILES.length, 36)
   for (const profile of BUILTIN_SDK_PROFILES) {
     assert.deepEqual(validateSdkProfile(profile), { ok: true }, profile.id)
     assert.equal(profile.builtin, true, profile.id)
@@ -31,6 +31,25 @@ test('目录结构:标识唯一且简短', () => {
   const ids = BUILTIN_SDK_PROFILES.map((profile) => profile.id)
   assert.equal(new Set(ids).size, ids.length)
   for (const id of ids) assert.match(id, /^[a-z][a-z0-9-]*$/)
+})
+
+test('工程入口：项目工具受语言限制，模板构建不能误用，同名用户定义不接管导入', () => {
+  const suggestion = { kind: 'node', command: 'pnpm', args: ['run', 'dev server'] }
+  const custom = { schemaVersion: 1, id: 'node', name: '本地脚本', run: { executable: 'custom', args: [] } }
+  assert.deepEqual(scanSdkFields({ sdkProfiles: [custom] }, suggestion), {})
+  assert.deepEqual(scanSdkFields({}, { ...suggestion, command: 'unknown' }), {})
+  const { sdkValues } = scanSdkFields({}, suggestion)
+  assert.deepEqual(validateSdkValues(profileOf('node'), sdkValues), { ok: true })
+  expectArgs('node', 'run', sdkValues, ['pnpm', 'run', 'dev server'])
+  for (const tool of ['cargo', '../bin/tool', '', null]) {
+    const result = resolveSdkCommand(profileOf('node'), 'run', { ...sdkValues, projectTool: tool })
+    assert.equal(result.ok, false)
+    assert.equal(result.field, 'projectTool')
+  }
+  const go = { projectTool: 'go', projectArgs: ['run', '.'] }
+  expectArgs('go', 'run', go, ['go', 'run', '.'])
+  assert.equal(resolveSdkCommand(profileOf('go'), 'build', go).ok, false)
+  expectArgs('dotnet', 'run', { project: 'my app.vbproj' }, ['dotnet', 'run', '--project', 'my app.vbproj'])
 })
 
 test('rsync:本地源与 SSH 目的地保留参数边界，只更新文件，不删除远端多余文件', () => {

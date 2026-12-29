@@ -7,10 +7,44 @@ import { BUILTIN_SDK_PROFILES, excludedSyncSource } from './builtin-sdk-profiles
 
 // 同名的既有用户定义优先。内置目录只参与读取和解析，不能随设置写回。
 const builtins = new Map(BUILTIN_SDK_PROFILES.map(profile => [profile.id, profile]))
-export const sdkProfileOf = (settings, id) => settings.sdkProfiles?.find(item => item.id === id) ?? builtins.get(id)
+export const sdkProfileOf = (settings, id, values) => profileForValues(settings.sdkProfiles?.find(item => item.id === id) ?? builtins.get(id), values)
 export function sdkCatalog(custom = []) {
   const ids = new Set(custom.map(item => item.id))
   return [...custom, ...BUILTIN_SDK_PROFILES.filter(item => !ids.has(item.id))]
+}
+
+// 工程工具与单文件模板共用语言和环境，但不继承产物路径或编译步骤。
+const projectTools = new Map(Object.entries({
+  node: ['npm', 'pnpm', 'yarn', 'bun'], deno: ['deno'], python: ['python'], go: ['go'],
+  rust: ['cargo'], java: ['mvn', 'gradle'], dotnet: ['dotnet'], php: ['composer', 'php'], ruby: ['bundle'],
+  elixir: ['mix'], scala: ['sbt'], dart: ['dart', 'flutter'], swift: ['swift'],
+}))
+
+export function profileForValues(profile, values) {
+  if (!profile?.builtin || !values || !Object.hasOwn(values, 'projectTool')) return profile
+  const tools = projectTools.get(profile.id)
+  if (!tools) return profile
+  const options = tools.map(value => ({ value }))
+  // 枚举字段负责校验，不能把工作区传来的任意字符串用作可执行文件。
+  const executable = tools.find(tool => tool === values.projectTool) ?? tools[0]
+  return {
+    ...profile, build: undefined,
+    project: profile.project && { ...profile.project, artifact: undefined },
+    run: { executable, args: [{ field: 'projectTool' }, { spread: 'projectArgs' }] },
+    fields: [
+      { id: 'projectTool', name: '项目工具', type: 'enum', options, requiredFor: ['run'] },
+      { id: 'projectArgs', name: '运行参数', type: 'args', requiredFor: ['run'] },
+    ],
+  }
+}
+
+export function scanSdkFields(settings, { kind, command, args }) {
+  const profile = builtins.get(kind)
+  if (!profile || sdkProfileOf(settings, kind) !== profile) return {}
+  const sdkValues = { projectTool: command, projectArgs: args }
+  const run = resolveSdkCommand(profile, 'run', sdkValues)
+  if (!run.ok || run.command !== command || run.args.length !== args.length || run.args.some((arg, i) => arg !== args[i])) return {}
+  return { sdkProfileId: kind, sdkValues }
 }
 
 const SCHEMA_VERSION = 1
@@ -220,7 +254,7 @@ function resolveArgItem({ field, spread, value, args }) {
 // 显式写入的字段即使只在构建时使用，也应按本次保存的模板校验。
 export function validateSdkValues(profile, values) {
   if (!isObject(values)) return fail('sdkValues', 'SDK 变量必须是对象')
-  const declared = fieldsById(profile ?? {})
+  const declared = fieldsById(profileForValues(profile, values) ?? {})
   for (const [key, value] of Object.entries(values)) {
     const field = declared.get(key)
     if (!field) return fail(`sdkValues.${key}`, '当前模板没有此字段')
@@ -268,6 +302,7 @@ function syncArgument(id, value, args) {
  */
 export function resolveSdkCommand(profile, stage, values) {
   if (STAGES.includes(stage) === false) return fail('stage', `未知阶段 ${String(stage)}`)
+  profile = profileForValues(profile, values)
   const validation = validateSdkProfile(profile)
   if (validation.ok === false) return validation
   const command = profile[stage]

@@ -160,6 +160,9 @@ export function countsAsRunning(state) {
   return state === 'running'
 }
 
+// 承载程序已纳入停止管理，但目标里的主命令尚未开始。
+export const displayRunState = record => countsAsRunning(record.state) && record.environmentPending ? 'starting' : record.state
+
 // 待确认:两种未确认态。其他工作区「待确认数」与分组头待确认数都数它。
 export function countsAsPendingConfirmation(state) {
   return UNCONFIRMED_SET.has(state)

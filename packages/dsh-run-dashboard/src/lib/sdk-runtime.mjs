@@ -14,7 +14,7 @@ export function sdkProgramOf({ target, sdk }, template, command) {
 
 export function sdkToolsAvailable(settings, config, bound) {
   if (!bound.sdk || !config.sdkProfileId || bound.target.type !== 'local') return true
-  const profile = sdkProfileOf(settings, config.sdkProfileId)
+  const profile = sdkProfileOf(settings, config.sdkProfileId, config.sdkValues)
   const tools = [profile?.run]
   if (config.hooks?.some(hook => hook.kind === 'build' && !Object.hasOwn(hook, 'command'))) tools.push(profile?.build)
   return tools.every(tool => typeof tool?.executable !== 'string' || sdkProgramOf(bound, tool, tool.executable) !== null)

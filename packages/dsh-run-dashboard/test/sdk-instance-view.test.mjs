@@ -14,7 +14,7 @@ import { join } from 'node:path'
 
 import { openedState, applyEdit, draftOf, payloadOfDraft, afterSave } from '../src/editor-page.js'
 import { createEditorView } from '../src/client-editor-view.js'
-import { sdkCatalog } from '../src/model/sdk-profile.js'
+import { scanSdkFields, sdkCatalog } from '../src/model/sdk-profile.js'
 import { submitSave } from '../src/client-editor.js'
 import { createWorkspaceStore } from '../src/lib/workspace.mjs'
 import { diffSnapshot, ledgerSemantics } from '../src/editor-util.js'
@@ -253,6 +253,33 @@ test('保存：未改绑定的更新不带 sdkId，带实例的更新原样提�
 })
 
 // ---------- 渲染层：实例下拉 ------------------------------------------------
+
+test('扫描配置：直接显示语言与本机默认环境，可编辑项目工具与参数，不索要单文件入口', async () => {
+  const view = await mount()
+  try {
+    for (const [kind, command, args] of [['go', 'go', ['run', '.']], ['node', 'pnpm', ['run', 'dev']]]) {
+      const config = { configId: 'cfg-a', label: kind, command, args, ...scanSdkFields({}, { kind, command, args }) }
+      const state = makeState({ config })
+      state.sdkProfiles = sdkCatalog()
+      await view.render(state)
+      assert.equal(view.field('sdkProfileId').value, kind)
+      assert.equal(view.field('sdkId').value, '')
+      assert.equal(view.field('sdkId').selectedOptions[0].textContent, '本机默认环境')
+      assert.equal(view.field('projectTool').value, command)
+      assert.equal(view.field('projectArgs').value, args.join(' '))
+      assert.equal(view.field('output'), null)
+      assert.equal(view.field('entry'), null)
+      await view.drive(view.field('projectArgs'), `${args.join(' ')} "a b"`)
+      const draft = state.drafts.get(config.configId)
+      assert.deepEqual(draft.args, [...args, 'a b'])
+      if (kind === 'node') {
+        await view.render(state)
+        await view.drive(view.field('projectTool'), 'npm')
+        assert.equal(state.drafts.get(config.configId).command, 'npm')
+      }
+    }
+  } finally { await view.dispose() }
+})
 
 test('渲染：一个下拉选 SDK 实例；实例标签带名称与环境/binDir，并保留系统命令选项', async () => {
   const view = await mount()

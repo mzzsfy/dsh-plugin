@@ -19,7 +19,7 @@ import { BANNER_ACTION_LABELS, bannerOf, placeholderOf, targetSuggestionsOf } fr
 import { formatArguments, parseArguments } from './model/argument-line.js'
 import { createSdkFields } from './client-sdk-fields.js'
 import { createProjectPlan, formatMappingBytes } from './client-project-plan.js'
-import { isSyncProfile, resolveSdkCommand, syncTargetError } from './model/sdk-profile.js'
+import { isSyncProfile, profileForValues, resolveSdkCommand, syncTargetError } from './model/sdk-profile.js'
 import { createRunHooks } from './client-run-hooks.js'
 import { DEFAULT_READINESS_TIMEOUT_MS, MAX_READINESS_TIMEOUT_MS } from './model/readiness.js'
 import { configSearchTextOf, createListSearch } from './model/list-search.js'
@@ -1076,7 +1076,7 @@ export function createEditorView(h, hooks = {}) {
     const applyEditTo = (patch) => { setChangeType(null); onEdit(selectedId, patch) }
     const profiles = state.sdkProfiles ?? []
     const sdks = (state.sdks ?? []).filter(item => typeof item?.sdkId === 'string' && item.sdkId !== '')
-    const profile = profiles.find(item => item.id === draft?.sdkProfileId)
+    const profile = profileForValues(profiles.find(item => item.id === draft?.sdkProfileId), draft?.sdkValues)
     const sdkInstance = sdks.find(item => item.sdkId === draft?.sdkId)
     const updateTemplate = (definition, sdkValues) => {
       const result = resolveSdkCommand(definition, 'run', sdkValues)

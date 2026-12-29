@@ -2459,6 +2459,17 @@
     },
     {
       schemaVersion: 1,
+      id: "dotnet",
+      name: ".NET",
+      version: { executable: "dotnet", args: ["--version"] },
+      run: { executable: "dotnet", args: ["run", "--project", { field: "project" }, { spread: "programArgs" }] },
+      fields: [
+        { id: "project", name: "项目文件", type: "path", requiredFor: ["run"] },
+        { id: "programArgs", name: "运行参数", type: "args", optional: true }
+      ]
+    },
+    {
+      schemaVersion: 1,
       id: "csharp",
       name: "C# (.NET)",
       version: { executable: "dotnet", args: ["--version"] },
@@ -2717,6 +2728,38 @@
 
   // src/model/sdk-profile.js
   var builtins = new Map(BUILTIN_SDK_PROFILES.map((profile) => [profile.id, profile]));
+  var projectTools = new Map(Object.entries({
+    node: ["npm", "pnpm", "yarn", "bun"],
+    deno: ["deno"],
+    python: ["python"],
+    go: ["go"],
+    rust: ["cargo"],
+    java: ["mvn", "gradle"],
+    dotnet: ["dotnet"],
+    php: ["composer", "php"],
+    ruby: ["bundle"],
+    elixir: ["mix"],
+    scala: ["sbt"],
+    dart: ["dart", "flutter"],
+    swift: ["swift"]
+  }));
+  function profileForValues(profile, values) {
+    if (!profile?.builtin || !values || !Object.hasOwn(values, "projectTool")) return profile;
+    const tools = projectTools.get(profile.id);
+    if (!tools) return profile;
+    const options = tools.map((value) => ({ value }));
+    const executable = tools.find((tool) => tool === values.projectTool) ?? tools[0];
+    return {
+      ...profile,
+      build: void 0,
+      project: profile.project && { ...profile.project, artifact: void 0 },
+      run: { executable, args: [{ field: "projectTool" }, { spread: "projectArgs" }] },
+      fields: [
+        { id: "projectTool", name: "项目工具", type: "enum", options, requiredFor: ["run"] },
+        { id: "projectArgs", name: "运行参数", type: "args", requiredFor: ["run"] }
+      ]
+    };
+  }
   var SCHEMA_VERSION = 1;
   var STAGES = Object.freeze(["run", "build", "version"]);
   var FIELD_TYPES = Object.freeze(["text", "path", "args", "enum", "switch"]);
@@ -2916,6 +2959,7 @@
   }
   function resolveSdkCommand(profile, stage, values) {
     if (STAGES.includes(stage) === false) return fail("stage", `未知阶段 ${String(stage)}`);
+    profile = profileForValues(profile, values);
     const validation = validateSdkProfile(profile);
     if (validation.ok === false) return validation;
     const command = profile[stage];
@@ -3626,6 +3670,7 @@
   function countsAsRunning(state) {
     return state === "running";
   }
+  var displayRunState = (record) => countsAsRunning(record.state) && record.environmentPending ? "starting" : record.state;
   function countsAsPendingConfirmation(state) {
     return UNCONFIRMED_SET.has(state);
   }
@@ -5352,7 +5397,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       };
       const profiles = state.sdkProfiles ?? [];
       const sdks = (state.sdks ?? []).filter((item) => typeof item?.sdkId === "string" && item.sdkId !== "");
-      const profile = profiles.find((item) => item.id === draft?.sdkProfileId);
+      const profile = profileForValues(profiles.find((item) => item.id === draft?.sdkProfileId), draft?.sdkValues);
       const sdkInstance = sdks.find((item) => item.sdkId === draft?.sdkId);
       const updateTemplate = (definition, sdkValues) => {
         const result = resolveSdkCommand(definition, "run", sdkValues);
@@ -10619,6 +10664,115 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     return rows;
   }
 
+  // src/shared/run-counts.js
+  var HEARTBEAT_INTERVAL_MS = 15 * 1e3;
+  var RUN_COUNTS_EVENT = "run-counts";
+  var countedRun = (run) => countsAsRunning(displayRunState(run)) || countsAsPendingConfirmation(run.state);
+
+  // src/client-run-counts.js
+  var STREAM_TIMEOUT_MS = 3 * HEARTBEAT_INTERVAL_MS;
+  var RETRY_MIN_MS = 1e3;
+  var RETRY_MAX_MS = 30 * RETRY_MIN_MS;
+  function validCounts(data) {
+    if (data?.ok === false) return true;
+    if (data?.ok !== true || !Array.isArray(data.runs)) return false;
+    const ids = /* @__PURE__ */ new Set();
+    for (const run of data.runs) {
+      if (typeof run?.runId !== "string" || !run.runId.trim() || isOnceRunId(run.runId) || ids.has(run.runId) || !Number.isSafeInteger(run.runSeq) || run.runSeq < 1 || !countedRun(run)) return false;
+      ids.add(run.runId);
+    }
+    return true;
+  }
+  function countsMatch(state, snapshot) {
+    if (state.runsFailed || state.storeCorrupted || !state.runsLoaded) return false;
+    const active = new Map(state.runs.filter(countedRun).map((run) => [run.runId, run]));
+    return active.size === snapshot.runs.length && snapshot.runs.every((run) => {
+      const row = active.get(run.runId);
+      return row?.runSeq === run.runSeq && row.state === run.state;
+    });
+  }
+  var ballBadgeOf = (data) => data?.ok !== true || !Array.isArray(data.runs) ? { unknown: true, count: 0 } : { unknown: false, count: data.runs.filter((run) => countsAsRunning(run.state)).length };
+  async function readPanelSnapshot(fetchJson, path, workspaceId, request = new AbortController()) {
+    const { signal } = request;
+    const deadline = setTimeout(() => request.abort(), 2 * HEARTBEAT_INTERVAL_MS);
+    const stopped = new Promise((resolve) => signal.addEventListener("abort", () => resolve({ ok: false, code: "network" }), { once: true }));
+    try {
+      return await Promise.race([fetchJson(path, { signal }, workspaceId), stopped]);
+    } catch (error) {
+      return { ok: false, code: "network", reason: String(error?.message ?? error) };
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+  function subscribeRunCounts(url, handlers) {
+    const Factory = globalThis.EventSource;
+    if (typeof Factory !== "function") return () => {
+    };
+    let active = null;
+    let retry = RETRY_MIN_MS;
+    let timer;
+    let disposed = false;
+    const drop = () => {
+      clearTimeout(timer);
+      active?.close();
+      active = null;
+    };
+    const reconnect = () => {
+      drop();
+      timer = setTimeout(connect, retry);
+      retry = Math.min(retry * 2, RETRY_MAX_MS);
+    };
+    function connect() {
+      if (disposed) return;
+      let source;
+      try {
+        source = new Factory(url);
+      } catch {
+        handlers.current?.error?.();
+        reconnect();
+        return;
+      }
+      active = source;
+      const listen = (name, fn) => source.addEventListener(name, (event) => {
+        if (source === active) fn(event);
+      });
+      const watch = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          handlers.current?.error?.();
+          reconnect();
+        }, STREAM_TIMEOUT_MS);
+      };
+      watch();
+      listen("open", () => handlers.current?.open?.());
+      listen("error", () => {
+        handlers.current?.error?.();
+        if (source.readyState === 2) reconnect();
+      });
+      const receive = (name, fn) => listen(name, (event) => {
+        let data;
+        try {
+          data = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+        fn(data);
+      });
+      receive("message", (frame) => handlers.current?.frame(frame));
+      receive(RUN_COUNTS_EVENT, (data) => {
+        if (!validCounts(data)) return;
+        retry = RETRY_MIN_MS;
+        watch();
+        handlers.current?.counts(data);
+      });
+    }
+    connect();
+    return () => {
+      disposed = true;
+      drop();
+    };
+  }
+
   // src/model/session.js
   var READ_PHASE = Object.freeze({
     IDLE: "idle",
@@ -14034,7 +14188,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         return { target: { ...workspace, workspaceId: workspace.id }, hint: { workspaceId: workspace.id, title: workspace.title } };
       }
       const { MenuToggle, OtherTasks, Row, Menu, Confirm } = createListView({ React });
-      const Panel = ({ barProps, dragTitle, closePanel, width, height }) => {
+      const Panel = ({ barProps, dragTitle, closePanel, width, height, globalHandlers, badgeRuns }) => {
         const [version, bump] = useReducer((value) => value + 1, 0);
         const [logActions, setLogActions] = useState(null);
         const logActionsRef = useRef(null);
@@ -14100,14 +14254,25 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           return () => controller.abort();
         }, [ownerId, pendingArchive, state.loaded?.id, bump]);
         useEffect(() => () => pageSession.rowDrag?.cancel(), []);
-        const pendingRunReads = useMemo(() => /* @__PURE__ */ new Set(), []);
-        function beginRunRead() {
+        const pendingRunReads = useMemo(() => /* @__PURE__ */ new Map(), []);
+        const replayRequest = useRef(null);
+        const badgeRead = useRef(null);
+        function confirmBadge(source, result) {
+          if (!onceRefresh.active || source !== badgeRead.current) return;
+          badgeRead.current = null;
+          if (result?.ok) badgeRuns.current = pageSession.state.runs;
+          else if (result?.corrupted) badgeRuns.current = null;
+        }
+        const panelRead = (path, workspaceId, request) => readPanelSnapshot(fetchJson, path, workspaceId, request);
+        function beginRunRead(snapshot = true) {
           const frames = [];
-          pendingRunReads.add(frames);
+          if (snapshot) badgeRead.current = frames;
+          pendingRunReads.set(frames, snapshot);
           return frames;
         }
         function noteRunFrame(frame) {
-          for (const frames of pendingRunReads) frames.push(frame);
+          if (badgeRuns.current) badgeRuns.current = applyRunFrame(badgeRuns.current, frame);
+          for (const frames of pendingRunReads.keys()) frames.push(frame);
         }
         const { onceReads } = pageSession;
         const onceRefresh = useMemo(() => ({ pending: null, timer: null, earliest: 0, missing: /* @__PURE__ */ new Set(), reconcile: false }), []);
@@ -14234,7 +14399,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (boundWorkspace === null) pageSession.hostWorkspace = target === null ? null : { ...target, workspaceId: target.id, staleRefresh: pageSession.hostWorkspace?.staleRefresh === true };
             const plan2 = planTargetRead({ target, loaded: pageSession.state.loaded });
             if (plan2.action !== "read") {
-              const body = pageSession.state.loaded === null ? await fetchJson("/runs").catch(() => ({ ok: false, code: "network" })) : null;
+              const body = pageSession.state.loaded === null ? await panelRead("/runs") : null;
               if (current()) {
                 if (channelUnavailable(body)) return;
                 const globalRuns = body === null && pageSession.state.loaded ? null : readRunsResponse(body, probed.hint);
@@ -14244,6 +14409,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                   pageSession.runsReady = true;
                   correctSelection();
                 }
+                confirmBadge(readFrames, globalRuns);
                 bump();
               }
               return;
@@ -14251,26 +14417,28 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             const readId = probed.hint.workspaceId ?? target?.id ?? null;
             onceRead = onceReads.begin(readId);
             onceRefresh.loading = onceRead;
-            const scanBody = await fetchJson(probe === true ? "/scan?probe=1" : "/scan", null, readId).catch((error) => ({ ok: false, code: "network", reason: String(error?.message ?? error) }));
+            const scanBody = await panelRead(probe === true ? "/scan?probe=1" : "/scan", readId);
             if (current() === false || channelUnavailable(scanBody)) return;
             const [runsBody, settingsBody] = await Promise.all([
-              fetchJson("/runs", null, readId).catch((error) => ({ ok: false, code: "network", reason: String(error?.message ?? error) })),
-              fetchJson("/settings").catch((error) => ({ ok: false, code: "network", reason: String(error?.message ?? error) }))
+              panelRead("/runs", readId),
+              panelRead("/settings")
             ]);
             if (current() === false || channelUnavailable(runsBody) || channelUnavailable(settingsBody)) return;
             const settingsCorrupted = settingsBody?.code === "store/corrupted" && settingsBody.store === "settings";
             const settingsPath = settingsCorrupted && typeof settingsBody.path === "string" && settingsBody.path !== "" ? settingsBody.path : null;
             const readSettings = settingsBody?.ok === true || settingsCorrupted;
+            const runs = readRunsResponse(runsBody, { workspaceId: readId, title: target?.title ?? null });
             const next = applyReadResult(pageSession.state, {
               target,
               scan: { ...readScanResponse(scanBody, { workspaceId: readId, title: target?.title ?? null }), ...readSettings ? { settingsCorrupted, settingsPath } : {} },
-              runs: readRunsResponse(runsBody, { workspaceId: readId, title: target?.title ?? null })
+              runs
             });
             if (pageSession.state.loaded?.id !== next.loaded?.id || pageSession.state.loaded?.path !== next.loaded?.path) cancelOnceRefresh();
             if (onceRead.reconcile && next.loaded?.id === readId) onceRefresh.reconcile = true;
             mergeOnce(onceRead, next, runsBody, scanBody);
             if (pageSession.state.loadFailure === null && pageSession.state.targetUnreachable === false) pageSession.displayRows = /* @__PURE__ */ new Map();
             pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) };
+            confirmBadge(readFrames, runs);
             if (isOnceRunId(pageSession.selectedRunId) || pageSession.state.loadState === "ok" && !pageSession.state.targetUnreachable) correctSelection();
             pageSession.endNotices = pruneEndNotices(pageSession.endNotices, {
               runs: pageSession.state.runs,
@@ -14290,9 +14458,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           }
         }, []);
         useEffect(() => {
-          let connected = false;
           let disconnected = false;
-          let live = true;
+          let retryAfter = 0;
+          let backoff = HEARTBEAT_INTERVAL_MS;
           const noteEndNotice = (frame, before, next) => {
             const state2 = pageSession.state;
             const anomaly2 = anomalyOf({
@@ -14316,9 +14484,33 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             pageSession.endNotices = step.notices;
             pageSession.endShown = step.shown;
           };
-          const close = openFrameStream(frameStreamUrl({}), {
+          globalHandlers.current = {
+            counts: async (snapshot) => {
+              badgeRead.current = null;
+              badgeRuns.current = snapshot.ok ? snapshot.runs : null;
+              if (pageSession.replayPending || replayRequest.current || pageSession.state.staleError === "subprocess-unavailable") return;
+              for (const readingSnapshot of pendingRunReads.values()) if (readingSnapshot) return;
+              const state2 = pageSession.state;
+              if (!snapshot.ok) {
+                if (!state2.storeCorrupted) {
+                  pageSession.state = applyRunsResult(state2, { corrupted: true });
+                  bump();
+                }
+                return;
+              }
+              if (countsMatch(state2, snapshot)) {
+                retryAfter = 0;
+                backoff = HEARTBEAT_INTERVAL_MS;
+                return;
+              }
+              if (Date.now() < retryAfter) return;
+              const read = await replayRuns(++pageSession.replayToken, true);
+              if (read?.ok === false) {
+                backoff = Math.min(backoff * 2, 8 * HEARTBEAT_INTERVAL_MS);
+                retryAfter = Date.now() + backoff;
+              }
+            },
             frame: (frame) => {
-              if (live === false) return;
               if (acceptsOnGlobal(frame) === false) return;
               if (isOnceRunId(frame.runId)) return receiveOnce(frame);
               noteRunFrame(frame);
@@ -14350,9 +14542,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               bump();
             },
             error: () => {
-              if (live === false) return;
-              connected = false;
               disconnected = true;
+              replayRequest.current?.abort();
               pageSession.replayPending = pageSession.runsReady === true;
               pageSession.replayToken += 1;
               pageSession.cancelSelectedRecovery?.();
@@ -14360,48 +14551,59 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               if (pageSession.replayPending === true) bump();
             },
             open: () => {
-              if (live === false) return;
-              const reconnecting = connected === false && pageSession.runsReady === true;
+              const reconnecting = disconnected && pageSession.runsReady === true;
               const loading = onceRefresh.loading;
               if (disconnected && loading && (!reconnecting || loading.workspaceId !== pageSession.state.loaded?.id)) {
                 loading.reconcile = true;
               }
               disconnected = false;
-              connected = true;
+              retryAfter = 0;
+              backoff = HEARTBEAT_INTERVAL_MS;
               if (reconnecting === false) return;
               void replayRuns(++pageSession.replayToken);
             }
-          });
+          };
           return () => {
-            live = false;
-            close();
+            globalHandlers.current = null;
+            badgeRead.current = null;
+            replayRequest.current?.abort();
+            pageSession.replayToken += 1;
+            pageSession.replayPending = false;
+            pageSession.replayResidue = [];
           };
         }, []);
         const replayRef = useRef(null);
         pageSession.requestReplay = () => {
           void replayRef.current?.(++pageSession.replayToken);
         };
-        const replayRuns = useCallback(async (token) => {
+        const replayRuns = useCallback(async (token, calibrating = false) => {
           const loaded = pageSession.state.loaded;
+          const readToken = pageSession.readToken;
           const generation = pageGeneration;
           const current = () => generation === pageGeneration && token === pageSession.replayToken;
           if (current() === false) return;
-          pageSession.replayResidue = [];
-          pageSession.replayPending = true;
-          const onceRead = loaded && onceReads.begin(loaded.id);
-          let body;
-          try {
-            body = await fetchJson("/runs", null, loaded?.id);
-          } catch (error) {
-            body = { ok: false, code: "network", reason: String(error?.message ?? error) };
+          const readFrames = calibrating ? beginRunRead() : null;
+          if (!calibrating) {
+            pageSession.replayResidue = [];
+            pageSession.replayPending = true;
           }
-          if (current() === false) return onceReads.cancel(onceRead);
+          const onceRead = loaded && onceReads.begin(loaded.id);
+          replayRequest.current?.abort();
+          const request = replayRequest.current = new AbortController();
+          badgeRead.current = request;
+          const body = await panelRead("/runs", loaded?.id, request);
+          if (replayRequest.current === request) replayRequest.current = null;
+          if (calibrating) pendingRunReads.delete(readFrames);
+          if (!current() || calibrating && (readToken !== pageSession.readToken || !sameLoaded(loaded))) return onceReads.cancel(onceRead);
           const read = readRunsResponse(body, { workspaceId: loaded?.id, title: loaded?.title });
-          pageSession.replayPending = false;
-          pageSession.replayGate = {};
-          const residue = pageSession.replayResidue.splice(0);
+          if (!calibrating) {
+            pageSession.replayPending = false;
+            pageSession.replayGate = {};
+          }
+          const residue = readFrames ?? pageSession.replayResidue.splice(0);
           if (onceRead) mergeOnce(onceRead, pageSession.state, body);
           if (read.ok === true) {
+            pageSession.runsReady = true;
             const older = new Map(pageSession.state.runs.map((run) => [run.runId, run]));
             pageSession.state = applyRunsResult(pageSession.state, { ...read, runs: read.runs.map((record) => {
               const live = older.get(record.runId);
@@ -14415,8 +14617,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           for (const frame of residue) {
             pageSession.state = { ...pageSession.state, runs: applyRunFrame(pageSession.state.runs, frame) };
           }
+          confirmBadge(request, read);
           if (read.ok || residue.length) correctSelection();
           bump();
+          return read;
         }, []);
         replayRef.current = replayRuns;
         useEffect(() => {
@@ -15101,8 +15305,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           }
         };
         const fetchBoth = async (before) => Promise.all([
-          fetchJson("/runs", null, before?.id).catch((error) => ({ ok: false, reason: String(error?.message ?? error) })),
-          before && fetchJson("/scan", null, before.id).catch((error) => ({ ok: false, reason: String(error?.message ?? error) }))
+          panelRead("/runs", before?.id),
+          before && panelRead("/scan", before.id)
         ]);
         const settleRows = async (before, { reread = false, rejectToken = pageSession.rejectToken } = {}) => {
           const generation = pageGeneration;
@@ -15137,6 +15341,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           }
           if (onceRead) mergeOnce(onceRead, next, runsBody, scanBody);
           else pageSession.state = next;
+          confirmBadge(readFrames, runs);
           if (reread === true) {
             pageSession.notices = pageSession.notices.filter((item) => item.kind === "reject" && item.rejectId !== rejectToken);
             if (pageSession.rejectToken === rejectToken) pageSession.rejected = null;
@@ -15163,7 +15368,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             let result = null;
             let startFrames;
             if (action === "start") {
-              startFrames = beginRunRead();
+              startFrames = beginRunRead(false);
               try {
                 result = await fetchJson("/runs", { method: "POST", body: JSON.stringify({ configId: args.configId }) }, before.id);
               } finally {
@@ -16854,7 +17059,6 @@ ${state.loaded.path ?? ""}`;
         return listHeight / usable * 100;
       };
       const badgeTextOf = (count) => count > 99 ? "99+" : String(count);
-      const ballBadgeOf = (data) => data?.ok !== true || !Array.isArray(data.runs) ? { unknown: true, count: 0 } : { unknown: false, count: data.runs.filter((run) => run.state === "running").length };
       const BALL_PHASE = { INITIAL: "initial", PLACED: "placed" };
       function ballOnResize(phase, current, side = BALL_SIDE.RIGHT) {
         if (phase === BALL_PHASE.INITIAL) return defaultBallPosition();
@@ -16925,8 +17129,9 @@ ${state.loaded.path ?? ""}`;
         const ballPhaseRef = useRef(ballBoot.placed ? BALL_PHASE.PLACED : BALL_PHASE.INITIAL);
         const ballSideRef = useRef(ballBoot.side);
         const suppressClickRef = useRef(0);
-        const [runningCount, setRunningCount] = useState(0);
-        const [badgeUnknown, setBadgeUnknown] = useState(false);
+        const globalHandlers = useRef(null);
+        const [runningCount, setRunningCount] = useState();
+        const badgeRuns = useRef(null);
         const ballButton = useRef(null);
         const dragRef = useRef(null);
         const panelDragRef = useRef(null);
@@ -16946,23 +17151,38 @@ ${state.loaded.path ?? ""}`;
             shake?.cancel();
           };
         }, [bus, expanded]);
+        useEffect(() => subscribeRunCounts(frameStreamUrl({}), globalHandlers), []);
         useEffect(() => {
           if (expanded === true) return void 0;
-          let alive = true;
-          const pull = async () => {
-            try {
-              const data = await fetchJson("/runs");
-              if (alive === false) return;
-              const badge = ballBadgeOf(data);
-              setBadgeUnknown(badge.unknown);
-              setRunningCount(badge.count);
-            } catch {
-              if (alive) setBadgeUnknown(true);
+          const request = new AbortController();
+          const pending = [];
+          const show = (runs) => {
+            badgeRuns.current = runs;
+            setRunningCount(runs === null ? null : ballBadgeOf({ ok: true, runs }).count);
+          };
+          show(badgeRuns.current);
+          globalHandlers.current = {
+            counts(snapshot) {
+              request.abort();
+              pending.length = 0;
+              show(snapshot.ok ? snapshot.runs : null);
+            },
+            frame(frame) {
+              if (!acceptsOnGlobal(frame) || isOnceRunId(frame.runId)) return;
+              if (!request.signal.aborted) pending.push(frame);
+              if (badgeRuns.current) show(applyRunFrame(badgeRuns.current, frame));
             }
           };
-          void pull();
+          void fetchJson("/runs", { signal: request.signal }).catch(() => null).then((data) => {
+            if (request.signal.aborted) return;
+            if (data?.ok === true && Array.isArray(data.runs)) show(pending.reduce(applyRunFrame, data.runs));
+            else if (data?.code === "store/corrupted" || !badgeRuns.current) show(null);
+            pending.length = 0;
+            request.abort();
+          });
           return () => {
-            alive = false;
+            request.abort();
+            globalHandlers.current = null;
           };
         }, [expanded]);
         useEffect(() => {
@@ -17149,6 +17369,8 @@ ${state.loaded.path ?? ""}`;
               height: rect.height,
               closePanel,
               dragTitle: onPanelBarDown,
+              globalHandlers,
+              badgeRuns,
               barProps: { className: "rd-float-bar", onPointerMove: onPanelPointerMove, onPointerUp: onPanelPointerUp, onPointerCancel: onPanelPointerCancel, onLostPointerCapture: onPanelPointerCancel }
             }),
             h("div", {
@@ -17179,7 +17401,7 @@ ${state.loaded.path ?? ""}`;
             onClick: onBallClick
           },
           h(BallMark, {}),
-          badgeUnknown === true ? badgeElementOf(ball, "未知") : runningCount > 0 ? badgeElementOf(ball, badgeTextOf(runningCount)) : null
+          runningCount === null ? badgeElementOf(ball, "未知") : runningCount > 0 ? badgeElementOf(ball, badgeTextOf(runningCount)) : null
         );
       }
       function clampSize(rect) {

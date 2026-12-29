@@ -188,7 +188,7 @@ export function digestsMatch({ ledger, tasks }) {
 export function snapshotOf({ workspace, supplement, tasks, settings, notes }) {
   const diskLedger = supplement.ledger ?? emptyLedger()
   const { committed, agentRevision } = projectionState(diskLedger, tasks.tasks)
-  const reconciled = reconcile({ configs: diskLedger.configs, tasks: tasks.tasks, committed })
+  const reconciled = reconcile({ configs: diskLedger.configs, tasks: tasks.tasks, committed, settings: settings?.settings })
   const ledger = { ...diskLedger, configs: reconciled.configs }
   const settingsOk = settings?.ok !== false
   const fieldConflicts = taskFieldConflictConfigIdsOf(reconciled, tasks.tasks)

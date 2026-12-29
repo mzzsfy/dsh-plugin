@@ -12,6 +12,7 @@ import { digestOfConfig, semanticKeyOf, semanticKeyOfConfig, semanticKeyOfTask }
 import { emptyLedger, writeSupplement } from '../src/lib/ledger.mjs'
 import { SCAN_PROGRESS_INTERVAL_MS, scanProject } from '../src/lib/project-scan.mjs'
 import { createWorkspaceStore } from '../src/lib/workspace.mjs'
+import { resolveProfileRun } from '../src/model/sdk-profile.js'
 import { withRouteGate } from '../src/route-gate.mjs'
 import { API_PREFIX, createRouter, ROUTES } from '../src/routes.mjs'
 
@@ -322,6 +323,68 @@ test('导入:根建议写入后打开编辑器不报 command-changed', async () 
     },
     { scripts },
   )
+})
+
+test('导入:工程类型跟随识别结果，默认本机，重开保存仍执行原命令，重扫不重复', async () => {
+  await withWorkspace(async ({ editor, workspace }) => {
+    await mkdir(join(workspace, 'api'))
+    await writeFile(join(workspace, 'api/go.mod'), 'module example.org/api')
+    await writeFile(join(workspace, 'api/main.go'), 'package main\nfunc main() {}')
+    await writeFile(join(workspace, 'pnpm-lock.yaml'), '')
+    await writeFile(join(workspace, 'deno.json'), JSON.stringify({ tasks: { check: 'deno check' } }))
+    await writeFile(join(workspace, 'pyproject.toml'), '[project]\nname = "example"')
+    await writeFile(join(workspace, '__main__.py'), '')
+    await writeFile(join(workspace, 'Web.fsproj'), '<Project Sdk="Microsoft.NET.Sdk.Web"></Project>')
+    const { suggestions } = await editor.scanProjects()
+    assert.deepEqual(suggestions.map(item => item.kind).sort(), ['deno', 'dotnet', 'go', 'node', 'python'])
+    const keys = suggestions.map(item => item.key)
+    assert.equal((await editor.importScan({ keys })).added, keys.length)
+    const { configs } = await editor.openEditor()
+    for (const item of suggestions) {
+      const config = configs.find(row => row.label === item.label)
+      assert.equal(config.sdkProfileId, item.kind, item.label)
+      assert.equal(config.targetId, null)
+      assert.equal(config.sdkId, undefined)
+      assert.equal(config.runnable, true, config.reason)
+      const run = resolveProfileRun(config, {})
+      assert.equal(run.ok, true, run.reason)
+      assert.deepEqual([run.config.command, ...run.config.args], [item.command, ...item.args])
+      const saved = await editor.saveConfiguration({ configuration: { configId: config.configId, group: '工程' } })
+      assert.equal(saved.ok, true, JSON.stringify(saved))
+      assert.equal(saved.config.sdkProfileId, item.kind)
+      assert.equal(semanticKeyOfConfig(saved.config), semanticKeyOfConfig(item))
+    }
+    assert.ok((await tasksOf(workspace)).tasks.every(task => task.type === 'process'))
+    assert.equal((await editor.importScan({ keys })).skipped, keys.length)
+  }, { scripts: { 'dev server': 'node server.js' }, settings: async () => ({ ok: true, settings: {
+    targets: [{ targetId: 'remote', type: 'ssh', name: '远程' }], sdks: [{ sdkId: 'installed', type: 'node', targetId: 'remote' }],
+  } }) })
+})
+
+test('导入:外部修改任务后，重扫、编辑、改组和运行采用同一套新参数，不兼容的工具拒绝启动', async () => {
+  await withWorkspace(async ({ editor, workspace }) => {
+    const { suggestions } = await editor.scanProjects()
+    const { configIds: [configId] } = await editor.importScan({ keys: [suggestions[0].key] })
+    const change = async (command, args) => {
+      const tasks = await tasksOf(workspace)
+      Object.assign(tasks.tasks[0], { command, args })
+      await writeFile(join(workspace, '.vscode', 'tasks.json'), JSON.stringify(tasks))
+    }
+    await change('pnpm', ['run', 'preview'])
+    const { configs: [row] } = await editor.openEditor()
+    assert.equal(row.sdkProfileId, 'node')
+    const run = resolveProfileRun(row, {})
+    assert.deepEqual([run.config.command, ...run.config.args], ['pnpm', 'run', 'preview'])
+    assert.equal((await editor.scanProjects()).suggestions[0].existing, false)
+    const saved = await editor.saveConfiguration({ configuration: { configId, group: '开发' } })
+    assert.equal(saved.ok, true, saved.reason)
+    assert.deepEqual(saved.config.sdkValues, { projectTool: 'pnpm', projectArgs: ['run', 'preview'] })
+    assert.deepEqual((await tasksOf(workspace)).tasks[0].args, ['run', 'preview'])
+    await change('other', ['run', 'preview'])
+    const { configs: [invalid] } = await editor.openEditor()
+    assert.equal(invalid.runnable, false)
+    assert.equal(resolveProfileRun(invalid, {}).ok, false)
+  }, { scripts: { dev: 'node dev.js' } })
 })
 
 test('导入:批量新增多条配置并同步写入两个文件', async () => {

@@ -3,7 +3,8 @@
 // 双引号/换行在入口拒绝,不进入任何命令拼接。
 
 import { accessSync, constants, readdirSync, statSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { stat } from 'node:fs/promises'
+import { delimiter, isAbsolute, resolve } from 'node:path'
 
 const WINDOWS_EXTENSIONS = Object.freeze(['.exe', '.com', '.cmd', '.bat'])
 const BATCH_EXTENSION = /\.(?:cmd|bat)$/i
@@ -33,6 +34,21 @@ const isExecutable = (path) => {
 }
 
 const hasPathSeparator = (command) => /[\\/]/.test(command)
+
+// Windows 的直接进程不会解析 npm.cmd 等包装器。只查运行环境的 PATH，
+// 不让工作目录下同名的脚本取代用户安装的工具。
+export async function windowsProjectTool(command, overrides) {
+  const path = Object.entries(overrides ?? {}).findLast(([key]) => key.toLowerCase() === 'path')?.[1] ?? process.env.PATH
+  for (const entry of (path ?? '').split(delimiter)) {
+    const dir = entry.replace(/^"(.*)"$/, '$1')
+    if (!isAbsolute(dir)) continue
+    for (const extension of WINDOWS_EXTENSIONS) {
+      const file = resolve(dir, command + extension)
+      if (await stat(file).then(info => info.isFile(), () => false)) return file
+    }
+  }
+  return command
+}
 
 // Windows 文件系统大小写不敏感:按命令行找候选,返回磁盘上的真实文件名。
 const findWindowsProgram = (base, command) => {

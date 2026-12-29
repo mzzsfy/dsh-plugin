@@ -1,8 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
 import { createService, logPathIn } from '../src/lib/service.mjs'
@@ -52,6 +52,31 @@ test('R-ENV 仅绑定实例的通用命令：真实保存后直接启动，日�
   assert.equal(service.recordOf(runId)?.state, 'exited')
   assert.match(await readFile(logPathIn(dataDir, workspace, config.configId), 'utf8'), /workspace-ok/)
   success(await service.clear(runId))
+})
+
+test('扫描的 Node.js 包脚本：工具按语言找到配置，使用本机 PATH 启动并保留参数边界', async t => {
+  const { service, workspace, dataDir } = await setup(t)
+  await writeFile(join(workspace, 'package.json'), JSON.stringify({ scripts: { 'dev server': 'node app.js' } }))
+  const { suggestions } = success(await service.scanConfigProjects({ workspace }))
+  const { configIds: [configId] } = success(await service.importConfigSuggestions({ workspace, keys: [suggestions[0].key] }))
+  const action = async (name, args) => success(await service.runAction(name, args, { workspace, workspaceScoped: true }))
+  const { items } = await action('scan', { part: 'configs', lang: 'node' })
+  assert.deepEqual(items.map(item => item.configId), [configId])
+  const { config } = await action('config.get', { configId })
+  assert.equal(config.sdkId, null)
+  assert.deepEqual(config.sdkValues, { projectTool: 'npm', projectArgs: ['run', 'dev server'] })
+  const windows = process.platform === 'win32'
+  await writeFile(join(workspace, 'print.cjs'), 'console.log(JSON.stringify(process.argv.slice(2)))')
+  const bin = join(workspace, 'tools')
+  await mkdir(bin)
+  await writeFile(join(bin, windows ? 'npm.cmd' : 'npm'), windows
+    ? `@echo off\r\n"${process.execPath}" print.cjs %*\r\n` : `#!/bin/sh\nexec "${process.execPath}" print.cjs "$@"\n`, { mode: 0o755 })
+  await action('config.save', { configuration: { configId, sdkValues: config.sdkValues, options: { env: { PATH: `${bin}${delimiter}${process.env.PATH}` } } } })
+  const { runId } = success(await service.start({ configId, workspace }))
+  const deadline = Date.now() + 10_000
+  while (service.recordOf(runId)?.state !== 'exited' && Date.now() < deadline) await delay(20)
+  assert.equal(service.recordOf(runId)?.state, 'exited')
+  assert.match(await readFile(logPathIn(dataDir, workspace, configId), 'utf8'), /\["run","dev server"\]/)
 })
 
 test('R-CFG 保存后扫描与面板读取共享快照，两个文件的指纹与事务一致，读取不改盘', async t => {

@@ -5,6 +5,7 @@
 import { validateConfigId } from './ledger.mjs'
 import {
   badgeOf,
+  displayRunState,
   exitCodeOf,
   hasFailureMark,
   interruptedFromOf,
@@ -208,8 +209,8 @@ function isIsoTimestamp(value) {
 
 // 面板 `/runs` 的摘要:落盘字段 + 派生 logPath(r24 L760 的 list 口径十八个字段不吃 configLabel,由 service 减)
 export function recordSummary(record, { logPath }) {
-  // 承载程序已纳入停止管理，但目标里的命令尚未开始。面板快照和订阅均显示准备中。
-  if (record.state === 'running' && record.environmentPending) record = { ...record, state: 'starting' }
+  const state = displayRunState(record)
+  if (state !== record.state) record = { ...record, state }
   const summary = { ...recordToDisk(record), logPath }
   if (record.readiness?.runSeq === record.runSeq && record.readiness) summary.readiness = { ...record.readiness }
   if (record.archived) Object.assign(summary, { archived: true, originalRunId: record.originalRunId })

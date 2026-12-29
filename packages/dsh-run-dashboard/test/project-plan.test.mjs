@@ -61,6 +61,11 @@ test('P1: 扫描的 go run . 仅交付本轮生成物和外置资源，预览不
   assert.deepEqual(preview.plan.paths, ['api/index.js'])
   assert.match(preview.plan.artifact, /^api\//)
   assert.equal((await edit('preview', { mode: 'direct' })).ok, false)
+  Object.assign(config, { sdkProfileId: 'go', sdkValues: { projectTool: 'go', projectArgs: config.args } })
+  const typed = await edit('preview', { extras: ['api/index.js'] })
+  assert.equal(typed.ok, true, typed.detail)
+  assert.equal(typed.plan.artifact, preview.plan.artifact)
+  assert.deepEqual(typed.plan.paths, preview.plan.paths)
 })
 
 test('P7: AI 可以读取计划和请求下次初始化，但不能传入新命令、工作区或授权', async t => {

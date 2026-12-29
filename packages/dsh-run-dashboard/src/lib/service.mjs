@@ -43,7 +43,7 @@ import { planHooks } from '../model/run-hooks.js'
 import { mergeEnv, posixQuote, requiresWindows, validEnvironmentBin, wslEnvironmentValid } from './targets.mjs'
 import { probeSdk, sdkProgramOf } from './sdk-runtime.mjs'
 import { detectLocalSdks as scanLocalSdks } from './sdk-detect.mjs'
-import { sdkInvocation } from './sdk-launcher.mjs'
+import { sdkInvocation, windowsProjectTool } from './sdk-launcher.mjs'
 import { normalizeConfig } from './ledger.mjs'
 import { renameTaskLabels } from './config-projection.mjs'
 import { flatConfigOf, taskLabelOf } from './config-task.mjs'
@@ -508,6 +508,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
   const frameHub = createFrameHub({
     logger,
     recordOf: logRecords.byRunId,
+    runsState: () => store.runsState(),
     // 面板连接断开时回收它名下的深搜快照:页面刷新、插件重载之后是另一条连接
     onConnectionClosed: (clientId) => deepSearch?.releasePanel(clientId),
   }).attach(frames)
@@ -1536,10 +1537,10 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
 
   // 清空点之前的核对:配置可运行(目标与 SDK 可用)与 build 形状可信。
   // 三件事(配置还在、配置可信、配置可运行)的另外两件由调用方先判
-  function preparePlan(config, hooks, settings, main, root) {
+  function preparePlan(config, hooks, profile, main, root) {
     if (main.target.type !== 'local' && !wslEnvironmentValid({ ...main.sdk?.env, ...config.options?.env })) return { ok: false, reason: 'invalid-environment', field: 'options.env' }
     if (!executionPaths(main.target, '', config.options?.cwd, root ?? projectRootOf(main.target, config.options?.cwd))) return { ok: false, reason: 'invalid-remote-directory', field: 'options.cwd' }
-    const command = sdkProgramOf(main, sdkProfileOf(settings, config.sdkProfileId)?.run, config.command)
+    const command = sdkProgramOf(main, profile?.run, config.command)
     if (command === null) return { ok: false, reason: 'sdk-unavailable', detail: config.command }
     const steps = []
     for (const { config: owner, ...step } of hooks) {
@@ -1547,7 +1548,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       if (!executionPaths(main.target, '', step.cwd, root ?? projectRootOf(main.target, config.options?.cwd))) return { ok: false, reason: 'invalid-remote-directory', field: 'hooks', detail: owner.configId }
       const sdkCommand = !!config.sdkProfileId && step.kind === 'build' && !step.explicitBuild
       if (sdkCommand) {
-        const program = sdkProgramOf(main, sdkProfileOf(settings, config.sdkProfileId)?.build, step.command)
+        const program = sdkProgramOf(main, profile?.build, step.command)
         if (program === null) return { ok: false, reason: 'sdk-unavailable', detail: step.command }
         step.command = program
       }
@@ -1666,15 +1667,18 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       const index = nodes.length
       const part = admission?.parts[index]
       const root = target.type === 'ssh' && part?.delivery ? part.delivery.root : part?.wslRoot
-      const plan = preparePlan(owner, steps, settingsLoaded.settings, bound, root)
+      const profile = sdkProfileOf(settingsLoaded.settings, owner.sdkProfileId, owner.sdkValues)
+      const plan = preparePlan(owner, steps, profile, bound, root)
       if (!plan.ok) return fail({ ...plan, code: plan.reason === 'sdk-unavailable' ? ERR.TARGET_UNAVAILABLE : ERR.CONFIG_INVALID, parameter: plan.field ?? 'hooks' })
-      const profile = sdkProfileOf(settingsLoaded.settings, owner.sdkProfileId)
       const node = { config: owner, target, sdk, profile, plan, root, chain, order: [], ...remoteDestinations(target, plan) }
       if (admission && node.destination !== (part?.destination ?? null)) {
         return fail({ ok: false, reason: '排队期间运行环境已变化，请核对后重新运行' })
       }
       nodes.push(node)
       if (target.type === 'local') {
+        if (process.platform === 'win32' && !sdk && profile?.builtin && owner.sdkValues?.projectTool) {
+          plan.config.command = await windowsProjectTool(plan.config.command, expandVarsDeep(owner.options?.env, { workspace }))
+        }
         // 物化脚本之前就能判定批处理是否可传参，不能停掉旧实例后才发现。
         for (const [i, step] of [plan.config, ...plan.steps].entries()) {
           if (i ? !step.fileScript && !step.sdkCommand : !owner.sdkProfileId) continue

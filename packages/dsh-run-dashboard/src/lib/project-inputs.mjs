@@ -70,8 +70,9 @@ function identify(config, profile) {
   const { command, args = [], sdkValues = {} } = config
   let kind = profile?.id ?? config.sdkProfileId
   let manager
+  if (kind === 'node' && profile?.builtin && sdkValues.projectTool) manager = command
   if (!kind) {
-    if (['npm', 'pnpm', 'yarn'].includes(command) && args[0] === 'run') {
+    if (['npm', 'pnpm', 'yarn', 'bun'].includes(command) && args[0] === 'run') {
       kind = 'node'
       manager = command
     } else if (command === 'go' && args[0] === 'run') kind = 'go'
@@ -178,7 +179,7 @@ async function candidates(base, root, project, exclude) {
 }
 
 async function suggestion(base, root, { kind, project, manager }, targetType, files) {
-  if (!project?.init) return off()
+  if (!project?.init || manager === 'bun') return off()
   let { command } = project.init
   const watch = []
   for (const name of project.init.watch) {

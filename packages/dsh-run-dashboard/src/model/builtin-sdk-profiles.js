@@ -276,6 +276,17 @@ const TOOLCHAINS = [
   },
   {
     schemaVersion: 1,
+    id: 'dotnet',
+    name: '.NET',
+    version: { executable: 'dotnet', args: ['--version'] },
+    run: { executable: 'dotnet', args: ['run', '--project', { field: 'project' }, { spread: 'programArgs' }] },
+    fields: [
+      { id: 'project', name: '项目文件', type: 'path', requiredFor: ['run'] },
+      { id: 'programArgs', name: '运行参数', type: 'args', optional: true },
+    ],
+  },
+  {
+    schemaVersion: 1,
     id: 'csharp',
     name: 'C# (.NET)',
     version: { executable: 'dotnet', args: ['--version'] },
