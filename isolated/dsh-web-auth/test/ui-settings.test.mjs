@@ -74,6 +74,7 @@ test('AUTH-15 分区挂载一次读取设置，退出时清除样式，开关和
   assert.equal(requests[0].cache, 'no-store')
   assert.equal(requests[0].method, 'GET')
   assert.equal(main.querySelector('h2').textContent, 'Web 认证')
+  assert.equal(document.activeElement.tagName, 'BODY')
   assert.match(main.textContent, /tester/)
   const toggle = main.querySelector('label.dwa-switch > input[type="checkbox"][role="switch"]')
   assert.equal(toggle.checked, false)
@@ -91,12 +92,17 @@ test('AUTH-15 分区挂载一次读取设置，退出时清除样式，开关和
 })
 
 test('AUTH-15 账号加载失败不展示可写表单，主动重试后恢复', async t => {
-  const { main, requests, click } = await mount(t, Response.json({ error: '不可用' }, { status: 503 }), snapshot)
+  const { main, requests, button, click } = await mount(t, new Response(null, { status: 503 }), new Response(null, { status: 503 }), snapshot)
   assert.equal(main.querySelector('form'), null)
   assert.ok(main.querySelector('[role="alert"]').textContent)
+  assert.equal(document.activeElement.tagName, 'BODY')
+  button('重试').focus()
   await click('重试')
-  assert.equal(requests.length, 2)
+  assert.ok(document.activeElement === button('重试'))
+  await click('重试')
+  assert.equal(requests.length, 3)
   assert.equal(main.querySelector('[name="sessionDays"]').value, '30')
+  assert.ok(document.activeElement === main.querySelector('h2'))
 })
 
 test('AUTH-15 加载期间卸载中止在途请求', async t => {
@@ -273,6 +279,7 @@ test('AUTH-15 提交关闭开关后回读失败，重试读取仍开启时也明
   await click('保存设置')
   await assertPost(requests[1], 'settings', { currentPassword, autoTrust: false })
   await click('重试')
+  assert.ok(document.activeElement === main.querySelector('h2'))
   assert.equal(policy().autoTrust.checked, true)
   assert.match(main.querySelector('[role="alert"]')?.textContent ?? '', /不一致/)
   assert.doesNotMatch(main.textContent, /已保存/)
@@ -310,6 +317,41 @@ for (const [reason, lostReply] of [
   ['无有效成功标记', () => ({})],
   ['服务异常', () => new Response(null, { status: 503 })],
 ]) {
+  test(`AUTH-15 撤销回执${reason}，隐藏旧列表，仅保留非敏感草稿，重试只读并区分同名新登录`, async t => {
+    let server = snapshot
+    const { main, requests, click, policy, button } = await mount(t, request => {
+      if (request.method === 'GET') return server
+      server = { ...snapshot, maxHosts: 40, sessions: [{ ...snapshot.sessions[0], id: 'replacement' }, snapshot.sessions[1]] }
+      return lostReply()
+    })
+    policy().sessionDays.value = '8'
+    policy().autoTrust.click()
+    for (const field of main.querySelectorAll('input[type=password]')) field.value = currentPassword
+    await click('撤销')
+    await click('确认撤销')
+    assert.deepEqual(requests.map(r => r.method), ['GET', 'POST'])
+    await assertPost(requests[1], 'revoke', { id: 'other' })
+    assert.match(main.querySelector('[role=alert]').textContent, /撤销.*不明/)
+    assert.doesNotMatch(main.textContent, /操作失败|已撤销/)
+    assert.equal(main.querySelectorAll('li').length, 0)
+    assert.equal(policy().sessionDays.matches(':disabled'), true)
+    assert.ok(document.activeElement === button('重试'))
+    for (const field of main.querySelectorAll('input[type=password]')) assert.equal(field.value, '')
+
+    await click('重试')
+    assert.deepEqual(requests.map(r => r.method), ['GET', 'POST', 'GET'])
+    assert.equal(requests[2].body, null)
+    assert.equal(requests[2].cache, 'no-store')
+    assert.equal(main.querySelectorAll('li').length, 2)
+    assert.match(main.querySelector('[role=status]').textContent, /不在/)
+    assert.doesNotMatch(main.textContent, /已撤销/)
+    assert.equal(document.activeElement.textContent, '登录设备')
+    assert.equal(policy().sessionDays.matches(':disabled'), false)
+    assert.equal(policy().sessionDays.value, '8')
+    assert.equal(policy().autoTrust.checked, true)
+    assert.equal(policy().maxHosts.value, '40')
+  })
+
   test(`AUTH-15 开启已落库但回执${reason}，锁住编辑，重试只读，重新关闭按新快照提交`, async t => {
     // Given 首次写入实际生效，但无法从回执判断结果。
     const server = { ...snapshot }
@@ -334,6 +376,7 @@ for (const [reason, lostReply] of [
 
     // When 核对服务器状态后，用户重新输入口令关闭开关。
     await click('重试')
+    assert.ok(document.activeElement === main.querySelector('h2'))
     assert.deepEqual(requests.map(r => r.method), ['GET', 'POST', 'GET'])
     assert.equal(requests[2].body, null)
     assert.equal(requests[2].cache, 'no-store')
@@ -380,6 +423,7 @@ test('AUTH-15 设置回读失败时不把旧值当成新状态，也不重复提
   assert.equal(main.querySelector('form'), null)
   assert.match(main.querySelector('[role="alert"]').textContent, /重新读取/)
   await click('重试')
+  assert.ok(document.activeElement === main.querySelector('h2'))
   assert.deepEqual(requests.map(r => r.method), ['GET', 'POST', 'GET', 'GET'])
 })
 
@@ -434,7 +478,41 @@ test('AUTH-15 只允许撤销其他设备，确认后仅带选中设备标识并
   await assertPost(requests[1], 'revoke', { id: 'other' })
   assert.equal(requests[2].method, 'GET')
   assert.equal(main.querySelectorAll('li').length, 1)
+  assert.match(main.querySelector('[role=status]').textContent, /已撤销/)
   assert.deepEqual(redirects, [])
+})
+
+for (const received of [true, false]) {
+  test(`AUTH-15 撤销回执${received ? '成功' : '不明且首次核对失败'}，回读原登录仍在时提示并聚焦原目标`, async t => {
+    const other = { ...snapshot.sessions[0], id: 'another' }
+    const refreshed = { ...snapshot, sessions: [other, ...snapshot.sessions] }
+    const replies = received ? [{ ok: true }] : [new Response('{'), new Response(null, { status: 503 })]
+    const { main, requests, button, click } = await mount(t, snapshot, ...replies, refreshed)
+    await click('撤销')
+    await click('确认撤销')
+    if (!received) {
+      assert.ok(button('重试'))
+      await click('重试')
+      assert.ok(document.activeElement === button('重试'))
+      assert.equal(main.querySelectorAll('li').length, 0)
+      await click('重试')
+    }
+    assert.deepEqual(requests.map(r => r.method), received ? ['GET', 'POST', 'GET'] : ['GET', 'POST', 'GET', 'GET'])
+    assert.doesNotMatch(main.querySelector('[role=status]')?.textContent ?? '', /已撤销/)
+    assert.match(main.querySelector('[role=alert]')?.textContent ?? '', /仍在/)
+    assert.ok(document.activeElement === main.querySelectorAll('li button')[1])
+  })
+}
+
+test('AUTH-15 撤销明确被拒，保留列表并聚焦撤销按钮，不进入待核对', async t => {
+  const { main, requests, button, click } = await mount(t, snapshot, new Response(null, { status: 429 }))
+  await click('撤销')
+  await click('确认撤销')
+  assert.deepEqual(requests.map(r => r.method), ['GET', 'POST'])
+  assert.match(main.querySelector('[role=alert]').textContent, /稍后再试/)
+  assert.equal(button('重试'), undefined)
+  assert.equal(main.querySelectorAll('li').length, 2)
+  assert.ok(document.activeElement === button('撤销'))
 })
 
 test('AUTH-15 同标签同时间且编号前缀相同的登录可核对，撤销和确认均指向选中的短编号', async t => {

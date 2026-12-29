@@ -39,7 +39,7 @@ window.__ModuleLoader__.load({
       .dwa-device:hover { background: var(--dsw-alias-interactive-bg-hover) }
       .dwa-badge { border-radius: var(--dsw-radius-sm); font-size: 12px; padding: 2px 6px; color: var(--dwa-text-sub); background: var(--dsw-alias-bg-module-platform) }
       .dwa-hosts { max-height: 160px; overflow: auto; margin-top: 8px; font-family: var(--ds-font-family-code); font-size: 13px }
-      .dwa-section :is(button,input,summary,h3):focus-visible { outline: 2px solid var(--dwa-focus); outline-offset: 2px }
+      .dwa-section :is(button,input,summary,h2,h3):focus-visible { outline: 2px solid var(--dwa-focus); outline-offset: 2px }
       .dwa-section :is(button,input):disabled { opacity: .5; cursor: not-allowed }
       .dwa-switch { display: inline-flex; align-items: center; gap: 12px; position: relative; cursor: pointer }
       .dwa-switch input[type="checkbox"] { position:absolute; width: 1px; height: 1px; clip-path: inset(50%); margin: 0; padding: 0; border: 0 }
@@ -246,13 +246,22 @@ window.__ModuleLoader__.load({
         button('退出登录', '当前设备', () => run('logout', {})))
     }
 
+    // 回执可能在写入后丢失。只保留核对所需的公开字段，不保存口令或重放请求体。
+    function readbackTarget(action, body) {
+      if (action === 'revoke') return { action, id: body.id }
+      if (action === 'settings') return { action, changes: Object.entries(body).filter(([name]) => Object.hasOwn(policyFields, name)) }
+      return null
+    }
+
     function Settings() {
       const [data, setData] = useState(null)
       const [error, setError] = useState('')
       const [notice, setNotice] = useState('')
       const [busy, setBusy] = useState(false)
       const [readback, setReadback] = useState(null)
+      const [retried, setRetried] = useState(false)
       const pending = useRef(null)
+      const panel = useRef(null)
       const policy = useRef(null)
       const deviceCodes = useRef(null)
 
@@ -263,8 +272,7 @@ window.__ModuleLoader__.load({
         setBusy(true)
         setError('')
         setNotice('')
-        // 回执可能在写入后丢失。待核对项只保留公开设置，不能保存口令或重放请求体。
-        const changes = action === 'settings' ? Object.entries(body).filter(([name]) => Object.hasOwn(policyFields, name)) : []
+        const submitted = readbackTarget(action, body)
         let saved = readback
         try {
           if (action) {
@@ -274,7 +282,7 @@ window.__ModuleLoader__.load({
               location.replace('/login')
               return
             }
-            saved = { action, changes }
+            saved = submitted
           }
           const result = await api('settings', request.signal)
           if (request.signal.aborted) return
@@ -282,22 +290,29 @@ window.__ModuleLoader__.load({
           deviceCodes.current = deviceTags(result.sessions, deviceCodes.current)
           setData({ ...result, tags: deviceCodes.current })
           setReadback(null)
-          if (saved?.changes.some(([name, value]) => result[name] !== value)) {
+          if (saved?.action === 'revoke') {
+            if (result.sessions.some(device => device.id === saved.id)) setError('该登录仍在设备列表中。请核对设备，必要时重新撤销。')
+            else setNotice(saved.uncertain ? '该登录已不在最新设备列表中。' : '已撤销该设备的登录。')
+          } else if (saved?.changes.some(([name, value]) => result[name] !== value)) {
             setError('服务器设置与本次提交不一致。已显示最新设置，请核对后重试。')
           } else if (saved?.uncertain) {
             setNotice('已重新读取设置，请核对当前值。')
-          } else if (saved) setNotice(saved.action === 'revoke' ? '已撤销该设备的登录。' : '设置已保存。')
+          } else if (saved) setNotice('设置已保存。')
+          return true
         } catch (err) {
-          if (request.signal.aborted) return
+          if (request.signal.aborted || !panel.current) return
           const status = err?.cause
-          if (action === 'settings' && !saved && !(status >= 400 && status < 500)) {
-            saved = { action, changes, uncertain: true }
+          if (submitted && !saved && !(status >= 400 && status < 500)) {
+            saved = { ...submitted, uncertain: true }
           }
           if (saved || !action) {
             setReadback(saved)
-            if (saved?.action !== 'revoke') setData(null)
-            if (saved?.uncertain) setError('保存结果不明。请点击“重试”重新读取当前设置。')
-            else setError(saved ? '已提交操作，但重新读取设置失败。请重试以核对结果。' : '无法加载认证设置，请检查连接或重新登录。')
+            if (saved?.action === 'revoke') {
+              for (const field of panel.current.querySelectorAll('input[type=password]')) field.value = ''
+            } else setData(null)
+            if (saved?.uncertain) {
+              setError(saved.action === 'revoke' ? '撤销结果不明。请点击“重试”重新读取设备列表。' : '保存结果不明。请点击“重试”重新读取当前设置。')
+            } else setError(saved ? '已提交操作，但重新读取设置失败。请重试以核对结果。' : '无法加载认证设置，请检查连接或重新登录。')
           } else {
             setError(status === 401 ? '请检查当前密码，或重新登录后重试。' : status === 429 ? '尝试次数过多，请稍后再试。' : '操作失败，请检查连接后重试。')
           }
@@ -316,11 +331,16 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      async function retry() {
+        setRetried(true)
+        if (await run() && readback?.action !== 'revoke') panel.current?.querySelector('h2').focus()
+      }
+
       const formBusy = busy || readback !== null
-      return h('section', { className: 'dwa-section' },
+      return h('section', { className: 'dwa-section', ref: panel },
         React.createElement('style', { 'data-plugin': '@mzzsfy/dsh-web-auth' }, CSS),
-        h('header', null, h('h2', null, 'Web 认证'), h('p', null, data ? `当前账号：${data.username}` : '管理账号、登录设备与访问入口。')),
-        error && h('div', { className: 'dwa-row' }, h('p', { role: 'alert' }, error), (!data || readback) && h('button', { type: 'button', autoFocus: Boolean(readback), onClick: () => run() }, '重试')),
+        h('header', null, h('h2', { tabIndex: -1 }, 'Web 认证'), h('p', null, data ? `当前账号：${data.username}` : '管理账号、登录设备与访问入口。')),
+        error && h('div', { className: 'dwa-row' }, h('p', { role: 'alert' }, error), (!data || readback) && h('button', { type: 'button', autoFocus: retried || Boolean(readback), onClick: retry }, '重试')),
         !error && (!data || busy || notice) && h('p', { role: 'status' }, !data ? '加载中…' : busy ? '正在处理…' : notice),
         data && h(Policy, { formRef: policy, data, busy: formBusy, run }),
         data && h(Account, { data, busy: formBusy, run }),
