@@ -139,7 +139,7 @@ test('外部修改:tasks.json 里 DSH 任务被改算,用户任务被增改不�
 
 test('外部修改:四类豁免——(1)待提交的对账增量不重复报成外部修改', () => {
   // 用户把任务改名:账本 label 还是旧的、taskLabel 指向旧名字,任务文件里已经是新名字。
-  // 这是对账要认出并写回的「同步改名」,不是外部修改。
+  // 原名消失属于外部修改，不能根据内容认领新名。
   const base = {
     ledger: ledgerOf([configOf({ label: '旧名', taskLabel: '旧名' })]),
     tasks: [taskOf({ label: '旧名' })],
@@ -195,10 +195,11 @@ test('外部修改:两者同时动过时,文件清单里两个文件都出现', 
   assert.deepEqual(diff.configs, ['c1'])
 })
 
-test('语义:任务语义只计声明的五个字段,env 键序不计', () => {
+test('语义:任务扩展计入指纹,env 键序不计', () => {
   const a = taskSemantics({ label: 'x', command: 'c', args: ['1', '2'], options: { cwd: '/w', env: { A: '1', B: '2' } }, presentation: { echo: true } })
   const b = taskSemantics({ label: 'x', command: 'c', args: ['1', '2'], options: { cwd: '/w', env: { B: '2', A: '1' } } })
-  assert.equal(JSON.stringify(a), JSON.stringify(b))
+  assert.notDeepEqual(a, b)
+  assert.deepEqual(a, taskSemantics({ label: 'x', command: 'c', args: ['1', '2'], options: { cwd: '/w', env: { B: '2', A: '1' } }, presentation: { echo: true } }))
   // args 是有序数组
   assert.notEqual(
     JSON.stringify(taskSemantics({ label: 'x', args: ['a', 'b'] })),
@@ -239,7 +240,7 @@ test('taskLabel:名字在但 digest 不符就拦,不去试 digest(两种判据�
   assert.equal(result.reason, 'taskLabel-mismatch')
 })
 
-test('taskLabel:名字找不到时按 digest 找唯一一条未被指名的任务,认回它的名字(第二种)', () => {
+test('taskLabel:名字找不到时不能用唯一相同的摘要认领另一条任务', () => {
   const tasks = [taskOf({ label: '用户改过的名字' }), taskOf({ label: '另一个', command: 'x' })]
   const result = resolveTaskLabel({
     taskLabel: 'svc',
@@ -249,9 +250,8 @@ test('taskLabel:名字找不到时按 digest 找唯一一条未被指名的任�
     ownedLabels: ['svc'],
     digestOf,
   })
-  assert.equal(result.ok, true)
-  assert.equal(result.by, 'digest')
-  assert.equal(result.taskLabel, '用户改过的名字')
+  assert.equal(result.ok, false)
+  assert.equal(result.reason, 'taskLabel-mismatch')
 })
 
 test('taskLabel:digest 命中不止一条、或命中的那条被别的配置指名,都拦', () => {

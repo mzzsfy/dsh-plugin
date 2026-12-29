@@ -6,6 +6,7 @@
 //   1. spreadInsideGroup 在空间太挤时直接失败 —— 这里按需求 L46 把区间向右扩后重分配;
 //   2. 组内位置为「自己原位」时 spreadInsideGroup 不判 no-change —— 由本层判定。
 
+import { normalizeName, textsEqual } from '../editor-util.js'
 import {
   ORDER_STEP,
   SAFE_MAX,
@@ -44,9 +45,6 @@ export function isForbiddenZone({ zone = null, inOtherWorkspace = false, belowLa
 const isSafeInt = (value) => Number.isInteger(value) && value >= SAFE_MIN && value <= SAFE_MAX
 const finite = (value, fallback) => (Number.isSafeInteger(value) ? value : fallback)
 
-// 配置在序列里的排序拿 order 处理;这里把「同组」判定做一致。
-const groupNameOfConfig = (config) => (typeof config.group === 'string' ? config.group : null)
-
 export function dropPlanOf({ configs = [], groups = [], dragId, target } = {}) {
   if (target?.zone === 'forbidden' || isForbiddenZone(target ?? {}) === true) {
     return { ok: false, reason: 'forbidden' }
@@ -64,14 +62,14 @@ export function dropPlanOf({ configs = [], groups = [], dragId, target } = {}) {
 function planSingleConfig({ configs, groups, beforeUnits, dragId, target }) {
   const dragged = configs.find((item) => item.configId === dragId.configId)
   if (dragged === undefined) return { ok: false, reason: 'not-found' }
-  const fromGroup = groups.some(group => group.name === dragged.group) ? groupNameOfConfig(dragged) : null
+  const fromGroup = groups.find(group => textsEqual(group.name, dragged.group))?.name ?? null
   // 先拿出被拖的成员而非整个源组；最后一个成员离开时，源组留在旧键上。
   const remaining = configs.filter(item => item !== dragged)
   const emptied = lastOrderPatches({ beforeUnits, nextConfigs: remaining, groups })
   const remainingUnits = buildUnits({ configs: remaining, groups: patchGroupRecords(groups, emptied) })
 
   if (target?.zone === 'group') {
-    const group = groups.find((item) => item.name === target.group)
+    const group = groups.find((item) => textsEqual(item.name, target.group))
     if (group === undefined) return { ok: false, reason: 'group-not-found' }
     const units = fromGroup === group.name ? beforeUnits : remainingUnits
     const unit = units.find(item => item.kind === 'group' && item.name === group.name)
@@ -130,7 +128,7 @@ function planSingleConfig({ configs, groups, beforeUnits, dragId, target }) {
 }
 
 function planWholeGroup({ configs, groups, beforeUnits, dragId, target }) {
-  const group = groups.find((item) => item.name === dragId.name)
+  const group = groups.find((item) => textsEqual(item.name, dragId.name))
   if (group === undefined) return { ok: false, reason: 'not-found' }
   const unit = beforeUnits.find((item) => item.kind === 'group' && item.name === group.name)
   if (unit === undefined) return { ok: false, reason: 'not-found' }
@@ -276,13 +274,13 @@ const dropKeyOfId = (id) => {
   if (id === null || id === undefined) return null
   const kind = id.kind ?? (typeof id.configId === 'string' ? 'config' : typeof id.name === 'string' ? 'group' : null)
   if (kind === 'config' && typeof id.configId === 'string') return `config:${id.configId}`
-  if (kind === 'group' && typeof id.name === 'string') return `group:${id.name}`
+  if (kind === 'group' && typeof id.name === 'string') return `group:${normalizeName(id.name)}`
   return null
 }
 const unitKey = (unit) => {
   if (unit === null || unit === undefined) return null
   if (unit.kind === 'config') return `config:${unit.config?.configId}`
-  if (unit.kind === 'group') return `group:${unit.name}`
+  if (unit.kind === 'group') return `group:${normalizeName(unit.name)}`
   return null
 }
 
@@ -305,8 +303,7 @@ function lastOrderPatches({ beforeUnits, nextConfigs, groups, except = null }) {
     if (group.name === except) continue
     const before = beforeUnits.find((item) => item.kind === 'group' && item.name === group.name)
     if (before === undefined || before.members.length === 0) continue
-    const remaining = nextConfigs.filter((item) => item.group === group.name)
-    if (remaining.length === 0) patches.push({ name: group.name, lastOrder: before.key })
+    if (!nextConfigs.some(item => textsEqual(item.group, group.name))) patches.push({ name: group.name, lastOrder: before.key })
   }
   return patches
 }

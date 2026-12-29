@@ -10,7 +10,7 @@ const OPEN_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants
 const windows = process.platform === 'win32'
 const device = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i
 const localDependencies = /^(?:node_modules|bower_components|vendor|__pycache__|venv|virtualenv|site-packages|dist-packages|cache)$/i
-const sensitive = /^(?:id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|.*\.(?:pem|key|p12|pfx|jks|keystore))$/i
+const sensitive = /^(?:credentials?|secrets?|passwords?|id_(?:rsa|dsa|ecdsa|ed25519)|service[-_]?account|client[-_]?secret|access[-_]?token|private[-_]?key)(?:[._-].*)?$|\.(?:pem|key|p12|pfx|jks|keystore|crt|der|kdbx|ppk)$/i
 const key = path => windows ? path.toLowerCase() : path
 class SnapshotError extends Error {}
 const fail = message => { throw new SnapshotError(message) }
@@ -21,7 +21,8 @@ export function projectPaths(paths) {
   for (const path of paths) {
     if (typeof path !== 'string' || !path.isWellFormed() || path.normalize() !== path || Buffer.byteLength(path) > 4096 || /[\x00-\x1f\x7f<>:"|?*\\]/.test(path)) fail('请检查文件路径，使用 / 分隔的相对路径。')
     for (const part of path.split('/')) {
-      if (!part || part !== part.trim() || part.startsWith('.') || part.endsWith('.') || device.test(part) || localDependencies.test(part) || sensitive.test(part)) fail('文件路径含有非法名称、隐藏项、缓存或密钥。')
+      if (sensitive.test(part)) fail('文件路径含有凭据或密钥。')
+      if (!part || part !== part.trim() || part.startsWith('.') || part.endsWith('.') || device.test(part) || localDependencies.test(part)) fail('文件路径含有非法名称、隐藏项或缓存。')
     }
     if (seen.has(key(path))) fail('文件清单包含重复路径。')
     seen.add(key(path))

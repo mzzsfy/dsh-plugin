@@ -471,11 +471,9 @@ test('保留窗口:按字节容量截短,切口回退到码点边界', () => {
   const tight = createFrameWindow({ file: '', capacity: 4 })
   tight.push(0, chinese)
   const kept = tight.range()
-  assert.ok(kept.endByte - kept.startByte <= 4, '留下的字节不超过容量')
-  // 被淘汰的字节算缺口;留下的这一段从第 (kept.startByte - 0) 个字节起,
-  // 小于它前面那些字节数时说明切口落在字中间
-  assert.equal(tight.isLossyAt(0), true, '被淘汰的字节算缺口')
-  assert.equal(tight.isLossyAt(kept.startByte), false, '留下这一段不算缺口')
+  assert.equal(kept.startByte, 0, '翻页仍从最老一行的行首算')
+  assert.equal(kept.endByte - tight.bufferStart(), 3, '内存只留下最后一个完整的汉字')
+  assert.equal(tight.isLossyAt(0), false, '没有整行被淘汰')
 })
 
 test('保留窗口:写失败的空洞不占窗口,前后两段直接相接', () => {

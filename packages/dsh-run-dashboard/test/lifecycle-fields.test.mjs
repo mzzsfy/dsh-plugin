@@ -456,10 +456,7 @@ test('L129:混合任务文件里 DSH 任务 type 被改成 shell 时仍要修回
   ] })
 })
 
-// ---- r24 L165 / L181-182:对账判出的「任务缺失、按副本重建」随下一次保存落盘 ----
-//
-// 对账结果先记在内存里(每次读取重算,结论相同),但重建增量必须在下一次成功保存时
-// 随保存一起写盘;否则磁盘上的缺口一直补不上,而且别的配置的任务缺失会把保存直接判成损坏。
+// 任务缺失只提示，保存本配置才重建。
 
 const seedConfig = (label) => ({ configId: label.toLowerCase(), label, task: { taskLabel: label, command: 'node' }, targetId: null, order: 0 })
 const seedTask = (label) => ({ label, type: 'process', command: 'node', options: { cwd: '${workspaceFolder}' } })
@@ -491,7 +488,7 @@ const withAgentService = async (fn, tasks, configs) => {
   })
 }
 
-test('L165:账本多出一条任务缺失的配置时,Agent 保存不判损坏,并把缺失任务补回磁盘', async () => {
+test('L165:其他配置缺任务时，Agent 保存不判损坏也不补建', async () => {
   await withAgentService(async ({ service, workspace }) => {
     // Agent/config.save 入口(不是编辑器入口):这里原本会返回 config/corrupted
     const saved = await service.runAction('config.save', {
@@ -499,7 +496,7 @@ test('L165:账本多出一条任务缺失的配置时,Agent 保存不判损坏,�
     }, { workspace })
     assert.equal(saved.ok, true, JSON.stringify(saved).slice(0, 300))
     const tasks = JSON.parse(await readFile(join(workspace, '.vscode', 'tasks.json'), 'utf8'))
-    assert.ok(tasks.tasks.some((task) => task.label === 'C2'), `缺失的 C2 必须随这次保存落盘,实际 ${JSON.stringify(tasks.tasks.map((t) => t.label))}`)
+    assert.deepEqual(tasks.tasks.map(task => task.label), ['C1'])
   }, [seedTask('C1')], [seedConfig('C1'), seedConfig('C2')])
 })
 
@@ -514,7 +511,7 @@ test('L165:缺失任务重建时不动用户手写的普通任务', async () => 
     const user = tasks.tasks.find((task) => task.label === '用户构建')
     assert.equal(user?.type, 'shell', '用户的普通任务必须原样保留')
     assert.equal(user?.command, 'npm run build', '用户的命令不许被改')
-    assert.ok(tasks.tasks.some((task) => task.label === 'C1') && tasks.tasks.some((task) => task.label === 'C2'), '两条 DSH 任务都要在')
+    assert.deepEqual(tasks.tasks.map(task => task.label), ['用户构建', 'C1'])
   }, [userTask], [seedConfig('C1'), seedConfig('C2')])
 })
 
@@ -614,32 +611,26 @@ test('L177:确认重建后按账本逐条重建全部 DSH 任务,重建后正常
   })
 })
 
-// ---- r24 L165:删除与复制的写盘同样要带上缺失任务的重建增量 ----
-//
-// 「下一次保存」不只指编辑器里改字段:删除一条配置、复制一条配置也是写盘,
-// 它们同样要把对账判出的缺失任务补回磁盘,否则缺口只在改字段的保存里才有机会补上。
-
 const withPartialTasks = async (fn) => withAgentService(
   fn,
   [seedTask('C1')],
   [seedConfig('C1'), seedConfig('C2'), seedConfig('C3')],
 )
 
-test('L165:删除一条配置时,顺带把别的缺失任务补回磁盘', async () => {
+test('L165:删除缺任务的配置时，不重建其他任务', async () => {
   await withPartialTasks(async ({ service, workspace }) => {
     const deleted = await service.runAction('config.delete', { configId: 'c3' }, { workspace })
     assert.equal(deleted.ok, true, JSON.stringify(deleted).slice(0, 300))
     const labels = JSON.parse(await readFile(join(workspace, '.vscode', 'tasks.json'), 'utf8')).tasks.map((task) => task.label)
-    assert.deepEqual(labels.slice().sort(), ['C1', 'C2'], `C3 该删、C2 该补回,实际 ${JSON.stringify(labels)}`)
+    assert.deepEqual(labels, ['C1'])
   })
 })
 
-test('L165:复制一条配置时,副本与缺失任务一并落盘', async () => {
+test('L165:复制一条配置时，只追加副本', async () => {
   await withPartialTasks(async ({ service, workspace }) => {
     const copied = await service.runAction('config.duplicate', { configId: 'c1', label: 'COPY' }, { workspace })
     assert.equal(copied.ok, true, JSON.stringify(copied).slice(0, 300))
     const labels = JSON.parse(await readFile(join(workspace, '.vscode', 'tasks.json'), 'utf8')).tasks.map((task) => task.label)
-    assert.ok(labels.includes('COPY 副本'), `副本要写入,实际 ${JSON.stringify(labels)}`)
-    assert.ok(labels.includes('C2') && labels.includes('C3'), `缺失的 C2/C3 要一并补回,实际 ${JSON.stringify(labels)}`)
+    assert.deepEqual(labels, ['C1', 'COPY 副本'])
   })
 })

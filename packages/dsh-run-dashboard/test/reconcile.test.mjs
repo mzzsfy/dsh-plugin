@@ -37,12 +37,13 @@ test('对账:第 2 行——文件与账本一致,原样保留并认领', () => 
   assert.equal(result.unattributed.length, 0)
 })
 
-test('对账:第 4 行——用户把任务改名,认领新名字', () => {
+test('对账:原名缺失，不认领唯一相同内容的任务', () => {
   const config = mkConfig({ label: 'B', taskLabel: 'A' })
   const renamed = { label: 'NewName', type: 'process', command: 'echo', args: ['a'], options: { cwd: null, env: {} } }
   const result = reconcile({ configs: [config], tasks: [renamed] })
-  assert.equal(result.configs[0].taskLabel, 'NewName')
-  assert.ok(result.notes.some((n) => n.type === NOTE.RENAMED))
+  assert.equal(result.configs[0].taskLabel, 'A')
+  assert.deepEqual(result.unattributed, [renamed])
+  assert.deepEqual(result.notes.map(note => note.type), [NOTE.REBUILT])
 })
 
 test('对账:第 4 行——有多个候选时不认领,按重建处理', () => {
@@ -52,32 +53,30 @@ test('对账:第 4 行——有多个候选时不认领,按重建处理', () => 
     configs: [config],
     tasks: [{ ...same, label: 'X' }, { ...same, label: 'Y' }],
   })
-  assert.ok(result.notes.some((n) => n.type === NOTE.AMBIGUOUS_SWAP))
-  assert.ok(result.notes.some((n) => n.type === NOTE.REBUILT))
-  assert.equal(result.configs[0].taskLabel, config.label)
+  assert.deepEqual(result.unattributed.map(task => task.label), ['X', 'Y'])
+  assert.deepEqual(result.notes.map(note => note.type), [NOTE.REBUILT])
+  assert.equal(result.configs[0].taskLabel, config.taskLabel)
 })
 
-test('对账:第 5 行——两条命令相同的配置互换名称被认出来', () => {
-  const a = mkConfig({ configId: 'c-a', label: 'A', taskLabel: 'B', command: 'echo', args: ['a'] })
-  const b = mkConfig({ configId: 'c-b', label: 'B', taskLabel: 'A', command: 'echo', args: ['b'] })
+test('对账:任务内容交叉相等也不交换配置名', () => {
+  const a = mkConfig({ configId: 'c-a', label: 'A', taskLabel: 'A', command: 'echo', args: ['a'] })
+  const b = mkConfig({ configId: 'c-b', label: 'B', taskLabel: 'B', command: 'echo', args: ['b'] })
   // tasks.json 里:label A 的任务执行 b 的命令,label B 的任务执行 a 的命令
   const tasks = [
     { label: 'A', type: 'process', command: 'echo', args: ['b'], options: { cwd: null, env: {} } },
     { label: 'B', type: 'process', command: 'echo', args: ['a'], options: { cwd: null, env: {} } },
   ]
   const result = reconcile({ configs: [a, b], tasks })
-  assert.ok(result.notes.some((n) => n.type === NOTE.SWAPPED))
-  const byId = new Map(result.configs.map((c) => [c.configId, c]))
-  assert.equal(byId.get('c-a').label, 'B')
-  assert.equal(byId.get('c-b').label, 'A')
+  assert.deepEqual(result.notes.map(note => note.type), [NOTE.COMMAND_CHANGED, NOTE.COMMAND_CHANGED])
+  assert.deepEqual(result.configs.map(c => [c.configId, c.label, c.args]), [['c-a', 'A', ['b']], ['c-b', 'B', ['a']]])
 })
 
 test('对账:第 5 行不成立时不误判互换', () => {
   const a = mkConfig({ configId: 'c-a', label: 'A', command: 'echo', args: ['a'] })
-  const b = mkConfig({ configId: 'c-b', label: 'B', command: 'echo', args: ['b'] })
+  const b = mkConfig({ configId: 'c-b', label: 'B', taskLabel: 'B', command: 'echo', args: ['b'] })
   // 两条任务内容与各自账本一致,没有互换
   const result = reconcile({ configs: [a, b], tasks: [taskOf(a), taskOf(b)] })
-  assert.equal(result.notes.some((n) => n.type === NOTE.SWAPPED), false)
+  assert.deepEqual(result.notes, [])
 })
 
 test('对账:第 7 行——任务被删,按账本重建', () => {

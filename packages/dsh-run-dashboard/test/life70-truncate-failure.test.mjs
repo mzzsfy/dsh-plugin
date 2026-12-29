@@ -16,9 +16,9 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
 import { createFakeSubprocess } from './helpers/subprocess.mjs'
@@ -53,7 +53,7 @@ const waitTerminal = async (service, runId) => {
   return null
 }
 
-// 日志路径预建成同名目录:截断(mkdir 后 open 'w')对目录必然失败,且失败前文件一个字节不动
+// 日志路径预建成同名目录:清空时必须拒绝，且失败前文件一个字节不动
 const prefillDirectoryAt = async (logFile) => {
   await rm(logFile, { force: true, recursive: true })
   await mkdir(logFile, { recursive: true })
@@ -140,6 +140,19 @@ test('life70 未开始记录:清空点截断失败落 failed-beforeRun,cleared �
     assert.equal(onDisk.state, 'failed-beforeRun')
     assert.equal(onDisk.cleared, false)
     assert.equal(onDisk.runSeq, 1)
+  })
+})
+
+test('未开始的任务遇到硬链接日志，不能截断或改写别的文件', async () => {
+  await withFixture(async ({ service, workspace, logFileOf }) => {
+    const original = join(workspace, 'keep.txt')
+    await writeFile(original, '保留原文')
+    await mkdir(dirname(logFileOf()), { recursive: true })
+    await link(original, logFileOf())
+    const { runId } = await service.start({ configId: CONFIG_ID, workspace })
+    await waitTerminal(service, runId)
+    assert.equal(await readFile(original, 'utf8'), '保留原文')
+    await assertClearPointFailure(service, runId, /^log-truncate-failed: /)
   })
 })
 

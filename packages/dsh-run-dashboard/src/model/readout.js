@@ -202,7 +202,12 @@ export function applyRunFrame(runs, frame) {
   }
   if (frame.kind === 'end') {
     const index = runs.findIndex((row) => row.runId === runId)
-    if (index === -1) return runs
+    if (index === -1) {
+      if (frame.reason !== 'cleared') return runs
+      const owner = runs.find(row => row.archiveRunId === runId || (row.previous?.runId === runId && row.previous.runSeq === runSeq))
+      if (!owner) return runs
+      return runs.map(row => row === owner ? { ...row, previous: null, archiveRunId: null } : row)
+    }
     // 终结帧只对同代次有效:别的代次的终结不该动这一代
     if (Number.isInteger(runs[index].runSeq) && runs[index].runSeq !== runSeq) return runs
     const reason = text(frame.reason) ?? ''

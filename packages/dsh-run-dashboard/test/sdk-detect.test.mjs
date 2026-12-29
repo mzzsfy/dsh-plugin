@@ -24,7 +24,7 @@ const putExe = (dir, name) => {
   return file
 }
 
-test('本机探测:按 PATH 与环境变量找到安装 bin 目录', async () => {
+test('本机发现:按 PATH 与环境变量列目录，不试跑版本命令', async t => {
   const root = temp('sdk-detect-')
   try {
     const javaHome = join(root, 'jdk-21')
@@ -34,17 +34,19 @@ test('本机探测:按 PATH 与环境变量找到安装 bin 目录', async () =>
     const other = join(root, 'other')
     putExe(other, 'java')
 
+    const run = t.mock.fn(async () => ({ stdout: 'unexpected', stderr: '' }))
     const items = await detectLocalSdks({
       type: 'java',
       profile: profileOf('java'),
       env: { JAVA_HOME: javaHome, PATH: other },
-      run: async () => ({ stdout: 'openjdk version "21"', stderr: '' }),
+      run,
       scanDirs: NO_SCAN,
     })
     const dirs = items.map((item) => item.binDir)
     assert.ok(dirs.includes(bin), 'JAVA_HOME 下的 bin 目录在候选里')
     assert.ok(dirs.includes(other), 'PATH 上的目录在候选里')
-    assert.equal(items.find((item) => item.binDir === bin).version, 'openjdk version "21"')
+    assert.equal(run.mock.callCount(), 0)
+    assert.ok(items.every(item => item.version === null))
   } finally { cleanup(root) }
 })
 

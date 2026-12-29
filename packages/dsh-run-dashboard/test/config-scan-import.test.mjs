@@ -362,7 +362,7 @@ test('导入:批量新增多条配置并同步写入两个文件', async () => {
   )
 })
 
-test('导入:批量新增时一并补建账本里缺失的任务且 revision 只增加一次', async () => {
+test('导入:批量新增不补建其他配置的任务且 revision 只增加一次', async () => {
   const seedLabel = '种子配置'
   await withWorkspace(
     async ({ editor, workspace }) => {
@@ -384,11 +384,8 @@ test('导入:批量新增时一并补建账本里缺失的任务且 revision 只
       assert.equal(imported.revision, seeded.revision + 1)
 
       const tasks = await tasksOf(workspace)
-      assert.equal(tasks.tasks.length, keys.length + 1)
-      const rebuilt = tasks.tasks.find((task) => task.label === seedLabel)
-      assert.ok(rebuilt, '应补建缺失的种子任务')
-      assert.equal(rebuilt.command, 'echo')
-      assert.deepEqual(rebuilt.args, ['seed'])
+      assert.equal(tasks.tasks.length, keys.length)
+      assert.equal(tasks.tasks.some(task => task.label === seedLabel), false)
 
       const supplement = await supplementOf(workspace)
       assert.equal(supplement.configs.length, keys.length + 1)

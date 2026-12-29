@@ -6,12 +6,7 @@ import { lstat, readdir, readFile, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { parseTasksText } from './jsonc.mjs'
 import { semanticKeyOf, semanticKeyOfConfig, taskLabelOf } from './config-task.mjs'
-import {
-  COPY_NAME_LIMIT,
-  copyNameCandidate,
-  generateCopyName,
-  normalizeName,
-} from '../editor-util.js'
+import { generateCopyName, normalizeName } from '../editor-util.js'
 
 export const SCAN_MAX_DEPTH = 32
 export const SCAN_MAX_PROJECTS = 5000
@@ -2296,7 +2291,12 @@ export function annotateSuggestions({ suggestions, configs, tasks } = {}) {
 
     let label = suggestion?.label
     if (typeof label === 'string' && taken.has(normalizeName(label))) {
-      label = uniqueCopyName(label, taken)
+      const generated = generateCopyName(label, { taskLabels: taken })
+      if (!generated.ok) {
+        annotated.push({ ...suggestion, existing: false, selected: false, reason: generated.reason })
+        continue
+      }
+      label = generated.label
     }
     if (typeof label === 'string') taken.add(normalizeName(label))
     annotated.push({
@@ -2318,13 +2318,4 @@ export function annotateSuggestions({ suggestions, configs, tasks } = {}) {
     unique.push(item)
   }
   return unique
-}
-
-function uniqueCopyName(label, taken) {
-  const generated = generateCopyName(label, { taskLabels: [...taken], configLabels: [] })
-  if (generated.ok) return generated.label
-  for (let serial = COPY_NAME_LIMIT + 1; ; serial += 1) {
-    const candidate = copyNameCandidate(label, serial)
-    if (!taken.has(normalizeName(candidate))) return candidate
-  }
 }

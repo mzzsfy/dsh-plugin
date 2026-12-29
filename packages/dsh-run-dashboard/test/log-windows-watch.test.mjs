@@ -109,7 +109,7 @@ test('同身份截短:不换代,活窗口清空并按当前全部文件从第 1 
     assert.equal(after.windowStartLine, 1, '从第 1 行重建')
     assert.deepEqual(replaced, [], '同身份截短不是换代:不发外部替换通知')
     assert.deepEqual(shrinks, [], '非写失败进行中不触发写失败统计口径')
-    assert.match(windows.peek('r1').identity(), /^\d+:\d+$/, '身份仍登记在活窗口上')
+    assert.match(windows.peek('r1').identity(), /^-?\d+:-?\d+$/, '身份仍登记在活窗口上')
   })
 })
 
@@ -528,6 +528,9 @@ test('轮转文件索引超出安全整数时仍能区分相邻文件', async ()
   const ino = 2n ** 60n
   assert.equal(Number(ino), Number(ino + 1n))
   assert.notEqual(identityOf({ dev: 1n, ino }), identityOf({ dev: 1n, ino: ino + 1n }))
+  const signed = BigInt.asIntN(64, 2n ** 63n + ino)
+  assert.notEqual(identityOf({ dev: 1n, ino: signed }), null)
+  assert.notEqual(identityOf({ dev: 1n, ino: signed }), identityOf({ dev: 1n, ino: signed + 1n }))
   assert.equal(identityOf({ dev: 1n, ino: 0n }), null)
 })
 

@@ -12,6 +12,7 @@ import { SUPPLEMENT_FILE, VSCODE_DIR, parseTasksText } from './jsonc.mjs'
 import { ORDER_STEP } from './order.mjs'
 // 启动前任务的形状契约(UI-03 的唯一出处)
 import { validateHooks } from '../model/run-hooks.js'
+import { validateReadiness } from '../model/readiness.js'
 
 // digest 与 taskLabel 的唯一实现在 config-task(账本副本与任务对象用同一把尺子)
 export { digestOfTask, digestOfConfig, taskLabelOf } from './config-task.mjs'
@@ -218,6 +219,7 @@ export function normalizeConfig(raw) {
     // SDK 实例绑定:非空字符串才保留,null 与「没写」不长键
     ...(sdkIdOf(raw) !== null ? { sdkId: sdkIdOf(raw) } : {}),
     ...(Array.isArray(raw.hooks) ? { hooks: structuredClone(raw.hooks) } : {}),
+    ...(raw.readiness == null ? {} : { readiness: { ...raw.readiness } }),
     // SDK 元数据:profileId 缺失时两个键按不存在,值表缺值按 {}
     ...(sdkMetaOf(raw) ?? {}),
     // 未声明字段由调用方挂在 extra 下(见 validateLedgerShape)
@@ -248,7 +250,7 @@ export function validateSdkMetaShape(sdkProfileId, sdkValues) {
 // 任务副本里的未知子键挂在 extra.task 下,由 config-task 合回副本。
 const CONFIG_KNOWN_FIELDS = new Set([
   'configId', 'label', 'task', 'targetId', 'group', 'order', 'hidden', 'sdkId',
-  'hooks', 'sdkProfileId', 'sdkValues',
+  'hooks', 'readiness', 'sdkProfileId', 'sdkValues',
 ])
 const TASK_KNOWN_FIELDS = new Set(['taskLabel', 'command', 'args', 'options'])
 const extraFieldsOf = (raw) => {
@@ -360,6 +362,8 @@ export function validateLedgerShape(raw, options = {}) {
         return { ok: false, reason: 'shape-invalid', detail: `configs[${index}].${hooksShape.field} 不合法: ${hooksShape.reason}` }
       }
     }
+    const readiness = validateReadiness(item.readiness)
+    if (!readiness.ok) return { ok: false, reason: 'shape-invalid', detail: `configs[${index}].${readiness.field} 不合法: ${readiness.reason}` }
     const sdkShape = validateSdkMetaShape(item.sdkProfileId, item.sdkValues)
     if (sdkShape.ok === false) {
       return { ok: false, reason: 'shape-invalid', detail: `configs[${index}].${sdkShape.field} 不合法: ${sdkShape.reason}` }
@@ -370,7 +374,7 @@ export function validateLedgerShape(raw, options = {}) {
     }
     // 「未分组 / 无顺序」在 A 面上是省略这两个键,不在 B 面上写 null / undefined 占位
     configs.push({
-      ...withoutEmpty(flatConfigOf(item)),
+      ...withoutEmpty(flatConfigOf({ ...item, readiness: readiness.value })),
       extra: extraFieldsOf(item),
     })
   }

@@ -5,10 +5,8 @@
 //      Then 面板行与详情区显示的名字取对账后的结果,日志区不再显示标题;
 //      且任务未写盘(补充文件仍是旧名)时,任务文件原样保留,不偷写。
 //
-// 支路 A(认领改名):C-gamma 的任务被改名 G2(旧名空出,digest 相等)。
-//   需求 L163 第 2 行:认领该任务,把 label 同步为新名字;面板行与详情用 G2。
-// 支路 B(互换名称):c-a 与 c-b 的两条任务内容互换,L156 第 5 行:当场互换 label。
-//   面板行名 A→B、B→A;对账增量未落盘,磁盘补充文件仍是旧名。
+// 支路 A：原名消失，只提示可重建；异名任务仍属用户。
+// 支路 B：两条任务内容互换，名称与配置 ID 不变。
 // 支路 C(未写盘边界):读取不写盘,两条任务原样,DSH 副本仍是旧名。
 
 import { test } from 'node:test'
@@ -93,7 +91,7 @@ const rowLabelOf = (document, configId) =>
   document.querySelector(`[data-config-id="${configId}"] .rd-row__label`)?.textContent ?? null
 const detailItem = (document, key) => document.querySelector(`.rd-log-tail [data-item="${key}"]`)?.textContent ?? null
 
-test('ACC-LIST-30 支路A:用户把任务改名后,真实读取链认领并让面板行与详情显示新名', async (t) => {
+test('ACC-LIST-30 支路A:原名消失后，面板保留原名，详情提示缺失可重建', async (t) => {
   const ws = await makeWorkspace({
     ledger: ledgerWith([
       diskConfig('c-alpha', 'Alpha', ['a'], { order: 1000, group: '服务' }),
@@ -108,17 +106,14 @@ test('ACC-LIST-30 支路A:用户把任务改名后,真实读取链认领并让�
   })
   t.after(() => ws.close())
 
-  // 服务端一次读取:改名被认领(renamed),面板/详情要的名字在 configs[].label
   const read = await ws.store.read(ws.workspace)
   assert.equal(read.ok, true, `读取应成功:${JSON.stringify({ reason: read.reason, detail: read.detail })}`)
-  const renamedNote = (read.notes ?? []).find((note) => note.type === 'renamed' && note.configId === 'c-gamma')
-  assert.ok(renamedNote !== undefined, `应产出 renamed 增量:${JSON.stringify(read.notes ?? [])}`)
-  assert.equal(renamedNote.from, 'Gamma')
-  assert.equal(renamedNote.to, 'G2')
+  assert.deepEqual(read.unownedTasks, ['G2'])
+  assert.deepEqual(read.notes, [{ type: 'rebuilt', configId: 'c-gamma', label: 'Gamma' }])
   const gamma = read.configs.find((config) => config.configId === 'c-gamma')
   assert.ok(gamma !== undefined, 'c-gamma 应在快照里')
-  assert.equal(gamma.label, 'G2', 'configs[].label 应已同步为新名(显示名的出处)')
-  assert.equal(gamma.taskLabel, 'G2', 'taskLabel 应指向新名')
+  assert.equal(gamma.label, 'Gamma')
+  assert.equal(gamma.taskLabel, 'Gamma')
 
   // 面板 DOM:行名与详情名字行取对账后的名字,日志标题已移除
   const plugin = await loadPlugin({
@@ -132,15 +127,13 @@ test('ACC-LIST-30 支路A:用户把任务改名后,真实读取链认领并让�
   await openPanel(t, plugin, 'c-gamma')
 
   assert.ok(plugin.calls.some((call) => call.path === '/scan'), '面板应已发起读取')
-  assert.equal(rowLabelOf(plugin.document, 'c-gamma'), 'G2', '面板行显示名应取对账后的新名')
+  assert.equal(rowLabelOf(plugin.document, 'c-gamma'), 'Gamma')
   assert.equal(rowLabelOf(plugin.document, 'c-alpha'), 'Alpha', '未受对账影响的行保持原名')
 
-  // 选中改名那行:详情用对账后的名字。详情的名字/徽章行在面板装配时被裁掉
-  // (client.js 组装 logTail 时过滤 'name'),改名证据落在详情的 note-renamed 一行
   const row = plugin.document.querySelector('[data-config-id="c-gamma"]')
   await plugin.click(row)
   assert.equal(plugin.document.querySelector('.rd-logbar__title'), null, '日志标题已移除')
-  assert.equal(detailItem(plugin.document, 'note-renamed'), '任务 Gamma 已改名为 G2', '详情应带改名提示')
+  assert.match(detailItem(plugin.document, 'note-rebuilt'), /Gamma.*缺失.*保存.*重建/)
 
   // 未写盘边界:读取不落盘,补充文件里 c-gamma 仍是旧 label
   const diskAfter = await ws.supplementJson()
@@ -150,7 +143,7 @@ test('ACC-LIST-30 支路A:用户把任务改名后,真实读取链认领并让�
   assert.deepEqual(tasksOnDisk.tasks.map((task) => task.label), ['Alpha', 'Beta', 'G2'], '读取不重写任务文件')
 })
 
-test('ACC-LIST-30 支路B:两条任务内容互换后,面板行名按对账互换;磁盘仍是旧名,任务文件原样', async (t) => {
+test('ACC-LIST-30 支路B:两条任务内容互换后，面板行名不交换，任务文件原样', async (t) => {
   const ws = await makeWorkspace({
     ledger: ledgerWith(
       [
@@ -168,11 +161,8 @@ test('ACC-LIST-30 支路B:两条任务内容互换后,面板行名按对账互�
 
   const read = await ws.store.read(ws.workspace)
   assert.equal(read.ok, true)
-  const swapped = (read.notes ?? []).find((note) => note.type === 'swapped')
-  assert.ok(swapped !== undefined, `应产出 swapped 增量:${JSON.stringify(read.notes ?? [])}`)
-  const byId = new Map(read.configs.map((config) => [config.configId, config]))
-  assert.equal(byId.get('c-a').label, 'B', '互换后 c-a 显示名取 B')
-  assert.equal(byId.get('c-b').label, 'A', '互换后 c-b 显示名取 A')
+  assert.deepEqual(read.notes.map(note => note.type), ['command-changed', 'command-changed'])
+  assert.deepEqual(read.configs.map(config => [config.configId, config.label, config.args]), [['c-a', 'A', ['b']], ['c-b', 'B', ['a']]])
 
   const plugin = await loadPlugin({
     sessions: { byId: { [SESSION_A]: { id: SESSION_A, retainedBy: { mainView: 1 } } } },
@@ -181,8 +171,8 @@ test('ACC-LIST-30 支路B:两条任务内容互换后,面板行名按对账互�
   })
   await openPanel(t, plugin, 'c-a')
 
-  assert.equal(rowLabelOf(plugin.document, 'c-a'), 'B', '面板行 c-a 显示名应是对账后的 B')
-  assert.equal(rowLabelOf(plugin.document, 'c-b'), 'A', '面板行 c-b 显示名应是对账后的 A')
+  assert.equal(rowLabelOf(plugin.document, 'c-a'), 'A')
+  assert.equal(rowLabelOf(plugin.document, 'c-b'), 'B')
 
   const diskAfter = await ws.supplementJson()
   const labelsOnDisk = diskAfter.configs.map((config) => config.label)

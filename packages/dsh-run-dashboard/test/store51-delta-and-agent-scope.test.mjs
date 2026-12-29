@@ -1,5 +1,4 @@
 // ACC-STORE-51: 面板立即写盘失败时一并丢弃本次对账增量;
-// 面板写盘认领到的改名就地更新受影响的行;
 // Agent 配置动作以锁内新读到的账本为基准且只替换它自己那一条。
 
 import { test } from 'node:test'
@@ -32,9 +31,9 @@ async function fixture(t) {
   return { dir, workspace, dataDir }
 }
 
-test('ACC-STORE-51 面板写盘失败时本次对账增量一并丢弃;成功保存才落盘', async (t) => {
+test('ACC-STORE-51 面板写盘无论成功失败均不重建其他配置缺失的任务', async (t) => {
   const { workspace } = await fixture(t)
-  // 账本里 c-b 的任务缺失:重建增量随下一次成功保存落盘
+  // 账本里 c-b 的任务缺失
   const base = ledgerOf([diskConfig('c-a', 'A', ['a']), diskConfig('c-b', 'B', ['b'])])
   await writeFile(join(workspace, '.vscode', 'dsh-tasks.json'), `${JSON.stringify(base, null, 2)}
 `, 'utf8')
@@ -58,12 +57,12 @@ test('ACC-STORE-51 面板写盘失败时本次对账增量一并丢弃;成功保
   // 写盘失败 → 本次对账增量(重建 c-b 的任务)未落盘
   const tasksAfter = JSON.parse(await readFile(join(workspace, '.vscode', 'tasks.json'), 'utf8'))
   assert.equal(tasksAfter.tasks.some((task) => task.label === 'B'), false, '写盘失败不落对账增量')
-  // 之后成功保存:增量随保存一起落盘
+  // 重新核对后仅保存 A
   const fresh = await editor.openEditor()
   const saved = await editor.saveConfiguration({ configuration: { configId: 'c-a', label: 'A', command: 'echo', args: ['a'] }, mode: 'update', base: fresh.base, expectedRevision: fresh.revision })
   assert.equal(saved.ok, true, JSON.stringify(saved))
   const tasksFinal = JSON.parse(await readFile(join(workspace, '.vscode', 'tasks.json'), 'utf8'))
-  assert.equal(tasksFinal.tasks.some((task) => task.label === 'B'), true, '成功保存时对账增量一起落盘')
+  assert.deepEqual(tasksFinal.tasks.map(task => task.label), ['A'])
 })
 
 test('ACC-STORE-51 Agent 配置动作以锁内新读到的账本为基准且只替换它自己那一条', async (t) => {

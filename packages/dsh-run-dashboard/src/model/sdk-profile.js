@@ -217,6 +217,19 @@ function resolveArgItem({ field, spread, value, args }) {
   return fail(field.id, '参数数组字段只能展开引用')
 }
 
+// 显式写入的字段即使只在构建时使用，也应按本次保存的模板校验。
+export function validateSdkValues(profile, values) {
+  if (!isObject(values)) return fail('sdkValues', 'SDK 变量必须是对象')
+  const declared = fieldsById(profile ?? {})
+  for (const [key, value] of Object.entries(values)) {
+    const field = declared.get(key)
+    if (!field) return fail(`sdkValues.${key}`, '当前模板没有此字段')
+    const invalid = resolveArgItem({ field, spread: field.type === 'args', value, args: [] })
+    if (invalid) return fail(`sdkValues.${key}`, '字段值不符合模板定义')
+  }
+  return { ok: true }
+}
+
 // 复制内置模板会去掉内置标记并更换 ID，同步参数语义仍随运行命令保留。
 export const isSyncProfile = profile => profile?.run?.sync === 'rsync'
 export const syncTargetError = (profile, target) => isSyncProfile(profile) && target && target.type !== 'local'

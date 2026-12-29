@@ -21,7 +21,7 @@ test('球徽章:数 running、损坏时未知,「未知」用宽角标', async (
     { unknown: false, count: 2 },
   )
   assert.deepEqual(tests.ballBadgeOf({ ok: false, code: 'store/corrupted', store: 'runs' }), { unknown: true, count: 0 })
-  assert.deepEqual(tests.ballBadgeOf({ ok: true }), { unknown: false, count: 0 })
+  assert.deepEqual(tests.ballBadgeOf({ ok: true }), { unknown: true, count: 0 })
   const ball = { x: 100, y: 100 }
   assert.equal(tests.badgePlacementOf(ball, '未知').wide, true, '两个汉字用宽角标')
 })

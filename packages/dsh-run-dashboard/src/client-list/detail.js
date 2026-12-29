@@ -24,9 +24,7 @@ const RUNNABLE_REASON_TEXT = Object.freeze({
 // 第 5 项:对账提示 → 一句人话
 export const RECONCILE_NOTE_TEXT = Object.freeze({
   renamed: (note) => `任务 ${note.from ?? ''} 已改名为 ${note.to ?? ''}`,
-  rebuilt: (note) => `任务 ${note.label ?? ''} 已重建`,
-  swapped: (note) => `任务 ${note.labels?.[0] ?? ''} 与 ${note.labels?.[1] ?? ''} 的名称可能互换了，请核对两条配置的命令与名称`,
-  'ambiguous-swap': (note) => `任务与配置的名称可能互换了，请核对：${(note.labels ?? []).join('、')}`,
+  rebuilt: (note) => `任务 ${note.label ?? ''} 缺失，保存该配置可重建`,
   'type-fixed': (note) => `任务 ${note.label ?? ''} 的类型被改，DSH 需要它为 process，已改回`,
   'command-changed': (note) => (note.cleared === true ? '命令已在 VS Code 中被清空' : '命令已在 VS Code 中被修改'),
 })

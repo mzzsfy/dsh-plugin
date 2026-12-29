@@ -28,6 +28,7 @@ import { recordForFrame } from './record.mjs'
 import { FRAME_MAX_BYTES, alignToCodePoint, readWindowBytes, splitFrameRanges } from './frame-buffer.mjs'
 import { createLogWindows } from './log-windows.mjs'
 import { decodeBytes } from './log-reader.mjs'
+import { isConfirmedTerminal } from './state.mjs'
 
 // 心跳间隔:连接上一直没有帧时写一行注释保活,防止中间层掐掉空闲连接
 export const HEARTBEAT_INTERVAL_MS = 15 * 1000
@@ -99,18 +100,15 @@ export function createFrameHub({ logger = console, heartbeatMs = HEARTBEAT_INTER
     return window.runSeq() === runSeq ? window : null
   }
 
-  // 不跨 data 重新解码。短积压保留原始文本，超过预算的前缀仅记坐标。
+  // 短积压保留原始文本，超过预算的前缀仅记坐标。
   function queueOutput(connection, frame) {
     let range = connection.pending.at(-1)
-    // 相邻事件各自解出替换字符时，不能让窗口补发把两个残段重组成一个合法码点。
-    const split = range?.partialEnd && frame.text.startsWith('\ufffd')
-    if (split || range?.runSeq !== frame.runSeq || range.endByte !== frame.startByte) {
+    if (range?.runSeq !== frame.runSeq || range.endByte !== frame.startByte) {
       range = { runSeq: frame.runSeq, startByte: frame.startByte, endByte: frame.startByte, tail: [] }
       connection.pending.push(range)
       connection.pendingBytes += RANGE_BYTES
     }
     range.endByte = frame.endByte
-    range.partialEnd = frame.text.endsWith('\ufffd') && Buffer.byteLength(frame.text) !== frame.endByte - frame.startByte
     const last = range.tail.at(-1)
     if (last && frame.endByte - last.startByte <= FRAME_MAX_BYTES) {
       last.text += frame.text
@@ -269,12 +267,12 @@ export function createFrameHub({ logger = console, heartbeatMs = HEARTBEAT_INTER
     return currentWindow(connection, runSeq) === window ? bytes : null
   }
 
-  async function replay(connection) {
+  async function replay(connection, readable) {
     if (connection.runId === null) return
     const record = recordOf(connection.runId)
     if (record === null) return
     // 第一次 await 前固定重放范围。实时帧排在它之后，不与重放共用推进中的游标。
-    const upper = currentWindow(connection, record.runSeq)?.range().endByte
+    const upper = readable ? currentWindow(connection, record.runSeq)?.completePosition() : 0
     if (upper === undefined) return
     const seqMatches = connection.seq === null || connection.seq === record.runSeq
     const at = seqMatches ? connection.at : null
@@ -282,8 +280,8 @@ export function createFrameHub({ logger = console, heartbeatMs = HEARTBEAT_INTER
     let from = replayStart(window, at, upper)
     connection.seq = record.runSeq
     connection.cursor = upper
-    if (record.ephemeral && window.bufferStart() === upper && !window.isEmpty()) {
-      const lower = window.range().startByte
+    if ((record.ephemeral || record.archived) && window.bufferStart() === upper && !window.isEmpty()) {
+      const lower = window.replayStart()
       from = at !== null && at <= upper ? Math.max(lower, at) : lower
       if (from > lower && from < upper) {
         const base = Math.max(lower, from - MAX_CODE_POINT_BYTES + 1)
@@ -378,12 +376,17 @@ export function createFrameHub({ logger = console, heartbeatMs = HEARTBEAT_INTER
         res.flushHeaders?.()
         writeRaw(connection, ': open\n\n')
         if (connection.closed) return connection
+        // 先按当前容量、文件归属和代次对账，再同步登记并圈定重放区间；对账期间的输出由重放覆盖。
+        const record = runId === null ? null : recordOf(runId)
+        const check = record && frames.prepareReplay(record)
+        const readable = !check || (await check).clean
+        if (connection.closed) return connection
         // 首写可用后才替换旧连接，先登记新连接避免面板被提前回收。
         connections.add(connection)
         for (const old of [...connections]) {
           if (old !== connection && old.clientId === clientId && old.runId === connection.runId) closeConnection(old)
         }
-        await replay(connection)
+        await replay(connection, readable)
         connection.replaying = false
         flush(connection)
         return connection
@@ -411,7 +414,7 @@ export function createFrameHub({ logger = console, heartbeatMs = HEARTBEAT_INTER
  *   windows         保留窗口登记(log-windows.mjs);不给时自己建一份
  *   logger          帧投递失败时记一笔,不让一条坏连接打断别的连接
  */
-export function createFrameSource({ records, capacityOf = () => undefined, windows: providedWindows, logger = console } = {}) {
+export function createFrameSource({ records, archiveOf, capacityOf = () => undefined, windows: providedWindows, logger = console } = {}) {
   const subscribers = new Set()
   const windows =
     providedWindows ??
@@ -449,13 +452,42 @@ export function createFrameSource({ records, capacityOf = () => undefined, windo
     const derived = recordForFrame(record)
     const out = {}
     for (const field of STATE_FRAME_FIELDS) out[field] = derived[field] ?? null
+    // 只广播归档身份；日志路径和详情仍须从运行快照读取。
+    const prior = archiveOf?.(record)
+    if (prior) out.archiveRunId = prior.runId
+    const ready = record.readiness
+    if (ready && ready.runSeq === record.runSeq) {
+      out.readiness = { kind: ready.kind, status: ready.status, runSeq: ready.runSeq }
+    }
     return out
+  }
+
+  function publishBytes(runId, runSeq, startByte, bytes) {
+    if (!bytes?.length || ![...subscribers].some(subscriber => subscriber.wantsOutput?.(runId) !== false)) return
+    for (const range of splitFrameRanges(startByte, startByte + bytes.length, bytes)) {
+      const text = decodeText(bytes.subarray(range.startByte - startByte, range.endByte - startByte))
+      broadcast({ kind: FRAME_KINDS.OUTPUT, runId, runSeq, ...range, text })
+    }
+  }
+
+  function flushOutput(runId, runSeq) {
+    const window = windows.peek(runId)
+    if (!window || window.runSeq() !== runSeq) return
+    const start = window.completePosition()
+    publishBytes(runId, runSeq, start, window.flushOutput())
   }
 
   const source = {
     records: () => records?.() ?? null,
 
     cursorOf: windowOf,
+    flushOutput,
+    prepareReplay(record) {
+      if (providedWindows) return windows.resolve(record, undefined, { countLines: false })
+      const window = windows.of(record)
+      const wanted = capacityOf()
+      if (wanted < window.capacity()) window.setCapacity(wanted)
+    },
 
     stateFrameOf(runId, record) {
       return { kind: FRAME_KINDS.STATE, runId, runSeq: record.runSeq, ...statePayload(record) }
@@ -468,6 +500,7 @@ export function createFrameSource({ records, capacityOf = () => undefined, windo
 
     // 状态帧:记录状态变化时发
     state(record) {
+      if (isConfirmedTerminal(record.state)) flushOutput(record.runId, record.runSeq)
       broadcast(source.stateFrameOf(record.runId, record))
     },
 
@@ -483,6 +516,7 @@ export function createFrameSource({ records, capacityOf = () => undefined, windo
     // 终结帧:只结束这一代的输出帧流,状态帧不受它约束
     end(runId, runSeq, reason, extra = {}) {
       if (!END_REASONS.includes(reason)) throw new Error(`未知终结原因: ${reason}`)
+      flushOutput(runId, runSeq)
       const set = ended.get(runId) ?? new Set()
       set.add(runSeq)
       ended.set(runId, set)
@@ -493,22 +527,23 @@ export function createFrameSource({ records, capacityOf = () => undefined, windo
 
     // 输出帧:成功写进文件的一段字节。字节区间与窗口连续,面板据此续发与掐头。
     // 这一代已经发过终结帧就不再发输出帧:那条记录已经不在了
-    output(runId, runSeq, { startByte, endByte, buffer }) {
+    output(runId, runSeq, { startByte, buffer, identity }) {
       if (source.isEnded(runId, runSeq)) return
       const record = recordOf(runId)
       let window = windowOf(runId)
+      if (runSeq < window.runSeq()) return
       if (window.runSeq() !== runSeq) {
         window = windows.renew(record ?? { runId, runSeq, workspace: '', configId: '' }, { runSeq, writtenPos: startByte })
       }
+      if (identity != null) {
+        if (window.identity() === null) window.setIdentity(identity)
+        else if (window.identity() !== identity) return
+      }
       // 窗口只装连续字节:位置对不上(外部截短)时按新位置重建
       if (startByte !== window.range().endByte) window.resetPosition(startByte)
+      const from = window.completePosition()
       window.push(startByte, buffer)
-      // 没有日志订阅时也要保留原始字节，解码留给首次重放。
-      if (![...subscribers].some((subscriber) => subscriber.wantsOutput?.(runId) !== false)) return
-      for (const range of splitFrameRanges(startByte, endByte, buffer)) {
-        const text = decodeText(buffer.subarray(range.startByte - startByte, range.endByte - startByte))
-        broadcast({ kind: FRAME_KINDS.OUTPUT, runId, runSeq, ...range, text })
-      }
+      publishBytes(runId, runSeq, from, window.completeOutput(buffer))
     },
 
     // 外部替换(文件身份变化):窗口登记已经由 log-windows 重建好,这里只把旧的终结记录清掉,
@@ -539,6 +574,7 @@ export function createFrameSource({ records, capacityOf = () => undefined, windo
     advance(runId, byteEnd) {
       const record = recordOf(runId)
       const window = record !== null ? windows.of(record) : windows.peek(runId)
+      if (window) flushOutput(runId, window.runSeq())
       window?.advance(byteEnd)
     },
 

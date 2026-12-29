@@ -52,7 +52,7 @@ export const CONTEXT_RADIUS = 20
 export const MAX_SNAPSHOTS_PER_PANEL = 4
 // 单页字节预算:一行自己超过它就截短,见第 12 节「单页字节预算」
 export const PAGE_BYTE_BUDGET = 256 * 1024
-// 每条命中的内存估算:行下标与截短标记
+// 面板与工具用同一份命中估算。
 const HIT_ESTIMATE = 8
 // 摘要的估算开销:与字符数无关的部分,另按每个字符两字节算
 const SUMMARY_OVERHEAD = 48
@@ -299,7 +299,7 @@ export function createDeepSearch({
       if (!handle || resolved?.clean !== true) return unreadable(resolved?.detail)
       const size = await sizeOf(handle)
       if (size === null) return unreadable()
-      const fileBytes = Math.min(size, nonNegative(resolved.writtenPos))
+      const fileBytes = Math.min(size, nonNegative(resolved.writtenPos), resolved.total ?? size)
       return run(handle, {
         runSeq: resolved.runSeq,
         fileBytes,
@@ -604,7 +604,7 @@ export function createDeepSearch({
     else entry.summaries.set(index, summaryOf(raw))
     const kept = budgetEndOf(bytes, skipped, raw, text, lineBytes)
     for (const hit of hits) {
-      entry.hits.push({ line: index, inTruncatedTail: hit.end > kept, ...(agent && { column: hit.start + 1 }) })
+      entry.hits.push({ line: index, column: hit.start + MIN_POSITIVE, inTruncatedTail: hit.end > kept })
     }
     return hits.length === want
   }
@@ -632,7 +632,7 @@ export function createDeepSearch({
     index: from + offset + MIN_POSITIVE,
     line: hit.line + entry.preceding + MIN_POSITIVE,
     byte: entry.offsets[hit.line],
-    ...(agent && { column: hit.column }),
+    column: hit.column,
     summary: entry.summaries.get(agent ? from + offset : hit.line),
     inTruncatedTail: hit.inTruncatedTail,
   }))

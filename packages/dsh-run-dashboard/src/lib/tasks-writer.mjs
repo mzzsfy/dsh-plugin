@@ -80,38 +80,19 @@ export function appendTask(text, taskText) {
   }
   const source = parsed.body
   const { arrayNode, spans: items } = spans
-  if (items.length === 0) {
-    // 空数组:直接塞进去,结束括号保持原缩进
-    const inner = arrayNode.start + 1
-    const closeIndent = lineIndentBefore(source, arrayNode.end - 1)
-    const body = `${eol}${indentBlock(taskText, parsed.format.indent)}${eol}${closeIndent}`
-    return bomPrefix(parsed) + source.slice(0, inner) + body + source.slice(inner)
-  }
-  // 非空:在最后一个元素之后插入新区块。
-  // 插入点取「最后一个元素 end」,并把紧跟其后的空白一并吃掉再补自己的换行与缩进,
-  // 这样有无尾随逗号都成立:
-  //   无尾随逗号 → 补逗号,新区块成为最后一个元素;
-  //   有尾随逗号 → 原逗号落到新区块之尾,仍是合法 JSONC。
-  // 逗号与换行之间不留空白:那里是「原文最后一个元素」与「新区块」的接缝,
-  // 已在原文里的空白属于前一个元素自己的排版,留在接缝前面会让下一行多出一层缩进。
-  const last = items[items.length - 1]
-  let after = last.end
-  const indent = parsed.format.indent
-  if (source[after] === ',') {
-    after += 1
-    while (after < source.length && /\s/.test(source[after])) after += 1
-  }
-  // 逗号总是要补:落在新区块与后一个元素(或原来那个尾随逗号所在位置)之间
-  const body = `,${eol}${indentBlock(taskText, indent)}`
-  return bomPrefix(parsed) + source.slice(0, last.end) + body + source.slice(after)
-}
-
-// 把一段多行文本按目标缩进整体右移
-function indentBlock(block, indent) {
-  return block
-    .split('\n')
-    .map((line) => (line.trim() === '' ? line : indent + line))
-    .join('\n')
+  const last = items.at(-1)
+  const trailing = last?.node.comma != null
+  const close = arrayNode.end - 1
+  const lineStart = source.lastIndexOf('\n', close) + 1
+  const ownLine = source.slice(lineStart, close).trim() === ''
+  const insert = ownLine ? lineStart : close
+  const closeIndent = lineIndentBefore(source, close)
+  const indent = last ? parsed.format.indent : closeIndent + (closeIndent || parsed.format.indent)
+  const block = taskText.split(/\r?\n/).map(line => indent + line).join(eol)
+  // 保留尾逗号风格及最后一个任务旁的注释，只在原值后补缺少的分隔符。
+  const before = last && !trailing ? source.slice(0, last.end) + ',' + source.slice(last.end, insert) : source.slice(0, insert)
+  const body = (ownLine ? '' : eol) + block + (trailing ? ',' : '') + eol + (ownLine ? '' : closeIndent)
+  return bomPrefix(parsed) + before + body + source.slice(insert)
 }
 
 // 某个字节位置所在行的行首空白(用于对齐结束括号)

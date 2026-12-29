@@ -56,6 +56,24 @@ async function mount(t, initial, extra = () => {}) {
   return { plugin, db, q, row, reconnect, ask }
 }
 
+for (const opened of [false, true]) {
+  test(`运行状态读取失败时${opened ? '撤销临时清理确认' : '禁用临时清理菜单'}`, async t => {
+    let offline = false
+    const { plugin, row, q, reconnect, ask } = await mount(t, [task(id, 'exited')], call => {
+      if (offline && call.path === '/runs') return { ok: false, code: 'network' }
+    })
+    if (opened) assert.ok(await ask())
+    offline = true
+    await reconnect()
+    if (!opened) {
+      await plugin.contextMenu(row())
+      assert.equal(q('[data-menu-item="clear"]')?.disabled, true)
+    }
+    assert.equal(q('[role="alertdialog"]'), null)
+    assert.equal(plugin.calls.some(call => call.method === 'DELETE'), false)
+  })
+}
+
 test('点击临时任务：绑定已加载工作区，连续帧只追加一次，同代结束不重读日志', async t => {
   const { plugin, row, q } = await mount(t, [task()])
   await plugin.setSessions(sessionsState(SESSION_B))

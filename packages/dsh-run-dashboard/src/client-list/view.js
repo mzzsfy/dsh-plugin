@@ -14,21 +14,21 @@ export function createListView({ React }) {
   const h = React.createElement
   const { useEffect, useRef } = React
 
-  // 态栏:列表区顶部一行,「显示全部隐藏配置」固定在这一行,与「重新加载工作区」不在同一条上。
+  // 更多菜单内的列表筛选开关。
   // 开关的类名按插件 client 规约:<前缀>-switch > input + <前缀>-switch__track > <前缀>-switch__thumb
-  function ShowHiddenToggle({ checked, onChange }) {
+  function ShowHiddenToggle({ checked, onChange, label = listText.showHidden, role = 'show-hidden' }) {
     return h(
       'label',
       { className: 'rd-switch rd-listbar__switch' },
       h('input', {
         type: 'checkbox',
-        'data-role': 'show-hidden',
-        'aria-label': listText.showHidden,
+        'data-role': role,
+        'aria-label': label,
         checked: checked === true,
         onChange: (event) => onChange(event.target.checked === true),
       }),
       h('span', { className: 'rd-switch__track' }, h('span', { className: 'rd-switch__thumb' })),
-      h('span', { className: 'rd-switch__label' }, listText.showHidden),
+      h('span', { className: 'rd-switch__label' }, label),
     )
   }
 
@@ -41,7 +41,7 @@ export function createListView({ React }) {
   function Row({ row, onSelect, onAction, onMenu, onRowPointerDown, suppressClick }) {
     const [hovered, setHovered] = React.useState(false)
     const record = row.record
-    const state = record?.state ?? 'idle'
+    const state = record?.state ?? (row.unknown ? 'unknown' : 'idle')
     const classes = ['rd-row']
     if (row.selected === true) classes.push('rd-row--selected')
     if (row.temp === true) classes.push('rd-row--temp')
@@ -88,7 +88,8 @@ export function createListView({ React }) {
           onMenu(event)
         },
       },
-      record ? h('span', { className: 'rd-badge ' + row.badgeClass, title: row.badgeText, 'aria-label': row.badgeText }, h('span', { className: 'rd-dot' }), h('span', { className: 'rd-badge__text' }, row.badgeText)) : h('span', { className: 'rd-badge rd-badge--idle', 'aria-hidden': 'true' }, h('span', { className: 'rd-dot' })),
+      row.unknown ? h('span', { className: 'rd-badge', title: '运行状态未知' }, '未知')
+        : record ? h('span', { className: 'rd-badge ' + row.badgeClass, title: row.badgeText, 'aria-label': row.badgeText }, h('span', { className: 'rd-dot' }), h('span', { className: 'rd-badge__text' }, row.badgeText)) : h('span', { className: 'rd-badge rd-badge--idle', 'aria-hidden': 'true' }, h('span', { className: 'rd-dot' })),
       row.kind === 'other'
         ? h('span', { className: 'rd-row__origin' }, label,
           h('span', { className: 'rd-row__workspace', title: record.workspace }, row.workspaceName))

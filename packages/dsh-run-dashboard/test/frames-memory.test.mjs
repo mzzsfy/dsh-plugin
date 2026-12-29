@@ -146,7 +146,7 @@ test('重放:旧游标夹到窗口，读取和对齐探针均按帧有界，跨�
   t.diagnostic(`窗口 ${total} B，两次订阅读取 ${copied} B，最大块 ${Math.max(...reads)} B`)
   assert.ok(Math.max(...reads) <= frame + 4)
   assert.ok(copied <= total + 4 * reads.length + 8)
-  let cursor = window.range().startByte
+  let cursor = window.bufferStart()
   for (const item of output) {
     assert.equal(item.startByte, cursor)
     assert.ok(item.endByte - item.startByte <= frame)
@@ -341,7 +341,7 @@ test('重放:合法多字节后接孤立续字节时不回退到合法字符内�
   assert.equal(listener.frames.slice(1).map((frame) => frame.text).join('').slice(-5), '汉\ufffd\ufffd\ufffd\ufffd')
 })
 
-test('实时:慢连接合并输出不能将独立 data 的非法片段拼成新码点', async (t) => {
+test('实时:慢连接排空后跨 data 的同一汉字完整显示，坐标不变', async (t) => {
   const { append, listen } = fixture(t)
   const listener = listen({ writable: (frame) => frame.text !== 'a' })
   await listener.subscribed
@@ -349,7 +349,7 @@ test('实时:慢连接合并输出不能将独立 data 的非法片段拼成新�
   append(Buffer.from([0xe6]))
   append(Buffer.from([0xb1, 0x89]))
   listener.res.emit('drain')
-  assert.equal(listener.frames.slice(2).map((frame) => frame.text).join(''), '\ufffd\ufffd\ufffd')
+  assert.deepEqual(listener.frames.slice(2).map(({ startByte, endByte, text }) => [startByte, endByte, text]), [[1, 4, '汉']])
 })
 
 test('订阅:提前断开或首次写入销毁的响应不能顶替同标识健康连接', async (t) => {
@@ -427,7 +427,7 @@ test('慢连接:多次恢复冻结的正文超总预算后显式回收，不静�
   assert.equal(connection.pendingBytes + connection.tailBytes, 0)
 })
 
-test('慢连接:超出尾部预算后仍不能将独立事件的非法字节拼成新码点', async (t) => {
+test('慢连接:超出尾部预算后，窗口补发与实时帧同样拼合跨块码点', async (t) => {
   const { append, listen } = fixture(t)
   const slow = listen({ writable: (frame) => frame.text !== 'a' })
   const fast = listen({ clientId: 'fast' })
@@ -439,8 +439,79 @@ test('慢连接:超出尾部预算后仍不能将独立事件的非法字节拼�
   append(Buffer.alloc(FRAME_MAX_BYTES, 'y'))
   slow.res.emit('drain')
   const textOf = (listener) => listener.frames.map((frame) => frame.text).join('')
-  assert.equal(textOf(slow).slice(0, 4), 'a\ufffd\ufffd\ufffd')
+  assert.equal(textOf(slow).slice(0, 4), 'a汉xx')
   assert.ok(textOf(slow) === textOf(fast))
+})
+
+test('实时:无订阅时先写半字，重连只重放完整部分，后到的字节按原偏移续发', async t => {
+  const { append, listen, window } = fixture(t)
+  const bytes = Buffer.from('a中𠀀尾')
+  append(bytes.subarray(0, 3))
+  const first = listen()
+  await first.subscribed
+  assert.equal(window.writtenPosition(), 3)
+  assert.deepEqual(first.frames.slice(1).map(f => [f.startByte, f.endByte, f.text]), [[0, 1, 'a']])
+  for (let offset = 3; offset < bytes.length; offset++) append(bytes.subarray(offset, offset + 1))
+  assert.deepEqual(first.frames.slice(1).map(f => [f.startByte, f.endByte, f.text]), [
+    [0, 1, 'a'], [1, 4, '中'], [4, 8, '𠀀'], [8, 11, '尾'],
+  ])
+  const replay = listen({ at: 2 })
+  await replay.subscribed
+  assert.deepEqual(replay.frames.slice(1).map(f => [f.startByte, f.endByte, f.text]), [[1, 11, '中𠀀尾']])
+})
+
+test('实时:不合法的前缀逐字节立即替换，未完成的合法前缀到终态才逐字节结算', async t => {
+  const { append, listen, source } = fixture(t)
+  const { subscribed, frames } = listen()
+  await subscribed
+  append(Buffer.from([0xe0, 0x80, 0xf4, 0x90, 0xed, 0xa0, 0xe4, 0xb8]))
+  source.state(record)
+  assert.deepEqual(frames.slice(1).map(f => f.text ?? f.kind), ['\ufffd'.repeat(6), 'state'])
+  source.state({ ...record, state: 'exited' })
+  assert.deepEqual(frames.slice(-2).map(f => f.text ?? f.kind), ['\ufffd\ufffd', 'state'])
+  assert.deepEqual([frames.at(-2).startByte, frames.at(-2).endByte], [6, 8])
+  const replay = listen()
+  await replay.subscribed
+  assert.equal(replay.frames[1].text, '\ufffd'.repeat(8))
+})
+
+test('实时:空洞前冲刷未完前缀，恢复后的孤立续字节不能与之拼接', async t => {
+  const { append, listen, source } = fixture(t)
+  const listener = listen()
+  await listener.subscribed
+  append(Buffer.from([0xe6]))
+  assert.equal(listener.frames.length, 1)
+  source.advance(record.runId, 4)
+  source.recovery(record, { holeStartByte: 1, holeEndByte: 4, droppedBytesNow: 3 })
+  append(Buffer.from([0xb1, 0x89]))
+  assert.deepEqual(listener.frames.slice(1).map(f => [f.startByte ?? f.holeStartByte, f.endByte ?? f.holeEndByte, f.text ?? f.kind]), [
+    [0, 1, '\ufffd'], [1, 4, 'state'], [4, 6, '\ufffd\ufffd'],
+  ])
+})
+
+test('实时:换代丢弃旧前缀，迟到旧代不得覆盖新窗口，取消先结算新代尾字节', async t => {
+  const { source, append } = fixture(t)
+  const frames = []
+  source.subscribe({ deliver: frame => frames.push(frame) })
+  append(Buffer.from([0xe6]))
+  source.clearPoint(record.runId, 2, '')
+  source.output(record.runId, 2, { startByte: 0, endByte: 3, buffer: Buffer.from([0xb1, 0x89, 0xe4]) })
+  source.output(record.runId, 1, { startByte: 1, endByte: 3, buffer: Buffer.from([0xb1, 0x89]) })
+  source.end(record.runId, 2, 'cancelled')
+  assert.deepEqual(frames.map(f => [f.runSeq, f.text ?? f.kind]), [[2, '\ufffd\ufffd'], [2, '\ufffd'], [2, 'end']])
+  assert.equal(source.cursorOf(record.runId).runSeq(), 2)
+})
+
+test('状态与重放投影仅公开当前代就绪状态三字段', async t => {
+  const { source } = fixture(t)
+  const readiness = { kind: 'log', status: 'ready', runSeq: record.runSeq }
+  const current = { ...record, readiness: { ...readiness, pattern: 'private', url: 'private' } }
+  const sent = []
+  source.subscribe({ deliver: frame => sent.push(frame) })
+  source.state(current)
+  source.recovery(current, { holeStartByte: 0, holeEndByte: 1, droppedBytesNow: 1 })
+  for (const frame of [...sent, source.stateFrameForRun(record.runId, current)]) assert.deepEqual(frame.readiness, readiness)
+  for (const row of [record, { ...current, runSeq: 2 }]) assert.equal('readiness' in source.stateFrameOf(record.runId, row), false)
 })
 
 for (const duringRead of [false, true]) {

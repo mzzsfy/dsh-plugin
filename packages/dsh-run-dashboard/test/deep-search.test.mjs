@@ -224,9 +224,19 @@ test('深搜:发起成功时六个字段齐全,第 1 页结构固定', async () 
     assert.equal(result.page.pageIndex, 1)
     assert.equal(result.page.pageSize, SEARCH_PAGE_SIZE)
     assert.equal(result.page.hasNext, false)
-    assert.deepEqual(result.page.items[0], { index: 1, line: 1, byte: 0, summary: 'alpha first', inTruncatedTail: false })
+    assert.deepEqual(result.page.items[0], { index: 1, line: 1, byte: 0, column: 1, summary: 'alpha first', inTruncatedTail: false })
     assert.equal(result.page.items[1].line, 3)
     assert.equal(result.page.items[1].byte, 'alpha first\n'.length + 'beta\n'.length)
+  })
+})
+
+test('深搜:同一行多处命中返回剥 ANSI 后从一开始的码点列，翻页保持不变', async () => {
+  await withHarness(async ({ deep, addRun }) => {
+    await addRun('r1', { content: lines(' \x1b[31m𠀀中\x1b[0mhit hit') })
+    const result = await search(deep, 'r1', 'hit')
+    assert.deepEqual(result.page.items.map(item => item.column), [4, 8])
+    const again = await deep.page({ snapshotId: result.snapshotId, page: 1 })
+    assert.deepEqual(again.page.items, result.page.items)
   })
 })
 

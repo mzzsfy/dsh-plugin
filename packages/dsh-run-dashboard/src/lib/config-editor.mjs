@@ -5,10 +5,11 @@
 
 import { resolve } from 'node:path'
 
-import { diffSnapshot, generateCopyName, isEditorBase, normalizeName, planOverwrite, resolveTaskLabel } from '../editor-util.js'
+import { diffSnapshot, generateCopyName, isEditorBase, normalizeName, planOverwrite } from '../editor-util.js'
 import { rebuildTasksFile, renameTaskLabels, rewriteTasks } from './config-projection.mjs'
-import { digestOfConfig, flatConfigOf, sdkIdOf, semanticKeyOfConfig, taskCopyOf, taskLabelOf, taskOfConfig } from './config-task.mjs'
+import { digestOfConfig, flatConfigOf, sdkIdOf, semanticKeyOfConfig, taskLabelOf, taskOfConfig } from './config-task.mjs'
 import { validateHooks } from '../model/run-hooks.js'
+import { validateReadiness } from '../model/readiness.js'
 import { resolveSdkCommand, sdkCatalog, syncTargetError } from '../model/sdk-profile.js'
 import { resolveTarget } from './targets.mjs'
 import { serverIdOf } from './docker-servers.mjs'
@@ -16,6 +17,7 @@ import { environmentTargetsOf } from './settings.mjs'
 import { digestOfTask, groupByName, normalizeConfig, readSupplement, retiredIdsOf, storageWritableOf, validateConfigId, withGroupMetadata } from './ledger.mjs'
 import { defaultOrderFor } from './order.mjs'
 import { annotateSuggestions, scanProject, SCAN_MAX_SUGGESTIONS } from './project-scan.mjs'
+import { taskOwnershipConflict } from './reconcile.mjs'
 import { createWorkspaceStore, tasksPathOf } from './workspace.mjs'
 
 export const ERR = Object.freeze({
@@ -66,6 +68,7 @@ export const FIELD_ORDER = Object.freeze([
   'beforeRun',
   'envVars',
   'hooks',
+  'readiness',
 ])
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -94,9 +97,6 @@ function ordersPlanOf(orders, configs) {
 
 // ---------- 配置视图 ----------
 
-// 校验 taskLabel 用的名字:磁盘上这条配置原来的 taskLabel,新建时就是本次的 label
-const existingTaskLabel = (committed, existing) => (existing === null ? committed.label : taskLabelOf(existing))
-
 // 摘要与详情共用的配置视图
 export function viewOf(config, notice = null) {
   if (isPlainObject(config.task) && config.command === undefined) config = flatConfigOf(config)
@@ -115,6 +115,7 @@ export function viewOf(config, notice = null) {
     order: config.order ?? 0,
     hidden: config.hidden === true,
     ...(Array.isArray(config.hooks) ? { hooks: structuredClone(config.hooks) } : {}),
+    ...(config.readiness == null ? {} : { readiness: { ...config.readiness } }),
     ...(config.sdkProfileId ? { sdkProfileId: config.sdkProfileId, sdkValues: config.sdkValues ?? {} } : {}),
     reviewNotice: notice,
   }
@@ -133,7 +134,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
   function editorView(snapshot, writing) {
     const tasks = snapshot.tasks.tasks
     const disk = { ledger: snapshot.diskLedger ?? snapshot.ledger, tasks }
-    const loaded = { ...snapshot, disk, tasks, tasksMissing: snapshot.tasks.missing }
+    const loaded = { ...snapshot, disk, tasks, tasksMissing: snapshot.tasks.missing, reconciledLedger: snapshot.ledger }
     if (!writing || !snapshot.taskRenames?.length) return loaded
     const next = [...tasks]
     const names = new Map()
@@ -153,14 +154,31 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     .map(config => taskLabelOf(config) ?? config?.label)
     .filter(label => typeof label === 'string' && label.trim() !== '')
 
+  // 自动清理重复声明只限归属明确的任务；外改检测仍覆盖所有账本定位键。
+  function writableTaskLabelsOf({ ledger, tasks }) {
+    const named = Map.groupBy(tasks, task => task?.label)
+    const labels = new Set()
+    for (const config of ledger.configs) {
+      const label = taskLabelOf(config)
+      if (named.has(label) && !taskOwnershipConflict(config, named.get(label))) labels.add(label)
+    }
+    return labels
+  }
+
   function editorResult(ws, result) {
     if (!result.corrupted) return result
     return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: result.reason, detail: result.detail ?? null, workspace: ws, tasksPath: tasksPathOf(ws) }
   }
 
-  const withLock = async (ws, fn, rebuilding = false) => editorResult(ws, await store.transact(ws, ({ snapshot, commit }) => {
+  const withLock = async (ws, fn, { rebuilding = false, expectedRevision, base } = {}) => editorResult(ws, await store.transact(ws, ({ snapshot, commit }) => {
+    // 编辑器带完整基准，工具仅带扫描版本。整份文件消失也须拒绝陈旧写入。
+    if (expectedRevision != null && base == null && (snapshot.tasksMissing || snapshot.supplementText === null)) {
+      return { ok: false, code: ERR.CONFIG_CONFLICT, reason: 'revision-mismatch', revision: null }
+    }
     if (!snapshot.ok && !rebuilding) return snapshot
-    return fn(editorView(snapshot, true), commit)
+    const loaded = editorView(snapshot, true)
+    loaded.writeRevision = base == null ? snapshot.agentRevision : snapshot.revision
+    return fn(loaded, commit)
   }))
   const withReadLock = async (ws, fn) => editorResult(ws, await store.inspectLocked(ws, ({ snapshot }) => fn(editorView(snapshot, false))))
 
@@ -287,8 +305,9 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
 
   // 在字段和操作对象之后检查版本，避免把无效请求误报成可重试的版本冲突。
   function revisionConflict(loaded, expectedRevision) {
-    if (expectedRevision == null || (loaded.ledger.txn != null && loaded.revision === expectedRevision)) return null
-    return { ok: false, code: ERR.CONFIG_CONFLICT, reason: 'revision-mismatch', revision: loaded.revision }
+    const revision = loaded.writeRevision ?? loaded.revision
+    if (expectedRevision == null || (loaded.ledger.txn != null && revision === expectedRevision)) return null
+    return { ok: false, code: ERR.CONFIG_CONFLICT, reason: 'revision-mismatch', revision }
   }
 
   // 编辑器比较打开时的基准与锁内原始快照，不把本次对账产生的改名算成外部写入。
@@ -357,7 +376,9 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       const hit = errors.find(item => item.parameter === parameter || item.parameter.startsWith(`${parameter}.`))
       if (hit !== undefined) return { ok: false, code: ERR.CONFIG_INVALID, ...hit }
     }
-    return { ok: true }
+    const readiness = validateReadiness(raw.readiness)
+    if (!readiness.ok) return { ok: false, code: ERR.CONFIG_INVALID, parameter: readiness.field, reason: readiness.reason }
+    return { ok: true, readiness: readiness.value }
   }
 
   // 撞名:与 tasks.json 里除本条配置任务以外的任何任务重名(不区分大小写、去首尾空白)。
@@ -377,28 +398,16 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     return null
   }
 
-  // 写盘前校验 taskLabel:判据顺序在 editor-util.resolveTaskLabel 里(先名字,再 digest)
-  function checkTaskLabel({ config, tasks, configs }) {
-    if (trimmed(config.command) === '' && trimmed(config.taskLabel) === '') return { ok: true, taskLabel: config.label }
-    const owned = configs.map((item) => taskLabelOf(item)).filter((item) => typeof item === 'string')
-    return resolveTaskLabel({
-      taskLabel: taskLabelOf(config),
-      label: config.label,
-      digest: digestOfConfig(config),
-      tasks,
-      ownedLabels: owned,
-      digestOf: (task) => digestOfTask(task),
-    })
-  }
-
   // ---------- 保存 ----------
 
   // 更新时没写的字段保持原值(r24 L868):磁盘上顶层字段直接沿用;
   // 任务字段(command/args/options)在磁盘形状里住在 existing.task 里
-  const UPDATE_TOP_FIELDS = Object.freeze(['label', 'targetId', 'group', 'order', 'hidden', 'hooks', 'sdkId', 'sdkProfileId', 'sdkValues'])
-  function mergeUpdateDraft(existing, configuration) {
+  const UPDATE_TOP_FIELDS = ['label', 'targetId', 'group', 'order', 'hidden']
+  const PATCH_FIELDS = [...UPDATE_TOP_FIELDS, 'hooks', 'readiness', 'sdkId', 'sdkProfileId', 'sdkValues']
+  function mergeUpdateDraft(existing, configuration, overwrite) {
     const draft = { ...configuration }
-    for (const key of UPDATE_TOP_FIELDS) {
+    // 显式覆盖以草稿的完整执行设置为准，不能继承外部刚加的模板、步骤或就绪条件。
+    for (const key of overwrite ? UPDATE_TOP_FIELDS : PATCH_FIELDS) {
       if (draft[key] === undefined && existing[key] !== undefined) draft[key] = existing[key]
     }
     const task = isPlainObject(existing.task) ? existing.task : {}
@@ -419,9 +428,9 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
    *   mode            'create' | 'update' | 'save-as'
    *   base            编辑基准；显式覆盖时使用展示冲突前已复核的快照
    *   overwrite       仅覆盖已复核的当前配置
-   *   expectedRevision 显式传了就必须等于磁盘上的 txn.seq
+   *   expectedRevision 编辑器基准的事务序号，或工具扫描取得的版本
    */
-  async function saveConfiguration({ configuration, mode = 'update', base, overwrite = false, expectedRevision, workspace: requested, missingConfigId, orders, ensureGroup = null }) {
+  async function saveConfiguration({ configuration, mode = 'update', base, overwrite = false, expectedRevision, workspace: requested, missingConfigId, orders, ensureGroup = null, validateSdkValues }) {
     const ws = await workspaceOfCall(requested)
     if (ws === null) return { ok: false, code: ERR.WORKSPACE_UNAVAILABLE, reason: 'no-workspace' }
     return withLock(ws, async (loaded, storeCommit) => {
@@ -437,14 +446,13 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       // 「新建」不判:它要的就是把这个 configId 再建一条(退役与占用的放行名单在后面按规则拦)
       if (mode === 'update' && existing === null) return { ok: false, code: ERR.CONFIG_NOT_FOUND, reason: 'config-not-found', configId: rawId ?? null }
 
-      // orders(可选)与本次保存一次落盘:形状与指向都在写盘前判,任何一项不合法两个文件原字节不动
-      const orderPlan = orders == null || mode === 'save-as' ? { ok: true, wanted: null } : ordersPlanOf(orders, diskConfigs)
-      if (orderPlan.ok === false) return orderPlan.error
-
       if (overwrite && base == null) return { ok: false, code: ERR.CONFIG_INVALID, reason: 'invalid-base', parameter: 'base' }
       // 另存不更新任何现存项，被删草稿的旧基准不能阻止分配新身份。
       const conflict = mode === 'save-as' && !overwrite ? null : snapshotConflict(loaded, base)
       if (conflict) return conflict
+      // 先复核快照，拖动涉及的其他项消失不代表当前配置已删除。
+      const orderPlan = orders == null || mode === 'save-as' ? { ok: true, wanted: null } : ordersPlanOf(orders, diskConfigs)
+      if (orderPlan.ok === false) return orderPlan.error
       // 另存为只换身份，草稿名称确实被占用时才生成副本名。
       let draft = configuration
       if (mode === 'save-as') {
@@ -463,10 +471,14 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       // 更新语义(r24 L868):没写的字段保持原值,不是清空;显式 null / 空数组 / 空串 / 空对象才是清掉。
       // 校验前先合:缺 label / command 的更新是「沿用磁盘上那条」,不是 not-string
       if (mode === 'update') {
-        draft = mergeUpdateDraft(existing, draft)
+        draft = mergeUpdateDraft(existing, draft, overwrite)
       }
 
       const settingsLoaded = await loadSettings()
+      if (validateSdkValues && settingsLoaded.ok) {
+        const invalid = validateSdkValues(draft, settingsLoaded.settings)
+        if (invalid) return invalid
+      }
       // 实例只选择环境；只有显式指定的模板才能派生命令。
       const boundSdkId = sdkIdOf(draft)
       if (boundSdkId) draft = { ...draft, targetId: null }
@@ -499,6 +511,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       // 字段合法性(顺序见 FIELD_ORDER)
       const fields = validateFields(draft, mode === 'update' ? existing : null)
       if (fields.ok === false) return fields
+      draft = { ...draft, readiness: fields.readiness }
 
       const targetId = draft.targetId ?? null
       if (targetId !== null) {
@@ -513,11 +526,11 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       const configId = updating ? existing.configId : null
       const requestedId = mode === 'create' && typeof rawId === 'string' ? rawId : null
       return buildAndCommit({ loaded, configuration: draft, mode: updating ? 'update' : 'create', existing: updating ? existing : null, configId, requestedId, overwrite, expectedRevision, storeCommit, orders: orderPlan.wanted, ensureGroup })
-    })
+    }, { expectedRevision, base })
   }
 
   // 只做校验与内存构造,不写盘。单条保存与批量导入共用,批量导入在一个事务内连续调用它。
-  function planCommittedConfiguration({ loaded, configuration, mode, existing, configId, requestedId, overwrite, expectedRevision, orders = null }) {
+  function planCommittedConfiguration({ loaded, configuration, existing, configId, requestedId, expectedRevision, orders = null }) {
     const diskConfigs = loaded.ledger.configs
     const labelCheck = trimmed(configuration.label)
     // 新 id:调用方自带的要过放行名单,没带的由适配器按名字生成
@@ -570,32 +583,6 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     const committed = normalizeConfig({ ...configuration, task: undefined, taskLabel: labelCheck, configId: nextId, label: labelCheck, order })
     if (existing?.extra) committed.extra = existing.extra
 
-    // 写盘前校验 taskLabel(只在更新时:新建/复制/另存为的 taskLabel 由本次写盘按新任务名写入)。
-    // 覆盖是显式选择「按草稿写回」,任务文件对不上是被覆盖掉的内容,不再当作损坏拦下。
-    // digest 按「候选账本里的那条任务」算,不按草稿算:任务文件此刻还是旧内容,
-    // 拿改过命令的草稿去比,任何改命令的保存都会把自己判成损坏。
-    // 它的用途只有一个——用户改过任务内容、且没改任务名时认出「还是那条任务」。
-    let renameFrom = null
-    if (mode === 'update' && overwrite !== true) {
-      const probe = existingTaskLabel(committed, existing)
-      const onDisk = (loaded.tasks ?? []).find((task) => task?.label === probe) ?? null
-      // 按**磁盘上那条任务的内容**构造比对对象:这一格的问句是「补充文件里的 taskLabel 还指得准吗」,
-      // 答案是拿旧内容去比旧任务。拿改后的命令去比,任何改命令的保存都会把自己判成对不上
-      const probeCopy = onDisk === null ? null : taskCopyOf({ taskLabel: probe, command: onDisk.command, args: onDisk.args, options: onDisk.options })
-      const checked = onDisk === null
-        ? { ok: true }
-        : checkTaskLabel({
-          config: { configId: committed.configId, label: probe, task: probeCopy, taskLabel: probe },
-          tasks: loaded.tasks,
-          configs: diskConfigs,
-        })
-      if (checked.ok === false) {
-        return { ok: false, code: ERR.CONFIG_CORRUPTED, reason: 'taskLabel-mismatch', detail: '补充文件里的 taskLabel 与任务文件对不上' }
-      }
-      // 用户在文件里改过任务名时，按认领到的名字定位原块。
-      renameFrom = checked.by === 'digest' ? checked.taskLabel : null
-    }
-
     // 候选账本:只替换它自己那一条,其余每条原样保留
     const nextConfigs = existing === null
       ? [...diskConfigs, committed]
@@ -605,7 +592,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       ? nextConfigs
       : nextConfigs.map((item) => (orders.has(item.configId) ? { ...item, order: orders.get(item.configId) } : item))
     const selfConfig = finalConfigs.find((item) => item.configId === committed.configId) ?? committed
-    return { ok: true, committed, finalConfigs, selfConfig, renameFrom }
+    return { ok: true, committed, finalConfigs, selfConfig }
   }
 
   function groupPlan(ledger, ensureGroup) {
@@ -618,9 +605,9 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
   async function buildAndCommit({ loaded, configuration, mode, existing, configId, requestedId, overwrite, expectedRevision, storeCommit, orders = null, ensureGroup = null }) {
     const group = groupPlan(loaded.ledger, existing === null ? ensureGroup : null)
     if (group.name !== undefined) configuration = { ...configuration, group: group.name }
-    const planned = planCommittedConfiguration({ loaded, configuration, mode, existing, configId, requestedId, overwrite, expectedRevision, orders })
+    const planned = planCommittedConfiguration({ loaded, configuration, existing, configId, requestedId, expectedRevision, orders })
     if (planned.ok === false) return planned
-    const { committed, finalConfigs, selfConfig, renameFrom } = planned
+    const { committed, finalConfigs, selfConfig } = planned
 
     // 候选任务文件:在磁盘上的用户任务之间按名字改写本条任务
     let tasksPlan
@@ -629,13 +616,12 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     } else {
       tasksPlan = null
     }
-    const rewritten = tasksPlan ?? rewritePlan({ loaded, committed, existing, renameFrom })
+    const rewritten = tasksPlan ?? rewritePlan({ loaded, committed, existing })
     if (rewritten.ok === false) return { ok: false, code: rewritten.code ?? ERR.INTERNAL, reason: rewritten.reason }
 
     const result = await storeCommit({
       tasksText: rewritten.text,
       ledger: { ...loaded.ledger, configs: finalConfigs, groups: group.groups },
-      exempt: existing === null ? { [committed.configId]: 'created' } : null,
     })
     if (result.ok === false) return result
     return {
@@ -651,7 +637,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
   }
 
   // 普通保存:按名字就地改写这一条任务;磁盘上没有就追加
-  function rewritePlan({ loaded, committed, existing, renameFrom }) {
+  function rewritePlan({ loaded, committed, existing }) {
     if (loaded.tasksText === null || loaded.tasksText === undefined) {
       // 全新文件:从头生成,只含这一条
       return { ok: true, text: rebuildTasksFile([taskOfConfig(committed)]), appended: [committed.label] }
@@ -662,17 +648,14 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     if (original?.options?.cwd === '${workspaceFolder}' && projected.options.cwd === undefined && !existing.task?.options?.cwd) {
       projected.options.cwd = original.options.cwd
     }
-    const sourceLabel = renameFrom ?? taskLabelOf(existing) ?? committed.label
+    const sourceLabel = taskLabelOf(existing) ?? committed.label
     const newBlocks = new Map([[sourceLabel, projected]])
-    // r24 L165 / L181-182:对账判出的「任务缺失、按副本重建」先记在内存里,
-    // 在下一次成功保存时随保存一起写盘。别的配置缺的那条任务不属于这次保存的任务,
-    // 但增量必须跟着落盘,否则它永远只是每次读取都重算一遍的结论,磁盘上的缺口一直补不上
-    const pending = [{ label: committed.label, task: projected }, ...rebuildPendingsOf({ loaded, skip: new Set([committed.configId]) })]
-    return rewriteTasks(loaded.tasksText, { newBlocks, pending, managed: new Set(loaded.ledger.configs.map(taskLabelOf)) })
+    const pending = [{ label: committed.label, task: projected }]
+    return rewriteTasks(loaded.tasksText, { newBlocks, pending, managed: writableTaskLabelsOf(loaded) })
   }
 
-  // 批量新增的任务投影:所有新配置一次改写,并沿用单条保存补建缺失任务的口径。
-  function batchTasksPlanOf({ loaded, committedList, finalConfigs }) {
+  // 批量导入只追加选中的新配置。
+  function batchTasksPlanOf({ loaded, committedList }) {
     const blocks = committedList.map((config) => ({ label: config.label, task: taskOfConfig(config) }))
     if (loaded.tasksText === null || loaded.tasksText === undefined) {
       return { ok: true, text: rebuildTasksFile(committedList.map((config) => taskOfConfig(config))), appended: blocks.map((item) => item.label) }
@@ -680,35 +663,9 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     return rewriteTasks(loaded.tasksText, {
       newBlocks: new Map(blocks.map((item) => [item.label, item.task])),
       remove: new Set(),
-      pending: [
-        ...blocks,
-        ...rebuildPendingsOf({ loaded, skip: new Set(committedList.map((config) => config.configId)) }),
-      ],
-      managed: new Set(finalConfigs.map(taskLabelOf)),
+      pending: blocks,
+      managed: writableTaskLabelsOf(loaded),
     })
-  }
-
-  // 账本里「任务已缺失」的配置,按 r24 第 4 行判据:它的 taskLabel 名下的任务此刻不在 tasks.json 里。
-  // skip 是本次写盘自己负责的那些 configId(正在保存的一条 / 正在删除的一条),
-  // 它们由各自的 newBlocks、remove 处理,不在这里算「缺失」
-  function missingTaskConfigs({ loaded, skip = new Set() }) {
-    const present = new Set(
-      (Array.isArray(loaded.tasks) ? loaded.tasks : [])
-        .map((task) => (typeof task?.label === 'string' ? task.label.trim() : ''))
-        .filter((label) => label !== ''),
-    )
-    const configs = Array.isArray(loaded.ledger?.configs) ? loaded.ledger.configs : []
-    return configs.filter((config) => {
-      if (skip.has(config.configId)) return false
-      const label = taskLabelOf(config)
-      return label !== '' && present.has(label) === false
-    })
-  }
-
-  // 缺失任务的重建增量:r24 L165 要求它们随下一次成功保存一起落盘。
-  // 删除、复制、普通保存三条写路径都从这里取,缺一条就会在磁盘上留下补不上的缺口
-  function rebuildPendingsOf({ loaded, skip }) {
-    return missingTaskConfigs({ loaded, skip }).map((config) => ({ label: taskLabelOf(config), task: taskOfConfig(config) }))
   }
 
   // 覆盖只写当前草稿，不按旧账本重新生成相邻任务。
@@ -738,7 +695,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     const written = rewriteTasks(loaded.tasksText ?? '', {
       newBlocks,
       keepNames,
-      managed: new Set(loaded.ledger.configs.map(taskLabelOf)),
+      managed: writableTaskLabelsOf(loaded),
       pending: [{ label: committed.label, task: projected }],
     })
     if (written.ok === false) return written
@@ -807,23 +764,21 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       const rewritten = loaded.tasksText === null || loaded.tasksText === undefined
         ? { ok: true, text: rebuildTasksFile([copy]), appended: [copy.label] }
         : rewriteTasks(loaded.tasksText, {
-          managed: new Set(loaded.ledger.configs.map(taskLabelOf)),
+          managed: writableTaskLabelsOf(loaded),
           newBlocks: new Map(),
-          // 副本之外,顺带把别的配置缺失的任务补回来(r24 L165)
-          pending: [{ label: copy.label, task: taskOfConfig(copy) }, ...rebuildPendingsOf({ loaded, skip: new Set() })],
+          pending: [{ label: copy.label, task: taskOfConfig(copy) }],
         })
       if (rewritten.ok === false) return { ok: false, code: rewritten.code ?? ERR.INTERNAL, reason: rewritten.reason }
       const result = await storeCommit({
         tasksText: rewritten.text,
         ledger: { ...loaded.ledger, configs: nextConfigs, groups: group.groups },
-        exempt: { [copy.configId]: 'duplicated' },
         returnBase: base != null,
       })
       if (result.ok === false) return result
       const reply = { ok: true, config: viewOf(copy), configId: copy.configId, revision: result.revision, appended: rewritten.appended ?? [] }
       if (base != null) reply.base = result.base
       return reply
-    })
+    }, { expectedRevision, base })
   }
 
   // ---------- 删除 ----------
@@ -836,22 +791,23 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       if (target === null) return { ok: false, code: ERR.CONFIG_NOT_FOUND, reason: 'config-not-found' }
       const conflict = revisionConflict(loaded, expectedRevision) ?? snapshotConflict(loaded, base)
       if (conflict) return conflict
-      const nextConfigs = loaded.ledger.configs.filter((item) => item.configId !== configId)
-      const retired = new Set(retiredIdsOf(loaded.ledger))
+      const taskLabel = taskLabelOf(target)
+      const hasTask = loaded.tasks.some(task => task?.label === taskLabel)
+      // 缺项删除不写任务文件，保留对账结果但不能提前提交邻项的改名。
+      const ledger = hasTask ? loaded.ledger : loaded.reconciledLedger
+      const nextConfigs = ledger.configs.filter((item) => item.configId !== configId)
+      const retired = new Set(retiredIdsOf(ledger))
       retired.add(configId)
-      // 删的依据是 taskLabel 而不是 label:只删适配器自己写进去的那一条。
-      // 同一次写盘顺带把别的配置缺失的任务补回来(r24 L165):删除本身也是「下一次保存」
-      const rewritten = loaded.tasksText === null || loaded.tasksText === undefined
-        ? { ok: true, text: null }
-        : rewriteTasks(loaded.tasksText, {
-          managed: new Set(nextConfigs.map(taskLabelOf)),
+      const rewritten = hasTask
+        ? rewriteTasks(loaded.tasksText, {
+          managed: writableTaskLabelsOf(loaded),
           newBlocks: new Map(),
-          remove: new Set([taskLabelOf(target)]),
-          pending: rebuildPendingsOf({ loaded, skip: new Set([target.configId]) }),
+          remove: new Set([taskLabel]),
         })
+        : { ok: true, text: null }
       if (rewritten.ok === false) return { ok: false, code: rewritten.code ?? ERR.INTERNAL, reason: rewritten.reason }
       const result = await storeCommit({
-        ledger: { ...loaded.ledger, configs: nextConfigs, retiredIds: [...retired] },
+        ledger: { ...ledger, configs: nextConfigs, retiredIds: [...retired] },
         tasksText: rewritten.text,
         returnBase: base !== undefined,
       })
@@ -860,7 +816,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       // base 只在编辑器删除(带了基准)时返回:面板与 Agent 的删除响应保持原形状
       if (base === undefined) return { ok: true, configId, revision: result.revision }
       return { ok: true, configId, revision: result.revision, base: result.base }
-    })
+    }, { expectedRevision, base })
   }
 
   // ---------- tasks.json 缺失后的重建 ----------
@@ -877,7 +833,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       const result = await storeCommit({ tasksText: text, ledger: loaded.ledger })
       if (result.ok === false) return result
       return { ok: true, revision: result.revision, rebuilt: configs.length, tasksPath: tasksPathOf(ws) }
-    }, true)
+    }, { rebuilding: true })
   }
 
   // ---------- 工作区扫描与批量导入 ----------
@@ -925,7 +881,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
     }
     // 读锁只取版本基线;所有选中项的构造、任务文件改写与提交都在下面同一个写事务内完成
     const snapshot = await withReadLock(ws, async (loaded) => {
-      return { ok: true, revision: loaded.revision }
+      return { ok: true, revision: loaded.agentRevision }
     })
     if (snapshot.ok === false) return snapshot
     return withLock(ws, async (loaded, storeCommit) => {
@@ -982,11 +938,9 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
         const planned = planCommittedConfiguration({
           loaded: { ...loaded, ledger: { ...loaded.ledger, configs: state.configs } },
           configuration,
-          mode: 'create',
           existing: null,
           configId: null,
           requestedId: null,
-          overwrite: false,
           // 第一次真正构造时沿用快照的版本校验;全部跳过时不做无意义的版本冲突
           expectedRevision: state.planned.length === 0 && typeof snapshot.revision === 'number' ? snapshot.revision : undefined,
           orders: null,
@@ -1012,14 +966,13 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
         return failed({ code: ERR.CONFIG_CONFLICT, reason: 'revision-mismatch', revision: diskSupplement.revision }, null)
       }
       const committedList = state.planned.map((item) => item.committed)
-      const tasksPlan = batchTasksPlanOf({ loaded, committedList, finalConfigs: state.configs })
+      const tasksPlan = batchTasksPlanOf({ loaded, committedList })
       if (tasksPlan.ok === false) {
         return failed({ code: tasksPlan.code ?? ERR.INTERNAL, reason: tasksPlan.reason }, null)
       }
       const result = await storeCommit({
         tasksText: tasksPlan.text,
         ledger: { ...loaded.ledger, configs: state.configs },
-        exempt: Object.fromEntries(committedList.map((config) => [config.configId, 'created'])),
       })
       if (result.ok === false) return failed(result, null)
       return {

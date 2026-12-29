@@ -338,7 +338,7 @@ function storedSettingsError(reply, h) {
   ])
 }
 
-function storedSettingsActions(path, { h, openInHost, copyText, busy, retry }) {
+function storedSettingsActions(path, { h, openInHost, copyText, busy, retry, copyStatus, setCopyStatus }) {
   const hasPath = typeof path === 'string' && path !== ''
   return h('div', { className: 'rd-read-failure__actions' }, [
     h('button', { key: 'retry', type: 'button', className: 'rd-button', disabled: busy, 'data-settings': 'settings-reload', onClick: retry }, '重新加载'),
@@ -351,8 +351,13 @@ function storedSettingsActions(path, { h, openInHost, copyText, busy, retry }) {
     }, '打开所在目录'),
     hasPath && h('button', {
       key: 'settings-copy-path', type: 'button', className: 'rd-button', 'data-settings': 'settings-copy-path',
-      onClick: () => copyText?.(path),
+      onClick: async () => {
+        const ok = await copyText(path)
+        setCopyStatus({ path, ok })
+      },
     }, '复制路径'),
+    hasPath && copyStatus?.path === path && h('span', { key: 'copy-result', role: copyStatus.ok ? 'status' : 'alert' },
+      copyStatus.ok ? '已复制设置文件路径' : '复制失败，请允许访问剪贴板后重试'),
   ])
 }
 
@@ -415,6 +420,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     // 全局设置损坏:目标、SDK、容量三块一起置灰,悬停写原因
     const [corrupted, setCorrupted] = useState(null)
     const [corruptedPath, setCorruptedPath] = useState(null)
+    const [copyStatus, setCopyStatus] = useState(null)
     const [error, setError] = useState(null)
     const [loadFailed, setLoadFailed] = useState(false)
     const [busy, setBusy] = useState(false)
@@ -436,8 +442,8 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const targetEditorRef = useRef(null)
     const targetOpenerRef = useRef(null)
     const targetRead = useRef(0)
-    // SDK 表单里 bin 是否由用户手改过:选定条目时手改值优先,不被自动填充覆盖
-    const [sdkBinTouched, setSdkBinTouched] = useState(false)
+    // 手填目录只在同一草稿、同一环境的同一类型中复用。
+    const manualBins = useRef(new Map())
     // 每个表单自己的就地错误行:目标表单与 SDK 表单分开,失败信息不再挤进全局一条
     const [targetFormError, setTargetFormError] = useState(null)
     const [sdkFormError, setSdkFormError] = useState(null)
@@ -496,24 +502,27 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       if (opener?.isConnected) opener.focus()
     }, [dockerManagerOpen])
 
-    // 选定 SDK 类型后自动探测本机该类型的安装目录:只在本机(未选运行环境)时探测
+    // 这里只发现本机目录；执行版本命令只允许由列表里的「检测版本」发起。
     useEffect(() => {
       const type = sdkDraft.type
-      if (!type || type === GENERIC_SDK_TYPE) return
+      if (sdkDraft.targetId || !type || type === GENERIC_SDK_TYPE) {
+        setSdkDetect(null)
+        return
+      }
       let alive = true
-      setSdkDetect((previous) => (previous !== null && previous.type === type ? previous : { type, pending: true, items: [] }))
+      setSdkDetect({ type, pending: true, items: [] })
       request('/sdks/detect', { method: 'POST', body: JSON.stringify({ type }) })
-        .then((reply) => { if (alive) setSdkDetect({ type, pending: false, items: Array.isArray(reply?.items) ? reply.items : [] }) })
+        .then((reply) => {
+          if (!alive) return
+          const items = reply?.ok && Array.isArray(reply.items) ? reply.items : []
+          setSdkDetect({ type, pending: false, items })
+          if (!items.length || manualBins.current.has(type)) return
+          setSdkDraft(previous => !previous.targetId && previous.type === type && !previous.bin
+            ? { ...previous, bin: items[0].binDir } : previous)
+        })
         .catch(() => { if (alive) setSdkDetect({ type, pending: false, items: [] }) })
       return () => { alive = false }
-    }, [sdkDraft.type, request])
-
-    // 探测到候选后自动填第一个(用户手改过或已填值时不覆盖)
-    useEffect(() => {
-      if (sdkDetect === null || sdkDetect.pending || sdkDetect.items.length === 0) return
-      if (sdkBinTouched || sdkDraft.bin.trim() !== '') return
-      setSdkDraft((previous) => (previous.bin.trim() === '' ? { ...previous, bin: sdkDetect.items[0].binDir } : previous))
-    }, [sdkDetect, sdkBinTouched, sdkDraft.bin])
+    }, [sdkDraft.type, sdkDraft.targetId, sdkFocusTick, request])
 
     const takeServers = useCallback(reply => {
       const list = dockerServersOf(reply)
@@ -782,7 +791,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       setSdkFormError(null)
       // 环境选择保留:连续录入同一环境的下一条
       setSdkDraft({ ...sdkDraft, id: '', label: '', bin: '' })
-      setSdkBinTouched(false)
+      manualBins.current.clear()
       await reload()
     }), [submit, request, sdkDraft, sdkProfiles, sdks, targets, reload, corrupted])
 
@@ -1121,7 +1130,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
 
     const openNewSdk = (opener = globalThis.document?.activeElement ?? null) => {
       sdkOpenerRef.current = opener
-      setSdkBinTouched(false)
+      manualBins.current.clear()
       setSdkDraft((previous) => ({ ...previous, id: '', label: '', bin: '' }))
       setSdkFormError(null)
       setSdkFocusTick((previous) => previous + 1)
@@ -1129,7 +1138,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     }
     const openEditSdk = (item, opener = globalThis.document?.activeElement ?? null) => {
       sdkOpenerRef.current = opener
-      setSdkBinTouched(false)
+      manualBins.current.clear()
       setSdkDraft(sdkDraftOf(item))
       setSdkFormError(null)
       setSdkFocusTick((previous) => previous + 1)
@@ -1193,7 +1202,9 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         textField(sdkDraft.label, (value) => setSdkDraft({ ...sdkDraft, label: value }), '显示名称', 'sdk-label', { placeholder: '如 JDK 21，留空使用类型名称', dataSettings: 'sdk-label' }),
         selectField({
           value: sdkDraft.type,
-          onChange: (value) => setSdkDraft({ ...sdkDraft, type: value }),
+          onChange: type => {
+            if (sdkDraft.type !== type) setSdkDraft({ ...sdkDraft, type, bin: manualBins.current.get(type) ?? '' })
+          },
           label: '类型',
           key: 'sdk-type',
           options: sdkTypeOptions(sdks, sdkDraft.type, sdkProfiles ?? []),
@@ -1205,7 +1216,12 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       h('div', { key: 'row-2', className: 'rd-field-row' }, [
         selectField({
           value: sdkDraft.targetId,
-          onChange: (value) => setSdkDraft({ ...sdkDraft, targetId: value }),
+          onChange: targetId => {
+            if (sdkDraft.targetId === targetId) return
+            manualBins.current.clear()
+            setSdkDetect(null)
+            setSdkDraft({ ...sdkDraft, targetId, bin: '' })
+          },
           label: '所属运行环境',
           key: 'sdk-targetId',
           optionEntries: sdkEnvironmentOptions({ targets, dockerServers, targetId: sdkDraft.targetId, windowsHost }),
@@ -1213,11 +1229,11 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
           dataSettings: 'sdk-targetId',
         }),
         textField(sdkDraft.bin, (value) => {
-          setSdkBinTouched(true)
+          manualBins.current.set(sdkDraft.type, value)
           setSdkDraft({ ...sdkDraft, bin: value })
         }, 'bin 目录', 'sdk-bin', { placeholder: windowsHost && !sdkDraft.targetId ? '如 C:/Program Files/Java/jdk-21/bin' : '如 /usr/local/bin', dataSettings: 'sdk-bin', list: 'rd-sdk-bin-candidates' }),
         h('datalist', { key: 'candidates', id: 'rd-sdk-bin-candidates' },
-          (sdkDetect?.type === sdkDraft.type ? sdkDetect.items : []).map((item) => h('option', { key: item.binDir, value: item.binDir, label: item.version ? `${item.binDir} · ${item.version}` : item.binDir }))),
+          (sdkDetect?.type === sdkDraft.type ? sdkDetect.items : []).map((item) => h('option', { key: item.binDir, value: item.binDir }))),
         sdkDetect?.type === sdkDraft.type && sdkDetect.pending
           ? h('span', { key: 'detect', className: 'rd-settings-hint', role: 'status', 'data-settings': 'sdk-detect' }, '正在探测本机 SDK…')
           : sdkDetect?.type === sdkDraft.type && sdkDetect.items.length > 0
@@ -1398,7 +1414,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
         }, toolIcon(id), label))),
       error === null ? null : h('div', { className: 'rd-warn', role: 'alert' }, `错误: ${error}`),
       loadFailed ? storedSettingsActions(corruptedPath, {
-        h, openInHost, copyText, busy, retry: () => void submit(corrupted ? reloadSettings : reload),
+        h, openInHost, copyText, copyStatus, setCopyStatus, busy, retry: () => void submit(corrupted ? reloadSettings : reload),
       }) : null,
       tabs.map(({ id, content }) => h('div', {
         key: id, id: `rd-panel-${id}`, role: 'tabpanel', 'aria-labelledby': `rd-tab-${id}`,

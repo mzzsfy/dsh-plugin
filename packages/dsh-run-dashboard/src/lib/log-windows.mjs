@@ -25,7 +25,8 @@ export const WINDOW_DEAD_SLOTS = 1
 // 文件身份:同身份的截短与身份变化要分开处理,所以身份必须是可比较的。
 // 文件索引可能超过安全整数范围，保留原始精度。
 export const identityOf = ({ dev, ino }) => {
-  if (!(dev > 0 && ino > 0)) return null
+  // Windows 的高位文件编号可能按有符号整数读出；只有零值表示未知。
+  if (!dev || !ino) return null
   return `${dev}:${ino}`
 }
 
@@ -145,7 +146,7 @@ export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, curr
       const window = record.ephemeral ? windows.peek(record.runId) : windows.of(record)
       const runSeq = window?.runSeq() ?? record.runSeq
       if (!window) return { clean: false, reason: 'log/unreadable', detail: 'file-missing', file, cleared: true, runSeq }
-      const opened = record.ephemeral ? await record.openReader() : await openLogFile(file)
+      const opened = record.ephemeral || record.archived ? await record.openReader() : await openLogFile(file)
       // 句柄还在的时候把读取交给调用方:它拿到的字节与这里算出的边界来自同一个文件。
       // 只在打开成功时才会走到这里(打不开/未过清空点都在下面直接返回),所以 handle 恒为真实句柄
       const handOff = async (resolved) => (typeof consume === 'function' ? consume({ handle: opened.handle, resolved }) : resolved)
@@ -167,7 +168,7 @@ export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, curr
         const knownIdentity = window.identity()
         // 两边都有身份才比;取不到身份(0/0)时按未知处理,退回长度口径。
         // 已确认终态的记录不再换代:它没有活跃写入,文件怎么变都不算新的一代
-        const identityChanged = identity !== null && knownIdentity !== null && knownIdentity !== identity && isSettled(record) === false
+        const identityChanged = identity !== null && knownIdentity !== null && knownIdentity !== identity && !record.archived && !isSettled(record)
         if (identityChanged) {
           // 这是另一个文件了(删除后重建、外部替换):旧窗口整代转死,新窗口换一个代次,
           // 按当前文件从第 1 行重建。旧代遗留的游标由死窗口接待
@@ -237,11 +238,13 @@ export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, curr
             written = window.writtenPosition()
           }
         }
-        const total = Math.min(stat.size, window.writtenPosition())
+        // 同一页的行号、字节与窗口起点必须在统计行数之前一起固定。活跃的半字等补齐再读。
+        const writtenPos = window.writtenPosition()
+        const total = Math.min(stat.size, writtenPos, window.completePosition())
+        const windowStartByte = window.isEmpty() ? total : Math.min(window.range().startByte, total)
+        const windowStartLine = window.line()
         const totalLines = countLines ? (await measureLog(opened.handle, total)).totalLines : undefined
         if (shrink !== null) onShrink(record.runId, shrink)
-        // 空窗口的起点就是写入位置;窗口非空时起点截到本次读取的上界之内
-        const windowStartByte = window.isEmpty() ? total : Math.min(window.range().startByte, total)
         return await handOff({
           clean: true,
           file,
@@ -251,8 +254,8 @@ export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, curr
           runSeq,
           replaced: false,
           windowStartByte,
-          windowStartLine: window.line(),
-          writtenPos: window.writtenPosition(),
+          windowStartLine,
+          writtenPos,
         })
       } finally {
         if (record.ephemeral && isSettled(record)) onSettledRead?.(record.runId)

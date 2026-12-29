@@ -19,11 +19,11 @@ const taskOf = (config) => ({
 const types = (notes) => notes.map((n) => n.type).sort()
 const idOf = (result, configId) => result.configs.find((c) => c.configId === configId)
 
-test('ACC-STORE-24 撞名先于对账判定;按 configs 书写顺序处理;同 digest 未归属任务多个时认领书写顺序最靠前的', () => {
+test('ACC-STORE-24 撞名先于对账判定；未归属任务保留书写顺序', () => {
   // 两条配置同名 → 撞名(第 1 行先于对账),由 labelCollision 判定
   const sameLabel = labelCollision([mkConfig({ configId: 'c-1' }), mkConfig({ configId: 'c-2' })], [])
   assert.equal(sameLabel, 'A', '同名配置进撞名分支')
-  // 按书写顺序处理:两个未归属任务 digest 相同,取书写顺序靠前的
+  // 两个未归属任务内容相同
   const a = mkConfig({ configId: 'c-a', label: 'A', args: ['x'] })
   const result = reconcile({
     configs: [a],
@@ -32,17 +32,17 @@ test('ACC-STORE-24 撞名先于对账判定;按 configs 书写顺序处理;同 d
       { label: 'dup2', type: 'process', command: 'echo', args: ['y'] },
     ],
   })
-  assert.ok(Array.isArray(result.unattributed))
+  assert.deepEqual(result.unattributed.map(task => task.label), ['dup', 'dup2'])
 })
 
-test('ACC-STORE-25 改名只在原 label 下没有任务且恰好一个未认领任务 digest 相等时成立;多个或旧名被占则重建', () => {
+test('ACC-STORE-25 即便只有一个同摘要的异名任务，也不接管', () => {
   const config = mkConfig({ configId: 'c-a', label: 'A', taskLabel: 'A', args: ['a'] })
-  // 恰好一个未认领任务 digest 等于副本 → 认领新名字
   const single = reconcile({
     configs: [config],
     tasks: [{ label: 'NewName', type: 'process', command: 'echo', args: ['a'] }],
   })
-  assert.equal(idOf(single, 'c-a').label, 'NewName', '恰好一个未认领任务 → 认领改名')
+  assert.equal(idOf(single, 'c-a').label, 'A')
+  assert.deepEqual(single.unattributed.map(task => task.label), ['NewName'])
   // 多个候选 → 不认领并重建
   const multi = reconcile({
     configs: [config],
@@ -64,7 +64,7 @@ test('ACC-STORE-25 改名只在原 label 下没有任务且恰好一个未认领
   assert.equal(idOf(occupied, 'c-a').label, 'A', '配置名字保持 A')
 })
 
-test('ACC-STORE-26 原任务被改名而旧名被占时认领改名的那条;两条副本相同的配置不认领同一任务', () => {
+test('ACC-STORE-26 账本显式定位键优先于显示名，副本相同的配置不认领异名任务', () => {
   // 原任务被改名(config.taskLabel 指到新名),旧名 A 被用户任务占用
   const config = mkConfig({ configId: 'c-a', label: 'A', taskLabel: 'Renamed', args: ['a'] })
   const result = reconcile({
@@ -74,24 +74,25 @@ test('ACC-STORE-26 原任务被改名而旧名被占时认领改名的那条;两
       { label: 'Renamed', type: 'process', command: 'echo', args: ['a'] },
     ],
   })
-  // 旧名被占:第 3 行前半格(label 名下的任务不存在且 taskLabel 指向的任务不在),第 6 行按改命令采纳
-  // 直接断言:认领改名的那条任务,配置 label 修正回 A 或采纳改名
   const adopted = idOf(result, 'c-a')
-  assert.equal(adopted.taskLabel !== 'user-cmd', true, '认领改名/采纳命令')
+  assert.equal(adopted.taskLabel, 'Renamed')
+  assert.equal(adopted.command, 'echo')
+  assert.deepEqual(result.unattributed.map(task => task.label), ['A'])
   // 两条副本相同的配置:不会认领同一个任务
   const dupConfigs = [
     mkConfig({ configId: 'c-1', label: 'A', args: ['same'] }),
-    mkConfig({ configId: 'c-2', label: 'B', args: ['same'] }),
+    mkConfig({ configId: 'c-2', label: 'B', taskLabel: 'B', args: ['same'] }),
   ]
   const dup = reconcile({
     configs: dupConfigs,
     tasks: [{ label: 'U', type: 'process', command: 'echo', args: ['same'] }],
   })
   const labels = dup.configs.map((c) => c.label).sort()
-  assert.equal(new Set(labels).size, 2, '两条相同副本不会认领同一个任务')
+  assert.deepEqual(labels, ['A', 'B'])
+  assert.deepEqual(dup.unattributed.map(task => task.label), ['U'])
 })
 
-test('ACC-STORE-28 对调是成对动作、先于改命令全局求值、要求双相等且互不相等、取最靠前的未配对者', () => {
+test('ACC-STORE-28 交叉指向且内容交叉相等，也不自动对调名称', () => {
   const a = mkConfig({ configId: 'c-a', label: 'A', taskLabel: 'B', command: 'echo', args: ['a'] })
   const b = mkConfig({ configId: 'c-b', label: 'B', taskLabel: 'A', command: 'echo', args: ['b'] })
   const tasks = [
@@ -99,22 +100,21 @@ test('ACC-STORE-28 对调是成对动作、先于改命令全局求值、要求�
     { label: 'B', type: 'process', command: 'echo', args: ['a'], options: { cwd: null, env: {} } },
   ]
   const result = reconcile({ configs: [a, b], tasks })
-  assert.ok(result.notes.some((n) => n.type === NOTE.SWAPPED), '对调被认出')
-  assert.equal(idOf(result, 'c-a').label, 'B')
-  assert.equal(idOf(result, 'c-b').label, 'A')
+  assert.deepEqual(result.notes, [])
+  assert.equal(idOf(result, 'c-a').label, 'A')
+  assert.equal(idOf(result, 'c-b').label, 'B')
   // 两边 digest 相等时不配对(反例,与 reconcile-store131 一致)
   const same = [
     mkConfig({ configId: 'c-1', label: 'X', taskLabel: 'X', command: 'echo', args: ['same'] }),
     mkConfig({ configId: 'c-2', label: 'Y', taskLabel: 'Y', command: 'echo', args: ['same'] }),
   ]
   const notSwap = reconcile({ configs: same, tasks: [] })
-  assert.equal(notSwap.notes.some((n) => n.type === NOTE.SWAPPED), false, '自身 digest 相等时不互配成对')
+  assert.deepEqual(types(notSwap.notes), [NOTE.REBUILT, NOTE.REBUILT])
 })
 
-test('ACC-STORE-29 对调之后又被改过按改命令采纳并提示「名称可能互换」;三个及以上轮转按改命令处理', () => {
-  const a = mkConfig({ configId: 'c-a', label: 'A', taskLabel: 'B', command: 'echo', args: ['a'] })
-  const b = mkConfig({ configId: 'c-b', label: 'B', taskLabel: 'A', command: 'echo', args: ['b'] })
-  // 对调之后 B 的任务命令被改(与 a 的副本不再一致):不满足第 5 行(不双相等),按改命令采纳并给互换提示
+test('ACC-STORE-29 对调后修改及三个以上轮转均按同名改命令处理', () => {
+  const a = mkConfig({ configId: 'c-a', label: 'A', taskLabel: 'A', command: 'echo', args: ['a'] })
+  const b = mkConfig({ configId: 'c-b', label: 'B', taskLabel: 'B', command: 'echo', args: ['b'] })
   const tasks = [
     { label: 'A', type: 'process', command: 'echo', args: ['b'], options: { cwd: null, env: {} } },
     { label: 'B', type: 'process', command: 'echo', args: ['CHANGED'], options: { cwd: null, env: {} } },
@@ -125,8 +125,8 @@ test('ACC-STORE-29 对调之后又被改过按改命令采纳并提示「名称�
   // 三个及以上轮转按改命令处理:不判对调
   const three = [
     mkConfig({ configId: 'c-1', label: 'A', args: ['a'] }),
-    mkConfig({ configId: 'c-2', label: 'B', args: ['b'] }),
-    mkConfig({ configId: 'c-3', label: 'C', args: ['c'] }),
+    mkConfig({ configId: 'c-2', label: 'B', taskLabel: 'B', args: ['b'] }),
+    mkConfig({ configId: 'c-3', label: 'C', taskLabel: 'C', args: ['c'] }),
   ]
   const rotated = reconcile({
     configs: three,
@@ -136,6 +136,5 @@ test('ACC-STORE-29 对调之后又被改过按改命令采纳并提示「名称�
       { label: 'C', type: 'process', command: 'echo', args: ['a'] },
     ],
   })
-  assert.equal(rotated.notes.some((n) => n.type === NOTE.SWAPPED), false, '三个及以上轮转不判对调')
-  assert.ok(rotated.notes.some((n) => n.type === NOTE.COMMAND_CHANGED), '按改命令处理')
+  assert.deepEqual(types(rotated.notes), Array(3).fill(NOTE.COMMAND_CHANGED))
 })

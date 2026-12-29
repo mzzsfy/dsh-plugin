@@ -1,5 +1,5 @@
 // 本机 SDK 探测:按 SDK 类型在常见安装位置与 PATH 上找该工具链的版本可执行程序。
-// 只读文件系统并试跑一次版本命令,不写设置、不产生运行记录;找不到就是空列表。
+// 只查目录。执行模板中的命令属于用户显式触发的版本检测。
 import { readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, delimiter, resolve } from 'node:path'
@@ -87,7 +87,7 @@ const expandRoot = (pattern) => {
  * 不扫宿主上真实的安装目录(如 Linux runner 预装的 /usr/lib/jvm)。
  * @returns {Array<{binDir:string, label:string, version:string|null}>}
  */
-export async function detectLocalSdks({ type, profile, env = process.env, run, scanDirs = COMMON_ROOTS[type]?.dirs ?? [] }) {
+export async function detectLocalSdks({ type, profile, env = process.env, scanDirs = COMMON_ROOTS[type]?.dirs ?? [] }) {
   const resolved = profile ?? null
   if (!resolved?.version) return []
   const spec = resolveSdkCommand(resolved, 'version', {})
@@ -120,20 +120,7 @@ export async function detectLocalSdks({ type, profile, env = process.env, run, s
   // PATH 上已有的
   for (const entry of String(env?.PATH ?? '').split(delimiter)) consider(entry)
 
-  // 试跑版本命令:拿版本号,拿不到就只用路径
-  const items = []
-  for (const binDir of candidates) {
-    let version = null
-    try {
-      const program = localSdkProgram(binDir, exe)
-      if (program && typeof run === 'function') {
-        const { stdout, stderr } = await run(program, spec.args, { timeout: 3000, windowsHide: true })
-        version = (stdout || stderr).split(/[\r\n]/, 1)[0].trim().slice(0, 64) || null
-      }
-    } catch { /* 版本拿不到就留空 */ }
-    items.push({ binDir, label: binDir, version })
-  }
-  return items.sort((a, b) => a.binDir.localeCompare(b.binDir))
+  return [...candidates].sort((a, b) => a.localeCompare(b)).map(binDir => ({ binDir, label: binDir, version: null }))
 }
 
 export { COMMON_ROOTS }

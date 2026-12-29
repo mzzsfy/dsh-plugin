@@ -362,7 +362,7 @@ const unreadable = (detail) => ({ ok: false, reason: 'log/unreadable', detail: d
 const pageSpan = (limitBytes, limitLines) => limitBytes + limitLines + MAX_CODE_POINT_BYTES
 
 // 打开与上翻都从右边界倒着选行。只在候选行跨过左边界时再分块找行首、读前缀。
-async function tailPageFrom(handle, at, { limitLines, limitBytes, lastLine, floor = 0, before = false }) {
+async function tailPageFrom(handle, at, { limitLines, limitBytes, lastLine, floor = 0 }) {
   const start = Math.max(floor, at - pageSpan(limitBytes, limitLines))
   const read = await readExact(handle, start, at)
   if (!read.ok) return unreadable('read-failed')
@@ -379,7 +379,7 @@ async function tailPageFrom(handle, at, { limitLines, limitBytes, lastLine, floo
     let content = buffer.subarray(head, contentEnd)
     if (head === 0 && start > floor) {
       // 这个方向上,跨过整页的行一定放不进剩余额度。
-      if (!before && lines.length > 0) break
+      if (lines.length > 0) break
       byteStart = await lineStartOf(handle, start)
       const prefix = await readExact(handle, byteStart, Math.min(start + contentEnd, byteStart + limitBytes + MAX_CODE_POINT_BYTES))
       if (!prefix.ok) return unreadable('read-failed')
@@ -389,9 +389,8 @@ async function tailPageFrom(handle, at, { limitLines, limitBytes, lastLine, floo
     const { shownBytes, textSize } = fitLine(content, limitBytes)
     const line = lastLine - lines.length
     if (shownBytes < totalBytes) {
-      // 打开时优先保留末尾短行;上翻时沿用超长行独占页的规则。
-      if (!before && lines.length > 0) break
-      lines.length = 0
+      // 前翻按本页首行续读，不能让更早的超长行挤掉已选的短行。
+      if (lines.length > 0) break
       truncated.push({ byteOffset: byteStart, shownBytes, totalBytes })
       nextByte = byteStart + shownBytes
     } else if (used + textSize > limitBytes) break
@@ -596,7 +595,7 @@ export async function readBeforeLinePage(file, { beforeLine, limitLines = DEFAUL
     const floor = windowStart > 0 ? await lineStartAt(handle, at, windowLine, totalLinesHere) : 0
     const pageLines = Math.min(limitLines, MAX_LIMIT_LINES)
     const page = await tailPageFrom(handle, endStart, {
-      limitLines: pageLines, limitBytes, lastLine: Math.min(beforeLine - 1, totalLinesHere), floor, before: true,
+      limitLines: pageLines, limitBytes, lastLine: Math.min(beforeLine - 1, totalLinesHere), floor,
     })
     if (!page.ok) return page
     // 判到头看实际入选行。窗口头部的截短行按 D-451 收束,真实文件首行仍可再取空页。

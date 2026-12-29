@@ -194,23 +194,21 @@ test('R-EDIT 锁内读取后外部手改账本但不改序号，拒绝覆盖并�
   assert.deepEqual(await json(ledger), edited)
 })
 
-test('R-EDIT 外部连续改名：复核认出已认领任务，不用旧账本名把任务改回草稿', async t => {
+test('R-EDIT 外部连续改名：复核不改归属，保存原名时保留外部任务', async t => {
   const { editor, store, create, tasks } = await fixture(t)
   const { configId } = await create('A')
   await writeFile(tasks, (await readFile(tasks, 'utf8')).replace('"label": "A"', '"label": "B"'))
   const opened = success(await editor.openEditor())
-  assert.equal(opened.configs.find(config => config.configId === configId).label, 'B')
+  assert.equal(opened.configs.find(config => config.configId === configId).label, 'A')
+  assert.deepEqual(opened.unownedTasks, ['B'])
   await writeFile(tasks, (await readFile(tasks, 'utf8')).replace('"label": "B"', '"label": "C"'))
   const reviewed = success(await editor.recheck({ base: opened.base }))
-  assert.equal(reviewed.changed, true)
+  assert.equal(reviewed.changed, false)
+  assert.deepEqual(reviewed.unownedTasks, ['C'])
   assert.ok(reviewed.diff.files.includes('tasks.json'))
-  const before = await readFile(tasks, 'utf8')
-  for (const overwrite of [false, true]) {
-    const rejected = await editor.saveConfiguration({ base: opened.base, overwrite, configuration: { configId, hidden: true } })
-    assert.equal(rejected.code, 'config/externally-modified')
-  }
-  assert.equal(await readFile(tasks, 'utf8'), before)
-  assert.equal(success(await store.read(opened.workspace)).configs[0].label, 'C')
+  success(await editor.saveConfiguration({ base: opened.base, configuration: { configId, hidden: true } }))
+  assert.deepEqual((await json(tasks)).tasks.map(task => task.label), ['C', 'A'])
+  assert.equal(success(await store.read(opened.workspace)).configs[0].label, 'A')
 })
 
 test('R-EDIT 被删草稿另存为：使用草稿名称、分组与单项顺序，不复用旧 ID 和批量排序', async t => {

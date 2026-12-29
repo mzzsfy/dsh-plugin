@@ -8,8 +8,31 @@
 //                    与 holeEndByte(恢复后第一个成功写入字节的起点)描述。
 
 import { randomUUID } from 'node:crypto'
-import { open, mkdir, stat, unlink } from 'node:fs/promises'
+import { open, mkdir, stat, lstat, unlink } from 'node:fs/promises'
+import { constants } from 'node:fs'
 import { dirname } from 'node:path'
+import { identityOf } from './log-windows.mjs'
+
+// 先验证路径，再用未截断的句柄核对身份；不能把同名链接指向的文件当成日志清空。
+export async function checkLogTarget(file) {
+  const path = await lstat(file, { bigint: true }).catch(error => { if (error.code !== 'ENOENT') throw error })
+  if (path && (!path.isFile() || path.nlink !== 1n)) throw new Error('日志路径必须是独立的普通文件')
+  return path
+}
+
+async function openLogTarget(file) {
+  const path = await checkLogTarget(file)
+  if (!path) return open(file, 'wx+', 0o600)
+  const handle = await open(file, constants.O_RDWR | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
+  try {
+    const info = await handle.stat({ bigint: true })
+    if (!info.isFile() || info.nlink !== 1n || path.dev !== info.dev || path.ino !== info.ino) throw new Error('日志文件已被替换')
+    return handle
+  } catch (error) {
+    await handle.close()
+    throw error
+  }
+}
 
 // 写失败原因按 errno 归类;归不出来的统一 write-error。
 // ENOENT/ENOTDIR 也归 directory-unwritable:它们在这里的含义是「目录建不出来」或
@@ -75,18 +98,16 @@ export function createLogWriter({ file, onFailure, onRecovery, onReplace, writeI
     if (handle !== null) return handle
     await mkdir(dirname(file), { recursive: true })
     // 追加模式会忽略指定偏移，恢复时必须能跨过丢失区间。
-    handle = await open(file, 'r+').catch(error => {
-      if (error.code !== 'ENOENT') throw error
-      return open(file, 'wx+')
-    })
+    handle = await openLogTarget(file)
     return handle
   }
 
   // 打开并定位到末尾:新建记录时文件可能不存在
   async function openAtEnd() {
     const target = await ensureHandle()
-    const stat = await target.stat()
-    writtenPos = stat.size
+    const opened = await target.stat({ bigint: true })
+    openedIdentity = identityOf(opened)
+    writtenPos = Number(opened.size)
     return writtenPos
   }
 
@@ -124,10 +145,9 @@ export function createLogWriter({ file, onFailure, onRecovery, onReplace, writeI
     await writeChain
     let target = handle
     if (target === null) {
-      // 没有句柄时用 'w' 打开,本身就是截断
       await mkdir(dirname(file), { recursive: true })
-      target = await open(file, 'w')
-      await target.close()
+      target = await openLogTarget(file)
+      try { await target.truncate(0) } finally { await target.close() }
       resetCounters()
       return true
     }
@@ -171,12 +191,12 @@ export function createLogWriter({ file, onFailure, onRecovery, onReplace, writeI
       if (replacedNotified === false) {
         if (openedIdentity === null) {
           const opened = await target.stat({ bigint: true }).catch(() => null)
-          if (opened !== null) openedIdentity = `${opened.dev}:${opened.ino}`
+          if (opened !== null) openedIdentity = identityOf(opened)
         } else {
           const onPath = await stat(file, { bigint: true }).catch(() => null)
           // 路径上已经没有文件:也算被换掉(删除),让上层按缺失处理
-          const nowIdentity = onPath === null ? 'missing' : `${onPath.dev}:${onPath.ino}`
-          if (nowIdentity !== openedIdentity) {
+          const nowIdentity = onPath === null ? 'missing' : identityOf(onPath)
+          if (nowIdentity !== null && nowIdentity !== openedIdentity) {
             replacedNotified = true
             onReplace?.({ oldIdentity: openedIdentity, newIdentity: nowIdentity, writtenPos })
           }
@@ -279,6 +299,7 @@ export function createLogWriter({ file, onFailure, onRecovery, onReplace, writeI
   return {
     file,
     openAtEnd,
+    identity: () => openedIdentity,
     // 这个句柄背后的文件已经被换掉:之后的写入落在没人读的旧文件上,不该再推进当前代
     stale: () => replacedNotified === true,
     truncate,

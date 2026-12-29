@@ -138,7 +138,14 @@ async function projectFixture(t, docker = false) {
       return true
     }
     if (line.includes('hold-first')) { state.preparation = stream; return true }
-    if (line === sshHostProbe('/tmp') || state.puts.some(id => line === sshHostProbe(`/tmp/dsh-rd-project-${id}/files/src`))) stream.write('ready\n')
+    if (line === sshHostProbe('/tmp') || state.puts.some(id => line === sshHostProbe(`/tmp/dsh-rd-project-${id}/files/src`))) {
+      state.onProbe?.()
+      stream.write('ready\n')
+    }
+    else if (line.includes('dep-command')) {
+      state.dependency = line
+      stream.exit(state.depExit ?? 0); stream.end(); return true
+    }
     else if (line.includes('app.js')) {
       const id = line.match(/\/tmp\/dsh-rd-project-([a-f0-9]{32})\/files/)?.[1]
       if (!id || !state.puts.includes(id)) { stream.exit(1); stream.end(); return true }
@@ -232,6 +239,48 @@ test('本地交付：预检拒绝副本外工作目录，不上传新副本也�
   }
   await service.stop({ runId })
   await waitFor(() => state.dropped.length === 1)
+})
+
+for (const depExit of [0, 7]) test(`同服引用独立交付：依赖退出 ${depExit}，只有成功才启动上层，两个副本均回收`, { skip: !hasPython }, async t => {
+  const { service, map, configs, state, request, commands } = await projectFixture(t)
+  const [main] = configs
+  state.depExit = depExit
+  configs.push({ ...main, configId: 'dep', label: '依赖', command: 'dep-command', args: [],
+    options: { ...main.options, env: { DEP_ROOT: '${workspaceFolder}' } } })
+  main.hooks = [{ kind: 'reference', configId: 'dep' }]
+  const { revision } = await map('preview')
+  assert.equal((await map('confirm', { revision })).ok, true)
+  const check = await service.runAction('config.check', { configId: 'site' }, { workspace: request.workspace, workspaceScoped: true })
+  assert.deepEqual(check.checks.map(row => row.chain), [['site'], ['site', 'dep']])
+  assert.deepEqual(commands, [])
+  const result = await service.start(request)
+  assert.ok(result.ok, JSON.stringify(result))
+  assert.equal(state.puts.length, 2)
+  assert.ok(state.dependency.includes(`/tmp/dsh-rd-project-${state.puts[1]}/files/src`), state.dependency)
+  assert.ok(!state.dependency.includes(state.puts[0]))
+  if (!depExit) {
+    await waitFor(() => state.starts.length === 1)
+    assert.equal(state.starts[0].id, state.puts[0])
+    await service.stop({ runId: result.runId })
+  } else {
+    assert.equal(service.recordOf(result.runId).state, 'failed-beforeRun')
+    assert.equal(state.starts.length, 0)
+  }
+  await waitFor(() => state.dropped.length === 2)
+  assert.deepEqual(new Set(state.dropped), new Set(state.puts))
+})
+
+test('手动清单：连接探测回执到达前取消，不再上传任何内容', async t => {
+  const { service, map, state, commands, request } = await projectFixture(t)
+  const { revision } = await map('preview')
+  assert.equal((await map('confirm', { revision })).ok, true)
+  const controller = new AbortController()
+  state.onProbe = () => controller.abort()
+  const result = await service.start({ ...request, signal: controller.signal })
+  assert.ok(controller.signal.aborted)
+  assert.equal(result.ok, false)
+  assert.equal(commands.some(command => command.endsWith("'put'")), false)
+  assert.deepEqual(service.list(), [])
 })
 
 test('本地交付：验收回执到达时配置已切回本地，不停止旧实例并回收新副本', { skip: !hasPython }, async t => {

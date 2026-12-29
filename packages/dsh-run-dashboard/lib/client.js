@@ -42,6 +42,8 @@
   });
 
   // src/editor-util.js
+  var normalizeName = (name) => typeof name === "string" ? name.trim().toLowerCase() : "";
+  var textsEqual = (a, b) => normalizeName(a) === normalizeName(b);
   var isEditorBase = (base) => Array.isArray(base?.ledger?.configs) && Array.isArray(base?.tasks) && (base.managedTaskLabels === void 0 || Array.isArray(base.managedTaskLabels) && base.managedTaskLabels.every((label) => typeof label === "string"));
   var CONFLICT_LIMIT = 2;
   var emptyConflictState = () => ({ rounds: 0 });
@@ -68,11 +70,10 @@
     "workspace-unreadable": "工作区不可访问"
   });
   function groupSections({ configs, groups }) {
-    const byName = new Map(groups.map((group) => [group.name, { ...group, members: [] }]));
+    const byName = new Map(groups.map((group) => [normalizeName(group.name), { ...group, members: [] }]));
     const loose = [];
     for (const config of configs) {
-      const name = typeof config.group === "string" && config.group !== "" ? config.group : null;
-      const bucket = name !== null ? byName.get(name) : void 0;
+      const bucket = byName.get(normalizeName(config.group));
       if (bucket === void 0) loose.push(config);
       else bucket.members.push(config);
     }
@@ -106,13 +107,15 @@
     group: "list",
     order: "list",
     hidden: "list",
-    hooks: "lifecycle"
+    hooks: "lifecycle",
+    readiness: "readiness"
   });
   var FIELDS_OF_SECTION = Object.freeze({
     task: ["label", "command", "args", "options.cwd", "options.env"],
     target: ["targetId"],
     list: ["group", "order", "hidden"],
-    lifecycle: ["hooks"]
+    lifecycle: ["hooks"],
+    readiness: ["readiness"]
   });
   var HOOKS_HELP = "启动前按顺序执行，任一步骤失败则不启动。准备命令不能是交互式的（标准输入接空）。未分配伪终端，输出可能被缓冲。";
   var ENV_EDITOR_LABEL = "环境变量";
@@ -150,14 +153,14 @@
     return { ...draft, order };
   }
   var sdkFieldsOf = (draft) => {
-    const fields = {};
+    const fields2 = {};
     const sdkId = sdkIdOf(draft.sdkId);
-    if (sdkId !== null) fields.sdkId = sdkId;
+    if (sdkId !== null) fields2.sdkId = sdkId;
     if (draft.sdkProfileId) {
-      fields.sdkProfileId = draft.sdkProfileId;
-      fields.sdkValues = sdkValuesOf(draft.sdkValues);
+      fields2.sdkProfileId = draft.sdkProfileId;
+      fields2.sdkValues = sdkValuesOf(draft.sdkValues);
     }
-    return fields;
+    return fields2;
   };
   function payloadOfDraft(draft) {
     const sdkFields = sdkFieldsOf(draft);
@@ -172,6 +175,7 @@
       },
       group: draft.group === "" || draft.group === void 0 ? null : draft.group,
       hidden: draft.hidden === true,
+      ...draft.readiness === void 0 ? {} : { readiness: draft.readiness && { ...draft.readiness } },
       ...sdkFields
     };
     if (sdkFields.sdkId === void 0) {
@@ -195,6 +199,7 @@
       order: config?.order ?? null,
       hidden: config?.hidden === true,
       ...Array.isArray(config?.hooks) ? { hooks: structuredClone(config.hooks) } : {},
+      ...config?.readiness == null ? {} : { readiness: { ...config.readiness } },
       ...sdkId === null ? {} : { sdkId },
       ...sdkProfileId === null ? {} : { sdkProfileId, sdkValues: sdkValuesOf(config?.sdkValues) }
     };
@@ -265,7 +270,8 @@
   });
   function openedState(payload, options = {}) {
     const drafts = /* @__PURE__ */ new Map();
-    for (const config of payload.configs ?? []) drafts.set(config.configId, draftOf(config));
+    const configs = [...payload.configs ?? []].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+    for (const config of configs) drafts.set(config.configId, draftOf(config));
     const creating = options.mode === "create";
     const editing = options.mode === "edit";
     if (creating) drafts.set(NEW_DRAFT_KEY, newDraft(null));
@@ -276,7 +282,7 @@
       workspace: payload.workspace ?? null,
       base: payload.base ?? null,
       revision: payload.revision ?? null,
-      configs: payload.configs ?? [],
+      configs,
       groups: payload.groups ?? [],
       targets: payload.targets ?? [],
       sdks: payload.sdks ?? [],
@@ -311,7 +317,7 @@
     if (result?.code === "config/invalid") {
       return { kind: "field", parameter: result.parameter ?? null, reason: result.reason ?? null, locked: false };
     }
-    if (result?.code === "config/conflict" || result?.code === "config/externally-modified") {
+    if (result?.code === "config/conflict" || result?.code === "config/externally-modified" || result?.code === "config/not-found" && result.parameter === "orders") {
       return { kind: "conflict", locked: false, ...result.diff ? { diff: result.diff } : {} };
     }
     if (result?.code === "config/not-found") {
@@ -336,12 +342,18 @@
     "retired-id": "这个 configId 已退役，不能再次使用",
     "orphan-record-exists": "还有未清理的运行记录在用这个 configId",
     "target-not-found": "全局设置里没有这个目标",
+    "sdk-unavailable": "SDK 实例不可用，请重新选择运行环境或 SDK",
+    "sdk-instance-profile-conflict": "SDK 实例与配置类型不符，请重新选择",
+    "sdk-profile-not-found": "配置类型不可用，请重新选择",
+    "invalid-orders": "配置顺序无效，请重新加载后再试",
     "confirm-required": "需要确认之后才执行"
   });
   function fieldErrorOf(saveError) {
     if (saveError === null || saveError === void 0) return null;
     if (saveError.kind === "field") {
-      return { parameter: saveError.parameter, text: ERROR_TEXT[saveError.reason] ?? "字段不合法", locked: false };
+      const reason = saveError.reason;
+      const text3 = Object.hasOwn(ERROR_TEXT, reason) ? ERROR_TEXT[reason] : typeof reason === "string" && reason ? reason : "字段不合法";
+      return { parameter: saveError.parameter, text: text3, locked: false };
     }
     return null;
   }
@@ -925,21 +937,20 @@
   var SAFE_MAX = Number.MAX_SAFE_INTEGER;
   var isSafeInt = (value) => Number.isInteger(value) && value >= SAFE_MIN && value <= SAFE_MAX;
   function buildUnits({ configs, groups }) {
-    const byGroup = /* @__PURE__ */ new Map();
-    for (const group of groups) byGroup.set(group.name, []);
+    const byGroup = new Map(groups.map((group) => [normalizeName(group.name), []]));
     const ungrouped = [];
     for (const config of configs) {
-      const name = config.group ?? null;
-      if (name === null) ungrouped.push(config);
-      else if (byGroup.has(name)) byGroup.get(name).push(config);
+      const members = byGroup.get(normalizeName(config.group));
+      if (members) members.push(config);
       else ungrouped.push(config);
     }
     const units = [];
     for (const config of ungrouped) {
       units.push({ kind: "config", key: config.order, config, group: null });
     }
-    for (const [name, members] of byGroup) {
-      const group = groups.find((g) => g.name === name);
+    for (const group of groups) {
+      const name = group.name;
+      const members = byGroup.get(normalizeName(name));
       const key = members.length > 0 ? Math.min(...members.map((m) => m.order)) : group.lastOrder;
       units.push({ kind: "group", key, name, members, group });
     }
@@ -1002,7 +1013,7 @@
     return Math.floor((a + b) / 2);
   }
   function spreadInsideGroup({ units, groupName, memberCount }) {
-    const index = units.findIndex((u) => u.kind === "group" && u.name === groupName);
+    const index = units.findIndex((u) => u.kind === "group" && textsEqual(u.name, groupName));
     if (index < 0) return { ok: false, reason: "group-not-found" };
     const unit = units[index];
     const prev = index > 0 ? units[index - 1].key : null;
@@ -1032,23 +1043,66 @@
       const patch = wanted.get(item.configId);
       if (!patch) return item;
       const next = { ...item, order: patch.order };
-      if (patch.group !== void 0 && patch.group !== (item.group ?? null)) {
-        moved.add(item.group);
-        moved.add(patch.group);
+      if (patch.group !== void 0 && !textsEqual(patch.group, item.group)) {
+        moved.add(normalizeName(item.group));
+        moved.add(normalizeName(patch.group));
         if (patch.group === null) delete next.group;
         else next.group = patch.group;
       }
       return next;
     });
-    const positions = new Map(groupOrders.map((item) => [item.name, item.lastOrder]));
+    const positions = new Map(groupOrders.map((item) => [normalizeName(item.name), item.lastOrder]));
     const nextGroups = groups.map((group) => {
-      if (positions.has(group.name)) return { ...group, lastOrder: positions.get(group.name) };
-      if (!moved.has(group.name)) return group;
-      const current = nextConfigs.filter((item) => item.group === group.name);
-      const members = current.length ? current : configs.filter((item) => item.group === group.name);
+      const name = normalizeName(group.name);
+      if (positions.has(name)) return { ...group, lastOrder: positions.get(name) };
+      if (!moved.has(name)) return group;
+      const belongs = (item) => normalizeName(item.group) === name;
+      const current = nextConfigs.filter(belongs);
+      const members = current.length ? current : configs.filter(belongs);
       return { ...group, lastOrder: Math.min(...members.map((item) => item.order)) };
     });
     return { configs: nextConfigs, groups: nextGroups };
+  }
+
+  // src/model/readiness.js
+  var DEFAULT_READINESS_TIMEOUT_MS = 30 * 1e3;
+  var MAX_READINESS_TIMEOUT_MS = 5 * 60 * 1e3;
+  var MAX_READINESS_TEXT_UNITS = 1024;
+  var MAX_READINESS_URL_UNITS = 2048;
+  var fields = { log: "text", tcp: "port", http: "url" };
+  var validPort = (port) => Number.isInteger(port) && port > 0 && port <= 65535;
+  var invalid = (field, reason) => ({ ok: false, field, reason });
+  function loopbackUrl(url) {
+    if (typeof url !== "string" || url.length > MAX_READINESS_URL_UNITS || /[\s\x00-\x1f\x7f\\?#]/u.test(url)) return false;
+    const address = /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::([0-9]+))?(?:\/|$)/i.exec(url);
+    return address !== null && (!address[1] || validPort(Number(address[1]))) && URL.canParse(url);
+  }
+  function validateReadiness(input) {
+    if (input == null) return { ok: true, value: null };
+    if (typeof input !== "object" || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) {
+      return invalid("readiness", "就绪条件必须是对象或 null");
+    }
+    const { kind } = input;
+    if (typeof kind !== "string" || !Object.hasOwn(fields, kind)) return invalid("readiness.kind", "就绪条件只支持 log、tcp 或 http");
+    const field = fields[kind];
+    const extra = Object.keys(input).find((key) => !["kind", field, "timeoutMs"].includes(key));
+    if (extra !== void 0) return invalid(`readiness.${extra}`, `就绪条件 ${kind} 不支持字段 ${extra}`);
+    const value = { kind, [field]: input[field] };
+    if (kind === "log" && (typeof value.text !== "string" || !value.text.trim() || value.text.length > MAX_READINESS_TEXT_UNITS)) {
+      return invalid("readiness.text", `日志关键字须为非空文本，最多 ${MAX_READINESS_TEXT_UNITS} 个 UTF-16 单元`);
+    }
+    if (kind === "tcp" && !validPort(value.port)) return invalid("readiness.port", "TCP 端口必须为 1 到 65535 的整数");
+    if (kind === "http" && !loopbackUrl(value.url)) {
+      return invalid("readiness.url", `仅支持 localhost、127.0.0.1 或 [::1] 的 http:// 地址，不带凭据、查询或片段，最多 ${MAX_READINESS_URL_UNITS} 个 UTF-16 单元`);
+    }
+    if (Object.hasOwn(input, "timeoutMs")) {
+      const { timeoutMs } = input;
+      if (!Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_READINESS_TIMEOUT_MS) {
+        return invalid("readiness.timeoutMs", `就绪超时必须为不超过 ${MAX_READINESS_TIMEOUT_MS} 的正整数（毫秒）`);
+      }
+      value.timeoutMs = timeoutMs;
+    }
+    return { ok: true, value };
   }
 
   // src/client-editor.js
@@ -1362,6 +1416,8 @@
     if (draft === null) return { ok: false, failure: { kind: "field", parameter: "label", reason: "empty", locked: false } };
     const mode = action === SAVE_ACTION.SAVE_AS ? "save-as" : action === SAVE_ACTION.CREATE ? "create" : "update";
     const configuration = payloadOfDraft(draft);
+    const readiness = validateReadiness(configuration.readiness);
+    if (!readiness.ok) return { ok: false, failure: saveFailureOf({ code: "config/invalid", parameter: readiness.field, reason: readiness.reason }) };
     if (mode === "save-as") delete configuration.configId;
     const stored = state.configs?.find((item) => item.configId === draft.configId);
     const orders = mode === "save-as" ? void 0 : state.orders?.map((item) => item.configId === draft.configId && draft.order != null ? { ...item, order: draft.order } : item);
@@ -1396,7 +1452,9 @@
     if (!canOverwrite(state)) {
       return { ok: false, failure: { kind: "internal", text: "覆盖确认已失效，请重新加载。" } };
     }
-    return submitSave({ state: { ...state, base: review.base }, request, action: review.action, overwrite: true });
+    const existing = new Set(review.base.ledger.configs.map((item) => item.configId));
+    const orders = state.orders?.filter((item) => existing.has(item.configId));
+    return submitSave({ state: { ...state, orders, base: review.base }, request, action: review.action, overwrite: true });
   }
   async function submitDuplicate({ state, request, configId }) {
     let result;
@@ -1820,13 +1878,13 @@
       });
     }
     return function SdkFields({ profile, values, onChange, disabled, textProps = { disabled } }) {
-      const fields = Array.isArray(profile?.fields) ? profile.fields : [];
+      const fields2 = Array.isArray(profile?.fields) ? profile.fields : [];
       const current = values && typeof values === "object" && !Array.isArray(values) ? values : {};
       const [visible, setVisible] = useState({});
       const children = [];
       const hiddenOptional = [];
-      for (let index = 0; index < fields.length; index += 1) {
-        const field = fields[index];
+      for (let index = 0; index < fields2.length; index += 1) {
+        const field = fields2[index];
         const optional = field.optional === true;
         const hasValue = current[field.id] !== void 0 && current[field.id] !== null;
         const open = visible[field.id] === true;
@@ -3371,7 +3429,7 @@
           interpreterArgs,
           args
         };
-        const filePatch = (fields) => replace(editIndex, { ...fileFields, ...fields });
+        const filePatch = (fields2) => replace(editIndex, { ...fileFields, ...fields2 });
         editor = h(
           "div",
           { key: "edi:s", className: "rd-hooks__editor", "data-hook-editor": "script" },
@@ -3507,6 +3565,7 @@
   var isConfirmedTerminal = (state) => TERMINAL_SET.has(state);
   var UNCONFIRMED_STATES = Object.freeze(["stop-unconfirmed-live", "stop-unconfirmed-cleanup"]);
   var UNCONFIRMED_SET = new Set(UNCONFIRMED_STATES);
+  var isUnconfirmed = (state) => UNCONFIRMED_SET.has(state);
   var PREPARING_STATES = Object.freeze(["queued", "building", "starting", "restarting"]);
   var PREPARING_SET = new Set(PREPARING_STATES);
   var BADGES = Object.freeze({
@@ -3878,7 +3937,7 @@
     const seen = /* @__PURE__ */ new Set();
     for (const suggestion of suggestions) {
       const key = keyOf(suggestion);
-      if (key === null || suggestion.existing === true || seen.has(key)) continue;
+      if (key === null || suggestion.existing === true || suggestion.reason === "label-taken" || seen.has(key)) continue;
       seen.add(key);
       keys.push(key);
     }
@@ -4092,17 +4151,19 @@
     const suggestions = suggestionsOf(result);
     const addable = scanSelectableKeys(result).length;
     const existing = suggestions.filter((item) => item.existing === true).length;
+    const occupied = suggestions.filter((item) => item.reason === "label-taken").length;
     const selected = Number.isFinite(selectedCount) && selectedCount > 0 ? Math.floor(selectedCount) : 0;
     let text3;
     if (suggestions.length === 0) {
       text3 = "没有识别到可运行的脚本或启动入口";
     } else if (addable === 0) {
-      text3 = existing > 0 ? "这些运行方式都已在运行看板中" : "没有可添加的运行方式";
+      text3 = existing === suggestions.length ? "这些运行方式都已在运行看板中" : "没有可添加的运行方式";
     } else {
       text3 = `找到 ${addable} 个可添加的运行方式 · 已选 ${selected} 个`;
       if (hiddenSelectedCount > 0) text3 += ` · 另有 ${Math.floor(hiddenSelectedCount)} 个已选项未显示`;
       if (existing > 0) text3 += ` · ${existing} 个已在看板中`;
     }
+    if (occupied > 0) text3 += ` · ${occupied} 个名称已被占用，请调整重名任务后重新识别`;
     if (result?.truncated === true) text3 += " · 结果被截断，已省略部分工程";
     const diagnostics = result?.diagnostics ?? null;
     if (diagnosticCount(diagnostics?.unreadableDirs) + diagnosticCount(diagnostics?.unreadableManifests) > 0) {
@@ -4327,6 +4388,7 @@
     const renderSuggestion = (suggestion, index) => {
       const key = typeof suggestion.key === "string" ? suggestion.key : "";
       const existing = suggestion.existing === true;
+      const occupied = suggestion.reason === "label-taken";
       const label = suggestion.label ?? suggestion.key ?? "";
       const cwd = suggestion.options?.cwd;
       const source = suggestion.source;
@@ -4334,7 +4396,7 @@
       const main = h("span", { key: "main", className: "rd-editor__scan-main" }, [
         h("span", { key: "head", className: "rd-editor__scan-head" }, [
           h("span", { key: "label", className: "rd-editor__scan-label", title: existing ? suggestion.existingLabel ?? void 0 : void 0 }, label),
-          existing ? h("span", { key: "badge", className: "rd-editor__scan-badge" }, "已在看板中") : null
+          existing || occupied ? h("span", { key: "badge", className: "rd-editor__scan-badge" }, occupied ? "副本名称已用尽" : "已在看板中") : null
         ]),
         h("span", { key: "command-row", className: "rd-editor__scan-command-row" }, [
           h("span", { key: "prefix", className: "rd-editor__scan-command-prefix" }, "运行命令"),
@@ -4345,7 +4407,7 @@
           source ? h("span", { key: "source" }, `来源：${source}`) : null
         ])
       ]);
-      if (existing) {
+      if (existing || occupied) {
         return h("div", {
           key: `item-${key || index}`,
           className: "rd-editor__scan-item rd-editor__scan-item--existing",
@@ -4650,7 +4712,8 @@
   var SECTION_TITLES = Object.freeze([
     ["task", "任务"],
     ["list", "列表"],
-    ["lifecycle", "启动前"]
+    ["lifecycle", "启动前"],
+    ["readiness", "就绪检测（可选）"]
   ]);
   var FIELD_LABELS = Object.freeze({
     label: "名称",
@@ -4705,7 +4768,7 @@
       const blank = { key: "", value: "" };
       const visible = rows.length ? rows : [blank];
       const multiline = rows.some((row) => /[\r\n]/.test(row.value ?? ""));
-      const invalid = fieldError?.parameter === "options.env";
+      const invalid2 = fieldError?.parameter === "options.env";
       const update = (index, patch) => onEdit({ envLines: visible.map((row, i) => i === index ? { ...row, ...patch } : row) });
       const add = (event) => {
         const root = event.currentTarget.closest(".rd-editor__env");
@@ -4717,7 +4780,7 @@
       };
       return h(
         "div",
-        { className: `rd-editor__field rd-editor__env${invalid ? " rd-editor__field--invalid" : ""}`, role: "group", "aria-label": ENV_EDITOR_LABEL },
+        { className: `rd-editor__field rd-editor__env${invalid2 ? " rd-editor__field--invalid" : ""}`, role: "group", "aria-label": ENV_EDITOR_LABEL },
         h(
           "div",
           { className: "rd-editor__env-head" },
@@ -4782,7 +4845,7 @@
           )),
           h("button", { className: "rd-editor__env-add", type: "button", disabled, "data-env-action": "add", onClick: add }, hooks.toolIcon?.("add") ?? "+", "添加变量")
         ),
-        invalid ? h("span", { className: "rd-editor__field-error" }, fieldError.text) : null,
+        invalid2 ? h("span", { className: "rd-editor__field-error" }, fieldError.text) : null,
         h("span", { className: "rd-editor__field-help" }, bulk ? "每行一个 KEY=VALUE，只按第一个等号拆分。" : ENV_EDITOR_HELP)
       );
     };
@@ -4835,11 +4898,11 @@
       if (typeof onChange !== "function") {
         return h("span", { className: "rd-editor__field-help", "data-role": "remote-source" }, baseText);
       }
-      async function request(action, fields) {
+      async function request(action, fields2) {
         setBusy(action);
         setError(null);
         try {
-          const result = await onChange({ targetId, cwd, action, ...action !== "disable" && stepCwds.length && { stepCwds }, ...fields });
+          const result = await onChange({ targetId, cwd, action, ...action !== "disable" && stepCwds.length && { stepCwds }, ...fields2 });
           if (!result || result.ok !== true) {
             setError(result?.detail?.trim() || "操作没有成功，请重试。");
             return;
@@ -4950,6 +5013,53 @@
       ]);
     };
   }
+  var invalidProps = { "aria-invalid": true, "aria-describedby": "rd-editor-field-error" };
+  var errorMessage = (h, text3) => h("span", { key: "field-error", id: invalidProps["aria-describedby"], className: "rd-editor__field-error", role: "alert" }, text3);
+  var readinessFields = {
+    log: { key: "text", label: "日志关键字", hint: "宿主在运行日志中查找这段文字。" },
+    tcp: { key: "port", label: "TCP 端口", hint: "宿主连接 127.0.0.1 上的端口，不直接探测容器或远程机器。" },
+    http: { key: "url", label: "HTTP 地址", hint: "宿主只请求本机 http:// 地址，不支持凭据、查询参数或片段。" }
+  };
+  function readinessControls(h, { value, disabled, textProps, onEdit, fieldError }) {
+    const kind = value?.kind ?? "";
+    const spec = readinessFields[kind];
+    const changeKind = (event) => {
+      const next = event.currentTarget.value;
+      const readiness = next ? { kind: next, [readinessFields[next].key]: "" } : null;
+      if (readiness && value?.timeoutMs != null) readiness.timeoutMs = value.timeoutMs;
+      onEdit({ readiness });
+    };
+    const input = (key, label, attributes = {}) => {
+      const path = `readiness.${key}`;
+      const invalid2 = fieldError?.parameter === path;
+      const common = { "data-field": path, value: value?.[key] ?? "", ...invalid2 && invalidProps };
+      const onChange = (event) => {
+        const raw = event.currentTarget.value;
+        const next = { ...value, [key]: attributes.type === "number" && raw !== "" ? Number(raw) : raw };
+        if (key === "timeoutMs" && raw === "") delete next.timeoutMs;
+        onEdit({ readiness: next });
+      };
+      return h(
+        "label",
+        { key, className: `rd-editor__field${invalid2 ? " rd-editor__field--invalid" : ""}` },
+        h("span", { className: "rd-editor__field-label" }, label),
+        key === "kind" ? h(
+          "select",
+          { ...common, className: "rd-editor__select", disabled, onChange: changeKind },
+          h("option", { value: "" }, "不检测"),
+          ...Object.entries(readinessFields).map(([id, item]) => h("option", { key: id, value: id }, item.label))
+        ) : h("input", { ...common, ...textProps, className: "rd-editor__input", ...attributes, onChange }),
+        invalid2 ? errorMessage(h, fieldError.text) : null
+      );
+    };
+    const controls = [input("kind", "检测方式")];
+    if (spec) controls.push(
+      h("span", { key: "hint", className: "rd-editor__field-help" }, spec.hint),
+      input(spec.key, spec.label, kind === "tcp" ? { type: "number", min: 1, max: 65535 } : {}),
+      input("timeoutMs", "超时（毫秒）", { type: "number", min: 1, max: MAX_READINESS_TIMEOUT_MS, placeholder: `默认 ${DEFAULT_READINESS_TIMEOUT_MS}` })
+    );
+    return controls;
+  }
   function createFieldNode(h, ArgumentsInput) {
     return function Field({ draft, field, disabled, textProps, onEdit, fieldError, placeholder = null, suggestions = [] }) {
       const onChange = (event) => onEdit(patchOf(field, event.currentTarget.value));
@@ -4987,10 +5097,10 @@
         h("span", { key: "field-label", className: "rd-editor__field-label" }, label),
         control
       ];
-      const invalid = fieldError !== null && fieldError.parameter === field;
-      if (invalid) children.push(h("span", { key: "error", className: "rd-editor__field-error" }, fieldError.text));
+      const invalid2 = fieldError !== null && fieldError.parameter === field;
+      if (invalid2) children.push(h("span", { key: "error", className: "rd-editor__field-error" }, fieldError.text));
       return h("label", {
-        className: invalid ? "rd-editor__field rd-editor__field--invalid" : "rd-editor__field"
+        className: invalid2 ? "rd-editor__field rd-editor__field--invalid" : "rd-editor__field"
       }, children);
     };
   }
@@ -5081,6 +5191,12 @@
       }, [scanOpen]);
       const dialog = hooks.useRef?.(null);
       useEffect?.(() => {
+        if (state.saveError?.kind === "field") {
+          const root = dialog?.current;
+          const invalid2 = root?.querySelector('[aria-invalid="true"]') ?? root?.querySelector(".rd-editor__field--invalid input");
+          invalid2?.focus();
+          root?.querySelector('.rd-editor__field-error[role="alert"]')?.scrollIntoView?.({ block: "nearest" });
+        }
         if (state.saveError?.kind !== "duplicate") return;
         const pane = dialog?.current?.querySelector(".rd-editor__right");
         if (pane) pane.scrollTop = 0;
@@ -5265,14 +5381,20 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const target = state.targets?.find((item) => item.targetId === (sdkInstance ? sdkInstance.targetId : draft?.targetId));
       const fieldError = fieldErrorOf(state.saveError);
       const sectionNodes = SECTION_TITLES.map(([section, title]) => {
-        const folded = section === "list" || section === "lifecycle";
+        const folded = section !== "task";
         const children = folded ? [h("summary", { key: `section-title-${section}`, className: "rd-editor__section-title" }, title)] : [];
-        const fields = section === "task" ? ["label", "sdkId", "command", "args", "options.cwd", "options.env"] : FIELDS_OF_SECTION[section];
-        for (const field of fields) {
+        const fields2 = section === "task" ? ["label", "sdkId", "command", "args", "options.cwd", "options.env"] : FIELDS_OF_SECTION[section];
+        for (const field of fields2) {
+          if (field === "readiness") {
+            children.push(...readinessControls(h, { value: draft?.readiness, disabled, textProps, fieldError, onEdit: applyEditTo }));
+            continue;
+          }
           if (field === "sdkId") {
+            const runtimeError = ["targetId", "sdkId"].includes(fieldError?.parameter);
+            const profileError = fieldError?.parameter === "sdkProfileId";
             const systemTargets = targetSuggestionsOf(state);
             const sdkKnown = sdkInstance && (!sdkInstance.targetId || systemTargets.some((item) => item.value === sdkInstance.targetId));
-            if (profiles.length || draft?.sdkProfileId) {
+            if (profiles.length || draft?.sdkProfileId || profileError) {
               children.push(h(
                 "label",
                 { key: "profile", className: "rd-editor__field" },
@@ -5284,12 +5406,14 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
                     "data-field": "sdkProfileId",
                     disabled,
                     value: draft?.sdkProfileId ?? "",
+                    ...profileError && invalidProps,
                     onChange: (event) => changeProfile(event.currentTarget.value)
                   },
                   h("option", { value: "" }, "通用命令"),
                   draft?.sdkProfileId && !profile ? h("option", { disabled: true, value: draft.sdkProfileId }, `类型不可用：${draft.sdkProfileId}`) : null,
                   ...profiles.map((item) => h("option", { key: item.id, value: item.id }, item.name))
-                )
+                ),
+                profileError ? errorMessage(h, fieldError.text) : null
               ));
             }
             if (changeType && changeType.id === selectedId) children.push(h(
@@ -5324,6 +5448,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
                   className: "rd-editor__select",
                   "data-field": "sdkId",
                   disabled: disabled || state.settingsCorrupted,
+                  ...runtimeError && invalidProps,
                   value: draft?.sdkId ? draft.sdkId : draft?.targetId ? `__system:${draft.targetId}` : "",
                   onChange: (event) => selectSdkInstance(event.currentTarget.value)
                 },
@@ -5338,6 +5463,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
                 draft?.sdkId && !sdkKnown ? h("option", { key: "__stale", disabled: true, value: draft.sdkId }, `实例不可用：${draft.sdkId}（保留待修复）`) : null,
                 draft?.targetId && !draft?.sdkId && !systemTargets.some((item) => item.value === draft.targetId) ? h("option", { key: "__stale-target", value: `__system:${draft.targetId}`, disabled: true }, "目标已不可用，请重选") : null
               ),
+              runtimeError ? errorMessage(h, fieldError.text) : null,
               envHint !== null && envHint.selectedId === selectedId ? h("span", { key: "env-hint", className: "rd-editor__field-help", "data-role": "manage-environments-hint", role: "status" }, ENV_MANAGE_HINT) : null
             ));
             if (draft && typeof onProjectMapping === "function") {
@@ -5430,8 +5556,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             onEdit: applyEditTo
           }));
         }
-        const invalid = fieldError != null && fields.includes(fieldError.parameter);
-        return h(folded ? "details" : "div", { key: `section-${section}`, className: "rd-editor__section", "data-section": section, ...folded && invalid && { open: true } }, children);
+        const invalid2 = fieldError != null && fields2.some((key) => fieldError.parameter === key || fieldError.parameter?.startsWith(`${key}.`));
+        return h(folded ? "details" : "div", { key: `section-${section}`, className: "rd-editor__section", "data-section": section, ...folded && invalid2 && { open: true } }, children);
       });
       const icon = (name) => hooks.toolIcon?.(name);
       const persisted = draft?.configId != null;
@@ -5716,6 +5842,18 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             ...persisted ? [listActions[2]] : []
           ])
         ]));
+        if (fieldError) {
+          const parameter = fieldError.parameter;
+          const visible = ["sdkId", "targetId", "sdkProfileId", "hooks", "label", "options.cwd", "options.env", "group", "order"];
+          if (!draft.sdkProfileId) visible.push("command", "args");
+          const spec = readinessFields[draft.readiness?.kind];
+          visible.push("readiness.kind");
+          if (spec) visible.push(`readiness.${spec.key}`, "readiness.timeoutMs");
+          if (!visible.includes(parameter)) {
+            const label = profile?.fields?.find((item) => `sdkValues.${item.id}` === parameter)?.name ?? parameter;
+            rightChildren.push(errorMessage(h, label ? `${label}：${fieldError.text}` : fieldError.text));
+          }
+        }
         rightChildren.push(...sectionNodes);
       }
       rightChildren.push(h("div", { key: "foot", className: "rd-editor__foot" }, [
@@ -6159,6 +6297,21 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         view = { lines: lines2, clearedView: clearedView === true };
         return settle();
       },
+      // 深搜列是剥离 ANSI 后的码点序号；浅搜高亮是原文 UTF-16 下标。
+      locate({ lines: lines2, item, query }) {
+        const text3 = lines2.find((row) => row.line === item.line)?.text;
+        if (!text3) return false;
+        const offset = stripAnsiWithMap(text3).toRawAt[item.column - 1];
+        const next = computeHits({ lines: lines2, pattern: query.pattern, options: query.options, anchor: { line: item.line, offset } });
+        if (!next.hit || next.hit.line !== item.line || next.hit.offset !== offset) return false;
+        view = { lines: lines2, clearedView: false };
+        pattern = query.pattern;
+        options = optionsOf(query.options);
+        anchor = { line: item.line, offset };
+        seq += 1;
+        settle();
+        return true;
+      },
       // 把第 7 项设到某一处(1 起);0 表示「有命中但没有当前命中」
       setIndex(next) {
         const total = state.hits.length;
@@ -6356,7 +6509,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   };
   function createDeepSearchModal({ h, hooks }) {
     const { useState, useEffect, useRef } = hooks;
-    function DeepSearchModal({ runId, pattern = "", options = DEFAULT_OPTIONS, fetchJson, onClose }) {
+    function DeepSearchModal({ runId, pattern = "", options = DEFAULT_OPTIONS, fetchJson, onClose, onLocate }) {
       const clientRef = useRef(null);
       if (clientRef.current === null) clientRef.current = createDeepSearchClient(fetchJson);
       const snapshotRef = useRef(null);
@@ -6513,6 +6666,11 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           placeholder: "搜索当前运行保留的日志",
           "aria-label": "高级搜索关键词",
           "data-deep": "query",
+          onKeyDown: (event) => {
+            if (event.key !== "Enter" || event.nativeEvent.isComposing || event.keyCode === 229 || event.repeat) return;
+            event.preventDefault();
+            if (runId && query.trim()) rescan();
+          },
           onChange: (e) => setQuery(e.target.value)
         }),
         h("button", { type: "button", className: "rd-button", disabled: !runId || !query.trim(), "data-deep": "rescan", onClick: rescan }, dirty || view.view === "idle" ? "搜索" : "重新搜索"),
@@ -6521,6 +6679,16 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       );
       return h("div", { ref: rootRef, className: "rd-deep-root", tabIndex: -1, onKeyDown: void 0 }, renderDeep(h, {
         controls,
+        locate: onLocate && ((item) => {
+          const context = view.context;
+          const cuts = new Map(context.truncated?.map((cut) => [cut.lineIndex, cut]));
+          const lines2 = context.lines.map((text3, index) => ({ line: item.line - context.matchLine + index, text: text3, truncated: cuts.get(index) }));
+          if (!onLocate({ item, lines: lines2, query: frozenRef.current, runSeq: context.runSeq })) {
+            setView(staleOf("命中位置已失效或被截短，请重新搜索或查看原始日志", true));
+            return;
+          }
+          close();
+        }),
         back: () => {
           ticketRef.current++;
           setView((previous) => ({ ...previous, context: void 0, contextFor: void 0 }));
@@ -6579,6 +6747,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     "data-index": String(item.index),
     onClick: () => onItem?.(item)
   }, [
+    h("span", { key: "position", className: "rd-muted" }, `行 ${item.line} · 列 ${item.column}`),
     h("span", { key: "summary", className: "rd-deep__summary" }, item.summary),
     item.inTruncatedTail === true ? h("span", { key: "tail", className: "rd-warn", "data-deep": "tail" }, "需打开原始文件") : null
   ]);
@@ -6600,7 +6769,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       }))
     ];
   }
-  function renderDeep(h, { view, page, frozen, controls, back, close, goPage, onItem, closeButtonRef = null }) {
+  function renderDeep(h, { view, page, frozen, controls, locate, back, close, goPage, onItem, closeButtonRef = null }) {
     const shell = ([head, ...body]) => h("div", { className: "rd-deep", role: "dialog", "aria-modal": "true", "aria-label": "深度搜索", "data-deep": "modal" }, head, controls, ...body);
     if (view.view === "idle") return shell([headOf(h, view, frozen, close, [], closeButtonRef), h("div", { className: "rd-empty" }, "输入关键词后按回车或点击搜索")]);
     if (view.view === DEEP_VIEW.searching) {
@@ -6631,6 +6800,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       window2 === null ? null : h("div", { key: "window", className: "rd-muted rd-deep__detail", "data-deep": "window" }, window2)
     ] : [h("div", { key: `list-${page}`, className: "rd-deep__list" }, items.map((item) => itemOf(h, item, onItem)))];
     const index = view.context?.matchIndex;
+    const active = items.find((item) => item.index === index);
     const limit = result.totalMatches ?? result.truncatedAt ?? SEARCH_TRUNCATED_AT;
     const context = view.context === void 0 ? [] : [
       h(
@@ -6638,6 +6808,14 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         { key: "steps", className: "rd-deep__pager" },
         h("button", { type: "button", className: "rd-button", "data-deep": "prev-hit", disabled: index <= 1, onClick: () => onItem({ index: index - 1 }) }, "上一处"),
         h("button", { type: "button", className: "rd-button", "data-deep": "next-hit", disabled: index >= limit, onClick: () => onItem({ index: index + 1 }) }, "下一处"),
+        locate && active ? h("button", {
+          type: "button",
+          className: "rd-button",
+          "data-deep": "locate",
+          disabled: active.inTruncatedTail,
+          title: active.inTruncatedTail ? "命中位于截短部分，请查看原始日志" : "在日志区定位这处命中",
+          onClick: () => locate(active)
+        }, "定位原文") : null,
         h("button", { type: "button", className: "rd-button", "data-deep": "back", onClick: back }, "返回列表")
       ),
       ...contextOf(h, view.context)
@@ -6998,8 +7176,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         textField(draft[stage].args, (value) => editDraft2({ [stage]: { ...draft[stage], args: value } }), "参数", `${stage}-args`, `sdk-${stage}-args`, "参数以空格分隔")
       ]);
       const updateField = (index, patch) => {
-        const fields = draft.fields.map((field, at) => at === index ? { ...field, ...patch } : field);
-        editDraft2({ fields });
+        const fields2 = draft.fields.map((field, at) => at === index ? { ...field, ...patch } : field);
+        editDraft2({ fields: fields2 });
       };
       const builtin = profiles.some((item) => item.id === selectedId && item.builtin);
       const grip = useDraftSort({
@@ -7008,7 +7186,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         draft,
         items: draft?.fields ?? [],
         disabled: builtin || busy,
-        onSort: (fields) => editDraft2({ fields })
+        onSort: (fields2) => editDraft2({ fields: fields2 })
       });
       const fieldRow = (field, index) => {
         const required = field.requiredFor ?? [];
@@ -7393,7 +7571,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       h("div", { key: "path" }, reply.path ?? "")
     ]);
   }
-  function storedSettingsActions(path, { h, openInHost, copyText, busy, retry }) {
+  function storedSettingsActions(path, { h, openInHost, copyText, busy, retry, copyStatus, setCopyStatus }) {
     const hasPath = typeof path === "string" && path !== "";
     return h("div", { className: "rd-read-failure__actions" }, [
       h("button", { key: "retry", type: "button", className: "rd-button", disabled: busy, "data-settings": "settings-reload", onClick: retry }, "重新加载"),
@@ -7412,8 +7590,16 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         type: "button",
         className: "rd-button",
         "data-settings": "settings-copy-path",
-        onClick: () => copyText?.(path)
-      }, "复制路径")
+        onClick: async () => {
+          const ok = await copyText(path);
+          setCopyStatus({ path, ok });
+        }
+      }, "复制路径"),
+      hasPath && copyStatus?.path === path && h(
+        "span",
+        { key: "copy-result", role: copyStatus.ok ? "status" : "alert" },
+        copyStatus.ok ? "已复制设置文件路径" : "复制失败，请允许访问剪贴板后重试"
+      )
     ]);
   }
   function createSettingsSection({ h, hooks, request, toolIcon, types = TARGET_TYPES, openInHost, copyText }) {
@@ -7469,6 +7655,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const [logMemoryStatus, setLogMemoryStatus] = useState(null);
       const [corrupted, setCorrupted] = useState(null);
       const [corruptedPath, setCorruptedPath] = useState(null);
+      const [copyStatus, setCopyStatus] = useState(null);
       const [error, setError] = useState(null);
       const [loadFailed, setLoadFailed] = useState(false);
       const [busy, setBusy] = useState(false);
@@ -7488,7 +7675,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const targetEditorRef = useRef(null);
       const targetOpenerRef = useRef(null);
       const targetRead = useRef(0);
-      const [sdkBinTouched, setSdkBinTouched] = useState(false);
+      const manualBins = useRef(/* @__PURE__ */ new Map());
       const [targetFormError, setTargetFormError] = useState(null);
       const [sdkFormError, setSdkFormError] = useState(null);
       const [dockerServers, setDockerServers] = useState([]);
@@ -7545,23 +7732,25 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       }, [dockerManagerOpen]);
       useEffect(() => {
         const type = sdkDraft.type;
-        if (!type || type === GENERIC_SDK_TYPE) return;
+        if (sdkDraft.targetId || !type || type === GENERIC_SDK_TYPE) {
+          setSdkDetect(null);
+          return;
+        }
         let alive = true;
-        setSdkDetect((previous) => previous !== null && previous.type === type ? previous : { type, pending: true, items: [] });
+        setSdkDetect({ type, pending: true, items: [] });
         request("/sdks/detect", { method: "POST", body: JSON.stringify({ type }) }).then((reply) => {
-          if (alive) setSdkDetect({ type, pending: false, items: Array.isArray(reply?.items) ? reply.items : [] });
+          if (!alive) return;
+          const items = reply?.ok && Array.isArray(reply.items) ? reply.items : [];
+          setSdkDetect({ type, pending: false, items });
+          if (!items.length || manualBins.current.has(type)) return;
+          setSdkDraft((previous) => !previous.targetId && previous.type === type && !previous.bin ? { ...previous, bin: items[0].binDir } : previous);
         }).catch(() => {
           if (alive) setSdkDetect({ type, pending: false, items: [] });
         });
         return () => {
           alive = false;
         };
-      }, [sdkDraft.type, request]);
-      useEffect(() => {
-        if (sdkDetect === null || sdkDetect.pending || sdkDetect.items.length === 0) return;
-        if (sdkBinTouched || sdkDraft.bin.trim() !== "") return;
-        setSdkDraft((previous) => previous.bin.trim() === "" ? { ...previous, bin: sdkDetect.items[0].binDir } : previous);
-      }, [sdkDetect, sdkBinTouched, sdkDraft.bin]);
+      }, [sdkDraft.type, sdkDraft.targetId, sdkFocusTick, request]);
       const takeServers = useCallback((reply) => {
         const list2 = dockerServersOf(reply);
         setDockerServers(list2);
@@ -7812,7 +8001,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         }
         setSdkFormError(null);
         setSdkDraft({ ...sdkDraft, id: "", label: "", bin: "" });
-        setSdkBinTouched(false);
+        manualBins.current.clear();
         await reload();
       }), [submit, request, sdkDraft, sdkProfiles, sdks, targets, reload, corrupted]);
       const removeSdk = useCallback((item) => submit(async () => {
@@ -8172,7 +8361,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       ]);
       const openNewSdk = (opener = globalThis.document?.activeElement ?? null) => {
         sdkOpenerRef.current = opener;
-        setSdkBinTouched(false);
+        manualBins.current.clear();
         setSdkDraft((previous) => ({ ...previous, id: "", label: "", bin: "" }));
         setSdkFormError(null);
         setSdkFocusTick((previous) => previous + 1);
@@ -8180,7 +8369,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       };
       const openEditSdk = (item, opener = globalThis.document?.activeElement ?? null) => {
         sdkOpenerRef.current = opener;
-        setSdkBinTouched(false);
+        manualBins.current.clear();
         setSdkDraft(sdkDraftOf(item));
         setSdkFormError(null);
         setSdkFocusTick((previous) => previous + 1);
@@ -8253,7 +8442,9 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           textField(sdkDraft.label, (value) => setSdkDraft({ ...sdkDraft, label: value }), "显示名称", "sdk-label", { placeholder: "如 JDK 21，留空使用类型名称", dataSettings: "sdk-label" }),
           selectField({
             value: sdkDraft.type,
-            onChange: (value) => setSdkDraft({ ...sdkDraft, type: value }),
+            onChange: (type) => {
+              if (sdkDraft.type !== type) setSdkDraft({ ...sdkDraft, type, bin: manualBins.current.get(type) ?? "" });
+            },
             label: "类型",
             key: "sdk-type",
             options: sdkTypeOptions(sdks, sdkDraft.type, sdkProfiles ?? []),
@@ -8265,7 +8456,12 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         h("div", { key: "row-2", className: "rd-field-row" }, [
           selectField({
             value: sdkDraft.targetId,
-            onChange: (value) => setSdkDraft({ ...sdkDraft, targetId: value }),
+            onChange: (targetId) => {
+              if (sdkDraft.targetId === targetId) return;
+              manualBins.current.clear();
+              setSdkDetect(null);
+              setSdkDraft({ ...sdkDraft, targetId, bin: "" });
+            },
             label: "所属运行环境",
             key: "sdk-targetId",
             optionEntries: sdkEnvironmentOptions({ targets, dockerServers, targetId: sdkDraft.targetId, windowsHost }),
@@ -8273,13 +8469,13 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             dataSettings: "sdk-targetId"
           }),
           textField(sdkDraft.bin, (value) => {
-            setSdkBinTouched(true);
+            manualBins.current.set(sdkDraft.type, value);
             setSdkDraft({ ...sdkDraft, bin: value });
           }, "bin 目录", "sdk-bin", { placeholder: windowsHost && !sdkDraft.targetId ? "如 C:/Program Files/Java/jdk-21/bin" : "如 /usr/local/bin", dataSettings: "sdk-bin", list: "rd-sdk-bin-candidates" }),
           h(
             "datalist",
             { key: "candidates", id: "rd-sdk-bin-candidates" },
-            (sdkDetect?.type === sdkDraft.type ? sdkDetect.items : []).map((item) => h("option", { key: item.binDir, value: item.binDir, label: item.version ? `${item.binDir} · ${item.version}` : item.binDir }))
+            (sdkDetect?.type === sdkDraft.type ? sdkDetect.items : []).map((item) => h("option", { key: item.binDir, value: item.binDir }))
           ),
           sdkDetect?.type === sdkDraft.type && sdkDetect.pending ? h("span", { key: "detect", className: "rd-settings-hint", role: "status", "data-settings": "sdk-detect" }, "正在探测本机 SDK…") : sdkDetect?.type === sdkDraft.type && sdkDetect.items.length > 0 ? h("span", { key: "detect", className: "rd-settings-hint", role: "status", "data-settings": "sdk-detect" }, `已探测到本机 ${sdkDetect.items.length} 个安装，可下拉选择或手动输入`) : sdkDetect?.type === sdkDraft.type && sdkDraft.type !== GENERIC_SDK_TYPE ? h("span", { key: "detect", className: "rd-settings-hint", role: "status", "data-settings": "sdk-detect" }, "没有探测到本机安装，可手动输入 bin 目录") : null
         ]),
@@ -8526,6 +8722,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           h,
           openInHost,
           copyText,
+          copyStatus,
+          setCopyStatus,
           busy,
           retry: () => void submit(corrupted ? reloadSettings : reload)
         }) : null,
@@ -8888,7 +9086,12 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     }
     if (frame.kind === "end") {
       const index = runs.findIndex((row) => row.runId === runId);
-      if (index === -1) return runs;
+      if (index === -1) {
+        if (frame.reason !== "cleared") return runs;
+        const owner = runs.find((row) => row.archiveRunId === runId || row.previous?.runId === runId && row.previous.runSeq === runSeq);
+        if (!owner) return runs;
+        return runs.map((row) => row === owner ? { ...row, previous: null, archiveRunId: null } : row);
+      }
       if (Number.isInteger(runs[index].runSeq) && runs[index].runSeq !== runSeq) return runs;
       const reason = text(frame.reason) ?? "";
       const recordGone = reason === "cleared" || reason === "cancelled" || reason === "interrupted";
@@ -9209,26 +9412,26 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   function createListView({ React }) {
     const h = React.createElement;
     const { useEffect, useRef } = React;
-    function ShowHiddenToggle({ checked, onChange }) {
+    function ShowHiddenToggle({ checked, onChange, label = listText.showHidden, role = "show-hidden" }) {
       return h(
         "label",
         { className: "rd-switch rd-listbar__switch" },
         h("input", {
           type: "checkbox",
-          "data-role": "show-hidden",
-          "aria-label": listText.showHidden,
+          "data-role": role,
+          "aria-label": label,
           checked: checked === true,
           onChange: (event) => onChange(event.target.checked === true)
         }),
         h("span", { className: "rd-switch__track" }, h("span", { className: "rd-switch__thumb" })),
-        h("span", { className: "rd-switch__label" }, listText.showHidden)
+        h("span", { className: "rd-switch__label" }, label)
       );
     }
     const idOfRow = (row) => row.record?.runId ?? row.config?.configId ?? null;
     function Row({ row, onSelect, onAction, onMenu, onRowPointerDown, suppressClick }) {
       const [hovered, setHovered] = React.useState(false);
       const record = row.record;
-      const state = record?.state ?? "idle";
+      const state = record?.state ?? (row.unknown ? "unknown" : "idle");
       const classes = ["rd-row"];
       if (row.selected === true) classes.push("rd-row--selected");
       if (row.temp === true) classes.push("rd-row--temp");
@@ -9273,7 +9476,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             onMenu(event);
           }
         },
-        record ? h("span", { className: "rd-badge " + row.badgeClass, title: row.badgeText, "aria-label": row.badgeText }, h("span", { className: "rd-dot" }), h("span", { className: "rd-badge__text" }, row.badgeText)) : h("span", { className: "rd-badge rd-badge--idle", "aria-hidden": "true" }, h("span", { className: "rd-dot" })),
+        row.unknown ? h("span", { className: "rd-badge", title: "运行状态未知" }, "未知") : record ? h("span", { className: "rd-badge " + row.badgeClass, title: row.badgeText, "aria-label": row.badgeText }, h("span", { className: "rd-dot" }), h("span", { className: "rd-badge__text" }, row.badgeText)) : h("span", { className: "rd-badge rd-badge--idle", "aria-hidden": "true" }, h("span", { className: "rd-dot" })),
         row.kind === "other" ? h(
           "span",
           { className: "rd-row__origin" },
@@ -9674,9 +9877,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   });
   var RECONCILE_NOTE_TEXT = Object.freeze({
     renamed: (note) => `任务 ${note.from ?? ""} 已改名为 ${note.to ?? ""}`,
-    rebuilt: (note) => `任务 ${note.label ?? ""} 已重建`,
-    swapped: (note) => `任务 ${note.labels?.[0] ?? ""} 与 ${note.labels?.[1] ?? ""} 的名称可能互换了，请核对两条配置的命令与名称`,
-    "ambiguous-swap": (note) => `任务与配置的名称可能互换了，请核对：${(note.labels ?? []).join("、")}`,
+    rebuilt: (note) => `任务 ${note.label ?? ""} 缺失，保存该配置可重建`,
     "type-fixed": (note) => `任务 ${note.label ?? ""} 的类型被改，DSH 需要它为 process，已改回`,
     "command-changed": (note) => note.cleared === true ? "命令已在 VS Code 中被清空" : "命令已在 VS Code 中被修改"
   });
@@ -9965,7 +10166,6 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   }
   var isSafeInt2 = (value) => Number.isInteger(value) && value >= SAFE_MIN && value <= SAFE_MAX;
   var finite = (value, fallback) => Number.isSafeInteger(value) ? value : fallback;
-  var groupNameOfConfig = (config) => typeof config.group === "string" ? config.group : null;
   function dropPlanOf({ configs = [], groups = [], dragId, target } = {}) {
     if (target?.zone === "forbidden" || isForbiddenZone(target ?? {}) === true) {
       return { ok: false, reason: "forbidden" };
@@ -9981,12 +10181,12 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   function planSingleConfig({ configs, groups, beforeUnits, dragId, target }) {
     const dragged = configs.find((item) => item.configId === dragId.configId);
     if (dragged === void 0) return { ok: false, reason: "not-found" };
-    const fromGroup = groups.some((group) => group.name === dragged.group) ? groupNameOfConfig(dragged) : null;
+    const fromGroup = groups.find((group) => textsEqual(group.name, dragged.group))?.name ?? null;
     const remaining = configs.filter((item) => item !== dragged);
     const emptied = lastOrderPatches({ beforeUnits, nextConfigs: remaining, groups });
     const remainingUnits = buildUnits({ configs: remaining, groups: patchGroupRecords(groups, emptied) });
     if (target?.zone === "group") {
-      const group = groups.find((item) => item.name === target.group);
+      const group = groups.find((item) => textsEqual(item.name, target.group));
       if (group === void 0) return { ok: false, reason: "group-not-found" };
       const units = fromGroup === group.name ? beforeUnits : remainingUnits;
       const unit = units.find((item) => item.kind === "group" && item.name === group.name);
@@ -10036,7 +10236,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     return { ok: false, reason: "bad-target" };
   }
   function planWholeGroup({ configs, groups, beforeUnits, dragId, target }) {
-    const group = groups.find((item) => item.name === dragId.name);
+    const group = groups.find((item) => textsEqual(item.name, dragId.name));
     if (group === void 0) return { ok: false, reason: "not-found" };
     const unit = beforeUnits.find((item) => item.kind === "group" && item.name === group.name);
     if (unit === void 0) return { ok: false, reason: "not-found" };
@@ -10156,13 +10356,13 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     if (id === null || id === void 0) return null;
     const kind = id.kind ?? (typeof id.configId === "string" ? "config" : typeof id.name === "string" ? "group" : null);
     if (kind === "config" && typeof id.configId === "string") return `config:${id.configId}`;
-    if (kind === "group" && typeof id.name === "string") return `group:${id.name}`;
+    if (kind === "group" && typeof id.name === "string") return `group:${normalizeName(id.name)}`;
     return null;
   };
   var unitKey = (unit) => {
     if (unit === null || unit === void 0) return null;
     if (unit.kind === "config") return `config:${unit.config?.configId}`;
-    if (unit.kind === "group") return `group:${unit.name}`;
+    if (unit.kind === "group") return `group:${normalizeName(unit.name)}`;
     return null;
   };
   function keyAtPosition(args) {
@@ -10180,8 +10380,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       if (group.name === except) continue;
       const before = beforeUnits.find((item) => item.kind === "group" && item.name === group.name);
       if (before === void 0 || before.members.length === 0) continue;
-      const remaining = nextConfigs.filter((item) => item.group === group.name);
-      if (remaining.length === 0) patches.push({ name: group.name, lastOrder: before.key });
+      if (!nextConfigs.some((item) => textsEqual(item.group, group.name))) patches.push({ name: group.name, lastOrder: before.key });
     }
     return patches;
   }
@@ -10248,16 +10447,15 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     return String(a).localeCompare(String(b), "zh-Hans-CN");
   }
   function reduceSequence({ configs, groups }) {
-    const members = /* @__PURE__ */ new Map();
-    for (const config of configs) {
-      const name = text2(config.group);
-      if (name === null) continue;
-      if (members.has(name) === false) members.set(name, []);
-      members.get(name).push(config);
-    }
+    const members = new Map(groups.map((group) => [text2(group.name)?.toLowerCase(), []]));
     const units = [];
     for (const config of configs) {
-      if (text2(config.group) !== null) continue;
+      const name = text2(config.group);
+      const bucket = name && members.get(name.toLowerCase());
+      if (bucket) {
+        bucket.push(config);
+        continue;
+      }
       units.push({
         kind: "config",
         key: integer(config.order),
@@ -10269,7 +10467,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     for (const group of groups) {
       const name = text2(group.name);
       if (name === null) continue;
-      const own = members.get(name) ?? [];
+      const own = members.get(name.toLowerCase());
       const orders = own.map((config) => integer(config.order)).filter((order) => order !== null);
       const memberKey = orders.length === 0 ? null : Math.min(...orders);
       units.push({
@@ -10391,6 +10589,35 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     return { cancel: () => end() };
   }
 
+  // src/client-run-status.js
+  var readinessLabels = /* @__PURE__ */ new Map([
+    ["waiting", "等待就绪"],
+    ["ready", "已就绪"],
+    ["timeout", "就绪超时"],
+    ["cancelled", "就绪检查已取消"]
+  ]);
+  function readinessOf(record) {
+    if (record?.state !== "running" || record.environmentPending || !Number.isInteger(record.runSeq) || record.runSeq <= 0) return null;
+    return record.readiness?.runSeq === record.runSeq ? record.readiness.status : null;
+  }
+  var readinessLabel = (record) => readinessLabels.get(readinessOf(record)) ?? null;
+  function isIssue(record) {
+    return record && (isUnconfirmed(record.state) || hasFailureMark(record.state) || record.logWriteFailed === true || readinessOf(record) === "timeout");
+  }
+  function issueRowsOf(plan, runs, loadedPath) {
+    const rows = plan.configRows.filter((row) => isIssue(row.record));
+    for (const { record } of plan.orphans) {
+      if (isIssue(record)) rows.push({ kind: "orphan", record, label: orphanLabelOf(record) });
+    }
+    const seen = new Set(rows.map((row) => row.record.runId));
+    for (const record of runs) {
+      if (!record.workspace || !record.configId || record.workspace === loadedPath || seen.has(record.runId) || !isIssue(record)) continue;
+      rows.push({ kind: "other", record, label: record.configLabel ?? record.configId, workspaceName: record.workspace });
+      seen.add(record.runId);
+    }
+    return rows;
+  }
+
   // src/model/session.js
   var READ_PHASE = Object.freeze({
     IDLE: "idle",
@@ -10427,6 +10654,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       // 全局运行记录
       runs: [],
       runsLoaded: false,
+      runsFailed: false,
       storeCorrupted: false,
       storePath: null,
       settingsCorrupted: false,
@@ -10448,20 +10676,22 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     }
     return { action: "read", target };
   }
+  function applyRunsResult(state, runs) {
+    if (!runs) return state;
+    if (runs.corrupted) return { ...state, storeCorrupted: true, storePath: runs.storePath ?? null, runsFailed: false };
+    if (!runs.ok) return { ...state, runsFailed: true };
+    return {
+      ...state,
+      storeCorrupted: false,
+      storePath: null,
+      runs: runs.runs,
+      preparing: runs.preparing ?? null,
+      runsLoaded: true,
+      runsFailed: false
+    };
+  }
   function applyReadResult(state, { target, scan, runs }) {
-    const next = { ...state };
-    if (runs !== void 0 && runs !== null) {
-      if (runs.corrupted === true) {
-        next.storeCorrupted = true;
-        next.storePath = runs.storePath ?? null;
-      } else if (runs.ok === true) {
-        next.storeCorrupted = false;
-        next.storePath = null;
-        next.runs = runs.runs;
-        next.preparing = runs.preparing ?? null;
-        next.runsLoaded = true;
-      }
-    }
+    const next = runs == null ? { ...state } : applyRunsResult(state, runs);
     if (scan?.settingsCorrupted !== void 0) next.settingsCorrupted = scan.settingsCorrupted === true;
     if (scan?.settingsCorrupted !== void 0) {
       next.settingsPath = scan.settingsCorrupted === true && typeof scan.settingsPath === "string" && scan.settingsPath !== "" ? scan.settingsPath : null;
@@ -10536,6 +10766,15 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const commonTools = require2("@mzzsfy/dsh-common-tools/client");
       const { useState, useEffect, useRef, useCallback, useMemo, useReducer } = React;
       const h = (type, props, ...children) => React.createElement(type, props ?? null, ...children);
+      const writeClipboard = async (text3) => {
+        try {
+          if (!text3 || !window.navigator?.clipboard?.writeText) return false;
+          await window.navigator.clipboard.writeText(text3);
+          return true;
+        } catch {
+          return false;
+        }
+      };
       const toolPaths = {
         console: "M2 2.5h12v11H2zM4.5 6 7 8l-2.5 2M8.5 10h3",
         more: "M3 8h.5M7.75 8h.5M12.5 8h.5",
@@ -10814,6 +11053,9 @@ ${SCAN_KIND_TONE_RULES}
 .rd-more > summary svg { stroke-width: 2.5; }
 .rd-more[open] > summary { color: var(--rd-accent); background: var(--rd-bg-hover); }
 .rd-more > .rd-listbar { position: absolute; inset: calc(100% + 3px) 0 auto auto; z-index: 50; width: max-content; padding: 10px 12px; background: var(--rd-bg-panel); border: 1px solid var(--rd-line); border-radius: var(--dsw-radius-md); flex-direction: column; align-items: stretch; gap: 4px; }
+/* 命中整行输入框，避免按下标签时焦点先落到面板而收起菜单。 */
+.rd-more .rd-listbar__switch { position: relative; min-height: 26px; }
+.rd-more .rd-listbar__switch > input { inset: 0; z-index: 1; width: 100%; height: 100%; margin: 0; cursor: pointer; }
 .rd-more__log-actions { display: flex; flex-direction: column; gap: 2px; padding-top: 4px; border-top: 1px solid var(--rd-line-soft); }
 .rd-float-close {
   border: none;
@@ -10959,7 +11201,7 @@ ${SCAN_KIND_TONE_RULES}
   flex-basis: 0;
   flex-shrink: 1;
 }
-/* 列表区顶部一行:只放「显示全部隐藏配置」,与工作区头那一行分开 */
+/* 列表筛选与操作共用更多菜单。 */
 .rd-listbar { display: flex; align-items: center; gap: 8px; padding: 2px 4px 6px; }
 /* 配置列表搜索:吸在列表区顶部,滚动长列表时仍可马上改词 */
 .rd-list-search {
@@ -11623,6 +11865,7 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-confirm__note { font-size: 13px; color: var(--rd-text-2); }
 .rd-confirm__actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 8px; }
 .rd-confirm .rd-button { min-height: 32px; padding-inline: 14px; }
+.rd-confirm .rd-button--danger, .rd-confirm .rd-button--danger:hover:not(:disabled) { background: var(--rd-err); color: var(--dsw-alias-bg-base); }
 .rd-confirm .rd-input { width: 100%; min-height: 32px; }
 /* 拖放指示:插入线 2px accent;禁落区降透明 */
 .rd-row--drop-before { box-shadow: 0 -2px 0 0 var(--rd-accent); }
@@ -11970,6 +12213,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 .rd-deep__context-line--hit { background: var(--rd-bg-selected); }
 .rd-deep__pager {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
@@ -12028,6 +12272,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 .rd-log-text--error { color: var(--dsw-alias-state-error-primary); }
 /* 日志视图:「查找条 + 控制台」同处一个框内,对齐 IDEA 控制台内嵌查找条 */
 .rd-logview { position: relative; display: flex; flex-direction: column; gap: 0; min-height: 0; flex: 1 1 auto; }
+.rd-history { display: flex; gap: 4px; align-items: center; padding: 2px 6px; border-bottom: 1px solid var(--rd-line-soft); }
+.rd-history .rd-button { flex: none; }
+.rd-history [aria-pressed=true] { color: var(--rd-accent); background: var(--rd-bg-selected); border-color: currentColor; }
+.rd-history__summary { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; flex: 1; min-width: 0; }
 .rd-logbox { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); overflow: hidden; }
 .rd-log-pane {
   display: flex;
@@ -12373,7 +12621,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       function recoveryOnDisconnect(state, lines2, runSeq) {
         return { ...state, progress: RECOVER.retry, anchor: anchorOf(lines2, runSeq) };
       }
-      function retryOutcomeOf({ page, anchor, progress }) {
+      function retryOutcomeOf({ page, anchor, confirmedBytes = anchor?.endByte }) {
         if (page?.ok === false) {
           if (RECOVER_GONE.includes(page.code)) return { step: "gone", code: page.code };
           return { step: "failed", code: page.code ?? "log/unreadable" };
@@ -12382,7 +12630,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (anchor === null) return { step: "same-generation", truncated: false };
         if (anchor.runSeq !== pageSeq) return { step: "switched", runSeq: pageSeq };
         const rows = page?.lines ?? [];
-        if (typeof page?.fileBytes === "number" && page.fileBytes < anchor.lineStart) {
+        if (typeof page?.totalBytes === "number" && page.totalBytes < confirmedBytes) {
           return { step: "truncated", runSeq: pageSeq };
         }
         const anchorRow = rows.find((row) => row.line === anchor.line) ?? null;
@@ -12789,7 +13037,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       }) => {
         const [lines2, setLines] = useState([]);
         const [error, setError] = useState(null);
-        const [follow, setFollow] = useState(true);
+        const archived = record?.archived === true;
+        const [follow, setFollow] = useState(!archived);
         const terminalSeq = useRef(null);
         const stopped = () => typeof terminalSeq.current === "number" && terminalSeq.current === seqRef.current;
         const [atStart, setAtStart] = useState(false);
@@ -12798,6 +13047,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const openedStateRef = useRef(null);
         const [loaded, setLoaded] = useState(false);
         const cursor = useRef(0);
+        const confirmedBytes = useRef(0);
+        const logRevision = useRef(0);
         const seqRef = useRef(runSeq);
         const runSeqRef = seqRef;
         const stepRef = useRef(LOG_STEPS[0]);
@@ -12824,6 +13075,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const aliveRef = useRef(true);
         const searchRef = useRef(searchState);
         const [searchSeq, setSearchSeq] = useState(0);
+        const [location, setLocation] = useState(null);
+        const revealHit = useRef(false);
         const [searchFocusReq, setSearchFocusReq] = useState(0);
         const logboxRef = useRef(null);
         useEffect(() => {
@@ -12879,7 +13132,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }, []);
         const reload = useCallback(async () => {
           if (noRecord === true) return;
-          if (pageSession.replayPending === true) return;
+          if (!archived && pageSession.replayPending === true) return;
           cancelOpening();
           const opening = new AbortController();
           openingRef.current = opening;
@@ -12926,6 +13179,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           linesRef.current = rows;
           setLines(rows);
           cursor.current = result.nextByte ?? 0;
+          confirmedBytes.current = result.totalBytes ?? cursor.current;
+          logRevision.current += 1;
           if (stopped()) {
             readFloor.current = Math.max(readFloor.current, result.totalBytes ?? cursor.current);
             readFloorSeq.current = result.runSeq;
@@ -12943,12 +13198,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (frame.runSeq !== seqRef.current) continue;
             takeOutput(frame);
           }
-        }, [runId, workspaceId, noRecord, clearGaps, takeOutput, cancelOpening]);
+        }, [runId, workspaceId, noRecord, clearGaps, takeOutput, cancelOpening, archived]);
         const loadEarlier = useCallback(async () => {
           if (upInFlight.current || atStartRef.current) return;
           const first = linesRef.current[0];
           if (first === void 0) return;
           upInFlight.current = true;
+          const revision = logRevision.current;
           setInFlight((count) => count + 1);
           try {
             const want = stepRef.current;
@@ -12957,7 +13213,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               null,
               workspaceId
             );
-            if (!aliveRef.current || seqOrderOf(result.runSeq, seqRef.current) === "stale") return;
+            if (!aliveRef.current || revision !== logRevision.current || seqOrderOf(result.runSeq, seqRef.current) === "stale") return;
             if (result.ok === false) {
               setError(result.code);
               return;
@@ -12978,7 +13234,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               });
             }
           } catch (caught) {
-            setError(String(caught?.message ?? caught));
+            if (revision === logRevision.current) setError(String(caught?.message ?? caught));
           } finally {
             upInFlight.current = false;
             setInFlight((count) => Math.max(0, count - 1));
@@ -13027,7 +13283,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 readFloor.current = Math.max(readFloor.current, page.totalBytes ?? page.nextByte ?? 0);
                 readFloorSeq.current = page.runSeq;
               }
-              const outcome = retryOutcomeOf({ page, anchor });
+              const outcome = retryOutcomeOf({ page, anchor, confirmedBytes: confirmedBytes.current });
               if (outcome.step === "gone") {
                 goneRef.current = true;
                 recoveryRef.current = recoveryState();
@@ -13037,20 +13293,19 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 failed(outcome.code);
                 return;
               }
-              if (outcome.step === "switched" || outcome.step === "truncated") {
+              if (outcome.step === "switched") {
                 recoveryRef.current = recoveryState();
-                if (outcome.step === "switched") {
-                  seqRef.current = outcome.runSeq;
-                  setRunSeq(outcome.runSeq);
-                  linesRef.current = [];
-                  setLines([]);
-                  cursor.current = 0;
-                  pendingFrames.current = [];
-                  terminalSeq.current = null;
-                  setClearedView(false);
-                  clearedRef.current = false;
-                  showTransientRef.current?.("cleared", transientText.cleared());
-                }
+                seqRef.current = outcome.runSeq;
+                setRunSeq(outcome.runSeq);
+                linesRef.current = [];
+                setLines([]);
+                cursor.current = 0;
+                confirmedBytes.current = 0;
+                pendingFrames.current = [];
+                terminalSeq.current = null;
+                setClearedView(false);
+                clearedRef.current = false;
+                showTransientRef.current?.("cleared", transientText.cleared());
                 await reload();
                 return;
               }
@@ -13105,6 +13360,18 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 }
                 rows = joinByLine(inserted, rows);
               }
+              if (outcome.step === "truncated") {
+                logRevision.current += 1;
+                stepRef.current = LOG_STEPS[0];
+                atStartRef.current = false;
+                setAtStart(false);
+                clearGaps();
+                resetHoles();
+                linesRef.current = [];
+                readFloor.current = 0;
+                cursor.current = 0;
+              }
+              confirmedBytes.current = page.totalBytes ?? end;
               const shown = end < cursor.current ? linesRef.current : joinByLine(linesRef.current, rows);
               linesRef.current = shown;
               setLines(shown);
@@ -13119,7 +13386,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               if (flowRef.current === token) flowRef.current = null;
             }
           },
-          [runId, workspaceId, catchupPage, reload, takeOutput, loaded]
+          [runId, workspaceId, catchupPage, reload, takeOutput, loaded, clearGaps, resetHoles]
         );
         const [viewBottom, setViewBottom] = useState(true);
         const [clearedView, setClearedView] = useState(false);
@@ -13128,7 +13395,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const [toast, setToast] = useState(null);
         const [newOutput, setNewOutput] = useState(false);
         const [inFlight, setInFlight] = useState(0);
-        const followRef = useRef(true);
+        const followRef = useRef(!archived);
         const firstFrameRef = useRef(false);
         const clearedRef = useRef(false);
         const boxRef = useRef(null);
@@ -13158,7 +13425,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const logActionsVisible = logActionsVisibleOf(displayMode);
         const clearDisplay = clearDisplayOf(displayMode, clearedView);
         const showsContent = displaysContent({ clearedView, mode: displayMode });
-        const visibleLines = useMemo(() => visibleLogLinesOf(lines2), [lines2]);
+        const displayed = location?.lines ?? lines2;
+        const visibleLines = useMemo(() => location?.lines ?? visibleLogLinesOf(lines2), [location, lines2]);
         const visibleLineSet = useMemo(() => new Set(visibleLines), [visibleLines]);
         const showTransient = useCallback((id, text3) => {
           toastQueueRef.current = [pushTransient(toastQueueRef.current[toastQueueRef.current.length - 1], id, text3)];
@@ -13169,6 +13437,21 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           followRef.current = false;
           setFollow(false);
         }, []);
+        const locate = useCallback((target) => {
+          if (target.runSeq !== seqRef.current || !searchRef.current.locate(target)) return false;
+          revealHit.current = true;
+          stopFollow();
+          setClearedView(false);
+          clearedRef.current = false;
+          setLocation(target);
+          setSearchSeq((value) => value + 1);
+          return true;
+        }, [stopFollow]);
+        React.useLayoutEffect(() => {
+          if (!revealHit.current) return;
+          revealHit.current = false;
+          boxRef.current?.querySelector(".rd-find-hit--current")?.scrollIntoView?.({ block: "center", inline: "nearest" });
+        }, [searchSeq]);
         const onJumpBottom = useCallback(() => {
           if (!stopped() && clearedRef.current) {
             showTransient("ended", transientText.ended());
@@ -13178,12 +13461,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (box !== null) box.scrollTop = box.scrollHeight;
           setNewOutput(false);
           setViewBottom(true);
-          if (stopped()) return;
+          if (archived || stopped()) return;
           if (clearedRef.current) return;
           if (String(globalThis.getSelection?.() ?? "") !== "") return;
           followRef.current = true;
           setFollow(true);
-        }, [showTransient]);
+        }, [showTransient, archived]);
         showTransientRef.current = showTransient;
         const findOriginRef = useRef(null);
         const openFindHere = useCallback(() => {
@@ -13212,8 +13495,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const onScroll = useCallback(
           (event) => {
             const box = event.currentTarget;
+            if (location) return;
             const viewport = readViewport(box);
-            const terminal = stopped();
+            const terminal = archived || stopped();
             setViewBottom(viewport.atBottom && !terminal);
             const next = followOnScroll(
               { clearedView: clearedRef.current, follow: followRef.current },
@@ -13230,7 +13514,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (box.scrollTop > LOG_LOAD_TRIGGER_PX) return;
             void loadEarlier();
           },
-          [loadEarlier]
+          [loadEarlier, location, archived]
         );
         useEffect(() => {
           const box = boxRef.current;
@@ -13259,10 +13543,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         useEffect(() => {
           clearedRef.current = clearedView;
         }, [clearedView]);
-        const visibleTail = !clearedView && !corrupted && (noRecord || record?.runSeq === runSeq) ? tail : [];
+        const visibleTail = !location && !clearedView && !corrupted && (noRecord || record?.runSeq === runSeq) ? tail : [];
         const tailText = visibleTail.map((item) => item.text).join("\n");
         useEffect(() => {
-          if (prepended.current) return;
+          if (archived || prepended.current || location) return;
           const box = boxRef.current;
           const viewport = box === null ? { atBottom: true, height: 0 } : readViewport(box);
           const terminal = stopped();
@@ -13270,17 +13554,18 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const plan = followOutput({ follow: followRef.current, clearedView: clearedRef.current }, view);
           if (plan.pinBottom && box !== null) box.scrollTop = box.scrollHeight;
           setNewOutput(plan.notice);
-        }, [lines2, tailText]);
+        }, [lines2, tailText, location, archived]);
         useEffect(() => {
           if (firstFrameRef.current !== true || loaded !== true) return;
           firstFrameRef.current = false;
-          if (stopped()) return;
+          if (location) return;
           const box = boxRef.current;
           if (box === null) return;
           box.scrollTop = box.scrollHeight;
           setViewBottom(true);
-        }, [lines2, loaded]);
+        }, [lines2, loaded, location]);
         const onToggleClear = useCallback(() => {
+          setLocation(null);
           const wasCleared = clearedRef.current;
           const change = nextClearedView(wasCleared, wasCleared ? "restore" : "clear");
           if (!wasCleared && (flowRef.current !== null || recoveryRef.current.progress !== RECOVER.idle)) {
@@ -13310,7 +13595,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             clearLabel: clearDisplay.label,
             clearDisabled: clearDisplay.disabled,
             search: openFindHere,
-            clear: onToggleClear
+            clear: onToggleClear,
+            locate
           };
           actionsRef.current = actions;
           onActionsChange?.({
@@ -13323,7 +13609,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           return () => {
             if (actionsRef.current === actions) actionsRef.current = null;
           };
-        }, [actionsRef, onActionsChange, runId, generation, logActionsVisible, clearDisplay.label, clearDisplay.disabled, openFindHere, onToggleClear]);
+        }, [actionsRef, onActionsChange, runId, generation, logActionsVisible, clearDisplay.label, clearDisplay.disabled, openFindHere, onToggleClear, locate]);
         const handleFrame = useCallback(
           (frame) => {
             if (frame?.runId !== runId) return;
@@ -13413,7 +13699,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const seqForStream = typeof runSeq === "number" ? runSeq : null;
         const gate = pageSession.replayGate;
         useEffect(() => {
-          if (pageSession.replayPending || noRecord) return void 0;
+          if (archived || pageSession.replayPending || noRecord) return void 0;
           let disposed = false;
           let timer = null;
           let delay = SELECTED_RETRY_MIN_MS;
@@ -13455,18 +13741,19 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             drop();
             if (pageSession.dropSelected === drop) pageSession.dropSelected = null;
           };
-        }, [runId, noRecord, seqForStream, gate, workspaceId]);
+        }, [runId, noRecord, archived, seqForStream, gate, workspaceId]);
         useEffect(() => {
           aliveRef.current = true;
           goneRef.current = false;
           cursor.current = 0;
+          confirmedBytes.current = 0;
           linesRef.current = [];
           terminalSeq.current = null;
           pendingFrames.current = [];
           readFloor.current = 0;
           readFloorSeq.current = null;
-          followRef.current = true;
-          setFollow(true);
+          followRef.current = !archived;
+          setFollow(!archived);
           setLines([]);
           setLoaded(false);
           setError(null);
@@ -13482,15 +13769,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             aliveRef.current = false;
             openingRef.current?.abort();
           };
-        }, [runId, noRecord, reload, clearGaps]);
+        }, [runId, noRecord, reload, clearGaps, archived]);
         const lastGate = useRef(pageSession.replayPending ? null : gate);
         useEffect(() => {
           if (pageSession.replayPending === true) return;
-          if (noRecord === true) return;
+          if (archived || noRecord) return;
           if (lastGate.current === gate) return;
           lastGate.current = gate;
           scheduleRecoveryRef.current("connection", true);
-        }, [gate, noRecord]);
+        }, [gate, noRecord, archived]);
         useEffect(() => {
           if (goneRef.current !== true) return;
           linesRef.current = [];
@@ -13513,10 +13800,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           for (const key of ["caseSensitive", "wholeWord", "regex"]) {
             if (typeof patch?.[key] === "boolean") search.setOption(key, patch[key]);
           }
-          search.recount({ lines: visibleLogLinesOf(linesRef.current), clearedView: clearedRef.current });
-          if (patch?.step !== void 0) search.step(patch.step);
+          search.recount({ lines: visibleLines, clearedView: clearedRef.current });
+          if (patch?.step !== void 0 && search.step(patch.step).hit) {
+            stopFollow();
+            revealHit.current = true;
+          }
           setSearchSeq((value) => value + 1);
-        }, []);
+        }, [visibleLines, stopFollow]);
         let body = null;
         if (displayMode === LOG_DISPLAY.unselected) body = h("div", { className: "rd-empty" }, LOG_DISPLAY.unselected);
         else if (displayMode === LOG_DISPLAY.noRecord) body = h(
@@ -13536,7 +13826,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           );
         } else if (display.missing === "zeroLines" && visibleLines.length === 0) body = h("div", { className: "rd-empty" }, "0 行");
         else if (display.missing === "noOutput" && visibleLines.length === 0) body = h("div", { className: "rd-empty" }, LOG_DISPLAY.noOutput);
-        const bars = useMemo(() => gapBarsOf({ lines: lines2, upGap: headGap, catchupGap, capGap, holes }), [lines2, headGap, catchupGap, capGap, holes]);
+        const bars = useMemo(() => location ? [] : gapBarsOf({ lines: lines2, upGap: headGap, catchupGap, capGap, holes }), [location, lines2, headGap, catchupGap, capGap, holes]);
         const barRow = (bar) => h("div", { key: bar.key, className: "rd-log-gap" }, bar.text);
         const textRowOf = (line) => {
           const spans = hitsOfLine(searchRef.current, line.line);
@@ -13553,7 +13843,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         };
         const rowsWithGaps = [];
         if (showsContent) {
-          lines2.forEach((line, index) => {
+          displayed.forEach((line, index) => {
             for (const bar of gapBarsBeforeLine(bars, line, index)) rowsWithGaps.push(barRow(bar));
             if (visibleLineSet.has(line) === false) return;
             const errorRow = line.stream === "stderr";
@@ -13578,7 +13868,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             ref: boxRef,
             onScroll
           },
-          showsContent && displayMode === LOG_DISPLAY.content && atStart ? h("div", { className: "rd-log-start" }, "已到日志开头") : null,
+          !location && showsContent && displayMode === LOG_DISPLAY.content && atStart ? h("div", { className: "rd-log-start" }, "已到日志开头") : null,
           ...rowsWithGaps,
           visibleTail.length ? h(
             "div",
@@ -13586,7 +13876,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             visibleTail.map(({ key, text: text3 }, index) => h("div", { key: `${key}-${index}`, "data-item": key }, text3))
           ) : null,
           showsContent && displayState.loading ? h("div", { className: "rd-muted" }, "加载中…") : null,
-          showsContent && newOutput && viewBottom === false ? h("button", { type: "button", className: "rd-log-new", onClick: onJumpBottom }, "有新输出") : null
+          !location && showsContent && newOutput && viewBottom === false && !searchRef.current.hit.hit ? h("button", { type: "button", className: "rd-log-new", onClick: onJumpBottom }, "有新输出") : null
         );
         return h(
           "div",
@@ -13604,7 +13894,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               onDeep: (patch) => {
                 if (typeof patch?.pattern === "string" && patch.pattern !== searchRef.current.pattern) {
                   searchRef.current.setPattern(patch.pattern);
-                  searchRef.current.recount({ lines: visibleLogLinesOf(linesRef.current), clearedView: clearedRef.current });
+                  searchRef.current.recount({ lines: visibleLines, clearedView: clearedRef.current });
                 }
                 onDeepOpen?.(patch?.deep ?? { pattern: searchRef.current.pattern, options: searchRef.current.options });
                 setSearchSeq((value) => value + 1);
@@ -13619,6 +13909,18 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               },
               deepDisabled: displayState.cleared !== true
             }) : null,
+            showsContent && (location || !archived && !follow && searchRef.current.hit.hit && !stopped()) ? h(
+              "div",
+              { className: "rd-listbar" },
+              h("span", { className: "rd-muted", role: "status" }, location ? `搜索快照 · 第 ${location.item.line} 行` : "已暂停跟随"),
+              h("button", { className: "rd-button", type: "button", "data-role": "resume-log", onClick: () => {
+                setLocation(null);
+                searchRef.current.resetHits();
+                setSearchSeq((value) => value + 1);
+                firstFrameRef.current = true;
+                onJumpBottom();
+              } }, archived || stopped() || CONFIRMED_TERMINAL.has(record?.state) ? "返回日志末尾" : "恢复实时跟随")
+            ) : null,
             content,
             visibleTail.length ? null : body
           ),
@@ -13650,6 +13952,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           selectedConfigId: null,
           selectedDisplay: null,
           openLogRunId: null,
+          archiveId: null,
           // 行操作被拒的原因:只给当前选中对象那一条,保留到下一次重新读取(r24 L522)
           rejected: null,
           // 列表区顶部的操作反馈(含「本次操作已撤销」):{ kind, configId, text },被拒原因型按配置去重
@@ -13691,6 +13994,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           // 配置编辑器:状态、遮罩根与忙碌标记。绑定工作区在打开那一刻定死
           editorState: null,
           editorHost: null,
+          editorRoot: null,
           editorBusy: false,
           editorOpening: null,
           editorScan: null,
@@ -13707,6 +14011,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       }
       let pageGeneration = 0;
       const pageSession = emptyPageSession();
+      function disposeEditor() {
+        pageSession.editorOpening?.abort();
+        pageSession.editorRoot?.unmount();
+        pageSession.editorRoot = null;
+        unmountOverlay(pageSession.editorHost);
+        pageSession.editorHost = null;
+      }
       function workspaceOfSession(workspacesState, sessionId) {
         if (sessionId === null) return null;
         const items = workspacesState?.items ?? [];
@@ -13733,9 +14044,16 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           return !!pending && (pending.force || !forceStopOf(record));
         };
         const state = pageSession.state;
-        const openLogRun = pageSession.openLogRunId === null ? null : isOnceRunId(pageSession.openLogRunId) ? findOnce(state, pageSession.openLogRunId) : state.runs.find((run) => run.runId === pageSession.openLogRunId) ?? null;
-        const logWorkspaceId = isOnceRunId(openLogRun?.runId) ? state.loaded.id : null;
-        const openLogGeneration = pageSession.openLogRunId === null ? null : `${pageSession.openLogRunId}:${openLogRun?.runSeq ?? "idle"}`;
+        const activeRun = pageSession.openLogRunId === null ? null : isOnceRunId(pageSession.openLogRunId) ? findOnce(state, pageSession.openLogRunId) : state.runs.find((run) => run.runId === pageSession.openLogRunId) ?? null;
+        const workspaceOf = (record) => pageSession.workspaces?.list?.getSnapshot?.()?.items?.find((item) => item.path === record.workspace)?.workspaceId;
+        const history = activeRun?.previous;
+        const previous = history?.archived && history.runId && history.runId !== activeRun.runId && history.configId === activeRun.configId && (!activeRun.archiveRunId || activeRun.archiveRunId === history.runId) && history.workspace === activeRun.workspace ? history : null;
+        const archived = previous !== null && previous.runId === pageSession.archiveId;
+        if (!archived) pageSession.archiveId = null;
+        const openLogRun = archived ? previous : activeRun;
+        const logId = openLogRun?.runId ?? pageSession.openLogRunId;
+        const logWorkspaceId = archived ? workspaceOf(previous) : isOnceRunId(logId) ? state.loaded.id : null;
+        const openLogGeneration = logId === null ? null : `${logId}:${openLogRun?.runSeq ?? "idle"}`;
         const invokeLogAction = useCallback((id) => {
           const actions = logActionsRef.current;
           if (actions === null) return;
@@ -13761,6 +14079,24 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           };
           bump();
         }, [bump, openLogGeneration]);
+        const pendingArchive = previous ? null : activeRun?.archiveRunId;
+        const ownerId = activeRun?.runId;
+        useEffect(() => {
+          if (!pendingArchive) return void 0;
+          const controller = new AbortController();
+          void fetchJson("/runs", { signal: controller.signal }, state.loaded?.id).then((body) => {
+            if (controller.signal.aborted || !body?.ok) return;
+            const previous2 = body.runs?.find((item) => item.runId === ownerId)?.previous;
+            if (previous2?.runId !== pendingArchive) return;
+            const current = pageSession.state;
+            const owner = current.runs.find((item) => item.runId === ownerId && item.archiveRunId === pendingArchive);
+            if (!owner) return;
+            pageSession.state = { ...current, runs: current.runs.map((item) => item === owner ? { ...owner, previous: previous2 } : item) };
+            bump();
+          }).catch(() => {
+          });
+          return () => controller.abort();
+        }, [ownerId, pendingArchive, state.loaded?.id, bump]);
         useEffect(() => () => pageSession.rowDrag?.cancel(), []);
         const pendingRunReads = useMemo(() => /* @__PURE__ */ new Set(), []);
         function beginRunRead() {
@@ -13899,7 +14235,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               const body = pageSession.state.loaded === null ? await fetchJson("/runs").catch(() => ({ ok: false, code: "network" })) : null;
               if (current()) {
                 if (channelUnavailable(body)) return;
-                const globalRuns = readRunsResponse(body, probed.hint);
+                const globalRuns = body === null && pageSession.state.loaded ? null : readRunsResponse(body, probed.hint);
                 pageSession.state = applyReadResult(pageSession.state, { target: probed.target, scan: null, runs: globalRuns });
                 if (globalRuns?.ok) {
                   pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) };
@@ -14006,11 +14342,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                   }).catch(() => cache.delete(runId));
                 }
               }
-              pageSession.state = {
-                ...pageSession.state,
-                runs: next,
-                runsLoaded: true
-              };
+              pageSession.state = { ...pageSession.state, runs: next };
               noteEndNotice(frame, before, next);
               if (next !== before) correctSelection();
               bump();
@@ -14069,15 +14401,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (onceRead) mergeOnce(onceRead, pageSession.state, body);
           if (read.ok === true) {
             const older = new Map(pageSession.state.runs.map((run) => [run.runId, run]));
-            pageSession.state = { ...pageSession.state, runs: read.runs.map((record) => {
+            pageSession.state = applyRunsResult(pageSession.state, { ...read, runs: read.runs.map((record) => {
               const live = older.get(record.runId);
               return Number.isInteger(live?.runSeq) && live.runSeq > (record.runSeq ?? 0) ? live : record;
-            }), preparing: read.preparing ?? null, runsLoaded: true, storeCorrupted: false, storePath: null };
+            }) });
             pageSession.endNotices = pruneEndNotices(pageSession.endNotices, {
               runs: pageSession.state.runs,
               loadedPath: pageSession.state.loaded?.path ?? null
             });
-          }
+          } else pageSession.state = applyRunsResult(pageSession.state, read);
           for (const frame of residue) {
             pageSession.state = { ...pageSession.state, runs: applyRunFrame(pageSession.state.runs, frame) };
           }
@@ -14167,9 +14499,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             return;
           }
           if (grayReasonsOf({ anomaly }).plan !== null) return;
-          const queue = pageSession.groupWriteQueue.get(workspace) ?? Promise.resolve();
-          const task = queue.then(() => writeGroupCollapsed(workspace, unit.group, next));
-          pageSession.groupWriteQueue.set(workspace, task.catch(() => {
+          const generation = pageGeneration;
+          const queues = pageSession.groupWriteQueue;
+          const queue = queues.get(workspace) ?? Promise.resolve();
+          const task = queue.then(() => {
+            if (generation === pageGeneration && sameLoaded(state.loaded)) return writeGroupCollapsed(workspace, unit.group, next);
+          });
+          queues.set(workspace, task.catch(() => {
           }));
           await task;
         };
@@ -14183,7 +14519,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             };
             bump();
           };
-          pageSession.groupWriteBusy.add(`${workspace}:${name}`);
+          const pending = pageSession.groupWriteBusy;
+          pending.add(`${workspace}:${name}`);
           applyLocal(collapsed);
           let body;
           try {
@@ -14194,9 +14531,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           } catch (error) {
             body = { ok: false, code: "network", reason: String(error?.message ?? error) };
           } finally {
-            pageSession.groupWriteBusy.delete(`${workspace}:${name}`);
+            pending.delete(`${workspace}:${name}`);
           }
-          if (pageSession.state.loaded?.path !== workspace) return;
+          if (pending !== pageSession.groupWriteBusy || !sameLoaded(state.loaded)) return;
           if (body?.ok === true) {
             pageSession.state = {
               ...pageSession.state,
@@ -14214,7 +14551,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           };
           bump();
         };
-        const editorRootRef = useRef(null);
         const openEditorScanRef = useRef(null);
         const skippedCountOf = (value) => Array.isArray(value) ? value.length : typeof value === "number" && value > 0 ? Math.floor(value) : 0;
         const runEditorScan = async ({ keepPrevious = false } = {}) => {
@@ -14224,8 +14560,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const bound = current.boundWorkspace;
           if (!bound) return;
           const generation = pageGeneration;
-          const previous = pageSession.editorScan;
-          const filter = keepPrevious === true && typeof previous?.filter === "string" ? previous.filter : "";
+          const previous2 = pageSession.editorScan;
+          const filter = keepPrevious === true && typeof previous2?.filter === "string" ? previous2.filter : "";
           const scan = { loading: true, result: null, selected: /* @__PURE__ */ new Set(), busy: false, error: null, notice: null, filter, progress: null };
           pageSession.editorScan = scan;
           renderEditorOverlayRef.current();
@@ -14248,14 +14584,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             renderEditorOverlayRef.current();
             return;
           }
-          const selectedKeys = keepPrevious === true ? selectedKeysAfterRescan(previous?.result ?? null, previous?.selected ?? null, result) : defaultSelectedKeys(result);
-          const retryFailed = keepPrevious === true && previous?.result !== null && previous?.result !== void 0;
+          const selectedKeys = keepPrevious === true ? selectedKeysAfterRescan(previous2?.result ?? null, previous2?.selected ?? null, result) : defaultSelectedKeys(result);
+          const retryFailed = keepPrevious === true && previous2?.result !== null && previous2?.result !== void 0;
           pageSession.editorScan = result?.ok === true ? { ...scan, loading: false, progress: null, result, selected: new Set(selectedKeys), error: null, notice: null } : {
             ...scan,
             loading: false,
             progress: null,
-            result: retryFailed ? previous.result : null,
-            selected: new Set(retryFailed ? previous.selected ?? [] : []),
+            result: retryFailed ? previous2.result : null,
+            selected: new Set(retryFailed ? previous2.selected ?? [] : []),
             error: retryFailed ? scanRetryFailureText(result) : scanFailureText(result),
             notice: null
           };
@@ -14404,24 +14740,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const host = pageSession.editorHost;
           const current = pageSession.editorState;
           if (host === null || host === void 0) return;
-          if (current === null) {
+          if (current === null) return disposeEditor();
+          if (pageSession.editorRoot === null) {
             try {
-              editorRootRef.current?.unmount?.();
-            } catch {
-            }
-            editorRootRef.current = null;
-            unmountOverlay(host);
-            pageSession.editorHost = null;
-            return;
-          }
-          if (editorRootRef.current === null) {
-            try {
-              editorRootRef.current = ReactDOMClient.createRoot(host);
+              pageSession.editorRoot = ReactDOMClient.createRoot(host);
             } catch {
               return;
             }
           }
-          editorRootRef.current.render(h(EditorView, {
+          pageSession.editorRoot.render(h(EditorView, {
             state: current,
             busy: pageSession.editorBusy === true,
             scan: pageSession.editorScan,
@@ -14785,20 +15112,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const hint = { workspaceId: before?.id, title: before?.title };
           const runs = readRunsResponse(runsBody, hint);
           const scan = before && readScanResponse(scanBody, hint);
-          const next = { ...pageSession.state };
+          const next = applyRunsResult(pageSession.state, runs);
           if (runs.ok === true) {
             const snapshot = runs.runs.map((record) => {
               const live = pageSession.state.runs.find((run) => run.runId === record.runId);
               return Number.isInteger(live?.runSeq) && live.runSeq > (record.runSeq ?? 0) ? live : record;
             });
             next.runs = readFrames.reduce(applyRunFrame, snapshot);
-            next.preparing = runs.preparing ?? null;
-            next.runsLoaded = true;
-            next.storeCorrupted = false;
-            next.storePath = null;
-          } else if (runs.corrupted === true) {
-            next.storeCorrupted = true;
-            next.storePath = runs.storePath;
           }
           if (scan?.ok === true && scan.workspace !== null) {
             next.configs = scan.configs;
@@ -14852,9 +15172,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             } else if (action === "stop") {
               result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}/stop`, { method: "POST", body: JSON.stringify({ force: args.force === true }) }, before?.id);
             } else if (action === "abandon") {
-              result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}/abandon`, { method: "POST", body: "{}" }, before?.id);
+              result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}/abandon`, { method: "POST", body: JSON.stringify({ confirm: true }) }, before?.id);
             } else if (action === "clear") {
-              result = await deleteRun(args.runId, before?.id);
+              result = await deleteRun(args.runId, args.workspaceId ?? before?.id);
             } else if (action === "setMeta") {
               result = await fetchJson("/configs/meta", {
                 method: "PATCH",
@@ -15111,7 +15431,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           bump();
         };
         const onceMenuId = pageSession.menu?.target?.config?.onceRun?.runId;
-        if (pageSession.logOpenKey !== null && pageSession.selectedRunId !== null && pageSession.selectedRunId !== pageSession.logOpenKey && onceMenuId !== pageSession.logOpenKey) {
+        if (pageSession.logOpenKey !== null && pageSession.selectedRunId !== null && logId !== pageSession.logOpenKey && onceMenuId !== pageSession.logOpenKey) {
           keepLogOpen(pageSession, pageSession.selectedRunId);
         }
         let logOpenDue = null;
@@ -15160,6 +15480,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const live = pageSession.state.runs;
           if (!record) return !live.some((run2) => run2.workspace === workspace?.path && run2.configId === config?.configId);
           if (isOnceRunId(record.runId)) return !!findOnce(pageSession.state, record.runId);
+          if (record.archived) return archived && previous.runId === record.runId && previous.runSeq === record.runSeq;
           const run = live.find((item) => item.runId === record.runId);
           return !!run && run.runSeq === record.runSeq && run.state === record.state && run.restartTransaction === record.restartTransaction;
         }
@@ -15170,13 +15491,16 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         } else if (isOnceRunId(menu?.target.record?.runId)) {
           const menuRun = findOnce(state, menu.target.record.runId);
           menu.target.record = menuRun;
-          menu.items = rowMenuOf({ ephemeral: true, state: menuRun.state, clearing: pageSession.clearingOnce.has(menuRun.runId) });
+          menu.items = rowMenuOf({ ephemeral: true, state: menuRun.state, clearing: pageSession.clearingOnce.has(menuRun.runId) }).map(guardAction);
         }
         function currentConfirm(confirm) {
           const current = pageSession.state;
           if (confirm.kind === "rebuildTasks") return current.target === confirm.boundWorkspace && current.loadFailure === "tasks-file-missing";
           if (!sameLoaded(confirm.workspace)) return false;
+          if (current.runsFailed && ["clear", "clearOnce", "clearDeleted", "abandon"].includes(confirm.kind)) return false;
+          if (confirm.kind === "abandon") return currentTarget(confirm.row, confirm.workspace);
           if (confirm.kind === "clearOnce") return !!findOnce(current, confirm.runId);
+          if (confirm.kind === "clear" && confirm.archived) return archived && previous.runId === confirm.runId && logWorkspaceId === confirm.workspaceId;
           if (confirm.kind === "clear") return current.runs.some((run) => run.runId === confirm.runId && CONFIRMED_TERMINAL.has(run.state));
           return true;
         }
@@ -15202,19 +15526,22 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             bump();
             return;
           }
-          const path = isOnceRunId(runId) ? `${API_PREFIX}/runs/${encodeURIComponent(runId)}/raw?${new URLSearchParams({ workspaceId: pageSession.state.loaded.id })}` : record.logPath;
+          const workspaceId = workspaceOf(record);
           const settle = (outcome) => {
             if (pageSession.logOpenKey === runId) pageSession.logOpen = openLogSettle(pageSession.logOpen, outcome);
-            if (outcome.ok === false) pushNotice("宿主没有打开文件的能力，请复制完整路径");
+            if (outcome.ok === false) pushNotice(outcome.reason);
             bump();
           };
+          if (!workspaceId) return settle({ ok: false, reason: "所属工作区未注册，无法打开日志，请复制完整路径" });
+          const path = `${API_PREFIX}/runs/${encodeURIComponent(runId)}/raw?${new URLSearchParams({ workspaceId })}`;
           const opener = typeof window.open === "function" ? window.open : null;
           if (opener === null) {
             settle({ ok: false, reason: "宿主没有打开文件的能力,只能复制完整路径" });
             return;
           }
           try {
-            opener.call(window, path, "_blank");
+            const opened = opener.call(window, path, "_blank");
+            if (opened == null) return settle({ ok: false, reason: "新窗口被拦截，请允许弹窗或复制完整路径" });
           } catch {
             settle({ ok: false, reason: "宿主没有打开文件的能力,只能复制完整路径" });
             return;
@@ -15252,13 +15579,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (record !== null) selectRecord(record);
           bump();
         };
-        const copyText = (text3, done) => {
-          try {
-            void globalThis.navigator?.clipboard?.writeText?.(text3);
-            pushNotice(done);
-          } catch {
-            pushNotice("复制失败");
-          }
+        const copyText = async (text3, done) => {
+          const generation = pageGeneration;
+          const copied = await writeClipboard(text3);
+          if (generation !== pageGeneration) return;
+          pushNotice(copied ? done : "复制失败，请允许访问剪贴板后重试");
           bump();
         };
         const openInHost = (path) => {
@@ -15293,6 +15618,7 @@ ${state.loaded.path ?? ""}`;
         if (pageSession.listSearchWorkspace !== listSearchWorkspace) {
           pageSession.listSearchWorkspace = listSearchWorkspace;
           pageSession.listQuery = "";
+          pageSession.onlyIssues = false;
           pageSession.list = {
             ...pageSession.list,
             showHidden: false,
@@ -15322,7 +15648,9 @@ ${state.loaded.path ?? ""}`;
           list: pageSession.list,
           selected: selectionOf(pageSession)
         });
-        const showListSearch = state.loaded !== null && state.storeCorrupted === false && (displayConfigs.length > 0 || plan.orphans.length > 0);
+        const issueRows = issueRowsOf(plan, state.runs, state.loaded?.path);
+        const onlyIssues = pageSession.onlyIssues === true && !state.storeCorrupted;
+        const showListSearch = !onlyIssues && state.loaded !== null && state.storeCorrupted === false && (displayConfigs.length > 0 || plan.orphans.length > 0);
         const listSearch = createListSearch(showListSearch ? listQuery : "");
         const noticeAreas = noticeAreasOf({
           state,
@@ -15409,15 +15737,18 @@ ${state.loaded.path ?? ""}`;
           if (row.record !== null && row.record !== void 0) return pageSession.selectedRunId !== null && pageSession.selectedRunId === row.record.runId;
           return pageSession.selectedRunId === null && pageSession.selectedConfigId !== null && pageSession.selectedConfigId === row.config?.configId;
         };
+        function guardAction(item) {
+          return state.runsFailed && isRecordLevel(item.id) ? { ...item, enabled: false, title: "运行状态未知，请先重试读取" } : item;
+        }
         const rowModelOf = (row) => {
           const state3 = row.record?.state ?? "idle";
           const ephemeral = row.config?.ephemeral === true;
           const gray = grayReasonsOf({ anomaly, belongsOther: row.kind === "other" });
-          const buttons = ephemeral ? [] : buttonTableOf({
+          const buttons = ephemeral || row.record?.archived || archived && row.record === activeRun ? [] : buttonTableOf({
             state: state3,
             gray,
             cancelRestart: row.record?.state === "stopping" && row.record?.restartTransaction === "stopping"
-          }).map((button) => ({ ...button, enabled: button.enabled && !busy && !stopPending(row.record) }));
+          }).map((button) => guardAction({ ...button, enabled: button.enabled && !busy && !stopPending(row.record) }));
           const hasRecord = row.record !== null && row.record !== void 0;
           const logPath = String(row.record?.logPath ?? "");
           const isSelectedRun = pageSession.logOpenKey !== null && pageSession.logOpenKey === row.record?.runId;
@@ -15445,10 +15776,11 @@ ${state.loaded.path ?? ""}`;
             labelTitle: row.config ? row.config.configId : row.record?.configId ?? "",
             hidden: row.hidden === true,
             badgeText: badgeTextOfRun(state3),
+            unknown: state.runsFailed && !hasRecord,
             badgeClass: badgeClassOfRun(state3),
             // 辅助标记并进徽章文字之后,行上不再单列一格
             badge: true,
-            aux: ephemeral ? listText.ephemeral : null,
+            aux: ephemeral ? listText.ephemeral : state.runsFailed && hasRecord ? "快照已过期" : readinessLabel(row.record),
             failureTitle: failureTitleOf(state3),
             queued: row.record?.queued === true,
             logWriteFailed: row.record?.logWriteFailed === true,
@@ -15458,25 +15790,86 @@ ${state.loaded.path ?? ""}`;
             buttons
           };
         };
-        const logSearch = useMemo(() => createSearchState(), [pageSession.openLogRunId]);
+        const logSearch = useMemo(() => createSearchState(), [logId]);
         const logTail = pageSession.openLogRunId === null ? [] : detailLinesOf({
           record: openLogRun,
-          config: idleLogConfig ?? openLogConfig,
+          config: archived ? null : idleLogConfig ?? openLogConfig,
           label: openLogLabel,
-          notes: foreignLog ? [] : state.notes,
-          rejected: foreignLog ? null : pageSession.rejected,
+          notes: archived || foreignLog ? [] : state.notes,
+          rejected: archived || foreignLog ? null : pageSession.rejected,
           configDeleted: openLogRun !== null && !foreignLog && openLogConfig === null,
           preparing: state.preparing ?? null,
           settingsPath: foreignLog ? null : state.settingsPath
         }).lines.filter((line) => !["name", "badge", "vscode-diff", "log-path"].includes(line.key));
+        const openArchiveMenu = (event) => {
+          if (!archived || !logWorkspaceId || busy) return;
+          event.preventDefault();
+          const rect = event.currentTarget.getBoundingClientRect();
+          pageSession.menu = {
+            x: event.clientX || rect.left,
+            y: event.clientY || rect.bottom,
+            items: [
+              { id: "copyRunId", text: listText.menu.copyRunId, enabled: true },
+              guardAction({ id: "clear", text: "清理上次运行", enabled: true })
+            ],
+            workspace: state.loaded,
+            target: { kind: "archive", record: previous, label: openLogLabel }
+          };
+          bump();
+        };
+        const historyBar = () => {
+          const switchTo = (id) => {
+            pageSession.archiveId = id;
+            pageSession.menu = null;
+            keepLogOpen(pageSession, null);
+            bump();
+          };
+          const summary = [
+            badgeTextOfRun(previous.state),
+            previous.exitCode != null && `退出码 ${previous.exitCode}`,
+            previous.startedAt && new Date(previous.startedAt).toLocaleString()
+          ].filter(Boolean).join(" · ");
+          return h(
+            "div",
+            { className: "rd-history", "data-role": "history", role: "group", "aria-label": "切换日志" },
+            h("button", {
+              className: "rd-button",
+              type: "button",
+              "data-role": "current-run",
+              "aria-pressed": !archived,
+              onClick: () => switchTo(null)
+            }, "当前运行"),
+            h("button", {
+              className: "rd-button",
+              type: "button",
+              "data-role": "previous-run",
+              "aria-pressed": archived,
+              disabled: !workspaceOf(previous),
+              title: workspaceOf(previous) ? summary : "所属工作区未注册，无法查看上次运行",
+              onClick: () => switchTo(previous.runId)
+            }, "上次运行"),
+            archived ? h("span", { className: "rd-muted rd-history__summary", title: `${summary} · ${previous.runId}` }, summary) : null,
+            archived ? h("button", {
+              className: "rd-icon",
+              type: "button",
+              "data-role": "history-more",
+              "aria-label": "上次运行更多操作",
+              "aria-haspopup": "menu",
+              title: "原始日志与清理",
+              disabled: busy || !logWorkspaceId,
+              onClick: openArchiveMenu
+            }, "⋯") : null
+          );
+        };
         const rowNodeOf = (row) => h(Row, {
           key: row.key ?? `row-${row.record?.runId ?? row.config?.configId}`,
           row: rowModelOf(row),
-          onRowPointerDown: listSearch.active || row.config?.ephemeral === true ? null : onRowPointerDown,
+          onRowPointerDown: onlyIssues || listSearch.active || row.config?.ephemeral === true ? null : onRowPointerDown,
           suppressClick,
           onSelect: () => selectRow(row),
           onAction: onRowAction,
           onMenu: (event) => {
+            if (archived && row.record === activeRun) return openArchiveMenu(event);
             if (busy || stopPending(row.record) || !currentTarget(row, state.loaded)) return;
             const reset = openLogResetCountdown(pageSession);
             if (reset !== pageSession.logOpen) pageSession.logOpen = reset;
@@ -15492,7 +15885,7 @@ ${state.loaded.path ?? ""}`;
                 temp: row.temp === true,
                 cancelRestart: row.record?.state === "stopping" && row.record?.restartTransaction === "stopping",
                 ephemeral: row.config?.ephemeral === true
-              }),
+              }).map(guardAction),
               groups: sequence.filter((unit) => unit.kind === "group" && unit.meta?.ephemeral !== true).map((unit) => unit.meta),
               workspace: state.loaded,
               target: row
@@ -15502,7 +15895,7 @@ ${state.loaded.path ?? ""}`;
           }
         });
         const onRowAction = (row, button) => {
-          if (button?.enabled !== true || busy || stopPending(row.record) || !currentTarget(row, state.loaded)) return;
+          if (pageSession.state.runsFailed || button?.enabled !== true || busy || stopPending(row.record) || !currentTarget(row, state.loaded)) return;
           const record = row.record ?? null;
           const configId = row.config?.configId ?? record?.configId ?? null;
           const label = row.label;
@@ -15531,7 +15924,7 @@ ${state.loaded.path ?? ""}`;
         const onMenuPick = (item) => {
           const menu2 = pageSession.menu;
           pageSession.menu = null;
-          if (menu2 === null || item.enabled !== true || !currentTarget(menu2.target, menu2.workspace)) {
+          if (menu2 === null || item.enabled !== true || !currentTarget(menu2.target, menu2.workspace) || state.runsFailed && isRecordLevel(item.id)) {
             bump();
             return;
           }
@@ -15569,10 +15962,32 @@ ${state.loaded.path ?? ""}`;
           const configId = row.config?.configId ?? record?.configId ?? null;
           const label = row.label;
           if (["run", "restart", "stop", "retryCleanup"].includes(item.id)) return onRowAction(row, item);
-          if (isRecordLevel(item.id) && record !== null) selectRecord(record);
-          if (item.id === "abandon") return void commitConfig("abandon", { runId: record?.runId, label });
+          if (isRecordLevel(item.id) && record !== null && !record.archived) selectRecord(record);
+          if (item.id === "abandon") {
+            pageSession.confirm = {
+              kind: "abandon",
+              workspace: menu2.workspace,
+              row,
+              text: `放弃确认「${label ?? configId}」的停止状态？`,
+              notes: [
+                `工作区：${record.workspace}，运行编号：${record.runId}`,
+                "看板会将这次运行记为异常退出，不会终止原进程。请先核实进程状态，避免重复启动。"
+              ],
+              okText: "确认放弃"
+            };
+            return bump();
+          }
           if (item.id === "clear") {
-            pageSession.confirm = row.config?.ephemeral ? {
+            pageSession.confirm = record?.archived ? {
+              kind: "clear",
+              archived: true,
+              workspace: menu2.workspace,
+              workspaceId: logWorkspaceId,
+              runId: record.runId,
+              text: `清理「${label ?? configId}」的上次运行？`,
+              notes: [`工作区：${record.workspace}，运行编号：${record.runId}`, "删除上次运行记录及其日志文件，不影响当前运行。"],
+              okText: "清理上次运行"
+            } : row.config?.ephemeral ? {
               kind: "clearOnce",
               runId: record.runId,
               workspace: pageSession.state.loaded,
@@ -15586,6 +16001,7 @@ ${state.loaded.path ?? ""}`;
               text: listText.clearConfirm(label ?? configId),
               notes: [
                 listText.clearConfirmLogFile,
+                record.previous ? "上次运行记录及其日志文件也将一并清理。" : null,
                 record?.cleared === true ? null : listText.clearConfirmPrevious
               ].filter((note) => note !== null),
               okText: listText.menu.clear
@@ -15631,7 +16047,11 @@ ${state.loaded.path ?? ""}`;
           if (confirm.kind === "rebuildTasks" && (busy || pageSession.tasksRebuild !== null)) return;
           pageSession.confirm = null;
           if (!currentConfirm(confirm)) return bump();
-          if (confirm.kind === "clear") return void commitConfig("clear", { runId: confirm.runId });
+          if (confirm.kind === "abandon") {
+            const { record, label } = confirm.row;
+            return void commitConfig("abandon", { runId: record.runId, configId: record.configId, label });
+          }
+          if (confirm.kind === "clear") return void commitConfig("clear", { runId: confirm.runId, workspaceId: confirm.workspaceId });
           if (confirm.kind === "clearOnce") return void clearOnce(confirm);
           if (confirm.kind === "clearDeleted") return void clearDeletedConfigs(confirm);
           if (confirm.kind === "moveToNewGroup") {
@@ -15800,7 +16220,7 @@ ${state.loaded.path ?? ""}`;
         const sequence = reduceSequence({ configs: displayConfigs, groups: state.groups });
         const rowByConfig = new Map(plan.configRows.map((row) => [row.config.configId, row]));
         const groupNames = new Set(state.groups.map((group) => group.name));
-        const listSearchTextOf = (row) => row.kind === "orphan" ? [row.label, row.inGroup ?? "", recordSearchTextOf(row.record)].join("\n") : [row.label ?? "", configSearchTextOf(row.config), recordSearchTextOf(row.record ?? { state: "idle" })].join("\n");
+        const listSearchTextOf = (row) => row.kind === "orphan" ? [row.label, row.inGroup ?? "", recordSearchTextOf(row.record)].join("\n") : [row.label ?? "", configSearchTextOf(row.config), state.runsFailed && !row.record ? "状态未知" : recordSearchTextOf(row.record ?? { state: "idle" })].join("\n");
         const visibleConfigRows = plan.configRows.filter((row) => row.visible === true);
         const matchedConfigRows = listSearch.active ? new Set(visibleConfigRows.filter((row) => listSearch.matches(listSearchTextOf(row)))) : new Set(visibleConfigRows);
         const orphanRows = plan.orphans.map((orphan) => ({
@@ -15823,7 +16243,7 @@ ${state.loaded.path ?? ""}`;
           row
         }));
         const displaySequence = flatOrphans.length === 0 ? sequence : [...sequence, ...flatOrphans].sort((a, b) => (a.key ?? Number.NEGATIVE_INFINITY) - (b.key ?? Number.NEGATIVE_INFINITY));
-        const sequenceNodes = displaySequence.flatMap((unit) => {
+        const sequenceNodes = onlyIssues ? issueRows.map(rowNodeOf) : displaySequence.flatMap((unit) => {
           if (unit.kind === "orphan") return [rowNodeOf(unit.row)];
           if (unit.kind === "group") {
             const collapsed = collapsedOf(unit);
@@ -15923,10 +16343,11 @@ ${state.loaded.path ?? ""}`;
         const logMenuItems = currentLogActions === null ? [] : logMenuOf(currentLogActions);
         const logMenuVisible = logMenuItems.some((item) => item.enabled === true);
         const orphanCleanup = anomaly === ANOMALY.NONE || anomaly === ANOMALY.NOT_WRITABLE ? orphanCleanupOf(plan.orphans) : { clearableRunIds: [], blocked: 0, total: 0 };
-        const showOrphanCleanup = orphanCleanup.total > 0;
+        const showOrphanCleanup = orphanCleanup.total > 0 && !onlyIssues && !state.runsFailed;
         const orphanCleanupEnabled = orphanCleanup.clearableRunIds.length > 0 && busy === false;
         const orphanCleanupTitle = busy === true ? listText.clearDeletedBusy : orphanCleanup.clearableRunIds.length === 0 ? listText.clearDeletedUnavailable : listText.clearDeletedTitle(orphanCleanup.clearableRunIds.length);
-        const moreVisible = showHiddenToggle || logMenuVisible || showOrphanCleanup;
+        const showIssuesToggle = !storeCorrupted && (issueRows.length > 0 || onlyIssues);
+        const moreVisible = showHiddenToggle || showIssuesToggle || logMenuVisible || showOrphanCleanup;
         const resetLogOpenCountdown = () => {
           const next = openLogResetCountdown(pageSession);
           if (next === pageSession.logOpen) return;
@@ -16015,6 +16436,16 @@ ${state.loaded.path ?? ""}`;
                     bump();
                   }
                 }) : null,
+                showIssuesToggle ? h(ShowHiddenToggle, {
+                  label: `只看异常（${issueRows.length}）`,
+                  role: "only-issues",
+                  checked: onlyIssues,
+                  onChange: (value) => {
+                    pageSession.onlyIssues = value;
+                    pageSession.menu = null;
+                    bump();
+                  }
+                }) : null,
                 showOrphanCleanup ? h("button", {
                   type: "button",
                   className: "rd-menu__item",
@@ -16032,6 +16463,7 @@ ${state.loaded.path ?? ""}`;
                       text: listText.clearDeletedConfirm(orphanCleanup.clearableRunIds.length),
                       notes: [
                         listText.clearConfirmLogFile,
+                        plan.orphans.some(({ record }) => record.previous && orphanCleanup.clearableRunIds.includes(record.runId)) ? "这些配置的上次运行记录及其日志文件也将一并清理。" : null,
                         orphanCleanup.blocked > 0 ? listText.clearDeletedRemaining(orphanCleanup.blocked) : null
                       ].filter((note) => note !== null),
                       okText: listText.menu.clearDeleted
@@ -16074,6 +16506,21 @@ ${state.loaded.path ?? ""}`;
             h(
               "div",
               { ref: listPaneRef, className: "rd-list-pane", style: { flexGrow: `${split}` } },
+              state.runsFailed ? h(
+                "div",
+                { className: "rd-notice", role: "alert" },
+                state.runsLoaded ? "读取运行记录失败，上次快照已过期。" : "读取运行记录失败，运行状态未知。",
+                h("button", {
+                  type: "button",
+                  className: "rd-notice__action",
+                  "data-role": "retry-runs",
+                  disabled: busy || pageSession.replayPending,
+                  onClick: () => {
+                    pageSession.menu = null;
+                    void reload(state.loaded);
+                  }
+                }, "重试")
+              ) : null,
               readFailure === null ? null : h(
                 "div",
                 { className: "rd-notice rd-read-failure", "data-role": "read-failure", "data-kind": readFailure.kind },
@@ -16158,7 +16605,8 @@ ${state.loaded.path ?? ""}`;
                     }, "复制路径")
                   ])
                 ]) : null,
-                state.loaded === null && state.staleError !== "subprocess-unavailable" ? h("div", { className: "rd-empty", "data-role": "no-workspace" }, "打开一个工作区后点重新加载") : null,
+                onlyIssues && issueRows.length === 0 ? h("div", { className: "rd-empty" }, state.runsFailed ? "运行状态未知" : "没有异常任务") : null,
+                !onlyIssues && state.loaded === null && state.staleError !== "subprocess-unavailable" ? h("div", { className: "rd-empty", "data-role": "no-workspace" }, "打开一个工作区后点重新加载") : null,
                 listSearchEmpty ? h("div", { className: "rd-empty rd-list-search-empty", "data-role": "list-search-empty" }, [
                   h("div", { key: "text" }, "没有匹配的运行配置"),
                   h("button", {
@@ -16170,7 +16618,7 @@ ${state.loaded.path ?? ""}`;
                   }, "清除搜索")
                 ]) : null,
                 storeCorrupted || listSearchEmpty ? null : sequenceNodes,
-                emptyState && listSearchEmpty !== true ? h("div", { className: "rd-empty rd-empty--guide", "data-role": "empty-guide" }, [
+                !onlyIssues && emptyState && listSearchEmpty !== true ? h("div", { className: "rd-empty rd-empty--guide", "data-role": "empty-guide" }, [
                   storeCorrupted ? null : h("div", { key: "desc", className: "rd-empty__desc" }, [
                     h("strong", { key: "title", className: "rd-empty__desc-title" }, "还没有运行配置。"),
                     "运行配置决定运行看板启动什么命令。可以让看板自动识别当前项目，也可以手动新建。"
@@ -16202,7 +16650,7 @@ ${state.loaded.path ?? ""}`;
                   ])
                 ]) : null
               ),
-              !storeCorrupted && plan.others.length > 0 ? h(OtherTasks, {
+              !onlyIssues && !storeCorrupted && plan.others.length > 0 ? h(OtherTasks, {
                 key: listSearchWorkspace,
                 groups: plan.others,
                 counts: plan.otherCounts,
@@ -16226,15 +16674,16 @@ ${state.loaded.path ?? ""}`;
             h(
               "div",
               { className: "rd-log-pane", style: { flexGrow: `${100 - split}` } },
+              previous ? historyBar() : null,
               pageSession.openLogRunId === null ? h(
                 "div",
                 { className: "rd-empty rd-log-guide" },
                 toolIcon("console"),
                 h("strong", null, "未选中运行记录"),
                 h("span", null, "选择一条运行记录，在这里查看日志")
-              ) : h(LogView, {
+              ) : state.runsFailed && idleLogConfig ? h("div", { className: "rd-empty" }, "运行状态未知，请重试读取运行记录") : archived && !logWorkspaceId ? h("div", { className: "rd-empty" }, "所属工作区未注册，无法读取上次运行") : h(LogView, {
                 key: openLogGeneration,
-                runId: pageSession.openLogRunId,
+                runId: logId,
                 workspaceId: logWorkspaceId,
                 generation: openLogGeneration,
                 searchState: logSearch,
@@ -16288,10 +16737,11 @@ ${state.loaded.path ?? ""}`;
           )),
           // 深搜覆盖整个浮动面板，包括顶部工具栏
           pageSession.deepOpen === true && pageSession.openLogRunId !== null ? h(DeepSearchModal, {
-            runId: pageSession.openLogRunId,
+            runId: logId,
             pattern: pageSession.deepFrozen?.pattern ?? "",
             options: pageSession.deepFrozen?.options ?? {},
             fetchJson: (path, init) => fetchJson(path, init, logWorkspaceId),
+            onLocate: (location) => logActionsRef.current?.generation === openLogGeneration && logActionsRef.current.locate(location),
             onClose: () => {
               deepOpenRef.current = false;
               pageSession.deepOpen = false;
@@ -16408,7 +16858,7 @@ ${state.loaded.path ?? ""}`;
         return listHeight / usable * 100;
       };
       const badgeTextOf = (count) => count > 99 ? "99+" : String(count);
-      const ballBadgeOf = (data) => storeCorruptedOf(data) !== null ? { unknown: true, count: 0 } : { unknown: false, count: (Array.isArray(data?.runs) ? data.runs : []).filter((run) => run.state === "running").length };
+      const ballBadgeOf = (data) => data?.ok !== true || !Array.isArray(data.runs) ? { unknown: true, count: 0 } : { unknown: false, count: data.runs.filter((run) => run.state === "running").length };
       const BALL_PHASE = { INITIAL: "initial", PLACED: "placed" };
       function ballOnResize(phase, current, side = BALL_SIDE.RIGHT) {
         if (phase === BALL_PHASE.INITIAL) return defaultBallPosition();
@@ -16511,6 +16961,7 @@ ${state.loaded.path ?? ""}`;
               setBadgeUnknown(badge.unknown);
               setRunningCount(badge.count);
             } catch {
+              if (alive) setBadgeUnknown(true);
             }
           };
           void pull();
@@ -16756,9 +17207,7 @@ ${state.loaded.path ?? ""}`;
         hooks: { useState, useEffect, useCallback, useRef },
         request: (path, init) => fetchJson(path, init),
         openInHost: window.open?.bind(window),
-        copyText: (path) => {
-          globalThis.navigator?.clipboard?.writeText?.(path);
-        }
+        copyText: writeClipboard
       });
       const mountRoot = (bus) => {
         const body = globalThis.document?.body;
@@ -16791,10 +17240,9 @@ ${state.loaded.path ?? ""}`;
         apply(ctx) {
           ensureStyle(globalThis.document);
           const bus = commonTools.setupCommonTools?.(ctx);
-          const previousOverlay = pageSession.editorHost;
           pageGeneration += 1;
+          disposeEditor();
           Object.assign(pageSession, emptyPageSession());
-          unmountOverlay(previousOverlay);
           const sessions = ctx.get("sessions") ?? null;
           const workspaces = ctx.get("workspaces") ?? null;
           pageSession.sessions = sessions;
@@ -16810,10 +17258,9 @@ ${state.loaded.path ?? ""}`;
             disposeRoot = mountRoot(bus);
             return () => {
               pageGeneration += 1;
+              disposeEditor();
               disposeRoot?.();
               disposeRoot = null;
-              unmountOverlay(pageSession.editorHost);
-              pageSession.editorHost = null;
               globalThis.document?.getElementById(STYLE_ID2)?.remove();
             };
           }, "run-dashboard floating ball");

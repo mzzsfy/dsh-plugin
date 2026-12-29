@@ -68,11 +68,12 @@ export function validateHooks(hooks) {
  * config 是该步所属配置;引用项先展开其自身准备,再接它的主命令(经 resolveProfileRun 解析)。
  * 失败返回 {ok:false,field,reason,detail},detail 为引用链(configId 以 → 相连)。
  */
-export function planHooks(config, configs, settings) {
+export function planHooks(config, configs, settings, { tree = false } = {}) {
   if (!isObject(config)) return failWith('config', 'shape', '')
   const list = Array.isArray(configs) ? configs : []
   const ctx = {
     configs: list,
+    tree,
     settings: isObject(settings) ? settings : {},
     expansions: 0,
     // 同链循环由引用链拦截;这里拦的是菱形引用的路径数膨胀
@@ -136,7 +137,8 @@ function referenceStepsOf(item, at, config, ctx, chain) {
   const run = resolveProfileRun(target, ctx.settings)
   if (run.ok === false) return { ...run, detail: chainTextOf([...chain, item.configId]) }
   if (commandMissing(run.config.command)) return failWith('command', 'command-missing', chainTextOf([...chain, item.configId]))
-  return { ok: true, steps: [...nested.steps, stepOf(target, 'reference', run.config.command, run.config.args, cwdOf(target), undefined)] }
+  const step = stepOf(run.config, 'reference', run.config.command, run.config.args, cwdOf(target), undefined)
+  return { ok: true, steps: ctx.tree ? [{ ...step, children: nested.steps }] : [...nested.steps, { ...step, config: target }] }
 }
 
 const stepOf = (config, kind, command, args, cwd, timeoutMs) => ({

@@ -283,6 +283,7 @@ test('R-EXEC 服务取消后可读日志，同一工作区可重试停止再清�
   assert.deepEqual(JSON.parse(JSON.stringify(result)), result)
   const listed = await invoke('list', {state:'stop-unconfirmed-live'})
   assert.deepEqual(listed.runs.map(row => row.runId), [runId])
+  assert.equal((await invoke('run.inspect', { runId })).nextAction, 'run.recover')
   assert.deepEqual((await invoke('list', {}, join(workspace, 'other'))).runs, [])
   assert.equal((await invoke('log', { runId })).lines[0].text, 'before')
   assert.equal((await invoke('run.clear', { runId, confirm: true })).reason, 'not-clearable')
@@ -292,6 +293,7 @@ test('R-EXEC 服务取消后可读日志，同一工作区可重试停止再清�
   assert.equal(signals, 2)
   const [task] = service.withAgentTasks(workspace, [], []).configs
   assert.equal(task.onceRun.state, 'stopped')
+  assert.equal((await invoke('run.inspect', { runId })).nextAction, 'log')
   assert.deepEqual((await invoke('list', {})).runs, [], '已结束的短命令只保留在临时分组')
   assert.equal(await readFile(task.onceRun.logPath, 'utf8'), 'before\nafter\n')
   assert.deepEqual(service.store.all(), [])

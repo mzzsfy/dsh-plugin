@@ -44,7 +44,9 @@ export function rewriteTasks(text, plan) {
   const spans = taskSpans(parsed.ast)
   if (spans === null) return { ok: false, reason: 'shape-invalid' }
   const source = parsed.body
-  const indent = parsed.format.indent
+  // 现有任务行的缩进是绝对位置，字段只需再缩进一个层级。
+  const keyStart = parsed.ast.members.find(member => member.value === spans.arrayNode).keyStart
+  const indent = /^[ \t]+/.exec(source.slice(source.lastIndexOf('\n', keyStart) + 1, keyStart))?.[0] ?? parsed.format.indent
   const keepNames = plan.keepNames ?? new Set()
   const remove = plan.remove ?? new Set()
   const newBlocks = plan.newBlocks ?? new Map()

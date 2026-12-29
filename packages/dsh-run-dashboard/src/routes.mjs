@@ -2,6 +2,8 @@
 // 每个处理器首行必须回问宿主闸门(由 withRouteGate 统一保证,见 index.js)。
 
 import { pipeline } from 'node:stream/promises'
+import { constants } from 'node:fs'
+import { open, lstat } from 'node:fs/promises'
 import { isEditorBase } from './editor-util.js'
 import { SCAN_IMPORT_MAX_KEYS } from './lib/config-editor.mjs'
 import { SCAN_PROGRESS_INTERVAL_MS } from './lib/project-scan.mjs'
@@ -9,6 +11,20 @@ import { subprocessUnavailable } from './lib/service.mjs'
 import { requiresWindows } from './lib/targets.mjs'
 
 export const API_PREFIX = '/api/dsh-run-dashboard'
+
+// 只接受服务计算的文件名，拒绝跟随软链接或读取替换进来的硬链接。
+async function openStoredLog(service, record) {
+  const file = service.logPathOf(record)
+  let handle
+  try {
+    handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
+    const info = await handle.stat({ bigint: true })
+    const path = await lstat(file, { bigint: true })
+    if (info.isFile() && info.nlink === 1n && path.isFile() && path.dev === info.dev && path.ino === info.ino) return { ok: true, handle }
+  } catch { /* 不回传宿主路径 */ }
+  await handle?.close().catch(() => {})
+  return { ok: false, detail: 'file-unavailable' }
+}
 
 export const ROUTES = Object.freeze({
   health: '/health',
@@ -18,7 +34,7 @@ export const ROUTES = Object.freeze({
   runRestart: '/runs/:runId/restart',
   runAbandon: '/runs/:runId/abandon',
   runLog: '/runs/:runId/log',
-  onceRaw: '/runs/:runId/raw',
+  runRaw: '/runs/:runId/raw',
   runDisplay: '/runs/:runId/display',
   events: '/events',
   runSearch: '/runs/:runId/search',
@@ -161,10 +177,10 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
     return { workspace, ...service.withAgentTasks(workspace, [], []) }
   }
 
-  // 临时日志只供所属工作区使用。EventSource 无法设置自定义请求头，改从查询参数传递工作区标识。
+  // 临时与归档日志只供所属工作区使用。EventSource 无法设置自定义请求头，改从查询参数传递工作区标识。
   async function checkOnceAccess(service, runId, req, res, url = null) {
     const record = service.recordOf?.(runId)
-    if (record?.ephemeral !== true) return true
+    if (!record?.ephemeral && !record?.archived) return true
     const resolved = await workspaceOf(req, url?.searchParams.get('workspaceId') ?? header(req, WORKSPACE_HEADER))
     if (resolved.ok && resolved.workspace === record.workspace) return true
     sendJson(res, 200, { ok: false, code: 'workspace/unavailable', reason: 'workspace-mismatch' })
@@ -466,7 +482,7 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
           runs,
           writable: writable !== false,
           // 对账提示与未归属任务:详情区第 5 项要显示「命令已被修改」「任务类型被改回」
-          // 「任务已重建」「未归属任务」这几句(只给面板,Agent scan 仍按 L860)
+          // 任务缺失与未归属任务提示只给面板。
           notes: loaded.notes ?? [],
           unownedTasks: loaded.unownedTasks ?? [],
         })
@@ -864,7 +880,7 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
       },
     },
     {
-      // 改名的独立入口:编辑器里改名随保存走,这条只给「互换名称」这类成对动作之外的调用方
+      // 独立改名入口；编辑器里的改名随保存提交。
       method: 'PATCH',
       path: ROUTES.configs,
       handle: async (req, res) => {
@@ -1021,16 +1037,20 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
     },
     {
       method: 'GET',
-      path: ROUTES.onceRaw,
+      path: ROUTES.runRaw,
       handle: async (req, res, { runId, url }) => {
         const service = await getService()
-        if (!await checkOnceAccess(service, runId, req, res, url)) return
+        const resolved = await workspaceOf(req, url.searchParams.get('workspaceId') ?? header(req, WORKSPACE_HEADER))
         const record = service.recordOf(runId)
-        if (!record?.ephemeral) return sendJson(res, 404, { ok: false, code: 'run/not-found' })
-        const opened = await record.openReader()
+        if (!record) return sendJson(res, 404, { ok: false, code: 'run/not-found' })
+        if (!resolved.ok || resolved.workspace !== record.workspace) return sendJson(res, 403, { ok: false, code: 'workspace/unavailable', reason: 'workspace-mismatch' })
+        if (!record.ephemeral && !record.cleared) return sendJson(res, 409, { ok: false, code: 'log/unreadable', reason: 'not-cleared' })
+        const opened = record.ephemeral || record.archived ? await record.openReader() : await openStoredLog(service, record)
         if (!opened.ok) return sendJson(res, 404, { ok: false, code: 'log/unreadable', reason: opened.detail })
         try {
           const { size } = await opened.handle.stat()
+          const current = service.recordOf(runId)
+          if (!current || current.runSeq !== record.runSeq) return sendJson(res, 409, { ok: false, code: 'log/invalid-cursor' })
           res.writeHead(200, {
             'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff',
             'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; sandbox",
@@ -1178,6 +1198,8 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
       method: 'POST',
       path: ROUTES.runAbandon,
       handle: async (req, res, { runId }) => {
+        const body = await readBody(req)
+        if (body?.confirm !== true) return sendJson(res, 200, { ok: false, code: 'run/abandon-rejected', reason: 'confirm-required', runId })
         const service = await getService()
         const result = await service.abandon(runId)
         sendJson(res, 200, { ...result, runId })

@@ -114,7 +114,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     // 旧代写端:文件被换掉之后旧句柄写进的是没人读的旧 inode,这段字节不属于当前代,
     // 推进当前窗口会把新代的写入位置顶到前面去
     if (writer?.stale?.() === true) return
-    onOutput?.(runId, { byteStart: result.byteStart, byteEnd: result.byteEnd, buffer: bytes, text: decodeBytes(bytes) })
+    onOutput?.(runId, { byteStart: result.byteStart, byteEnd: result.byteEnd, buffer: bytes, text: decodeBytes(bytes), identity: writer.identity() })
   }
 
   // 准备阶段的输出追加进日志。没有 writer 时先开一个。
@@ -411,7 +411,8 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     } catch (error) {
       return { ok: false, reason: 'signal-failed', detail: String(error?.message ?? error) }
     }
-    if (handle.exited || !handles.has(runId)) return { ok: true }
+    // 发信回执可能晚于命令退出。此时句柄已从索引移除，但仍须等原退出回调核实承载。
+    if (!handle.finishing && (handle.exited || handleOf(runId) !== handle)) return { ok: true }
     const timing = validTiming(timings(handle.targetType))
     return new Promise((resolve) => {
       let settled = false
@@ -424,9 +425,12 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
       }
       const timer = setTimeout(() => settle({ ok: false, reason: 'force-timeout' }), timing.forceMs)
       timer.unref?.()
-      // 多个调用可能同时等同一个进程退出:用集合,别让后来的覆盖掉先来的
-      handle.exitWaiters.add(settle)
-      if (handle.exited || !handles.has(runId)) settle({ ok: true })
+      if (handle.finishing) {
+        handle.finishing.then(() => settle({ ok: true }), () => settle({ ok: false, reason: 'signal-failed' }))
+      } else {
+        // 多个调用可能同时等同一个进程退出:用集合,别让后来的覆盖掉先来的
+        handle.exitWaiters.add(settle)
+      }
     })
   }
 

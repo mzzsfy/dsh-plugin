@@ -17,7 +17,6 @@ const markers = [
   'composer.json', 'Gemfile', 'mix.exs', 'build.sbt', 'pubspec.yaml', 'Package.swift',
 ]
 const generatedDir = /^(?:coverage|target|dist|build|out|tmp|logs)$/i
-const sensitive = /^(?:credentials?|secrets?|passwords?|id_(?:rsa|dsa|ecdsa|ed25519)|service[-_]?account|client[-_]?secret|access[-_]?token|private[-_]?key)(?:[._-].*)?$|\.(?:crt|der|kdbx|ppk)$/i
 const generated = /\.(?:exe|dll|so|dylib|class|jar|o|obj|log|pyc|pyo)$/i
 const fail = message => { throw new Error(message) }
 const off = () => ({ policy: 'off', command: '', watch: [] })
@@ -27,7 +26,6 @@ function checked(path) {
   projectPaths([path])
   const parts = path.split('/')
   if (parts.length > MAX_DEPTH) fail('项目路径深度超过上限，请缩小范围。')
-  if (parts.some(name => sensitive.test(name))) fail('项目路径含有凭据或密钥。')
   return path
 }
 
@@ -152,7 +150,7 @@ async function candidates(base, root, project, exclude) {
           nested = true
           break
         }
-        if (item.name.startsWith('.') || item.isSymbolicLink() || sensitive.test(item.name)) continue
+        if (item.name.startsWith('.') || item.isSymbolicLink()) continue
         if (item.isDirectory() ? generatedDir.test(item.name) : generated.test(item.name)) continue
         const path = posix.join(dir, item.name)
         const rel = posix.relative(root, path)

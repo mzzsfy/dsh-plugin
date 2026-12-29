@@ -20,7 +20,7 @@ export function onceTaskLabelOf({ command, args }) {
     : `${text.slice(0, ONCE_TASK_LABEL_LIMIT - 1)}…`
 }
 
-export function createOnceTaskStore({ files, frames, onRemove, logger }) {
+export function createOnceTaskStore({ files, frames, events, onRemove, logger }) {
   const tasks = new Map()
   let sequence = 0
 
@@ -46,6 +46,10 @@ export function createOnceTaskStore({ files, frames, onRemove, logger }) {
       targetId: null, group: AI_ONCE_GROUP, order: ++sequence, hidden: false, hooks: [],
       runnable: false, reason: 'once-only', ephemeral: true,
     }
+    const changed = () => {
+      frames.state(record)
+      events?.emit('record-changed', runId)
+    }
     return {
       runId,
       start() {
@@ -53,12 +57,12 @@ export function createOnceTaskStore({ files, frames, onRemove, logger }) {
         tasks.set(runId, { config, record, removeFile })
         frames.clearPoint(runId, record.runSeq, file)
         frames.cursorOf(runId).setIdentity(identity)
-        frames.state(record)
+        changed()
       },
       transition(state) {
         if (!tasks.has(runId)) return
         record.state = state
-        frames.state(record)
+        changed()
       },
       async write(buffer) {
         if (!tasks.has(runId)) return
@@ -75,7 +79,10 @@ export function createOnceTaskStore({ files, frames, onRemove, logger }) {
             frames.recovery(record, { holeStartByte, holeEndByte, droppedBytesNow: holeEndByte - holeStartByte })
           } else if (changed) frames.state(record)
         }
-        if (written.ok) frames.output(runId, record.runSeq, { startByte: written.byteStart, endByte: written.byteEnd, buffer })
+        if (written.ok) {
+          frames.output(runId, record.runSeq, { startByte: written.byteStart, endByte: written.byteEnd, buffer, identity })
+          events?.emit('output', runId, { byteStart: written.byteStart, buffer, runSeq: record.runSeq, main: true })
+        }
       },
       async finish(result) {
         await writer.close()
@@ -94,7 +101,7 @@ export function createOnceTaskStore({ files, frames, onRemove, logger }) {
             logger?.warn?.(`临时日志清理失败，保留任务供重试: ${error.message}`)
           }
         }
-        frames.state(record)
+        changed()
       },
     }
   }

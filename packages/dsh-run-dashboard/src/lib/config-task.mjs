@@ -12,6 +12,7 @@
 //     · 与 A 面不同:options 一律写出(即使是 {});args 文件里原来有就写、没有就省略
 
 import { createHash } from 'node:crypto'
+import { orderedTaskSemantics } from '../editor-util.js'
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
 const trimmed = (value) => (typeof value === 'string' ? value.trim() : '')
@@ -135,6 +136,7 @@ export function flatConfigOf(disk) {
   flat.order = Number.isInteger(disk?.order) ? disk.order : disk?.order
   if (disk?.hidden === true) flat.hidden = true
   if (Array.isArray(disk?.hooks)) flat.hooks = structuredClone(disk.hooks)
+  if (disk?.readiness != null) flat.readiness = { ...disk.readiness }
   const sdkMeta = sdkMetaOf(disk)
   if (sdkMeta !== null) {
     flat.sdkProfileId = sdkMeta.sdkProfileId
@@ -165,6 +167,7 @@ export function configOfFlat(flat) {
   if (flat?.order !== undefined && flat?.order !== null) config.order = flat.order
   if (flat?.hidden === true) config.hidden = true
   if (Array.isArray(flat?.hooks)) config.hooks = structuredClone(flat.hooks)
+  if (flat?.readiness != null) config.readiness = { ...flat.readiness }
   const sdkMeta = sdkMetaOf(flat)
   if (sdkMeta !== null) {
     config.sdkProfileId = sdkMeta.sdkProfileId
@@ -173,7 +176,7 @@ export function configOfFlat(flat) {
   }
   // 字段顺序固定,便于人读与 diff
   const ordered = { configId: config.configId, label: config.label, task: config.task }
-  for (const key of ['targetId', 'sdkId', 'group', 'order', 'hidden', 'hooks', 'sdkProfileId', 'sdkValues']) {
+  for (const key of ['targetId', 'sdkId', 'group', 'order', 'hidden', 'hooks', 'readiness', 'sdkProfileId', 'sdkValues']) {
     if (key in config) ordered[key] = config[key]
   }
   // 未声明的配置字段排在声明字段之后(第 3 节 L189:不认识不等于可以删)
@@ -248,39 +251,6 @@ const sortedEntries = (value) => {
     .map((key) => [key, String(value[key])])
 }
 
-// 一条任务在语义上的样子:含 label(任务文件指纹要它),不含 type 与其它未声明字段之外的噪声
-export const taskSemantics = (task) => {
-  if (!isPlainObject(task)) return null
-  const options = isPlainObject(task.options) ? task.options : {}
-  return {
-    label: typeof task.label === 'string' ? task.label : null,
-    command: typeof task.command === 'string' ? task.command : null,
-    args: Array.isArray(task.args) ? task.args.map((item) => String(item)) : null,
-    cwd: typeof options.cwd === 'string' && options.cwd !== '' ? options.cwd : null,
-    env: sortedEntries(options.env),
-    // 本文未声明的字段(problemMatcher/presentation/任务级 group/options.shell/isBackground…)
-    // 原样计入:它们是用户给 VS Code 的,改了就是外部改动
-    extra: extraFieldsOf(task),
-  }
-}
-
-// 未声明字段:任务对象里除五个声明字段之外的一切,按键序排好
-function extraFieldsOf(task) {
-  if (!isPlainObject(task)) return []
-  const declared = new Set(['label', 'type', 'command', 'args', 'options'])
-  const out = []
-  for (const key of Object.keys(task).sort()) {
-    if (declared.has(key)) continue
-    out.push([key, JSON.stringify(task[key])])
-  }
-  const options = isPlainObject(task.options) ? task.options : {}
-  for (const key of Object.keys(options).sort()) {
-    if (key === 'cwd' || key === 'env') continue
-    out.push([`options.${key}`, JSON.stringify(options[key])])
-  }
-  return out
-}
-
 // digest 的输入域(第 3 节 L126):command、args、options.cwd、options.env 四项
 export const digestInputOf = (task) => {
   const options = isPlainObject(task?.options) ? task.options : {}
@@ -310,15 +280,7 @@ export const digestOfConfig = (config) => digestOfTask(taskOfConfig(config))
 
 const hashOf = (value) => createHash('sha256').update(JSON.stringify(value), 'utf8').digest('hex')
 
-// tasks.json 的语义指纹:忽略的只有「任务数组书写顺序」与「env 键序」。
-// 名字计入——改名是外部更改;args 顺序、未声明字段都计入。
-export const taskFileFingerprintOf = (tasks) =>
-  hashOf(
-    (tasks ?? [])
-      .map((task) => JSON.stringify(taskSemantics(task)))
-      .filter((text) => text !== 'null')
-      .sort(),
-  )
+export const taskFileFingerprintOf = tasks => hashOf(orderedTaskSemantics(tasks))
 
 // 补充文件 configs 与 groups 的语义指纹:排除事务记录。
 // 每条 config 的全部子字段都计入,包括 task 副本里的 taskLabel 与 SDK 元数据。
@@ -348,6 +310,7 @@ export const configSemantics = (config) => {
     order: flat?.order ?? null,
     hidden: flat?.hidden === true,
     hooks: Array.isArray(flat?.hooks) ? flat.hooks.map((item) => (isPlainObject(item) ? { ...item } : item)) : null,
+    ...(flat?.readiness != null ? { readiness: sortedEntries(flat.readiness) } : {}),
     sdkProfileId: sdkMeta === null ? null : sdkMeta.sdkProfileId,
     sdkValues: sdkValuesSemanticsOf(sdkMeta === null ? {} : sdkMeta.sdkValues),
   }
@@ -410,25 +373,3 @@ export const semanticKeyOfTask = (task) => {
 
 // 名字比较口径与副本名同:去首尾空白、不区分大小写、全半角不折叠(第 3 节 L124)
 export const normalizeName = (name) => (typeof name === 'string' ? name.trim().toLowerCase() : '')
-
-// taskLabel 写盘前校验的判据顺序(第 3 节 L191):先按名字,名字找不到才按 digest。
-// 只有第一种(按名字找到且 digest 相符)放行写盘;第二种只用于把候选文件里的 taskLabel
-// 改成那个任务现在的名字,并在「恰好一条、且没被别的配置指名」时才成立。
-export function resolveTaskLabel({ taskLabel, digest, tasks, ownedLabels, digestOf = digestOfTask }) {
-  const list = Array.isArray(tasks) ? tasks : []
-  // 同一名字多条时只看书写顺序最靠前的那一条
-  const named = list.find((task) => typeof task?.label === 'string' && task.label.trim() === trimmed(taskLabel)) ?? null
-  if (named !== null) {
-    if (digestOf(named) === digest) return { ok: true, taskLabel: named.label, by: 'name' }
-    return { ok: false, reason: 'taskLabel-mismatch', by: 'name' }
-  }
-  const owned = new Set([...(ownedLabels ?? [])].map((item) => trimmed(item)).filter((item) => item !== trimmed(taskLabel)))
-  const candidates = list.filter((task) => {
-    if (typeof task?.label !== 'string' || task.label.trim() === '') return false
-    if (digestOf(task) !== digest) return false
-    if (owned.has(task.label.trim())) return false
-    return true
-  })
-  if (candidates.length !== 1) return { ok: false, reason: 'taskLabel-mismatch', by: 'digest' }
-  return { ok: true, taskLabel: candidates[0].label, by: 'digest' }
-}

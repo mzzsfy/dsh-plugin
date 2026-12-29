@@ -135,13 +135,13 @@ test('断线恢复:重拉响应的四种走向,代次变了走代次切换,文�
   )
   // 外部截短:文件长度小于锚点行行首字节
   assert.equal(
-    tests.retryOutcomeOf({ page: page({ lines: [], fileBytes: 1 }), anchor, progress: '重拉中' }).step,
+    tests.retryOutcomeOf({ page: page({ lines: [], totalBytes: 1 }), anchor, progress: '重拉中' }).step,
     'truncated',
   )
   // 外部重写:同代、锚点行号还在,但行首字节对不上
   assert.equal(
     tests.retryOutcomeOf({
-      page: page({ lines: [row(8, 'rewritten\n', 4000)], fileBytes: 5000 }),
+      page: page({ lines: [row(8, 'rewritten\n', 4000)], totalBytes: 5000 }),
       anchor,
       progress: '重拉中',
     }).step,
@@ -150,7 +150,7 @@ test('断线恢复:重拉响应的四种走向,代次变了走代次切换,文�
   // 同代、行数够但锚点行号那一行已经不在结果里(被更晚的内容挤出末尾一百行,文件也变长了)
   assert.equal(
     tests.retryOutcomeOf({
-      page: page({ lines: [row(20, 'moved\n', 5000)], fileBytes: 6000 }),
+      page: page({ lines: [row(20, 'moved\n', 5000)], totalBytes: 6000 }),
       anchor,
       progress: '重拉中',
     }).step,

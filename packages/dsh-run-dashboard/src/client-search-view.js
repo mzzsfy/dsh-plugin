@@ -282,6 +282,22 @@ export function createSearchState(initial = {}) {
       return settle()
     },
 
+    // 深搜列是剥离 ANSI 后的码点序号；浅搜高亮是原文 UTF-16 下标。
+    locate({ lines, item, query }) {
+      const text = lines.find(row => row.line === item.line)?.text
+      if (!text) return false
+      const offset = stripAnsiWithMap(text).toRawAt[item.column - 1]
+      const next = computeHits({ lines, pattern: query.pattern, options: query.options, anchor: { line: item.line, offset } })
+      if (!next.hit || next.hit.line !== item.line || next.hit.offset !== offset) return false
+      view = { lines, clearedView: false }
+      pattern = query.pattern
+      options = optionsOf(query.options)
+      anchor = { line: item.line, offset }
+      seq += 1
+      settle()
+      return true
+    },
+
     // 把第 7 项设到某一处(1 起);0 表示「有命中但没有当前命中」
     setIndex(next) {
       const total = state.hits.length
@@ -554,7 +570,7 @@ const optionsTextOf = (options) => {
 export function createDeepSearchModal({ h, hooks }) {
   const { useState, useEffect, useRef } = hooks
 
-  function DeepSearchModal({ runId, pattern = '', options = DEFAULT_OPTIONS, fetchJson, onClose }) {
+  function DeepSearchModal({ runId, pattern = '', options = DEFAULT_OPTIONS, fetchJson, onClose, onLocate }) {
     const clientRef = useRef(null)
     if (clientRef.current === null) clientRef.current = createDeepSearchClient(fetchJson)
     const snapshotRef = useRef(null)
@@ -727,6 +743,11 @@ export function createDeepSearchModal({ h, hooks }) {
     const dirty = query !== frozenRef.current.pattern || Object.keys(flags).some(key => flags[key] !== !!frozenRef.current.options[key])
     const controls = h('div', { key: 'controls', className: 'rd-deep__controls' },
       h('input', { type: 'search', value: query, placeholder: '搜索当前运行保留的日志', 'aria-label': '高级搜索关键词', 'data-deep': 'query',
+        onKeyDown: event => {
+          if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.keyCode === 229 || event.repeat) return
+          event.preventDefault()
+          if (runId && query.trim()) rescan()
+        },
         onChange: e => setQuery(e.target.value) }),
       h('button', { type: 'button', className: 'rd-button', disabled: !runId || !query.trim(), 'data-deep': 'rescan', onClick: rescan }, dirty || view.view === 'idle' ? '搜索' : '重新搜索'),
       h('div', { className: 'rd-deep__flags' }, ...[['caseSensitive', '区分大小写'], ['wholeWord', '全词'], ['regex', '正则']].map(([key, label]) =>
@@ -735,6 +756,16 @@ export function createDeepSearchModal({ h, hooks }) {
 
     return h('div', { ref: rootRef, className: 'rd-deep-root', tabIndex: -1, onKeyDown: undefined }, renderDeep(h, {
       controls,
+      locate: onLocate && (item => {
+        const context = view.context
+        const cuts = new Map(context.truncated?.map(cut => [cut.lineIndex, cut]))
+        const lines = context.lines.map((text, index) => ({ line: item.line - context.matchLine + index, text, truncated: cuts.get(index) }))
+        if (!onLocate({ item, lines, query: frozenRef.current, runSeq: context.runSeq })) {
+          setView(staleOf('命中位置已失效或被截短，请重新搜索或查看原始日志', true))
+          return
+        }
+        close()
+      }),
       back: () => {
         ticketRef.current++
         setView(previous => ({ ...previous, context: undefined, contextFor: undefined }))
@@ -814,6 +845,7 @@ const itemOf = (h, item, onItem) =>
     'data-index': String(item.index),
     onClick: () => onItem?.(item),
   }, [
+    h('span', { key: 'position', className: 'rd-muted' }, `行 ${item.line} · 列 ${item.column}`),
     h('span', { key: 'summary', className: 'rd-deep__summary' }, item.summary),
     item.inTruncatedTail === true ? h('span', { key: 'tail', className: 'rd-warn', 'data-deep': 'tail' }, '需打开原始文件') : null,
   ])
@@ -839,7 +871,7 @@ function contextOf(h, context) {
 }
 
 // 结果区。四种形态互斥,一次只画一种
-function renderDeep(h, { view, page, frozen, controls, back, close, goPage, onItem, closeButtonRef = null }) {
+function renderDeep(h, { view, page, frozen, controls, locate, back, close, goPage, onItem, closeButtonRef = null }) {
   const shell = ([head, ...body]) => h('div', { className: 'rd-deep', role: 'dialog', 'aria-modal': 'true', 'aria-label': '深度搜索', 'data-deep': 'modal' }, head, controls, ...body)
   if (view.view === 'idle') return shell([headOf(h, view, frozen, close, [], closeButtonRef), h('div', { className: 'rd-empty' }, '输入关键词后按回车或点击搜索')])
   if (view.view === DEEP_VIEW.searching) {
@@ -873,11 +905,15 @@ function renderDeep(h, { view, page, frozen, controls, back, close, goPage, onIt
       ]
     : [h('div', { key: `list-${page}`, className: 'rd-deep__list' }, items.map((item) => itemOf(h, item, onItem)))]
   const index = view.context?.matchIndex
+  const active = items.find(item => item.index === index)
   const limit = result.totalMatches ?? result.truncatedAt ?? SEARCH_TRUNCATED_AT
   const context = view.context === undefined ? [] : [
     h('div', { key: 'steps', className: 'rd-deep__pager' },
       h('button', { type: 'button', className: 'rd-button', 'data-deep': 'prev-hit', disabled: index <= 1, onClick: () => onItem({ index: index - 1 }) }, '上一处'),
       h('button', { type: 'button', className: 'rd-button', 'data-deep': 'next-hit', disabled: index >= limit, onClick: () => onItem({ index: index + 1 }) }, '下一处'),
+      locate && active ? h('button', { type: 'button', className: 'rd-button', 'data-deep': 'locate',
+        disabled: active.inTruncatedTail, title: active.inTruncatedTail ? '命中位于截短部分，请查看原始日志' : '在日志区定位这处命中',
+        onClick: () => locate(active) }, '定位原文') : null,
       h('button', { type: 'button', className: 'rd-button', 'data-deep': 'back', onClick: back }, '返回列表')),
     ...contextOf(h, view.context),
   ]

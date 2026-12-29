@@ -33,6 +33,12 @@ import { configConflict, readRuns, writeRuns } from './runs-store.mjs'
 // 生成 runId:UUID v4,与 configId 无关
 export const newRunId = () => randomUUID()
 
+// 同一编号、工作区与配置由 mergeDisk 核验。日志轮换不改变启动身份。
+function sameLocalExit(record, disk) {
+  return record.state === 'stop-unconfirmed-live' && disk?.localExitConfirmed === true &&
+    disk.startedAt === record.startedAt && !disk.containerLogType && !record.containerLogType
+}
+
 // 校正的「变了没有」按落盘字段判:两份记录先各自规整到落盘形态(RECORD_FIELDS 封闭,
 // 内存里的 readyAt 等非落盘字段不参与),再逐字段比对。字段数不同视为不同,缺失按 undefined 处理
 function diskEqual(a, b) {
@@ -91,7 +97,10 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
       }
       rows.set(row.runId, row)
     }
-    for (const [id, row] of records) rows.set(id, row)
+    for (const [id, row] of records) {
+      // 原宿主可能在上次读取后才确认退出；普通落盘不能用旧内存快照抹掉回执。
+      rows.set(id, sameLocalExit(row, rows.get(id)) ? { ...row, localExitConfirmed: true } : row)
+    }
     return configConflict(rows.values()) ?? { ok: true, rows }
   }
 
@@ -215,11 +224,8 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
       if (row.workspace !== workspace) return { ok: false, code: 'workspace/unavailable', reason: 'workspace-mismatch' }
       // 已损坏的整库只有先校验目标归属、再走原校正流程才能恢复写入。
       if (corrupted) return { ok: true, record: row, needsReload: true }
-      if (records.has(row.runId)) {
-        const receipt = disk.records.find(item => item.runId === row.runId && item.localExitConfirmed)
-        const sameLaunch = receipt && receipt.startedAt === row.startedAt && !receipt.containerLogType && !row.containerLogType
-        return { ok: true, record: row, localExitConfirmed: !!sameLaunch }
-      }
+      const current = records.get(row.runId)
+      if (current) return { ok: true, record: current, localExitConfirmed: row.localExitConfirmed === true }
       if (isRemovedByHostInterrupt(row.state)) return { ok: true, record: null }
       const record = isInterruptible(row.state) ? applyHostInterrupt(row) : row
       this.replace(record)

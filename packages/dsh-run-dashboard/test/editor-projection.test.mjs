@@ -508,7 +508,7 @@ test('编辑器：复制后切到副本并改名，正常保存不会把自己�
   })
 })
 
-test('编辑器：复制事务认领已改名任务后，回执与真实提交一致，副本仍可保存', async () => {
+test('编辑器：复制事务不认领其他同内容任务，回执与真实提交一致，副本仍可保存', async () => {
   await withHttp(async ({ call: request, workspace }) => {
     await openSavedConfig(request)
     const dir = join(workspace, '.vscode')
@@ -522,7 +522,7 @@ test('编辑器：复制事务认领已改名任务后，回执与真实提交�
     const copied = await submitDuplicate({ request, state, configId: state.selectedId })
     assert.equal(copied.ok, true, JSON.stringify(copied.result))
     const committed = await readLedger(workspace)
-    assert.equal(committed.configs[0].task.taskLabel, 'other')
+    assert.equal(committed.configs[0].task.taskLabel, 'old')
     const selected = switchDraft(afterDuplicate(state, copied.result), copied.result.configId)
     const renamed = editDraft(selected, selected.selectedId, { label: 'copy' })
     const saved = await submitSave({ request, state: renamed, action: SAVE_ACTION.UPDATE })

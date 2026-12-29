@@ -672,7 +672,11 @@ test('向上翻页:D-451 窗口起点行不是第 1 行且被截短时 atEnd 为
   await withFile(`first\n${huge}\nlast\n`, async (file) => {
     const at = await atOf(file)
     const windowStart = 'first\n'.length
-    const page = await readBefore(file, { beforeLine: 4, limitLines: 200, at, windowStart, windowLine: 2 })
+    const near = await readBefore(file, { beforeLine: 4, limitLines: 200, at, windowStart, windowLine: 2 })
+    assert.equal(near.firstLine, 3)
+    assert.equal(near.lines[0].text, 'last')
+    assert.equal(near.atEnd, false)
+    const page = await readBefore(file, { beforeLine: near.firstLine, limitLines: 200, at, windowStart, windowLine: 2 })
     assert.equal(page.lines.length, 1)
     assert.equal(page.lines[0].line, 2)
     assert.equal(page.truncated.length, 1)
@@ -697,13 +701,14 @@ test('向上翻页:窗口里还有放不下的行时 atEnd 为假,继续发', as
   })
 })
 
-test('向上翻页:分档 2 有行被截短时 atEnd 为假,没放下的行留到下一页', async () => {
-  // 窗口内剩余行里最老的一行超长:这一页被截短,窗口里还有放不下的行
+test('向上翻页:最老的行超预算时先返回整批短行,没放下的行留到下一页', async () => {
   const huge = 'q'.repeat(PAGE_BYTE_BUDGET + 10)
   const content = `${huge}\nline2\nline3\n`
   await withFile(content, async (file) => {
     const at = await atOf(file)
     const page = await readBefore(file, { beforeLine: 4, limitLines: 3, at, windowStart: 0, windowLine: 1 })
-    assert.equal(page.truncated.length >= 1 || page.lines.length >= 1, true)
+    assert.deepEqual(page.lines.map(row => row.line), [2, 3])
+    assert.equal(page.atEnd, false)
+    assert.equal(page.truncated.length, 0)
   })
 })

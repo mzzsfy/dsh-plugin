@@ -1,4 +1,4 @@
-// ACC-STORE-34: 锁内重读时新出现的未归属任务照常参与本次认领;候选文件的用户任务取自锁内新读的磁盘;
+// ACC-STORE-34: 候选文件的用户任务取自锁内新读的磁盘;
 // DSH 任务被改或补充文件被改才算冲突。
 
 import { test } from 'node:test'
@@ -45,7 +45,7 @@ test('ACC-STORE-34 冲突口径:用户新增/改自己的任务不算冲突;DSH 
   assert.equal(d3.ledgerChanged, true)
 })
 
-test('ACC-STORE-34 锁内重读时新出现的未归属任务照常参与本次认领', async (t) => {
+test('ACC-STORE-34 锁内重读时不认领新出现的同内容任务', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-store34-'))
   const workspace = join(dir, 'ws')
   await mkdir(join(workspace, '.vscode'), { recursive: true })
@@ -62,15 +62,14 @@ test('ACC-STORE-34 锁内重读时新出现的未归属任务照常参与本次�
   assert.equal(opened.ok, true, JSON.stringify(opened))
   assert.ok(Array.isArray(opened.base?.tasks), 'base.tasks 是锁内新读的磁盘任务')
   assert.equal(opened.base.tasks.some((item) => item.label === 'A'), true, '包含 DSH 任务')
-  // 之后磁盘上出现一个新未归属任务(用户改名/复制产生的候选):锁内重读参与认领
+  // 原名消失，新名字即便内容完全一致也独立于原配置
   await writeFile(join(workspace, '.vscode', 'tasks.json'), `${JSON.stringify({ version: '2.0.0', tasks: [
     { label: 'Renamed', type: 'process', command: 'echo', args: ['a'] },
     task('用户任务', 'ls'),
   ] }, null, 2)}\n`, 'utf8')
   const recheck = await editor.recheck({ base: opened.base ?? null })
   assert.equal(recheck.ok, true, JSON.stringify(recheck))
-  assert.ok(Array.isArray(recheck.unownedTasks))
-  // 对账结果应认领改名的新任务(label 同步为新名)
+  assert.deepEqual(recheck.unownedTasks, ['Renamed', '用户任务'])
   const reconciled = recheck.reconciled.find((config) => config.configId === 'c-a')
-  assert.equal(reconciled.label, 'Renamed', `锁内重读认领新名:${reconciled.label}`)
+  assert.equal(reconciled.label, 'A')
 })

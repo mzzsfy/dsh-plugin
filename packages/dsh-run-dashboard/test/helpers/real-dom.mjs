@@ -75,7 +75,8 @@ export const tick = () => new Promise((done) => setImmediate(done))
 const ioTick = () => new Promise((done) => setTimeout(done, 0))
 // 在途线程池 IO 的句柄类型:完成后从活动资源里消失。PipeWrap/TTYWrap/Server 等常驻句柄不在此列,
 // 否则等不到归零
-const THREADPOOL_RESOURCE_PREFIXES = ['FSReq', 'GetAddrInfoReq', 'GetNameInfoReq', 'DNSChannel']
+// readFile 最后一段异步关闭在 Node 上显示为 CloseReq，仍属于未完成的读取。
+const THREADPOOL_RESOURCE_PREFIXES = ['FSReq', 'CloseReq', 'GetAddrInfoReq', 'GetNameInfoReq', 'DNSChannel']
 // 在途 IO 的等待上限:完成时机随负载浮动,上限只防夹具挂死,不是正常路径
 const MAX_IO_WAIT_ROUNDS = 1_000
 const WAIT_TIMEOUT_MS = 5 * 1000

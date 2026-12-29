@@ -11,7 +11,9 @@
 // 锁是**进程内**的:多个宿主进程各持自己的一把,不承诺跨进程互斥(第 13 节已知边界)。
 // 跨进程的兜底是「两份全局文件与两个工作区文件都原子替换」+ scan 的双指纹。
 
+import { createHash } from 'node:crypto'
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { isDeepStrictEqual } from 'node:util'
 import { resolveProfileRun } from '../model/sdk-profile.js'
 import { join, resolve } from 'node:path'
 
@@ -29,7 +31,7 @@ import {
   writeSupplement,
   writeFailReasonOf,
 } from './ledger.mjs'
-import { labelCollision, NOTE, reconcile, taskFieldConflictConfigIdsOf } from './reconcile.mjs'
+import { labelCollision, reconcile, taskFieldConflictConfigIdsOf, taskOwnershipConflict } from './reconcile.mjs'
 import { resolveConfigTarget } from './targets.mjs'
 import { sdkToolsAvailable } from './sdk-runtime.mjs'
 import { TASKS_FILE, VSCODE_DIR, parseTasksText } from './jsonc.mjs'
@@ -102,16 +104,12 @@ async function readTasksFile(workspace) {
   return { ok: true, missing: false, text, tasks: Array.isArray(parsed.value.tasks) ? parsed.value.tasks : [] }
 }
 
-// 未被任何运行配置认领的任务标签:对账给出的 unattributed 是任务对象本身,按对象身份判定。
-// tasks.json 里非 process 类型(用户自己写的任务)从未被认领,按书写顺序算进来;不去重
-function unclaimedLabelsOf(tasks, reconciled) {
-  const unowned = new Set(reconciled.unattributed ?? [])
-  return tasks
-    .filter((task) => typeof task?.label === 'string')
-    .filter((task) => task.type !== DSH_TYPE || unowned.has(task))
-    .map((task) => task.label)
+// 直接沿用逐条认领结果，保留同名任务及原顺序。
+function unclaimedLabelsOf(reconciled) {
+  return reconciled.taskList
+    .filter(entry => !entry.claimed && typeof entry.task?.label === 'string')
+    .map(entry => entry.task.label)
 }
-const DSH_TYPE = 'process'
 
 // ---------- 一次完整读取(锁内用) ----------
 
@@ -161,39 +159,37 @@ function partialSnapshotOf({ workspace, supplement, tasks }) {
     revision: supplement.ok === true ? (supplement.revision ?? null) : null,
     tasksOk,
     tasksLabels: tasksOk ? tasks.tasks.map((task) => task?.label).filter((label) => typeof label === 'string') : [],
-    unownedTasks: reconciled === null ? [] : unclaimedLabelsOf(tasks.tasks, reconciled),
+    unownedTasks: reconciled === null ? [] : unclaimedLabelsOf(reconciled),
   }
 }
 
 // 第 3 节「读取时分两步」第一步:两个指纹都等于 txn 里的值 → 两个文件都没被外部动过,
 // 直接采用。txn 缺失、任一指纹为空或不等都进对账。
+function projectionState(ledger, tasks) {
+  const seq = ledger?.txn?.seq ?? null
+  const tasksDigest = taskFileFingerprintOf(tasks)
+  const configsDigest = configsFingerprintOf(ledger)
+  const committed = tasksDigest === ledger?.txn?.tasksDigest && configsDigest === ledger?.txn?.configsDigest
+  if (committed || seq === null) return { committed, agentRevision: seq }
+  // 外部编辑不会推进账本序号。用序号与当前双指纹生成可复查的非负安全整数，不写回账本。
+  const digest = createHash('sha256').update(JSON.stringify([seq, tasksDigest, configsDigest])).digest('hex')
+  const bitsPerDigit = 4
+  const marker = 2 ** 52
+  const agentRevision = marker + Number.parseInt(digest.slice(0, 52 / bitsPerDigit), 16)
+  return { committed, agentRevision }
+}
+
 export function digestsMatch({ ledger, tasks }) {
-  const txn = ledger?.txn ?? null
-  if (txn === null || typeof txn !== 'object') return false
-  if (typeof txn.tasksDigest !== 'string' || typeof txn.configsDigest !== 'string') return false
-  const taskList = Array.isArray(tasks) ? tasks : []
-  return taskFileFingerprintOf(taskList) === txn.tasksDigest
-    && configsFingerprintOf({ configs: ledger?.configs ?? [], groups: ledger?.groups ?? [] }) === txn.configsDigest
+  return projectionState(ledger, tasks).committed
 }
 
 // 快照:平铺配置(对账后)、分组、未归属任务、revision。
 // 对外只给面板与 Agent 要的字段,内部行字段(extra/额外副本)不出这个函数
 export function snapshotOf({ workspace, supplement, tasks, settings, notes }) {
   const diskLedger = supplement.ledger ?? emptyLedger()
-  const reconciled = digestsMatch({ ledger: diskLedger, tasks: tasks.tasks })
-    ? committedProjection(diskLedger.configs, tasks.tasks)
-    : reconcile({ configs: diskLedger.configs, tasks: tasks.tasks })
-  // 已确认的同名外部编辑与双向换名是本次事务的起点，不是旧副本错指。
-  // 账本单边改名仍需随投影提交，不能在只写账本的事务里提前改掉定位键。
-  const adopted = new Set(reconciled.notes.flatMap(note => {
-    if (note.type === NOTE.SWAPPED) return note.configIds
-    if (note.type === NOTE.COMMAND_CHANGED || note.type === NOTE.RENAMED) return [note.configId]
-    return []
-  }))
-  const ledger = !adopted.size ? diskLedger : { ...diskLedger, configs: diskLedger.configs.map((row, index) => {
-    if (adopted.has(row.configId) && taskLabelOf(row) === row.label) return reconciled.configs[index]
-    return row
-  }) }
+  const { committed, agentRevision } = projectionState(diskLedger, tasks.tasks)
+  const reconciled = reconcile({ configs: diskLedger.configs, tasks: tasks.tasks, committed })
+  const ledger = { ...diskLedger, configs: reconciled.configs }
   const settingsOk = settings?.ok !== false
   const fieldConflicts = taskFieldConflictConfigIdsOf(reconciled, tasks.tasks)
   const configs = reconciled.configs.map((config) => {
@@ -211,6 +207,7 @@ export function snapshotOf({ workspace, supplement, tasks, settings, notes }) {
       order: config.order,
       hidden: config.hidden === true,
       ...(Array.isArray(config.hooks) ? { hooks: structuredClone(config.hooks) } : {}),
+      ...(config.readiness == null ? {} : { readiness: { ...config.readiness } }),
       ...(config.sdkId ? { sdkId: config.sdkId } : {}),
       ...(config.sdkProfileId ? { sdkProfileId: config.sdkProfileId, sdkValues: config.sdkValues ?? {} } : {}),
       runnable: availability.runnable,
@@ -221,10 +218,11 @@ export function snapshotOf({ workspace, supplement, tasks, settings, notes }) {
   return {
     workspace,
     revision: supplement.revision ?? null,
+    agentRevision,
     configs,
     groups: (ledger.groups ?? []).map((group) => ({ ...group })),
     retiredIds: retiredIdsOf(ledger),
-    unownedTasks: unclaimedLabelsOf(tasks.tasks, reconciled),
+    unownedTasks: unclaimedLabelsOf(reconciled),
     notes: [...(reconciled.notes ?? []), ...(notes ?? [])],
     tasksText: tasks.text,
     supplementText: supplement.text,
@@ -239,13 +237,6 @@ export function snapshotOf({ workspace, supplement, tasks, settings, notes }) {
     tasksOk: tasks.ok !== false,
     tasksLabels: tasks.ok === false ? [] : tasks.tasks.map((task) => task?.label).filter((label) => typeof label === 'string'),
   }
-}
-
-// 指纹命中只免除内容对账，账本仍只认领每个名字下的首条任务。
-function committedProjection(configs, tasks) {
-  const pending = new Set(configs.map(taskLabelOf))
-  const unattributed = tasks.filter(task => !pending.delete(task?.label))
-  return { configs, notes: [], unattributed }
 }
 
 // 读到的旧文件内容与进程内上次提交过的 seq 比较:比上次小就是用户手改造成的倒退
@@ -377,75 +368,6 @@ export function createWorkspaceStore({
     const written = await writeTasksAtomic(workspace, originalText)
     return written.ok === true ? 'restored' : 'failed'
   }
-  //   ① 按名字:tasks.json 里有叫 taskLabel 的任务 → 比它的 digest 是否等于副本;相符才放行
-  //   ② 名字找不到才按 digest 找唯一一条内容相同的**未被任何配置指名的**任务(识别「用户改名了」)
-  //   ③ 两条都不成立才拦
-  // 例外(不拦):新建/复制/对账第 4 行重建 —— 账本里 taskLabel 还是空的,由本次写盘按新任务名写入
-  // 写盘前校验 taskLabel 仍指向本配置名下的任务(r24 L193,面板与 Agent 共用)。判据按顺序取,不是并列:
-  //   ① 按名字:tasks.json 里有叫 taskLabel 的任务 → 比它的 digest 是否等于副本;相符才放行
-  //   ② 名字找不到才按 digest 找唯一一条内容相同的**未被任何配置指名的**任务(识别「用户改名了」)
-  //   ③ 两条都不成立才拦
-  // 例外只有三种(exempt),必须由调用方明确判出来,不能因为「这次重写了任务文件」就整笔放行:
-  //   'created' 账本里原本没有这条配置;'duplicated' 本次是复制来源;'rebuilt' 已判旧任务缺失需重建
-  // 旧归属校验:磁盘上这条配置的 taskLabel 此刻到底指向谁(r24 L193)。
-  // 只回答「它原来指得准不准」,不要求它已经等于改后的内容 —— 改命令本来就会让内容变,
-  // 拿改后的配置去比旧任务文件会把每一次合法修改都判成不匹配
-  function legacyOwnershipOk({ before, allowed, tasks, configs }) {
-    const wanted = taskLabelOf(before)
-    if (wanted === '') return true
-    const named = tasks.find(task => task?.label === wanted)
-    if (!named) return false
-    // 这个名字不能被别的配置也点名
-    if ((configs ?? []).some((config) => config.configId !== before.configId && taskLabelOf(config) === wanted)) return false
-    // 任务内容与本配置改动前、或改动后的语义之一相符即可:前者是没动任务字段,后者是同步改了
-    const keyOfTask = semanticKeyOfTask(named)
-    return allowed.some((key) => key === null || key === keyOfTask)
-  }
-
-  function checkTaskLabel({ before, after, tasks, configs, exempt = null }) {
-    const wanted = taskLabelOf(after)
-    if (exempt !== null) return { ok: true }
-    // 保存前校验:只核对改后归属能否在任务文件里唯一落到内容相符的任务(r24 L163 第 4 行)
-    if (taskLabelOf(before) !== wanted) {
-      const next = tasks.filter((task) => typeof task?.label === 'string' && task.label.trim() === wanted)
-      if (next.length !== 1) return { ok: false, reason: 'taskLabel-mismatch' }
-      const mine = new Set([semanticKeyOfConfig(before), semanticKeyOfConfig(after)].filter((key) => key !== ''))
-      return mine.has(semanticKeyOfTask(next[0])) ? { ok: true } : { ok: false, reason: 'taskLabel-mismatch' }
-    }
-    // 未改归属:只核对磁盘上原归属没有被外部改成别的任务
-    const allowed = [semanticKeyOfConfig(before), semanticKeyOfConfig(after)]
-    const named = tasks.filter((task) => typeof task?.label === 'string' && task.label.trim() === taskLabelOf(before))
-    if (named.length === 0) {
-      // 旧 taskLabel 名下没有任务:先按 r24 L163 第 2 行认领改名(唯一未指名的同内容任务),
-      // 找不到这样的任务才按第 4 行重建缺失任务;两者都不是损坏
-      const claimed = new Set((configs ?? []).flatMap(config => [taskLabelOf(config), config.label]))
-      const byDigest = tasks.filter(task => {
-        const label = typeof task?.label === 'string' ? task.label.trim() : ''
-        if (!label || claimed.has(label)) return false
-        claimed.add(label)
-        return task.type === DSH_TYPE && allowed.includes(semanticKeyOfTask(task))
-      })
-      if (byDigest.length === 1) return { ok: true, adoptTaskLabel: String(byDigest[0].label).trim() }
-      return { ok: true, rebuild: true }
-    }
-    return legacyOwnershipOk({ before, allowed, tasks, configs })
-      ? { ok: true } : { ok: false, reason: 'taskLabel-mismatch' }
-  }
-
-  // 例外申报:调用方按 configId 给出 'created' | 'duplicated' | 'rebuilt',且必须与磁盘现状自洽 ——
-  // 申报 'created' 的配置在磁盘上必须真的不存在,申报 'duplicated' 只对本次新增的 configId 成立。
-  // 自洽性检查在这里做,免得调用方一句「我是新建」就绕过校验
-  function exemptOf(exempt, config, beforeConfigs) {
-    const declared = exempt?.[config.configId] ?? null
-    if (declared === null) return null
-    const existed = beforeConfigs.has(config.configId)
-    if (declared === 'created') return existed ? null : 'created'
-    if (declared === 'duplicated') return existed ? null : 'duplicated'
-    if (declared === 'rebuilt') return 'rebuilt'
-    if (declared === 'renamed' && typeof declared.label === 'string' && taskLabelOf(config) === declared.label) return 'renamed'
-    if (declared?.kind === 'renamed' && typeof declared.label === 'string' && taskLabelOf(config) === declared.label) return 'renamed'
-    return null
-  }
 
   // 候选账本里两条配置指向同一个 taskLabel 名字
   function duplicateTaskLabelsOf(configs) {
@@ -460,31 +382,49 @@ export function createWorkspaceStore({
     return collisions
   }
 
-  // 候选里每一条 taskLabel 必须能在**候选任务文件**里唯一落到内容相符的那一条上。
-  // r24 的豁免只免除「旧归属」,不免除最终候选:新增/复制的配置同样要在落盘后指得准,
-  // 否则两条配置指向同一条任务、或指向内容不同的任务,写盘时就分不清该改哪条。
-  // 候选任务文件 = 本次写进去的那份(投影事务)或磁盘上那份(账本事务)
-  function landedTaskLabelsOf(configs, candidateTasks, rewrites) {
-    // 只有投影事务才比对内容:任务文件跟着这次提交一起重写,配置与任务必然一致。
-    // 账本事务不动任务文件,此刻任务里还是旧内容(改命令正是这种),拿它比会把每次改命令都判成损坏
-    for (const config of configs ?? []) {
-      const label = taskLabelOf(config)
-      if (label === '') continue
-      const hit = candidateTasks.filter((task) => typeof task?.label === 'string' && task.label.trim() === label)
-      // 候选里一条都没有:配置刚建、任务还没写,合法
-      if (hit.length === 0) continue
-      if ((rewrites || hit.length > 1) && semanticKeyOfTask(hit[0]) !== semanticKeyOfConfig(config)) {
-        return { ok: false, detail: { label, reason: 'digest-mismatch' } }
+  // 删除也查原归属，新增也查候选。只有配置和同名任务组都未动时，才允许保留已有冲突。
+  function taskLabelError(loaded, configs, candidateTasks) {
+    const beforeConfigs = loaded.ledger.configs
+    const previous = new Map(beforeConfigs.map(config => [config.configId, config]))
+    const next = new Map(configs.map(config => [config.configId, config]))
+    const disk = Map.groupBy(loaded.tasks.tasks, task => task?.label)
+    const rewrites = candidateTasks !== loaded.tasks.tasks
+    const candidate = rewrites ? Map.groupBy(candidateTasks, task => task?.label) : disk
+    const conflict = { ok: false, code: 'config/conflict', reason: 'taskLabel-mismatch' }
+    const corrupted = detail => ({ ok: false, code: 'config/corrupted', reason: 'taskLabel-mismatch', detail })
+    const collisions = duplicateTaskLabelsOf(configs)
+    if (collisions.length) return corrupted(collisions)
+
+    for (const configId of new Set([...previous.keys(), ...next.keys()])) {
+      const before = previous.get(configId)
+      const after = next.get(configId)
+      const original = taskLabelOf(before)
+      const target = taskLabelOf(after)
+      const oldTasks = disk.get(original)
+      const newTasks = candidate.get(target)
+      // 互指、重复指认和接管已有任务不能被改名、删除或写入豁免绕过。
+      if (before && beforeConfigs.some(item => item !== before && (taskLabelOf(item) === original || item.label === original))) {
+        return corrupted(after ? { configId, where: 'legacy' } : { configId, deleted: true })
+      }
+      if (after && target !== original && disk.has(target)) return corrupted({ configId, where: 'legacy' })
+      if (before && taskOwnershipConflict(before, oldTasks)) {
+        if (isDeepStrictEqual(before, after) && isDeepStrictEqual(oldTasks, newTasks)) continue
+        return conflict
+      }
+      if (oldTasks && before) {
+        const key = semanticKeyOfTask(oldTasks[0])
+        if (key !== semanticKeyOfConfig(before) && (!after || key !== semanticKeyOfConfig(after))) {
+          return corrupted(after ? { configId, where: 'legacy' } : { configId, deleted: true })
+        }
+      }
+      // 缺失投影可以随后重建。仅写账本时单条任务仍可能是旧内容。
+      if (!after || !newTasks) continue
+      if (taskOwnershipConflict(after, newTasks)) return conflict
+      if ((rewrites || newTasks.length > 1) && semanticKeyOfTask(newTasks[0]) !== semanticKeyOfConfig(after)) {
+        return corrupted({ label: target, reason: 'digest-mismatch' })
       }
     }
-    return { ok: true }
-  }
-
-  // 被删掉的配置也要查旧归属:它这一笔不再出现在候选里,可它对任务文件的指认仍然是别的配置的干扰源。
-  // 判据是「删它之前,它的 taskLabel 是否还能唯一落到内容相符的任务上」(与在册时同一条规则)
-  function deletedConfigsOf(beforeConfigs, configs) {
-    const kept = new Set((configs ?? []).map((config) => config.configId))
-    return [...beforeConfigs.values()].filter((config) => kept.has(config.configId) === false)
+    return null
   }
 
   // 写盘失败:`.vscode` 不可写是置灰态(workspace/unavailable + storage-path-readonly + detail 不可写),
@@ -501,70 +441,20 @@ export function createWorkspaceStore({
 
   // 提交:投影事务先写任务文件、再写补充文件;账本事务只写补充文件
   async function commitLocked({ workspace, patch, loaded }) {
-    const { tasksText = null, expectedRevision, exempt = {} } = patch
+    const { tasksText = null, expectedRevision } = patch
     let ledger = patch.ledger ?? null
     if (expectedRevision !== undefined && expectedRevision !== null) {
       const disk = loaded.revision ?? null
       if (disk !== expectedRevision) return { ok: false, code: 'config/conflict' }
-    }
-    const beforeConfigs = new Map((loaded.ledger.configs ?? []).map((config) => [config.configId, config]))
-    const checkedLedger = ledger === null ? null : { ...ledger, configs: [...(ledger.configs ?? [])] }
-    for (const [index, config] of (checkedLedger?.configs ?? []).entries()) {
-      const before = beforeConfigs.get(config.configId) ?? null
-      // 旧归属只在磁盘上原本就有这条配置时才有意义:新增配置没有「旧 taskLabel」可比,
-      // 它的归属交给下面按最终候选做的唯一性校验
-      if (before === null) continue
-      // 旧归属错指认:改名(改标签或改 taskLabel)时旧名下有任务且内容是本人的(或旧名下压根没有任务、走认领/重建)
-      // 就按改名处理;旧名下那条是别人的任务才判 taskLabel-mismatch——由调用方用 exempt:'renamed-configId' 放行改名校验
-      if (before !== null && exemptOf(exempt, config, beforeConfigs) === null && taskLabelOf(before) !== taskLabelOf(config)) {
-        const oldWanted = taskLabelOf(before)
-        const oldNamed = loaded.tasks.tasks.filter((task) => typeof task?.label === 'string' && task.label.trim() === oldWanted)
-        const oldOwnershipOk = oldNamed.length === 0
-          || legacyOwnershipOk({ before, allowed: [semanticKeyOfConfig(before), semanticKeyOfConfig(config)], tasks: oldNamed, configs: checkedLedger.configs })
-        if (oldOwnershipOk === false) return { ok: false, code: 'config/corrupted', reason: 'taskLabel-mismatch', detail: { configId: config.configId, where: 'legacy' } }
-        // 对账认领的新名只检查首条；后续同名任务属于用户，不参与归属判定。
-        const wantedAfter = taskLabelOf(config)
-        const nextNamed = loaded.tasks.tasks.find(task => task?.label === wantedAfter)
-        const claimedRename = !oldNamed.length && loaded.notes?.some(note => note.type === 'renamed' && note.configId === config.configId && note.to === wantedAfter)
-        const nextOk = !nextNamed || (semanticKeyOfTask(nextNamed) === semanticKeyOfConfig(before)
-          ? claimedRename
-          : semanticKeyOfTask(nextNamed) === semanticKeyOfConfig(config))
-        if (nextOk === false) return { ok: false, code: 'config/corrupted', reason: 'taskLabel-mismatch', detail: { configId: config.configId, where: 'legacy' } }
-        continue
-      }
-      const checked = checkTaskLabel({
-        before,
-        after: config,
-        tasks: loaded.tasks.tasks,
-        configs: checkedLedger.configs,
-        exempt: exemptOf(exempt, config, beforeConfigs),
-      })
-      if (checked.ok === false) return { ok: false, code: 'config/corrupted', reason: checked.reason, detail: { configId: config.configId, where: 'legacy' } }
-      // 用户把任务改名了:候选文件里先把 taskLabel 改成那个任务现在的名字(r24 L193 第二种情形)
-      if (checked.adoptTaskLabel !== undefined) checkedLedger.configs[index] = { ...config, task: { ...(config.task ?? {}), taskLabel: checked.adoptTaskLabel } }
     }
     const projection = typeof tasksText === 'string' ? parseTasksText(tasksText) : null
     if (projection && (!projection.ok || (projection.value.tasks !== undefined && !Array.isArray(projection.value.tasks)))) {
       return { ok: false, code: 'config/invalid', reason: projection.reason ?? 'shape-invalid', detail: 'candidate-tasks-unparseable' }
     }
     const candidateTasks = projection ? projection.value.tasks ?? [] : loaded.tasks.tasks
-    // 最终候选的唯一归属:两条配置的 taskLabel 指向同一个名字就是不合法,
-    // 不论它们各自的 digest 对得上谁 —— 写盘只按名字定位,重名等于两条配置抢一条任务
-    if (checkedLedger !== null) {
-      const collisions = duplicateTaskLabelsOf(checkedLedger.configs)
-      if (collisions.length > 0) return { ok: false, code: 'config/corrupted', reason: 'taskLabel-mismatch', detail: collisions }
-      // 删除对象查旧归属:删掉一条配置不能靠「它不在候选里」把它的错指认一起抹掉
-      const deleted = deletedConfigsOf(beforeConfigs, checkedLedger.configs)
-      for (const config of deleted) {
-        const checked = checkTaskLabel({ before: config, after: config, tasks: loaded.tasks.tasks, configs: loaded.ledger.configs ?? [] })
-        if (checked.ok === false) return { ok: false, code: 'config/corrupted', reason: checked.reason, detail: { configId: config.configId, deleted: true } }
-      }
-      // 本次明确申报例外的配置(新建/复制/重建):它们的 taskLabel 由这次写盘按新任务名写入,
-      // 候选唯一性只在「非例外」的配置之间判 —— 例外配置自己带来的新任务名不参与抢
-      const regular = checkedLedger.configs.filter((config) => exemptOf(exempt, config, beforeConfigs) === null)
-      const landed = landedTaskLabelsOf(regular, candidateTasks, projection !== null)
-      if (landed.ok === false) return { ok: false, code: 'config/corrupted', reason: 'taskLabel-mismatch', detail: landed.detail }
-    }
+    const checkedLedger = ledger === null ? null : { ...ledger, configs: [...(ledger.configs ?? [])] }
+    const labelError = taskLabelError(loaded, (checkedLedger ?? loaded.ledger).configs, candidateTasks)
+    if (labelError) return labelError
     const candidateFingerprint = taskFileFingerprintOf(candidateTasks)
     let committedLedger
     if (ledger !== null) {
@@ -594,14 +484,8 @@ export function createWorkspaceStore({
       // r24 L143:候选任务文件的语义指纹与磁盘上现有的相等就跳过这个文件的写入。
       // 账本事务(隐藏、排序、分组、改 targetId、改生命周期字段)本来不该重写任务文件;
       // 调用方算出的候选与磁盘语义相同时不写,就没有「写完一个、另一个还没写」的崩溃窗口
-      // 指纹相等还不够:version 补齐与 type 修回不在指纹口径里(见 needsProjectionNormalization)。
-      // 候选与**磁盘**两侧都必须已经规范化完毕才允许跳过只查候选的话,
-      // 「磁盘上 version 缺失 / type 被改、候选已修好」会因为任务指纹恰好相等而被判定无需写,
-      // 结果是 L130 / L129 的规范化永远落不了盘。
-      // 两侧认的 DSH 任务名不同:候选看这次提交后的配置,磁盘看磁盘上原账本
-      const candidateLabels = managedTaskLabels(ledger ?? loaded.ledger)
-      const diskLabels = managedTaskLabels(loaded.ledger)
-      const projectionNormalized = !needsProjectionNormalization(projection, candidateLabels) && !needsProjectionNormalization(parseTasksText(tasksBefore ?? ''), diskLabels)
+      // 指纹已含任务类型，但不含顶层 version。手写任务的类型本身不构成重写理由。
+      const projectionNormalized = typeof projection.value.version === 'string' && typeof parseTasksText(tasksBefore ?? '').value?.version === 'string'
       if (!projectionNormalized || candidateFingerprint !== taskFileFingerprintOf(loaded.tasks.tasks)) {
         const written = await writeTasksAtomic(workspace, tasksText, afterTasksReplace)
         if (written.ok === false) return writeFailureOf(written)
@@ -633,30 +517,6 @@ export function createWorkspaceStore({
       return result
     }
     return { ok: true, revision: loaded.revision }
-  }
-
-  // 任务文件里是否还有必须由写盘补上的投影规范化(r24 L130 顶层 version、L129 DSH 任务的 type)。
-  // 这两项都不在 taskFileFingerprintOf 的口径里(指纹只取 tasks 数组,type 也不是声明字段),
-  // 所以「指纹相等」不能推出「规范化已完成」——跳写判据必须额外问这一句,否则
-  // 「version 缺失/不是字符串」「type 被改」会永远落不了盘:每次保存都判相等、每次都跳过。
-  function needsProjectionNormalization(parsed, dshLabels) {
-    if (parsed.ok === false) return true
-    const value = parsed.value
-    if (!isPlainObject(value)) return true
-    // L130:字符串形态就是合法形态,原样保留;缺失或不是字符串才补齐成 "2.0.0"
-    if (typeof value.version !== 'string') return true
-    // L129 只管 DSH 自己的任务:用户手写的普通任务(比如 type 是 shell 的构建任务)
-    // 不在 DSH 的管理范围内,它们的 type 是用户的选择,不算「欠规范化」。
-    // 认哪条是 DSH 任务,与别处同一条身份规则:账本配置的 taskLabel 集合
-    const tasks = Array.isArray(value.tasks) ? value.tasks : []
-    const pending = new Set(dshLabels)
-    return tasks.some(task => isPlainObject(task) && pending.delete(task.label) && task.type !== 'process')
-  }
-
-  // 磁盘账本里登记的 DSH 任务名:只有这些名字在任务文件里才归 DSH 管
-  function managedTaskLabels(ledger) {
-    const configs = Array.isArray(ledger?.configs) ? ledger.configs : []
-    return new Set(configs.map((config) => taskLabelOf(config)).filter((label) => label !== ''))
   }
 
   // 原子替换后、写账本前可注入外部改动，验证失败回滚不会覆盖用户内容。
@@ -728,7 +588,7 @@ export function createWorkspaceStore({
         if (state.depth > 0 || epochBefore !== state.epoch) continue
         // 先判这四次读数稳不稳定,再合成原因:解析失败也要有比较凭据(原字节或 errno),
         // 否则两个不同的坏文件指纹都是 null、看起来「相等」,首读损坏就被当成结论返回了
-        if (group.supplement.fingerprint !== group.supplementAgain.fingerprint) continue
+        if (group.supplement.fingerprint !== group.supplementAgain.fingerprint || group.supplement.seq !== group.supplementAgain.seq) continue
         if (group.tasks.fingerprint !== group.tasksAgain.fingerprint) continue
         // 四份读数稳定了,再看是不是文件本身异常
         if (group.supplement.read.ok === false || group.tasks.read.ok === false) {

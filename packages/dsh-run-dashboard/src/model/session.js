@@ -47,6 +47,7 @@ export function createSessionState() {
     // 全局运行记录
     runs: [],
     runsLoaded: false,
+    runsFailed: false,
     storeCorrupted: false,
     storePath: null,
     settingsCorrupted: false,
@@ -80,6 +81,15 @@ export function planTargetRead({ target, loaded }) {
   return { action: 'read', target }
 }
 
+// 首读、断线重放、动作回读共享快照可信度；单条实时帧不能恢复全局计数。
+export function applyRunsResult(state, runs) {
+  if (!runs) return state
+  if (runs.corrupted) return { ...state, storeCorrupted: true, storePath: runs.storePath ?? null, runsFailed: false }
+  if (!runs.ok) return { ...state, runsFailed: true }
+  return { ...state, storeCorrupted: false, storePath: null, runs: runs.runs, preparing: runs.preparing ?? null,
+    runsLoaded: true, runsFailed: false }
+}
+
 /**
  * 第 2 步:把一次读取的结果并入会话状态。
  *   scan  :readScanResponse 的返回值;第 1 步没读(没有工作区)时传 null
@@ -91,20 +101,7 @@ export function planTargetRead({ target, loaded }) {
  * 列表照旧;已加载工作区为空时标记无处着落,不保留。
  */
 export function applyReadResult(state, { target, scan, runs }) {
-  const next = { ...state }
-  if (runs !== undefined && runs !== null) {
-    if (runs.corrupted === true) {
-      next.storeCorrupted = true
-      next.storePath = runs.storePath ?? null
-    } else if (runs.ok === true) {
-      next.storeCorrupted = false
-      next.storePath = null
-      next.runs = runs.runs
-      next.preparing = runs.preparing ?? null
-      next.runsLoaded = true
-    }
-    // runs 形状不认识(ok:false 且不是损坏):保留上一次的列表
-  }
+  const next = runs == null ? { ...state } : applyRunsResult(state, runs)
   if (scan?.settingsCorrupted !== undefined) next.settingsCorrupted = scan.settingsCorrupted === true
   if (scan?.settingsCorrupted !== undefined) {
     next.settingsPath = scan.settingsCorrupted === true && typeof scan.settingsPath === 'string' && scan.settingsPath !== ''

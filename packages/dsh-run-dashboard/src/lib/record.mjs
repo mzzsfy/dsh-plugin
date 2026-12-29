@@ -211,6 +211,8 @@ export function recordSummary(record, { logPath }) {
   // 承载程序已纳入停止管理，但目标里的命令尚未开始。面板快照和订阅均显示准备中。
   if (record.state === 'running' && record.environmentPending) record = { ...record, state: 'starting' }
   const summary = { ...recordToDisk(record), logPath }
+  if (record.readiness?.runSeq === record.runSeq && record.readiness) summary.readiness = { ...record.readiness }
+  if (record.archived) Object.assign(summary, { archived: true, originalRunId: record.originalRunId })
   // 历史记录可能同时保存了原始原因和同一原因的复核提示。只在展示时合并。
   const prefix = '探测失败:'
   if (summary.history?.includes(prefix)) {
@@ -295,9 +297,12 @@ export function applyClearPoint(record, { now }) {
 // 不动 runSeq/cleared/日志(清空点才换)。interruptedFrom 不被受理清空——它只由
 // 宿主中断写入、由推进到已确认终态或放弃确认清空(第 6 节)
 export function prepareReuse(record, { queuePosition = null, readyAt = null } = {}) {
+  const { readiness, mainStartByte, environmentPending, ...reusable } = record
   return {
-    ...record,
+    ...reusable,
     state: 'queued',
+    // 旧文件在清空前仍可回看，但开始时间只属于已经通过清空点的本轮。
+    startedAt: null,
     queued: true,
     queuePosition,
     restartTransaction: RESTART_TRANSACTION.NONE,

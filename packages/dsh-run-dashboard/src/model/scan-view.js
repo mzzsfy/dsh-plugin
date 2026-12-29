@@ -243,7 +243,7 @@ function selectableKeysOfSuggestions(suggestions) {
   const seen = new Set()
   for (const suggestion of suggestions) {
     const key = keyOf(suggestion)
-    if (key === null || suggestion.existing === true || seen.has(key)) continue
+    if (key === null || suggestion.existing === true || suggestion.reason === 'label-taken' || seen.has(key)) continue
     seen.add(key)
     keys.push(key)
   }
@@ -486,17 +486,19 @@ export function scanStatusText(result, selectedCount, { filterActive = false, vi
   const suggestions = suggestionsOf(result)
   const addable = scanSelectableKeys(result).length
   const existing = suggestions.filter(item => item.existing === true).length
+  const occupied = suggestions.filter(item => item.reason === 'label-taken').length
   const selected = Number.isFinite(selectedCount) && selectedCount > 0 ? Math.floor(selectedCount) : 0
   let text
   if (suggestions.length === 0) {
     text = '没有识别到可运行的脚本或启动入口'
   } else if (addable === 0) {
-    text = existing > 0 ? '这些运行方式都已在运行看板中' : '没有可添加的运行方式'
+    text = existing === suggestions.length ? '这些运行方式都已在运行看板中' : '没有可添加的运行方式'
   } else {
     text = `找到 ${addable} 个可添加的运行方式 · 已选 ${selected} 个`
     if (hiddenSelectedCount > 0) text += ` · 另有 ${Math.floor(hiddenSelectedCount)} 个已选项未显示`
     if (existing > 0) text += ` · ${existing} 个已在看板中`
   }
+  if (occupied > 0) text += ` · ${occupied} 个名称已被占用，请调整重名任务后重新识别`
   if (result?.truncated === true) text += ' · 结果被截断，已省略部分工程'
   const diagnostics = result?.diagnostics ?? null
   if (diagnosticCount(diagnostics?.unreadableDirs) + diagnosticCount(diagnostics?.unreadableManifests) > 0) {

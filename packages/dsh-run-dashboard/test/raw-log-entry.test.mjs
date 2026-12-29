@@ -75,7 +75,7 @@ test('RAW-04/07:记录行有原始日志入口图标,配置行没有;首次点�
   assert.deepEqual(opened, [], '首次点击不打开文件')
   assert.deepEqual(written, [], '首次点击不复制路径')
   await plugin.click(button)
-  assert.deepEqual(opened, [['/data/logs/c1.log', '_blank']], '第二次点击才尝试打开')
+  assert.deepEqual(opened, [[`/api/dsh-run-dashboard/runs/run-1/raw?workspaceId=${WS_A.workspaceId}`, '_blank']], '第二次点击才尝试打开')
   assert.equal(button.textContent, '打开原始日志文件')
 })
 

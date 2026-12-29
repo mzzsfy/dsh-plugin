@@ -34,6 +34,7 @@ import {
 import { SELECTED_CONFLICT_HINT, isEditorBase, registerConflict, reloadOnly, resetConflicts } from './editor-util.js'
 import { WINDOWS_ENGINES } from './client-docker-servers.js'
 import { ORDER_STEP } from './lib/order.mjs'
+import { validateReadiness } from './model/readiness.js'
 
 export const PACKAGE_NAME = '@mzzsfy/dsh-run-dashboard'
 export const STYLE_ID = 'rd-editor-style'
@@ -375,6 +376,8 @@ export async function submitSave({ state, request, action, overwrite = false }) 
   if (draft === null) return { ok: false, failure: { kind: 'field', parameter: 'label', reason: 'empty', locked: false } }
   const mode = action === SAVE_ACTION.SAVE_AS ? 'save-as' : action === SAVE_ACTION.CREATE ? 'create' : 'update'
   const configuration = payloadOfDraft(draft)
+  const readiness = validateReadiness(configuration.readiness)
+  if (!readiness.ok) return { ok: false, failure: saveFailureOf({ code: 'config/invalid', parameter: readiness.field, reason: readiness.reason }) }
   if (mode === 'save-as') delete configuration.configId
   const stored = state.configs?.find(item => item.configId === draft.configId)
   // 批量排序优先于单条配置。两种输入只提交一个值，不修改放弃表单时要用的拖动结果。
@@ -413,7 +416,9 @@ export async function submitOverwrite({ state, request }) {
   if (!canOverwrite(state)) {
     return { ok: false, failure: { kind: 'internal', text: '覆盖确认已失效，请重新加载。' } }
   }
-  return submitSave({ state: { ...state, base: review.base }, request, action: review.action, overwrite: true })
+  const existing = new Set(review.base.ledger.configs.map(item => item.configId))
+  const orders = state.orders?.filter(item => existing.has(item.configId))
+  return submitSave({ state: { ...state, orders, base: review.base }, request, action: review.action, overwrite: true })
 }
 
 // 复制:立即写盘,不改变选择

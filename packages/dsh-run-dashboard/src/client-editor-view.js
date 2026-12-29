@@ -21,6 +21,7 @@ import { createSdkFields } from './client-sdk-fields.js'
 import { createProjectPlan, formatMappingBytes } from './client-project-plan.js'
 import { isSyncProfile, resolveSdkCommand, syncTargetError } from './model/sdk-profile.js'
 import { createRunHooks } from './client-run-hooks.js'
+import { DEFAULT_READINESS_TIMEOUT_MS, MAX_READINESS_TIMEOUT_MS } from './model/readiness.js'
 import { configSearchTextOf, createListSearch } from './model/list-search.js'
 import {
   DEFAULT_SCAN_GROUP_OPTIONS,
@@ -178,6 +179,7 @@ function scanPanelNode(h, {
   const renderSuggestion = (suggestion, index) => {
     const key = typeof suggestion.key === 'string' ? suggestion.key : ''
     const existing = suggestion.existing === true
+    const occupied = suggestion.reason === 'label-taken'
     const label = suggestion.label ?? suggestion.key ?? ''
     const cwd = suggestion.options?.cwd
     const source = suggestion.source
@@ -185,7 +187,7 @@ function scanPanelNode(h, {
     const main = h('span', { key: 'main', className: 'rd-editor__scan-main' }, [
       h('span', { key: 'head', className: 'rd-editor__scan-head' }, [
         h('span', { key: 'label', className: 'rd-editor__scan-label', title: existing ? suggestion.existingLabel ?? undefined : undefined }, label),
-        existing ? h('span', { key: 'badge', className: 'rd-editor__scan-badge' }, '已在看板中') : null,
+        existing || occupied ? h('span', { key: 'badge', className: 'rd-editor__scan-badge' }, occupied ? '副本名称已用尽' : '已在看板中') : null,
       ]),
       h('span', { key: 'command-row', className: 'rd-editor__scan-command-row' }, [
         h('span', { key: 'prefix', className: 'rd-editor__scan-command-prefix' }, '运行命令'),
@@ -196,7 +198,7 @@ function scanPanelNode(h, {
         source ? h('span', { key: 'source' }, `来源：${source}`) : null,
       ]),
     ])
-    if (existing) {
+    if (existing || occupied) {
       return h('div', {
         key: `item-${key || index}`,
         className: 'rd-editor__scan-item rd-editor__scan-item--existing',
@@ -470,6 +472,7 @@ const SECTION_TITLES = Object.freeze([
   ['task', '任务'],
   ['list', '列表'],
   ['lifecycle', '启动前'],
+  ['readiness', '就绪检测（可选）'],
 ])
 
 const FIELD_LABELS = Object.freeze({
@@ -722,6 +725,52 @@ function createProjectMappingPanel(h, hooks) {
   }
 }
 
+const invalidProps = { 'aria-invalid': true, 'aria-describedby': 'rd-editor-field-error' }
+const errorMessage = (h, text) => h('span', { key: 'field-error', id: invalidProps['aria-describedby'], className: 'rd-editor__field-error', role: 'alert' }, text)
+
+const readinessFields = {
+  log: { key: 'text', label: '日志关键字', hint: '宿主在运行日志中查找这段文字。' },
+  tcp: { key: 'port', label: 'TCP 端口', hint: '宿主连接 127.0.0.1 上的端口，不直接探测容器或远程机器。' },
+  http: { key: 'url', label: 'HTTP 地址', hint: '宿主只请求本机 http:// 地址，不支持凭据、查询参数或片段。' },
+}
+
+function readinessControls(h, { value, disabled, textProps, onEdit, fieldError }) {
+  const kind = value?.kind ?? ''
+  const spec = readinessFields[kind]
+  const changeKind = event => {
+    const next = event.currentTarget.value
+    const readiness = next ? { kind: next, [readinessFields[next].key]: '' } : null
+    if (readiness && value?.timeoutMs != null) readiness.timeoutMs = value.timeoutMs
+    onEdit({ readiness })
+  }
+  const input = (key, label, attributes = {}) => {
+    const path = `readiness.${key}`
+    const invalid = fieldError?.parameter === path
+    const common = { 'data-field': path, value: value?.[key] ?? '', ...(invalid && invalidProps) }
+    const onChange = event => {
+      const raw = event.currentTarget.value
+      const next = { ...value, [key]: attributes.type === 'number' && raw !== '' ? Number(raw) : raw }
+      if (key === 'timeoutMs' && raw === '') delete next.timeoutMs
+      onEdit({ readiness: next })
+    }
+    return h('label', { key, className: `rd-editor__field${invalid ? ' rd-editor__field--invalid' : ''}` },
+      h('span', { className: 'rd-editor__field-label' }, label),
+      key === 'kind'
+        ? h('select', { ...common, className: 'rd-editor__select', disabled, onChange: changeKind },
+          h('option', { value: '' }, '不检测'),
+          ...Object.entries(readinessFields).map(([id, item]) => h('option', { key: id, value: id }, item.label)))
+        : h('input', { ...common, ...textProps, className: 'rd-editor__input', ...attributes, onChange }),
+      invalid ? errorMessage(h, fieldError.text) : null)
+  }
+  const controls = [input('kind', '检测方式')]
+  if (spec) controls.push(
+    h('span', { key: 'hint', className: 'rd-editor__field-help' }, spec.hint),
+    input(spec.key, spec.label, kind === 'tcp' ? { type: 'number', min: 1, max: 65535 } : {}),
+    input('timeoutMs', '超时（毫秒）', { type: 'number', min: 1, max: MAX_READINESS_TIMEOUT_MS, placeholder: `默认 ${DEFAULT_READINESS_TIMEOUT_MS}` }),
+  )
+  return controls
+}
+
 function createFieldNode(h, ArgumentsInput) {
   return function Field({ draft, field, disabled, textProps, onEdit, fieldError, placeholder = null, suggestions = [] }) {
     const onChange = event => onEdit(patchOf(field, event.currentTarget.value))
@@ -882,6 +931,12 @@ export function createEditorView(h, hooks = {}) {
     }, [scanOpen])
     const dialog = hooks.useRef?.(null)
     useEffect?.(() => {
+      if (state.saveError?.kind === 'field') {
+        const root = dialog?.current
+        const invalid = root?.querySelector('[aria-invalid="true"]') ?? root?.querySelector('.rd-editor__field--invalid input')
+        invalid?.focus()
+        root?.querySelector('.rd-editor__field-error[role="alert"]')?.scrollIntoView?.({ block: 'nearest' })
+      }
       if (state.saveError?.kind !== 'duplicate') return
       const pane = dialog?.current?.querySelector('.rd-editor__right')
       if (pane) pane.scrollTop = 0
@@ -1054,22 +1109,30 @@ export function createEditorView(h, hooks = {}) {
     const fieldError = fieldErrorOf(state.saveError)
     // 目标字段的文案与建议随编辑器状态走:损坏时建议为空,占位/已删目标给重选文案
     const sectionNodes = SECTION_TITLES.map(([section, title]) => {
-      const folded = section === 'list' || section === 'lifecycle'
+      const folded = section !== 'task'
       const children = folded ? [h('summary', { key: `section-title-${section}`, className: 'rd-editor__section-title' }, title)] : []
       const fields = section === 'task' ? ['label', 'sdkId', 'command', 'args', 'options.cwd', 'options.env']
         : FIELDS_OF_SECTION[section]
       for (const field of fields) {
+        if (field === 'readiness') {
+          children.push(...readinessControls(h, { value: draft?.readiness, disabled, textProps, fieldError, onEdit: applyEditTo }))
+          continue
+        }
         if (field === 'sdkId') {
+          const runtimeError = ['targetId', 'sdkId'].includes(fieldError?.parameter)
+          const profileError = fieldError?.parameter === 'sdkProfileId'
           const systemTargets = targetSuggestionsOf(state)
           const sdkKnown = sdkInstance && (!sdkInstance.targetId || systemTargets.some(item => item.value === sdkInstance.targetId))
-          if (profiles.length || draft?.sdkProfileId) {
+          if (profiles.length || draft?.sdkProfileId || profileError) {
             children.push(h('label', { key: 'profile', className: 'rd-editor__field' },
               h('span', { className: 'rd-editor__field-label' }, '配置类型'),
               h('select', { className: 'rd-editor__select', 'data-field': 'sdkProfileId', disabled, value: draft?.sdkProfileId ?? '',
+                ...(profileError && invalidProps),
                 onChange: event => changeProfile(event.currentTarget.value) },
               h('option', { value: '' }, '通用命令'),
               draft?.sdkProfileId && !profile ? h('option', { disabled: true, value: draft.sdkProfileId }, `类型不可用：${draft.sdkProfileId}`) : null,
-              ...profiles.map(item => h('option', { key: item.id, value: item.id }, item.name)))))
+              ...profiles.map(item => h('option', { key: item.id, value: item.id }, item.name))),
+              profileError ? errorMessage(h, fieldError.text) : null))
           }
           if (changeType && changeType.id === selectedId) children.push(h('div', { key: 'confirm-type', className: 'rd-field-row', role: 'alert' },
             h('span', null, `切换为「${changeType.name}」会清空原命令、参数和类型字段。`),
@@ -1082,6 +1145,7 @@ export function createEditorView(h, hooks = {}) {
                 'data-role': 'manage-environments', onClick: () => setEnvHint({ selectedId }) }, '管理环境和 SDK')),
             // 两级:一级是运行环境(本机/各目标机器),二级是该环境下的 SDK;也可只选环境用它默认的工具链
             h('select', { id: 'rd-editor-runtime', className: 'rd-editor__select', 'data-field': 'sdkId', disabled: disabled || state.settingsCorrupted,
+              ...(runtimeError && invalidProps),
               value: draft?.sdkId ? draft.sdkId : draft?.targetId ? `__system:${draft.targetId}` : '',
               onChange: event => selectSdkInstance(event.currentTarget.value) },
             state.settingsCorrupted ? null : h('optgroup', { key: 'env-local', label: '本机' }, [
@@ -1096,6 +1160,7 @@ export function createEditorView(h, hooks = {}) {
             draft?.sdkId && !sdkKnown ? h('option', { key: '__stale', disabled: true, value: draft.sdkId }, `实例不可用：${draft.sdkId}（保留待修复）`) : null,
             draft?.targetId && !draft?.sdkId && !systemTargets.some(item => item.value === draft.targetId)
               ? h('option', { key: '__stale-target', value: `__system:${draft.targetId}`, disabled: true }, '目标已不可用，请重选') : null),
+            runtimeError ? errorMessage(h, fieldError.text) : null,
             envHint !== null && envHint.selectedId === selectedId ? h('span', { key: 'env-hint', className: 'rd-editor__field-help', 'data-role': 'manage-environments-hint', role: 'status' }, ENV_MANAGE_HINT) : null))
           if (draft && typeof onProjectMapping === 'function') {
             const unavailable = state.settingsCorrupted || (draft.sdkId ? !sdkKnown : draft.targetId && !target)
@@ -1169,7 +1234,7 @@ export function createEditorView(h, hooks = {}) {
           onEdit: applyEditTo,
         }))
       }
-      const invalid = fieldError != null && fields.includes(fieldError.parameter)
+      const invalid = fieldError != null && fields.some(key => fieldError.parameter === key || fieldError.parameter?.startsWith(`${key}.`))
       return h(folded ? 'details' : 'div', { key: `section-${section}`, className: 'rd-editor__section', 'data-section': section, ...(folded && invalid && { open: true }) }, children)
     })
 
@@ -1420,6 +1485,18 @@ export function createEditorView(h, hooks = {}) {
           ...(persisted ? [listActions[2]] : []),
         ]),
       ]))
+      if (fieldError) {
+        const parameter = fieldError.parameter
+        const visible = ['sdkId', 'targetId', 'sdkProfileId', 'hooks', 'label', 'options.cwd', 'options.env', 'group', 'order']
+        if (!draft.sdkProfileId) visible.push('command', 'args')
+        const spec = readinessFields[draft.readiness?.kind]
+        visible.push('readiness.kind')
+        if (spec) visible.push(`readiness.${spec.key}`, 'readiness.timeoutMs')
+        if (!visible.includes(parameter)) {
+          const label = profile?.fields?.find(item => `sdkValues.${item.id}` === parameter)?.name ?? parameter
+          rightChildren.push(errorMessage(h, label ? `${label}：${fieldError.text}` : fieldError.text))
+        }
+      }
       rightChildren.push(...sectionNodes)
     }
     rightChildren.push(h('div', { key: 'foot', className: 'rd-editor__foot' }, [

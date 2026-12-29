@@ -3,7 +3,7 @@
 // 内容分五组:
 //   1. 副本名:按「tasks.json 全部任务名 ∪ 账本全部 label」的并集判唯一
 //   2. 外部修改的语义比对(闭环四类豁免)与忽略顺序的语义指纹
-//   3. taskLabel 写盘前校验的判据顺序(先按名字,名字找不到才按 digest)
+//   3. taskLabel 对应任务的内容校验
 //   4. 连续冲突计数
 //   5. 覆盖的基准合并(哪些任务是 DSH 的、哪些名字已被用户任务占用)
 //
@@ -59,19 +59,27 @@ const sortedEntries = (value) => {
     .map((key) => [key, value[key]])
 }
 
-// tasks.json 里一条任务的语义:只计入声明的五个字段(options 内的键序不计)
-// 注意这里用 env 的键序不敏感形态:语义指纹只忽略两种顺序,env 键序是其中一种。
+// 编辑基准和工具版本共用任务语义，覆盖和删除前也要核对类型、依赖与用户扩展。
 export function taskSemantics(task) {
   if (!isPlainObject(task)) return null
-  const options = isPlainObject(task.options) ? task.options : {}
+  const { label, type, command, args, options, ...extra } = task
+  const { cwd, env, ...optionFields } = isPlainObject(options) ? options : {}
   return {
-    label: typeof task.label === 'string' ? task.label : null,
-    command: typeof task.command === 'string' ? task.command : null,
-    args: Array.isArray(task.args) ? task.args.map((item) => String(item)) : [],
-    // cwd 省略与空串视为相同
-    cwd: typeof options.cwd === 'string' && options.cwd !== '' ? options.cwd : null,
-    env: sortedEntries(options.env),
+    label: typeof label === 'string' ? label : null,
+    type: type ?? null,
+    command: command ?? null,
+    args: args ?? null,
+    cwd: cwd === '' ? null : cwd ?? null,
+    env: sortedEntries(env),
+    extra: sortedEntries(extra),
+    optionFields: sortedEntries(optionFields),
   }
+}
+
+// 名称间可重排，但同名时写入只操作首条，必须保留原有相对次序。
+export function orderedTaskSemantics(tasks) {
+  return (tasks ?? []).map(taskSemantics).filter(Boolean)
+    .sort((a, b) => a.label === b.label ? 0 : a.label === null || (b.label !== null && a.label < b.label) ? -1 : 1)
 }
 
 // 任务语义(不含 label):digest 的输入域不含 label,「改名」与「改内容」才分得开
@@ -80,8 +88,6 @@ export function taskSemanticsWithoutLabel(task) {
   if (semantics === null) return null
   return { command: semantics.command, args: semantics.args, cwd: semantics.cwd, env: semantics.env }
 }
-
-const sameTask = (a, b) => JSON.stringify(taskSemantics(a)) === JSON.stringify(taskSemantics(b))
 
 // 补充文件中影响编辑与执行的语义，不比较事务计数。
 export function ledgerSemantics(ledger) {
@@ -128,6 +134,7 @@ export function ledgerSemantics(ledger) {
         hidden: item.hidden === true,
       }
       if (Array.isArray(item.hooks)) configSemantics.hooks = structuredClone(item.hooks)
+      if (item.readiness != null) configSemantics.readiness = sortedEntries(item.readiness)
       return configSemantics
     }),
   }
@@ -139,22 +146,20 @@ export function ledgerSemantics(ledger) {
  * 返回 { changed, files, appended, tasks, configs } —— changed 为假表示没有外部修改。
  */
 export function diffSnapshot(base, current, currentManagedLabels = []) {
-  const before = { ledger: ledgerSemantics(base?.ledger), tasks: (base?.tasks ?? []).map(taskSemantics) }
-  const after = { ledger: ledgerSemantics(current?.ledger), tasks: (current?.tasks ?? []).map(taskSemantics) }
+  const before = { ledger: ledgerSemantics(base?.ledger), tasks: orderedTaskSemantics(base?.tasks) }
+  const after = { ledger: ledgerSemantics(current?.ledger), tasks: orderedTaskSemantics(current?.tasks) }
 
   const ledgerChanged = JSON.stringify(before.ledger) !== JSON.stringify(after.ledger)
-  // 任务数组的书写顺序不计:任务靠 label 对应,不靠位置
-  const sortTasks = (list) => list.map((task) => JSON.stringify(task)).sort()
-  const tasksChanged = JSON.stringify(sortTasks(before.tasks)) !== JSON.stringify(sortTasks(after.tasks))
+  const tasksChanged = JSON.stringify(before.tasks) !== JSON.stringify(after.tasks)
 
   // 用户新增或修改自己的任务(面板路径的一处豁免):DSH 任务被改、或补充文件被改,才是冲突
   const dshNames = new Set()
   for (const config of after.ledger.configs) if (config.taskLabel !== null) dshNames.add(normalizeName(config.taskLabel))
   for (const config of before.ledger.configs) if (config.taskLabel !== null) dshNames.add(normalizeName(config.taskLabel))
-  // 任务可能已被外部改名：两侧实际认领到的名字同样属于 DSH，不能因账本副本尚未写回而当成用户任务豁免。
+  // 同时比较两侧登记的任务名。
   for (const label of base?.managedTaskLabels ?? []) if (typeof label === 'string') dshNames.add(normalizeName(label))
   for (const label of currentManagedLabels ?? []) if (typeof label === 'string') dshNames.add(normalizeName(label))
-  const dshTasks = (list) => sortTasks(list.filter((task) => dshNames.has(normalizeName(task?.label))))
+  const dshTasks = (list) => list.filter((task) => dshNames.has(normalizeName(task.label)))
   const dshChanged = JSON.stringify(dshTasks(before.tasks)) !== JSON.stringify(dshTasks(after.tasks))
 
   const files = []
@@ -189,32 +194,11 @@ export function diffSnapshot(base, current, currentManagedLabels = []) {
 
 // ---------- 3. taskLabel 校验 ----------
 
-/**
- * 写盘前校验 taskLabel 仍指向本配置名下的任务。判据按顺序取,不是两条并列:
- *   第一种:先按名字——tasks.json 里有叫 taskLabel 这条名字的任务,就认它,再比 digest 是否等于副本。
- *   第二种:名字找不到时才按 digest 找唯一一条内容相同的未归属任务,且它没有被别的配置指名。
- * 只有第一种放行本次写盘(写盘本身只按 taskLabel 这个名字定位)。
- * 返回 { ok:true, taskLabel } 或 { ok:false, reason }。
- */
-export function resolveTaskLabel({ taskLabel, label, digest, findDigest, tasks, ownedLabels, digestOf }) {
-  void label
-  const list = Array.isArray(tasks) ? tasks : []
-  // 同一名字多条时只看书写顺序最靠前的那一条
-  const named = list.find((task) => task?.label === taskLabel && task !== undefined && task !== null) ?? null
-  if (named !== null) {
-    if (digestOf(named) === digest) return { ok: true, taskLabel, by: 'name' }
-    return { ok: false, reason: 'taskLabel-mismatch', by: 'name' }
-  }
-  const wanted = typeof findDigest === 'function' ? findDigest() : digest
-  const owned = new Set([...(ownedLabels ?? [])].filter((item) => item !== taskLabel))
-  const candidates = list.filter((task) => {
-    if (digestOf(task) !== wanted) return false
-    if (owned.has(task?.label)) return false
-    if (typeof task?.label !== 'string' || task.label.trim() === '') return false
-    return true
-  })
-  if (candidates.length !== 1) return { ok: false, reason: 'taskLabel-mismatch', by: 'digest' }
-  return { ok: true, taskLabel: candidates[0].label, by: 'digest' }
+export function resolveTaskLabel({ taskLabel, digest, tasks, digestOf }) {
+  const named = tasks.find(task => task?.label === taskLabel)
+  return named && digestOf(named) === digest
+    ? { ok: true, taskLabel, by: 'name' }
+    : { ok: false, reason: 'taskLabel-mismatch', by: 'name' }
 }
 
 // ---------- 4. 连续冲突计数 ----------

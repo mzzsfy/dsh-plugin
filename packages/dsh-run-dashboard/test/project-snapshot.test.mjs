@@ -36,6 +36,14 @@ test('文件清单：非规范名称、非法路径、链接式设备名、缓�
   }
 })
 
+test('手动清单和确认后重新取快照均排除凭据，不能借子目录或大小写绕过', async t => {
+  const root = await fresh(t)
+  for (const path of ['dummy.ppk', 'id_ed25519_sk', 'credentials.json', 'sub/KEY.PPK', 'service-account/app.js']) {
+    assert.throws(() => projectPaths([path]), /密钥/, path)
+    await rejects(root, [path], /密钥/)
+  }
+})
+
 test('文件清单：文件数上下限与重复项；仅 Windows 折叠大小写', () => {
   const paths = Array.from({ length: 128 }, (_, i) => `f${i}`)
   assert.equal(projectPaths(paths).length, paths.length)

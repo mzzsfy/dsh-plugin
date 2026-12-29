@@ -34,16 +34,16 @@ function compareText(a, b) {
  * 返回 [{ kind:'config'|'group', key, ... }],顺序即渲染顺序。
  */
 export function reduceSequence({ configs, groups }) {
-  const members = new Map()
-  for (const config of configs) {
-    const name = text(config.group)
-    if (name === null) continue
-    if (members.has(name) === false) members.set(name, [])
-    members.get(name).push(config)
-  }
+  const members = new Map(groups.map(group => [text(group.name)?.toLowerCase(), []]))
   const units = []
   for (const config of configs) {
-    if (text(config.group) !== null) continue
+    // 允许只保存组名、不建立元数据；没有对应组的配置以平铺行保留。
+    const name = text(config.group)
+    const bucket = name && members.get(name.toLowerCase())
+    if (bucket) {
+      bucket.push(config)
+      continue
+    }
     units.push({
       kind: 'config',
       key: integer(config.order),
@@ -55,7 +55,7 @@ export function reduceSequence({ configs, groups }) {
   for (const group of groups) {
     const name = text(group.name)
     if (name === null) continue
-    const own = members.get(name) ?? []
+    const own = members.get(name.toLowerCase())
     const orders = own.map((config) => integer(config.order)).filter((order) => order !== null)
     const memberKey = orders.length === 0 ? null : Math.min(...orders)
     units.push({

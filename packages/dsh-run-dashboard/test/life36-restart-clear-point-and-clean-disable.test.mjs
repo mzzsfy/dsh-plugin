@@ -107,7 +107,8 @@ test('ACC-LIFE-36 排队中的重启准备段清空点检查失败落 failed-bef
   assert.equal(failed.queued, false)
   // 成为孤儿终态记录:配置已不在账本里,孤儿行仍保留;记录保留,不再占用队列/名额
   assert.notEqual(service.recordOf(restarted.runId), null, '记录保留为孤儿终态记录')
-  assert.equal(service.queue.isIdle(), true, '名额已释放')
+  // 终态先写入内存，持久化返回后才会释放队列名额。
+  assert.equal(await waitFor(() => service.queue.isIdle()), true, '名额已释放')
   // 孤儿行:保留记录但无配置可运行,restart 是 not-restartable(已确认终态)
   const again = await service.restart(restarted.runId, { workspace })
   assert.equal(again.ok, false, JSON.stringify(again))

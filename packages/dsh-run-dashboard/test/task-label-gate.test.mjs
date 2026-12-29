@@ -1,7 +1,7 @@
 // 写盘前的 taskLabel 归属校验(r24 L193)。
 //
 // 要防的具体事故:用户把两条配置的 taskLabel 手改成互指之后,保存 A 会把 A 的命令写进 B 的任务。
-// 判据有序:按名字找到且 digest 相符才放行;名字找不到才按 digest 找唯一未被指名的任务(用户改名)。
+// 内容校验只限原名，不能根据内容反推归属。
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -79,7 +79,7 @@ test('归属校验:保存改了 taskLabel 时只认名字与内容,任务名与�
   )
 })
 
-test('归属校验:改 taskLabel 后申报改名豁免且名字与内容都对上时放行', async () => {
+test('归属校验:改名豁免不能把现存同内容的其他任务关联到配置', async () => {
   const configs = [configOf('a', 'A', '旧名', 'node'), configOf('b', 'B', 'B', 'node')]
   await withWorkspace(
     async ({ store, workspace }) => {
@@ -92,7 +92,7 @@ test('归属校验:改 taskLabel 后申报改名豁免且名字与内容都对�
         },
         exempt: { a: { kind: 'renamed', label: 'A' } },
       }))
-      assert.equal(committed.ok, true, JSON.stringify(committed))
+      assert.equal(committed.reason, 'taskLabel-mismatch', JSON.stringify(committed))
     },
     { tasks: tasksText([taskOf('A', 'node'), taskOf('B', 'node')]), supplement: ledgerText(configs) },
   )
@@ -167,7 +167,7 @@ test('归属校验:按名字找到且 digest 相符时放行', async () => {
   )
 })
 
-test('归属校验:任务被改名时按 digest 认下,并把 taskLabel 改成新名字', async () => {
+test('归属校验:原名空缺时仅写账本不接管同内容的其他任务', async () => {
   // 账本记的 taskLabel 是「旧名字」,任务文件里那条任务已被用户改名成「新名字」,内容一样
   const configs = [configOf('a', 'A', '旧名字', 'node')]
   await withWorkspace(
@@ -177,14 +177,13 @@ test('归属校验:任务被改名时按 digest 认下,并把 taskLabel 改成�
       }))
       assert.equal(committed.ok, true, JSON.stringify(committed))
       const disk = JSON.parse(await readFile(join(vscodeDir, 'dsh-tasks.json'), 'utf8'))
-      assert.equal(disk.configs[0].task.taskLabel, '新名字', '候选文件里 taskLabel 跟着改名')
+      assert.equal(disk.configs[0].task.taskLabel, '旧名字')
     },
     { tasks: tasksText([taskOf('新名字', 'node')]), supplement: ledgerText(configs) },
   )
 })
 
-test('归属校验:名字对不上且没有同内容未归属任务时按第 4 行重建,不判损坏', async () => {
-  // r24 L165:任务缺失直接按副本重建;r24 L163 第 2 行在本例不成立(没有 digest 相等的未归属任务)
+test('归属校验:任务缺失不判损坏', async () => {
   const configs = [configOf('a', 'A', '旧名字', 'node')]
   await withWorkspace(
     async ({ store, workspace }) => {

@@ -101,7 +101,7 @@ test('ACC-WS-79 按运行记录读取单项显示字段，不返回命令及环�
 for (const prepare of [false, true]) test(`ACC-LOG-02 连续启动：${prepare ? '主命令拉起后由准备句柄再清空一次' : '无准备时只在取得名额后清空一次'}`, async () => {
   const { default: fs } = await import('node:fs/promises')
   const { syncBuiltinESMExports } = await import('node:module')
-  const { statSync } = await import('node:fs')
+  const { statSync, constants } = await import('node:fs')
   const { dirname } = await import('node:path')
   await withService(async ({ service, workspace, fake }) => {
     const configId = 'clear-once'
@@ -123,29 +123,26 @@ for (const prepare of [false, true]) test(`ACC-LOG-02 连续启动：${prepare ?
       events.push(['启动', service.store.all()[0].runSeq])
       return child
     }
+    let opened = 0
     fs.open = async (path, flags, ...args) => {
-      if (path !== file) return open(path, flags, ...args)
-      if (flags === 'r+') {
-        const handle = await open(path, flags, ...args)
-        events.push('打开写入句柄')
-        const truncate = handle.truncate.bind(handle)
-        handle.truncate = async length => {
-          const before = statSync(file).size
-          await truncate(length)
-          events.push(['句柄清空', before, statSync(file).size])
-        }
-        return handle
-      }
-      if (flags !== 'w') return open(path, flags, ...args)
-      const before = statSync(file).size
-      const owner = service.queue.activeRunId()
       const handle = await open(path, flags, ...args)
-      events.push([owner, before, statSync(file).size])
+      if (path !== file || typeof flags !== 'number' || !(flags & constants.O_RDWR)) return handle
+      // 首次清空与后续写入使用相同的打开标志，按句柄区分两次截断。
+      const id = ++opened
+      events.push(['打开', id])
+      const truncate = handle.truncate.bind(handle)
+      handle.truncate = async length => {
+        const before = statSync(file).size
+        const owner = service.queue.activeRunId()
+        await truncate(length)
+        events.push(['清空', id, owner, before, statSync(file).size])
+      }
       return handle
     }
     syncBuiltinESMExports()
     try {
       for (const seq of prepare ? [1, 3] : [1, 2]) {
+        opened = 0
         events.length = 0
         output.length = 0
         const size = statSync(file).size
@@ -154,10 +151,10 @@ for (const prepare of [false, true]) test(`ACC-LOG-02 连续启动：${prepare ?
         assert.equal(service.recordOf(runId).runSeq, prepare ? seq + 1 : seq)
         const bytes = Buffer.concat(output)
         const main = Buffer.from('333\n')
-        const expected = [[runId, size, 0], '打开写入句柄', ['启动', seq]]
+        const expected = [['打开', 1], ['清空', 1, runId, size, 0], ['打开', 2], ['启动', seq]]
         if (prepare) {
           assert.match(bytes.toString(), /^执行前置步骤 1\/2：脚本 .+\r?\n111\r?\n执行前置步骤 2\/2：脚本 .+\r?\n222\r?\n333\n$/)
-          expected.push(['启动', seq], ['启动', seq], ['句柄清空', bytes.length - main.length, 0])
+          expected.push(['启动', seq], ['启动', seq], ['清空', 2, null, bytes.length - main.length, 0])
         } else {
           assert.deepEqual(bytes, main)
         }

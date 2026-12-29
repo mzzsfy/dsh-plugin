@@ -100,12 +100,12 @@ test('详情区:对账提示只取属于这条配置的,目标不可运行原因
     notes: [
       { type: 'type-fixed', configId: 'c1', label: 'svc' },
       { type: 'renamed', configId: 'c2', configIds: ['c2'], from: 'a', to: 'b' },
-      { type: 'swapped', configIds: ['c1', 'c3'], labels: ['svc', 'other'] },
+      { type: 'rebuilt', configId: 'c1', label: 'svc' },
     ],
   }).lines
   assert.match(lineOf(lines, 'note-type-fixed'), /任务 svc 的类型被改/)
   assert.equal(lineOf(lines, 'note-renamed'), null, '别的配置的提示不显示')
-  assert.match(lineOf(lines, 'note-swapped'), /可能互换了/)
+  assert.match(lineOf(lines, 'note-rebuilt'), /任务 svc 缺失，保存该配置可重建/)
   assert.equal(lineOf(lines, 'runnable-reason'), '目标已删除')
 })
 

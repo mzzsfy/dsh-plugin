@@ -1,8 +1,7 @@
-// ACC-STORE-08:对账表第 5 行(互换名称)的两个反例,经真实文件读取链(临时工作区的
+// ACC-STORE-08:不按摘要交换名称，经真实文件读取链(临时工作区的
 // tasks.json + dsh-tasks.json → 配置编辑器 openEditor,即面板/Agent 读到的那份结果)。
 //
 // 条款(需求第 5 节):
-//   - 第 5 行要求「两边交叉相等,并且这两个 digest 互不相等」
 //   - 第 6 行:任务文件里同名任务的命令被改过 → 采纳任务文件内容(配置不可运行也照常采纳)
 
 import { test } from 'node:test'
@@ -63,7 +62,6 @@ test('ACC-STORE-08 第 5 行反例一:只有一边交叉相等且两条副本 di
 
   const { opened } = await openWorkspace({ configs: ledgerConfigs, tasks })
   assert.equal(opened.ok, true, JSON.stringify(opened))
-  assert.equal(typesOf(opened.notes).includes(NOTE.SWAPPED), false, '只有一边相等不算对换,不出互换备注')
   assert.equal(byId(opened, 'c-a').label, 'A', 'A 的 label 不被换走')
   assert.equal(byId(opened, 'c-b').label, 'B', 'B 的 label 不动')
   // 落到下一行:A 名下任务内容被改过 → 第 6 行采纳任务文件内容;B 原样
@@ -79,14 +77,13 @@ test('ACC-STORE-08 第 5 行反例二:两条 configs 自身 digest 相等时不�
   const tasks = [processTask('A', ['same']), processTask('B', ['same'])]
   const a = flatOf(ledgerConfigs[0])
   const b = flatOf(ledgerConfigs[1])
-  // 前置:自身副本 digest 相等,交叉相等两边都成立,唯一挡住第 5 行的就是「互不相等」
+  // 自身副本与另一条任务的内容都相等
   assert.equal(digestOfConfig(a), digestOfConfig(b), '两条副本 digest 相等')
   assert.equal(digestOfTask(tasks[0]), digestOfConfig(b))
   assert.equal(digestOfTask(tasks[1]), digestOfConfig(a))
 
   const { opened } = await openWorkspace({ configs: ledgerConfigs, tasks })
   assert.equal(opened.ok, true, JSON.stringify(opened))
-  assert.equal(typesOf(opened.notes).includes(NOTE.SWAPPED), false, '不出互换备注')
   assert.deepEqual(opened.notes, [], '两条都按第 2 行原样保留,没有任何对账备注')
   assert.equal(byId(opened, 'c-a').label, 'A', 'label 不被互换')
   assert.equal(byId(opened, 'c-b').label, 'B')

@@ -12,6 +12,7 @@ import {
   CONFLICT_LIMIT,
   COPY_NAME_LIMIT,
   emptyConflictState,
+  normalizeName,
   resetConflicts,
 } from './editor-util.js'
 
@@ -70,11 +71,10 @@ export const UNGROUPED_LABEL = '未分组'
 
 // 左栏的顺序:按分组成员的最小 order 排分组,无成员分组按 lastOrder,平铺区按 order
 export function groupSections({ configs, groups }) {
-  const byName = new Map(groups.map((group) => [group.name, { ...group, members: [] }]))
+  const byName = new Map(groups.map((group) => [normalizeName(group.name), { ...group, members: [] }]))
   const loose = []
   for (const config of configs) {
-    const name = typeof config.group === 'string' && config.group !== '' ? config.group : null
-    const bucket = name !== null ? byName.get(name) : undefined
+    const bucket = byName.get(normalizeName(config.group))
     if (bucket === undefined) loose.push(config)
     else bucket.members.push(config)
   }
@@ -120,6 +120,7 @@ export const SECTION_OF_FIELD = Object.freeze({
   order: 'list',
   hidden: 'list',
   hooks: 'lifecycle',
+  readiness: 'readiness',
 })
 
 export const FIELDS_OF_SECTION = Object.freeze({
@@ -127,6 +128,7 @@ export const FIELDS_OF_SECTION = Object.freeze({
   target: ['targetId'],
   list: ['group', 'order', 'hidden'],
   lifecycle: ['hooks'],
+  readiness: ['readiness'],
 })
 
 export const HOOKS_HELP = '启动前按顺序执行，任一步骤失败则不启动。准备命令不能是交互式的（标准输入接空）。未分配伪终端，输出可能被缓冲。'
@@ -208,6 +210,7 @@ export function payloadOfDraft(draft) {
     },
     group: draft.group === '' || draft.group === undefined ? null : draft.group,
     hidden: draft.hidden === true,
+    ...(draft.readiness === undefined ? {} : { readiness: draft.readiness && { ...draft.readiness } }),
     ...sdkFields,
   }
   // SDK 实例自带执行环境，配置只保存实例引用，不再提交环境引用。
@@ -234,6 +237,7 @@ export function draftOf(config) {
     order: config?.order ?? null,
     hidden: config?.hidden === true,
     ...(Array.isArray(config?.hooks) ? { hooks: structuredClone(config.hooks) } : {}),
+    ...(config?.readiness == null ? {} : { readiness: { ...config.readiness } }),
     ...(sdkId === null ? {} : { sdkId }),
     ...(sdkProfileId === null ? {} : { sdkProfileId, sdkValues: sdkValuesOf(config?.sdkValues) }),
   }
@@ -327,7 +331,8 @@ export const emptyEditorState = () => ({
 // 打开:基准 = 这次读到的东西
 export function openedState(payload, options = {}) {
   const drafts = new Map()
-  for (const config of payload.configs ?? []) drafts.set(config.configId, draftOf(config))
+  const configs = [...(payload.configs ?? [])].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
+  for (const config of configs) drafts.set(config.configId, draftOf(config))
   // 新建入口:补一条空白草稿并选中它,否则保存时取不到草稿(空态与工具栏新建都走这里)
   const creating = options.mode === 'create'
   // 编辑入口是「已经在浏览中并选中一条」,与新建分开:前者不补空白草稿
@@ -341,7 +346,7 @@ export function openedState(payload, options = {}) {
     workspace: payload.workspace ?? null,
     base: payload.base ?? null,
     revision: payload.revision ?? null,
-    configs: payload.configs ?? [],
+    configs,
     groups: payload.groups ?? [],
     targets: payload.targets ?? [],
     sdks: payload.sdks ?? [],
@@ -415,7 +420,7 @@ export function saveFailureOf(result) {
   if (result?.code === 'config/invalid') {
     return { kind: 'field', parameter: result.parameter ?? null, reason: result.reason ?? null, locked: false }
   }
-  if (result?.code === 'config/conflict' || result?.code === 'config/externally-modified') {
+  if (result?.code === 'config/conflict' || result?.code === 'config/externally-modified' || (result?.code === 'config/not-found' && result.parameter === 'orders')) {
     return { kind: 'conflict', locked: false, ...(result.diff ? { diff: result.diff } : {}) }
   }
   if (result?.code === 'config/not-found') {
@@ -443,13 +448,19 @@ export const ERROR_TEXT = Object.freeze({
   'retired-id': '这个 configId 已退役，不能再次使用',
   'orphan-record-exists': '还有未清理的运行记录在用这个 configId',
   'target-not-found': '全局设置里没有这个目标',
+  'sdk-unavailable': 'SDK 实例不可用，请重新选择运行环境或 SDK',
+  'sdk-instance-profile-conflict': 'SDK 实例与配置类型不符，请重新选择',
+  'sdk-profile-not-found': '配置类型不可用，请重新选择',
+  'invalid-orders': '配置顺序无效，请重新加载后再试',
   'confirm-required': '需要确认之后才执行',
 })
 
 export function fieldErrorOf(saveError) {
   if (saveError === null || saveError === undefined) return null
   if (saveError.kind === 'field') {
-    return { parameter: saveError.parameter, text: ERROR_TEXT[saveError.reason] ?? '字段不合法', locked: false }
+    const reason = saveError.reason
+    const text = Object.hasOwn(ERROR_TEXT, reason) ? ERROR_TEXT[reason] : typeof reason === 'string' && reason ? reason : '字段不合法'
+    return { parameter: saveError.parameter, text, locked: false }
   }
   return null
 }

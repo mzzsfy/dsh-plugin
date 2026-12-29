@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { access, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { PassThrough, Readable, Writable } from 'node:stream'
 import { test } from 'node:test'
 import { promisify } from 'node:util'
@@ -61,6 +61,35 @@ test('路由:非法百分号路径按 4xx 拒绝,不落成 500', async t => {
   const res = await request('/runs/%E0%A4%A/log')
   assert.equal(res.status, 400)
   assert.equal(res.code, 'route/invalid-path')
+})
+
+test('常驻日志原文按运行编号和所属工作区读取，不接受待清空旧内容', async t => {
+  const { service, workspace, request } = await fixture(t)
+  const record = { runId: 'persistent', configId: 'app', state: 'exited', runSeq: 1, workspace, cleared: true }
+  service.store.replace(record)
+  const path = service.logPathOf(record)
+  await mkdir(dirname(path), { recursive: true })
+  await writeFile(path, '<html>脚本应当作为文本</html>\n')
+  const url = '/runs/persistent/raw?workspaceId='
+  const raw = await request(url + 'ws', { workspaceId: null })
+  assert.equal(raw.bytes?.toString(), '<html>脚本应当作为文本</html>\n')
+  assert.equal(raw.headers['x-content-type-options'], 'nosniff')
+  assert.equal((await request(url + 'other')).reason, 'workspace-mismatch')
+  service.store.update(record.runId, { cleared: false })
+  assert.equal((await request(url + 'ws')).reason, 'not-cleared')
+})
+
+test('面板放弃确认只接受显式布尔确认，拒绝时保持未确认记录', async t => {
+  const { service, workspace, request } = await fixture(t)
+  const runId = 'orphan'
+  service.store.replace({ runId, configId: 'api', workspace, state: 'stop-unconfirmed-live', runSeq: 1 })
+  const abandon = body => request(`/runs/${runId}/abandon`, { method: 'POST', body })
+  for (const body of [{}, { confirm: 'true' }, { confirm: false }]) {
+    assert.equal((await abandon(body)).reason, 'confirm-required')
+    assert.equal(service.recordOf(runId).state, 'stop-unconfirmed-live')
+  }
+  assert.equal((await abandon({ confirm: true })).ok, true)
+  assert.equal(service.recordOf(runId).state, 'failed-exit')
 })
 
 test('一次性命令：输出在运行时可读；结束后确认清理，临时行、组、日志一起消失', { timeout: 15_000 }, async t => {

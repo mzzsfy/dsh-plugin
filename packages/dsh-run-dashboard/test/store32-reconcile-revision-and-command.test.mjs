@@ -1,5 +1,4 @@
-// ACC-STORE-32: 对账后两个 configId 仍执行各自原来的命令;改命令后详情有提示;
-// 面板与详情显示名取对账后的名字;对账改动随下一次写盘提交且不改变 revision。
+// ACC-STORE-32: 同名命令变化只在原配置内采纳，读取不改变磁盘与事务序号。
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -17,7 +16,7 @@ const ledgerOf = (configs) => ({
 const diskConfig = (configId, label, args) => ({ configId, label, task: { taskLabel: label, command: 'echo', args }, order: 0 })
 const task = (label, args) => ({ label, type: 'process', command: 'echo', args, options: {} })
 
-test('ACC-STORE-32 对调后两个 configId 各执行原命令;显示名取对账后;对账不写盘不改 revision;保存才提交', async (t) => {
+test('ACC-STORE-32 对调内容后各配置保留名称并执行该名下的新命令，保存才提交', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-store32-'))
   const workspace = join(dir, 'ws')
   await mkdir(join(workspace, '.vscode'), { recursive: true })
@@ -34,23 +33,19 @@ test('ACC-STORE-32 对调后两个 configId 各执行原命令;显示名取对�
   const before = JSON.parse(await readFile(suppPath, 'utf8'))
   const opened = await editor.openEditor()
   assert.equal(opened.ok, true, JSON.stringify(opened))
-  // 对账后两个 configId 仍执行各自原来的命令
-  assert.equal(opened.configs.find((c) => c.configId === 'c-a').command, 'echo')
-  assert.deepEqual(opened.configs.find((c) => c.configId === 'c-a').args, ['a'], 'c-a 仍执行原来的命令')
-  assert.deepEqual(opened.configs.find((c) => c.configId === 'c-b').args, ['b'], 'c-b 仍执行原来的命令')
-  // 面板与详情显示名取对账后的名字(对调: c-a→B, c-b→A)
-  assert.equal(opened.configs.find((c) => c.configId === 'c-a').label, 'B', 'c-a 显示名 B')
-  assert.equal(opened.configs.find((c) => c.configId === 'c-b').label, 'A', 'c-b 显示名 A')
+  assert.deepEqual(opened.configs.map(c => [c.configId, c.label, c.command, c.args]), [
+    ['c-a', 'A', 'echo', ['b']], ['c-b', 'B', 'echo', ['a']],
+  ])
   // 对账改动不改变 revision(读取不写盘)
   const afterRead = JSON.parse(await readFile(suppPath, 'utf8'))
   assert.equal(afterRead.txn.seq, before.txn.seq, '读取不改 revision')
-  assert.equal(afterRead.configs.find((c) => c.configId === 'c-a').label, 'A', '读取不写盘(磁盘还是旧名)')
+  assert.deepEqual(afterRead, before)
   // 下一次写盘(只改显示元数据,不碰名字):对账改动随这次成功保存一起提交与落盘
   const saved = await editor.saveConfiguration({ configuration: { configId: 'c-a', hidden: true }, mode: 'update', base: opened.base, expectedRevision: opened.revision })
   assert.equal(saved.ok, true, JSON.stringify(saved))
   const afterSave = JSON.parse(await readFile(suppPath, 'utf8'))
   assert.equal(afterSave.txn.seq, before.txn.seq + 1, '保存把 revision 加 1')
-  assert.deepEqual(afterSave.configs.map(item => [item.configId, item.task.taskLabel, item.task.args]), [['c-a', 'B', ['a']], ['c-b', 'A', ['b']]])
+  assert.deepEqual(afterSave.configs.map(item => [item.configId, item.task.taskLabel, item.task.args]), [['c-a', 'A', ['b']], ['c-b', 'B', ['a']]])
   assert.equal(afterSave.configs.find((c) => c.configId === 'c-a').hidden, true, '这次保存的改动落盘')
 })
 

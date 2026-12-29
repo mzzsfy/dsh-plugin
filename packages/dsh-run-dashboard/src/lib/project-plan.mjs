@@ -92,6 +92,12 @@ export function projectLaunch(workspace, { plan, config, profile, target, sdk },
   return result
 }
 
+// 引用由服务单独展开，不在 plan.steps 中，构建顺序以所属配置的完整步骤为准。
+function invalidRemoteBuild({ config, plan }, strategy) {
+  return plan.steps.some(step => step.kind === 'build' &&
+    (strategy !== 'local' || !step.sdkCommand || config.hooks?.[0]?.kind !== 'build'))
+}
+
 async function preview(workspace, context, { mode = 'auto', root = '', extras = [], exclude = [], init }) {
   const { config, target, profile, plan } = context
   const cwd = config.options?.cwd
@@ -107,7 +113,7 @@ async function preview(workspace, context, { mode = 'auto', root = '', extras = 
   if (mode === 'local' && strategy !== 'local') refuse('本机构建仅适用于通过 SSH 交付的 Go 模板或 go run . 配置。')
   if (strategy === 'shared' && (extras.length || exclude.length)) refuse('共享目录不能按上传清单过滤。')
   if (remote && plan.steps.some(step => step.target.targetId !== target.targetId || step.kind === 'reference')) refuse('独立交付不支持跨环境准备或引用任务，请使用同一项目中的脚本。')
-  if (remote && plan.steps.some((step, index) => step.kind === 'build' && (strategy !== 'local' || !step.sdkCommand || index !== 0))) refuse('请移除远程构建步骤；本机 Go 构建必须是首个模板步骤。')
+  if (remote && invalidRemoteBuild(context, strategy)) refuse('请移除远程构建步骤；本机 Go 模板构建必须是首个启动前步骤。')
   const inputs = { mode, root, extras: list(extras), exclude: list(exclude) }
   const found = await projectInputs(workspace, { ...inputs, strategy, config, profile, targetType: target.type })
   if (strategy === 'direct' && (build || found.kind === 'go')) refuse('不自动上传 Go 源码编译，请选择本机构建。')
@@ -232,7 +238,7 @@ export function createProjectPlans(dataDir) {
     if (!saved || !prepared) return !saved && !prepared
     if (saved.binding !== identity(workspace, context).binding || saved.plan.revision !== prepared.plan.revision) return false
     if (prepared.plan.strategy === 'shared') return (await preview(workspace, context, saved.inputs)).plan.revision === saved.plan.revision
-    return true
+    return !invalidRemoteBuild(context, prepared.plan.strategy)
   }
   function consume(workspace, configId, request) {
     const path = file(workspace, configId)

@@ -2,6 +2,8 @@
 // 序列里的单元有两种:未分组的配置(order)、分组(有成员时取成员最小 order,零成员时取 lastOrder)。
 // 全部用整数间隙表示次序,不用小数。
 
+import { normalizeName, textsEqual } from '../editor-util.js'
+
 export const ORDER_STEP = 1000
 export const SAFE_MIN = Number.MIN_SAFE_INTEGER
 export const SAFE_MAX = Number.MAX_SAFE_INTEGER
@@ -9,22 +11,21 @@ const isSafeInt = (value) => Number.isInteger(value) && value >= SAFE_MIN && val
 
 // 一个分组有没有成员只算现存配置;孤儿行不算成员。
 export function buildUnits({ configs, groups }) {
-  const byGroup = new Map()
-  for (const group of groups) byGroup.set(group.name, [])
+  const byGroup = new Map(groups.map(group => [normalizeName(group.name), []]))
   const ungrouped = []
   for (const config of configs) {
-    const name = config.group ?? null
-    if (name === null) ungrouped.push(config)
-    else if (byGroup.has(name)) byGroup.get(name).push(config)
-    else ungrouped.push(config) // 指向不存在的分组:按未分组解释
+    const members = byGroup.get(normalizeName(config.group))
+    if (members) members.push(config)
+    else ungrouped.push(config)
   }
 
   const units = []
   for (const config of ungrouped) {
     units.push({ kind: 'config', key: config.order, config, group: null })
   }
-  for (const [name, members] of byGroup) {
-    const group = groups.find((g) => g.name === name)
+  for (const group of groups) {
+    const name = group.name
+    const members = byGroup.get(normalizeName(name))
     const key = members.length > 0 ? Math.min(...members.map((m) => m.order)) : group.lastOrder
     units.push({ kind: 'group', key, name, members, group })
   }
@@ -121,7 +122,7 @@ export function defaultOrderFor({ configs, groups }) {
 // 拖进分组内部(规则 1):在分组当前占据的键区间内等距重编号。
 // 返回 { ok, orders } —— orders 是新成员次序对应的整数数组。
 export function spreadInsideGroup({ units, groupName, memberCount }) {
-  const index = units.findIndex((u) => u.kind === 'group' && u.name === groupName)
+  const index = units.findIndex((u) => u.kind === 'group' && textsEqual(u.name, groupName))
   if (index < 0) return { ok: false, reason: 'group-not-found' }
   const unit = units[index]
   const prev = index > 0 ? units[index - 1].key : null
@@ -159,20 +160,22 @@ export function applyOrderBatch({ configs, groups }, { orders, groupOrders = [] 
     const patch = wanted.get(item.configId)
     if (!patch) return item
     const next = { ...item, order: patch.order }
-    if (patch.group !== undefined && patch.group !== (item.group ?? null)) {
-      moved.add(item.group)
-      moved.add(patch.group)
+    if (patch.group !== undefined && !textsEqual(patch.group, item.group)) {
+      moved.add(normalizeName(item.group))
+      moved.add(normalizeName(patch.group))
       if (patch.group === null) delete next.group
       else next.group = patch.group
     }
     return next
   })
-  const positions = new Map(groupOrders.map(item => [item.name, item.lastOrder]))
+  const positions = new Map(groupOrders.map(item => [normalizeName(item.name), item.lastOrder]))
   const nextGroups = groups.map(group => {
-    if (positions.has(group.name)) return { ...group, lastOrder: positions.get(group.name) }
-    if (!moved.has(group.name)) return group
-    const current = nextConfigs.filter(item => item.group === group.name)
-    const members = current.length ? current : configs.filter(item => item.group === group.name)
+    const name = normalizeName(group.name)
+    if (positions.has(name)) return { ...group, lastOrder: positions.get(name) }
+    if (!moved.has(name)) return group
+    const belongs = item => normalizeName(item.group) === name
+    const current = nextConfigs.filter(belongs)
+    const members = current.length ? current : configs.filter(belongs)
     return { ...group, lastOrder: Math.min(...members.map(item => item.order)) }
   })
   return { configs: nextConfigs, groups: nextGroups }

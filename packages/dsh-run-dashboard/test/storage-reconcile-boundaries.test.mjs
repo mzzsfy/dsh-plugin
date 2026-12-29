@@ -51,26 +51,26 @@ async function withRenamedCollisionTaskOrder(t, personalFirst) {
   const before = await f.disk()
   const state = await f.read()
   assert.equal(state.ok, true, state.reason)
-  assert.deepEqual(state.configs.map(c => [c.label, c.taskLabel]), personalFirst ? [['服务', '服务']] : [['B', 'B']])
-  assert.deepEqual(state.unownedTasks, personalFirst ? ['B', 'B'] : ['B'])
+  assert.deepEqual(state.configs.map(c => [c.label, c.taskLabel]), [['服务', '服务']])
+  assert.deepEqual(state.unownedTasks, ['B', 'B'])
   assert.deepEqual(await f.disk(), before)
   return { ...f, original, personalRenamed, before }
 }
 
 for (const personalFirst of [true, false]) {
   const title = personalFirst ? '[B:个人,B:原]' : '[B:原,B:个人]'
-  test(`ACC-STORE-65 ${title} 旧名消失后保存：只更新已认领的首条，否则重建旧名`, async t => {
+  test(`ACC-STORE-65 ${title} 旧名消失后保存：仅按旧名重建，所有异名任务保留`, async t => {
     const f = await withRenamedCollisionTaskOrder(t, personalFirst)
-    const label = personalFirst ? '服务' : 'B'
+    const label = '服务'
     const saved = await f.editor.saveConfiguration({ mode: 'update', configuration: { ...service, label, command: 'node-next' } })
     const after = await f.disk()
     assert.equal(saved.ok, true, saved.reason)
     assert.ok(after[0].includes(Buffer.from(f.personalRenamed)), '个人任务原字节被修改或删除')
-    if (personalFirst) assert.ok(after[0].includes(Buffer.from(f.original)))
+    assert.ok(after[0].includes(Buffer.from(f.original)))
     const tasks = parseTasksText(after[0].toString()).value.tasks
     assert.deepEqual(tasks.map(task => [task.label, task.command]), personalFirst
       ? [['B', 'personal'], ['B', 'node'], ['服务', 'node-next']]
-      : [['B', 'node-next'], ['B', 'personal']])
+      : [['B', 'node'], ['B', 'personal'], ['服务', 'node-next']])
     const [config] = JSON.parse(after[1]).configs
     assert.deepEqual([config.label, config.task.taskLabel], [label, label])
   })
@@ -81,8 +81,7 @@ for (const personalFirst of [true, false]) {
     const after = await f.disk()
     assert.equal(deleted.ok, true, deleted.reason)
     assert.ok(after[0].includes(Buffer.from(f.personalRenamed)), '个人任务原字节被修改或删除')
-    if (personalFirst) assert.deepEqual(after[0], f.before[0])
-    else assert.deepEqual(parseTasksText(after[0].toString()).value.tasks, [JSON.parse(f.personalRenamed)])
+    assert.deepEqual(after[0], f.before[0])
     assert.deepEqual(JSON.parse(after[1]).configs, [])
   })
 }
@@ -168,7 +167,7 @@ test('ACC-STORE-64 旧名仍由原任务占用时，不认领用户复制的同�
 })
 
 for (const source of ['任务', '账本']) {
-  test(`ACC-STORE-64 单改${source}名：读取不写盘，新建另一条配置时同步新名而不重建`, async t => {
+  test(`ACC-STORE-64 单改${source}名：只同步账本明确改名，不猜测任务改名`, async t => {
     const f = await withService(t)
     if (source === '任务') {
       await writeFile(f.tasks, taskText([JSON.stringify({ ...f.task, label: '新服务' })]))
@@ -181,7 +180,8 @@ for (const source of ['任务', '账本']) {
     const state = await f.read()
     assert.equal(state.ok, true, state.reason)
     assert.equal(state.revision, f.book.txn.seq)
-    assert.deepEqual(state.configs.map(c => [c.configId, c.label, c.command]), [['svc', '新服务', 'node']])
+    const managed = source === '任务' ? '服务' : '新服务'
+    assert.deepEqual(state.configs.map(c => [c.configId, c.label, c.command]), [['svc', managed, 'node']])
     assert.deepEqual(await f.disk(), before)
 
     const saved = await f.create({ configId: 'other', label: '其他', command: 'other' })
@@ -198,11 +198,11 @@ for (const source of ['任务', '账本']) {
       notes: state.notes.map(note => note.type), unowned: state.unownedTasks,
     }, {
       seq: f.book.txn.seq + 1, revision: f.book.txn.seq + 1,
-      names: [['svc', '新服务', '新服务'], ['other', '其他', '其他']],
+      names: [['svc', managed, managed], ['other', '其他', '其他']],
       copy: ['node', ['server.js']],
       tasks: [['新服务', 'node'], ['其他', 'other']],
       args: ['server.js'],
-      notes: ['renamed'], unowned: [],
+      notes: [source === '任务' ? 'rebuilt' : 'renamed'], unowned: source === '任务' ? ['新服务'] : [],
     })
   })
 }

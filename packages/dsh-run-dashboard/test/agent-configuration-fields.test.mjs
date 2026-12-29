@@ -48,7 +48,7 @@ test('ACC-AGENT-01/08/14 隐藏配置保存与复制：摘要逐字段保留命�
   }
   const saved = await invoke({ action: 'config.save', data: structuredClone(source) })
   assert.equal(saved.ok, true, JSON.stringify(saved))
-  const summary = { ...source, sdkId: null, sdkProfileId: null, sdkValues: {} }
+  const summary = { ...source, options: { cwd: 'app', envKeys: ['MODE'] }, sdkId: null, sdkProfileId: null, sdkValues: {} }
   assert.deepEqual(saved.config, summary)
   assert.equal(saved.revision, (await ledger()).txn.seq)
 

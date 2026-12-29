@@ -45,6 +45,18 @@ function alignedStart(bytes, cut) {
   return start === cut ? cut : start + expectedLengthOf(bytes[start])
 }
 
+// 只延后仍可能组成合法码点的尾部。过长编码、代理区和越界码点无需等下一块。
+function completeEnd(bytes) {
+  let at = bytes.length - 1
+  while (at >= 0 && bytes.length - at < MAX_CODE_POINT_BYTES && (bytes[at] & 0xc0) === 0x80) at--
+  if (at < 0 || at + expectedLengthOf(bytes[at]) <= bytes.length) return bytes.length
+  const lead = bytes[at]
+  const next = bytes[at + 1]
+  if ((lead === 0xe0 && next < 0xa0) || (lead === 0xed && next > 0x9f) ||
+      (lead === 0xf0 && next < 0x90) || (lead === 0xf4 && next > 0x8f)) return bytes.length
+  return at
+}
+
 // 按字节区间切帧:每帧不超过 limitBytes,切点回退到码点边界。返回 [{ startByte, endByte }]。
 export function splitFrameRanges(startByte, endByte, buffer, { limitBytes = FRAME_MAX_BYTES } = {}) {
   const ranges = []
@@ -116,9 +128,11 @@ export function createFrameWindow({ file = '', runSeq = 1, capacity = WINDOW_BYT
   let fileIdentity = identity
   // 写入位置的来源:fresh 表示这一代刚过清空点(此刻文件长度为 0),watermark 表示按当时的写入位置起算
   const originFresh = origin === 'fresh'
-  // 窗口覆盖的字节区间 [startByte, endByte);空窗口时两者相等
+  // 翻页从最老一行的行首开始；帧只重放实际保留的字节，切口可以在该行内部。
   let startByte = 0
   let endByte = 0
+  let replayStart = 0
+  let pending = null
   let chunks = []
   let buffered = 0
   let written = Math.max(0, writtenPos)
@@ -134,24 +148,26 @@ export function createFrameWindow({ file = '', runSeq = 1, capacity = WINDOW_BYT
     excess += alignedStart(probe, cut) - cut
     while (excess > 0 && chunks.length > 0) {
       const head = chunks[0]
-      if (head.length <= excess) {
-        chunks.shift()
-        buffered -= head.length
-        startByte += head.length
-        excess -= head.length
-        continue
+      const discard = Math.min(excess, head.length)
+      for (let i = 0; i < discard; i++) {
+        if (head[i] !== 0x0a) continue
+        lineNo++
+        startByte = endByte - buffered + i + 1
       }
-      chunks[0] = compact(head.subarray(excess))
-      buffered -= excess
-      startByte += excess
-      break
+      if (discard === head.length) chunks.shift()
+      else chunks[0] = compact(head.subarray(discard))
+      buffered -= discard
+      excess -= discard
     }
-    if (chunks.length === 0) endByte = startByte
+    replayStart = endByte - buffered
+    if (buffered === 0) startByte = endByte
   }
 
   function clearTo(position) {
     startByte = Math.max(0, position)
     endByte = startByte
+    replayStart = startByte
+    pending = null
     chunks = []
     buffered = 0
     written = Math.max(0, position)
@@ -169,8 +185,24 @@ export function createFrameWindow({ file = '', runSeq = 1, capacity = WINDOW_BYT
     // 窗口覆盖的字节区间;空窗口时 startByte 等于 endByte(仍是当前位置,不是 0)
     range: () => ({ startByte, endByte }),
 
-    // restore 把翻页起点退到行首，但缓存只含真实读入的尾部字节。
+    // 终态释放缓存后仍须记得补盘的真实起点。
+    replayStart: () => replayStart,
     bufferStart: () => endByte - buffered,
+    completePosition: () => endByte - (pending?.length ?? 0),
+
+    // 原字节已经写入，跨块尾部只影响可解码上界；保留副本避免钉住大块。
+    completeOutput(buffer) {
+      const bytes = pending ? Buffer.concat([pending, buffer]) : buffer
+      const end = completeEnd(bytes)
+      pending = end < bytes.length ? Buffer.from(bytes.subarray(end)) : null
+      return bytes.subarray(0, end)
+    },
+
+    flushOutput() {
+      const bytes = pending
+      pending = null
+      return bytes
+    },
 
     releaseBuffer() {
       chunks = []
@@ -220,18 +252,24 @@ export function createFrameWindow({ file = '', runSeq = 1, capacity = WINDOW_BYT
       const lower = Math.max(0, upper - capacityBytes)
       const buffer = await readSlice(currentFile, Math.max(0, lower - MAX_CODE_POINT_BYTES + 1), upper, given)
       const keep = alignedStart(buffer.buffer, Math.min(buffer.buffer.length, lower - buffer.start))
+      const cut = buffer.start + keep
+      const first = cut === buffer.end ? cut : await lineStartOfFile(currentFile, cut, given)
+      const line = await lineNumberOfFile(currentFile, first, given)
+      // 文件回读期间仍可收到实时输出，保留已经追加的后缀。
+      const suffix = endByte > upper ? slice(upper, endByte) : null
+      if (suffix && suffix.length < endByte - upper) return { startByte, endByte, line: lineNo }
       buffered = buffer.buffer.length - keep
       chunks = buffered === 0 ? [] : [compact(buffer.buffer.subarray(keep))]
-      startByte = buffer.start + keep
-      endByte = buffer.start + buffer.buffer.length
-      written = Math.max(written, endByte)
-      // 起点落在行中间时退回行首:windowStart 取窗口最老那一行的行首
-      if (startByte > 0) {
-        const at = await lineStartOfFile(currentFile, startByte, given)
-        if (at < startByte) startByte = at
+      startByte = first
+      replayStart = cut
+      endByte = buffer.end
+      lineNo = line
+      if (suffix) {
+        chunks.push(suffix)
+        buffered += suffix.length
+        endByte += suffix.length
+        evict()
       }
-      lineNo = 1
-      if (startByte > 0) lineNo = await lineNumberOfFile(currentFile, startByte, given)
       return { startByte, endByte, line: lineNo }
     },
 
@@ -240,10 +278,7 @@ export function createFrameWindow({ file = '', runSeq = 1, capacity = WINDOW_BYT
       if (buffer.length === 0) return
       if (byteStart !== endByte) {
         // 对不上就丢弃整段并重建到这个位置:宁可少一段旧内容,也不留错位的窗口
-        startByte = byteStart
-        endByte = byteStart
-        chunks = []
-        buffered = 0
+        clearTo(byteStart)
       }
       chunks.push(compact(buffer))
       buffered += buffer.length
@@ -254,22 +289,14 @@ export function createFrameWindow({ file = '', runSeq = 1, capacity = WINDOW_BYT
 
     // 写失败的空洞推进写入位置:文件里多出一段零字节、没有对应的帧,窗口从空洞之后重新起算
     advance(byteEnd) {
-      const next = Math.max(0, byteEnd)
-      written = Math.max(written, next)
-      startByte = Math.max(written, startByte)
-      endByte = startByte
-      chunks = []
-      buffered = 0
+      let nextLine = lineNo
+      for (const chunk of chunks) for (const byte of chunk) if (byte === 0x0a) nextLine++
+      clearTo(Math.max(written, byteEnd))
+      lineNo = nextLine
     },
 
     // 写失败进行中被外部截短:写入位置重置到新文件末尾,窗口一并跟过去
-    resetPosition(position) {
-      written = Math.max(0, position)
-      chunks = []
-      buffered = 0
-      startByte = written
-      endByte = written
-    },
+    resetPosition: clearTo,
 
     // 从内存窗口里取 [from, to) 的一段;窗口淘汰过的部分由调用方改读文件
     slice,

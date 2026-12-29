@@ -25,10 +25,6 @@ async function setup() {
   const workspace = join(root, 'ws')
   await mkdir(join(workspace, '.vscode'), { recursive: true })
   await mkdir(data, { recursive: true })
-  await writeFile(
-    join(workspace, '.vscode', 'tasks.json'),
-    JSON.stringify({ version: '2.0.0', tasks: [{ label: '长跑', type: 'process', command: process.execPath, args: ['-e', LONG_RUN] }] }),
-  )
   const settingsStore = createSettingsStore({ dataDir: data })
   const store = createWorkspaceStore({ dataDir: data, loadSettings: () => settingsStore.read() })
   // 这里验证宿主进程范围回执，不经 cmd 二次派生，避免停止恰逢外壳启动后代的竞态。
@@ -43,7 +39,12 @@ async function setup() {
     timings: () => ({ gracefulMs: 400, forceMs: 3000 }),
   })
   const config = { configId: 'c-replay', label: '长跑', command: process.execPath, args: ['-e', LONG_RUN], options: { cwd: workspace, env: {} }, order: 0, group: null, hidden: false }
-  await store.write(workspace, async () => ({ ledger: { revision: 1, configs: [config], groups: [] } }))
+  // 回灌的是已管理配置；不能先写独立手写任务，再要求工作区认领它。
+  const saved = await store.write(workspace, async () => ({
+    ledger: { revision: 1, configs: [config], groups: [] },
+    tasksText: JSON.stringify({ version: '2.0.0', tasks: [{ label: config.label, type: 'process', command: config.command, args: config.args, options: config.options }] }),
+  }))
+  assert.equal(saved.ok, true, JSON.stringify(saved))
   return { root, data, workspace, store, settingsStore, fake, make }
 }
 

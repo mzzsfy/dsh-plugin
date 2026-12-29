@@ -78,6 +78,9 @@ export async function readRuns(dataDir) {
       return {ok:false, reason:'store/corrupted', detail:'runId-duplicate'}
     }
     seenRunIds.add(parsed.record.runId)
+    // 准备日志截断失败时主命令从中间开始；未切换时整份文件都不能用于主命令等待。
+    if (item.environmentPending === true) parsed.record.environmentPending = true
+    if (Number.isSafeInteger(item.mainStartByte) && item.mainStartByte > 0) parsed.record.mainStartByte = item.mainStartByte
     const container = containers.get(parsed.record.runId)
     if (container?.runSeq === parsed.record.runSeq && container.startedAt === parsed.record.startedAt && isContainerTargetType(container.type)) {
       parsed.record.containerLogType = container.type
@@ -114,7 +117,12 @@ export function configConflict(records) {
 export async function writeRuns(dataDir, records, signal) {
   const file = runsPathOf(dataDir)
   await mkdir(dirname(file), { recursive: true })
-  const payload = { version: RUNS_VERSION, runs: records.map(recordToDisk) }
+  const runs = records.map(record => ({
+    ...recordToDisk(record),
+    ...(record.environmentPending && { environmentPending: true }),
+    ...(record.mainStartByte > 0 && { mainStartByte: record.mainStartByte }),
+  }))
+  const payload = { version: RUNS_VERSION, runs }
   const containerLogs = records.filter(record => record.containerLogType)
   if (containerLogs.length) payload.containerLogs = containerLogs.map(({ runId, runSeq, startedAt, containerLogType: type, containerLogInData }) => ({
     runId, runSeq, startedAt, type, ...(containerLogInData ? { inData: true } : {}),

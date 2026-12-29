@@ -25,14 +25,14 @@ async function loadClient() {
 test('ACC-LOGV-36 文件被外部截短或锚点行首字节对不上时按重拉结果替换区间,不给清空提示', async () => {
   const { tests } = await loadClient()
   const anchor = { runSeq: 1, line: 30, lineStart: 500, endByte: 520 }
-  // 文件被截短:fileBytes 小于锚点行起点
-  const truncated = tests.retryOutcomeOf({ page: { ok: true, runSeq: 1, fileBytes: 100, lines: [{ line: 1, byteStart: 0 }] }, anchor, progress: 'retry' })
+  // 文件被截短:totalBytes 小于锚点行起点
+  const truncated = tests.retryOutcomeOf({ page: { ok: true, runSeq: 1, totalBytes: 100, lines: [{ line: 1, byteStart: 0 }] }, anchor, progress: 'retry' })
   assert.equal(truncated.step, 'truncated', '文件被截短按 truncated 替换')
   // 锚点行还在但行首字节对不上(文件被重写)
-  const rewritten = tests.retryOutcomeOf({ page: { ok: true, runSeq: 1, fileBytes: 900, lines: [{ line: 30, byteStart: 480 }] }, anchor, progress: 'retry' })
+  const rewritten = tests.retryOutcomeOf({ page: { ok: true, runSeq: 1, totalBytes: 900, lines: [{ line: 30, byteStart: 480 }] }, anchor, progress: 'retry' })
   assert.equal(rewritten.step, 'truncated', '锚点行首字节对不上按 truncated')
   // 没有未送达区间:重拉第一行就是锚点行本身(或下一行)直接接上
-  const joined = tests.retryOutcomeOf({ page: { ok: true, runSeq: 1, fileBytes: 900, lines: [{ line: 30, byteStart: 500 }, { line: 31, byteStart: 520 }] }, anchor, progress: 'retry' })
+  const joined = tests.retryOutcomeOf({ page: { ok: true, runSeq: 1, totalBytes: 900, lines: [{ line: 30, byteStart: 500 }, { line: 31, byteStart: 520 }] }, anchor, progress: 'retry' })
   assert.equal(joined.step, 'same-generation', '没有未送达区间直接接上')
   assert.equal(joined.truncated, false)
 })

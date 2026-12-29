@@ -25,6 +25,7 @@ import {
 } from './helpers/panel-harness.mjs'
 
 const LOG_PATH = '/data/logs/c1.log'
+const LOG_URL = `/api/dsh-run-dashboard/runs/run-1/raw?workspaceId=${WS_A.workspaceId}`
 
 const record = (runId, configId, state, patch = {}) => ({
   runId,
@@ -132,7 +133,7 @@ test('RAW-04:行内更多打开菜单,菜单内首次点击只变成「再次点
 
   clock.advance(2999)
   await clickLogInMenu(plugin)
-  assert.deepEqual(opened, [[LOG_PATH, '_blank']], '3 秒内第二次点击才尝试打开')
+  assert.deepEqual(opened, [[LOG_URL, '_blank']], '3 秒内第二次点击才尝试打开')
   assert.equal(menuOf(plugin)?.querySelector('[data-open-state="armed"]') ?? null, null, '打开成功回到初始状态')
 })
 
@@ -154,7 +155,7 @@ test('RAW-04:3 秒边界按 >= 3s 算过期:过期后点一次只重新起计时
 
   clock.advance(2999)
   await clickLogInMenu(plugin)
-  assert.deepEqual(opened, [[LOG_PATH, '_blank']], '重新计时后 3 秒内第二次点击才打开')
+  assert.deepEqual(opened, [[LOG_URL, '_blank']], '重新计时后 3 秒内第二次点击才打开')
 })
 
 test('RAW-04:失败保留原因与完整路径复制在菜单内;失焦、移出、模态框只复位倒计时不清原因;下一次点击清原因', async (t) => {
@@ -172,7 +173,7 @@ test('RAW-04:失败保留原因与完整路径复制在菜单内;失焦、移出
 
   await clickLogInMenu(plugin)
   await clickLogInMenu(plugin)
-  assert.deepEqual(opened, [[LOG_PATH, '_blank']], '第二击确实尝试打开且只调用一次')
+  assert.deepEqual(opened, [[LOG_URL, '_blank']], '第二击确实尝试打开且只调用一次')
   assert.ok(menuOf(plugin) !== null, '失败后保留菜单')
   assert.equal(logButtonOf(plugin).getAttribute('data-open-state'), 'idle', '失败也回到初始状态')
   assert.ok(menuOf(plugin)?.querySelector('[data-role="open-log-failure"]') !== null, '菜单内保留失败原因')

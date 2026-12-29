@@ -967,7 +967,7 @@ test('ACC-SEARCH-03 四个深搜路由逐字段验证冻结选项及释放', asy
     const { snapshotId, page } = start
     assert.equal(typeof snapshotId, 'string')
     assert.deepEqual(start, { ok: true, snapshotId, runSeq: 1, windowStart: 1, fileBytes: content.length, totalMatches: 101, truncatedAt: 1000, page })
-    const item = (index, line, byte) => ({ index, line, byte, summary: 'Hit', inTruncatedTail: false })
+    const item = (index, line, byte) => ({ index, line, byte, column: 1, summary: 'Hit', inTruncatedTail: false })
     assert.deepEqual(page, { pageIndex: 1, pageSize: 100, hasNext: true, items: Array.from({ length: 100 }, (_, i) => item(i + 1, i + 1, i * 4)) })
     Object.assign(options, { pattern: 'hit', caseSensitive: false, wholeWord: false, regex: false })
     assert.deepEqual(await post('/search/page', { snapshotId, page: 2 }), { ok: true, page: { pageIndex: 2, pageSize: 100, hasNext: false, items: [item(101, 103, 409)] } })
