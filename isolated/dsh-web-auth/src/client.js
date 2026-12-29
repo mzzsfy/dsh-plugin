@@ -39,7 +39,7 @@ window.__ModuleLoader__.load({
       .dwa-device:hover { background: var(--dsw-alias-interactive-bg-hover) }
       .dwa-badge { border-radius: var(--dsw-radius-sm); font-size: 12px; padding: 2px 6px; color: var(--dwa-text-sub); background: var(--dsw-alias-bg-module-platform) }
       .dwa-hosts { max-height: 160px; overflow: auto; margin-top: 8px; font-family: var(--ds-font-family-code); font-size: 13px }
-      .dwa-section :is(button,input,summary):focus-visible { outline: 2px solid var(--dwa-focus); outline-offset: 2px }
+      .dwa-section :is(button,input,summary,h3):focus-visible { outline: 2px solid var(--dwa-focus); outline-offset: 2px }
       .dwa-section :is(button,input):disabled { opacity: .5; cursor: not-allowed }
       .dwa-switch { display: inline-flex; align-items: center; gap: 12px; position: relative; cursor: pointer }
       .dwa-switch input[type="checkbox"] { position:absolute; width: 1px; height: 1px; clip-path: inset(50%); margin: 0; padding: 0; border: 0 }
@@ -180,27 +180,57 @@ window.__ModuleLoader__.load({
       return h('time', { dateTime: new Date(ms).toISOString() }, dateFormat.format(ms))
     }
 
-    function deviceTag(id, sessions) {
-      // 仅取公开撤销编号；前缀重复时按完整编号排序，避免依赖列表顺序。
-      const prefixLength = 8
-      const prefix = id.slice(0, prefixLength)
-      const peers = sessions.filter(device => device.id.startsWith(prefix))
-      if (peers.length === 1) return `#${prefix}`
-      const rank = peers.filter(device => device.id < id).length + 1
-      return `#${prefix}-${rank}`
+    function deviceTag(id) {
+      // 仅用完整公开编号计算 FNV-1a 展示码，不作为撤销依据。
+      let hash = 0x811c9dc5
+      for (const char of id) hash = Math.imul(hash ^ char.charCodeAt(0), 0x01000193)
+      return `#${(hash >>> 0).toString(16).padStart(8, '0')}`
     }
 
-    function Devices({ data, run, busy }) {
+    function deviceTags(sessions, previous) {
+      const ids = sessions.map(device => device.id)
+      const tags = new Map()
+      for (const id of ids) if (previous?.has(id)) tags.set(id, previous.get(id))
+      // 同一面板回读时保留已分配的扩展码，只给新碰撞项追加区分符。
+      const used = new Set(tags.values())
+      for (const id of ids.sort()) {
+        if (tags.has(id)) continue
+        const base = deviceTag(id)
+        let tag = base
+        for (let suffix = 1; used.has(tag); suffix++) tag = `${base}-${suffix}`
+        tags.set(id, tag)
+        used.add(tag)
+      }
+      return tags
+    }
+
+    function Devices({ data, run, busy, hidden }) {
       const [confirm, setConfirm] = useState(null)
-      const { sessions, currentId } = data
-      const button = (text, target, onClick, className) => h('button', {
-        type: 'button', disabled: busy, onClick, className, 'aria-label': `${text} ${target}`,
+      const [restore, setRestore] = useState(null)
+      const heading = useRef(null)
+      const trigger = useRef(null)
+      const { sessions, currentId, tags } = data
+      React.useLayoutEffect(() => {
+        if (!restore || busy) return
+        const target = trigger.current ?? heading.current
+        target.focus()
+        setRestore(null)
+      }, [restore, busy])
+      // 回读失败时不展示旧列表，但保留本次键盘操作的焦点归位目标。
+      if (hidden) return null
+      function finish(id, revoke) {
+        setConfirm(null)
+        setRestore(id)
+        if (revoke) run('revoke', { id })
+      }
+      const button = (text, target, onClick, props) => h('button', {
+        type: 'button', disabled: busy, onClick, ...props, 'aria-label': `${text} ${target}`,
       }, text)
       return h('div', { className: 'dwa-card' },
-        h('h3', null, '登录设备'),
+        h('h3', { ref: heading, tabIndex: -1 }, '登录设备'),
         sessions.length === 0 && h('p', null, '暂无有效登录。'),
         h('ul', null, sessions.map(({ id, label, createdAt, expiresAt }) => {
-          const tag = deviceTag(id, sessions)
+          const tag = tags.get(id)
           const name = label || '未知设备'
           const target = `${tag} ${name}`
           return h('li', { className: 'dwa-row', key: id },
@@ -208,8 +238,10 @@ window.__ModuleLoader__.load({
               h('span', { className: 'dwa-badge' }, tag), ' ', name, ' ', id === currentId && h('span', { className: 'dwa-badge' }, '当前设备'),
               h('p', null, '登录于 ', time(createdAt)), h('p', null, '到期于 ', time(expiresAt))),
             id !== currentId && (confirm === id
-              ? h(React.Fragment, null, button('确认撤销', target, () => { setConfirm(null); run('revoke', { id }) }, 'dwa-confirm'), button('取消', target, () => setConfirm(null)))
-              : button('撤销', target, () => setConfirm(id), 'dwa-danger')))
+              ? h(React.Fragment, null,
+                button('确认撤销', target, () => finish(id, true), { className: 'dwa-confirm' }),
+                button('取消', target, () => finish(id, false), { autoFocus: true }))
+              : button('撤销', target, () => setConfirm(id), { className: 'dwa-danger', ref: restore === id ? trigger : null })))
         })),
         button('退出登录', '当前设备', () => run('logout', {})))
     }
@@ -222,6 +254,7 @@ window.__ModuleLoader__.load({
       const [readback, setReadback] = useState(null)
       const pending = useRef(null)
       const policy = useRef(null)
+      const deviceCodes = useRef(null)
 
       async function run(action, body) {
         if (pending.current) return
@@ -230,6 +263,8 @@ window.__ModuleLoader__.load({
         setBusy(true)
         setError('')
         setNotice('')
+        // 回执可能在写入后丢失。待核对项只保留公开设置，不能保存口令或重放请求体。
+        const changes = action === 'settings' ? Object.entries(body).filter(([name]) => Object.hasOwn(policyFields, name)) : []
         let saved = readback
         try {
           if (action) {
@@ -239,26 +274,32 @@ window.__ModuleLoader__.load({
               location.replace('/login')
               return
             }
-            // 重试只回读；只保留待核对的公开设置，不保留口令和请求体。
-            const changes = Object.entries(body).filter(([name]) => Object.hasOwn(policyFields, name))
             saved = { action, changes }
           }
           const result = await api('settings', request.signal)
           if (request.signal.aborted) return
           if (policy.current) syncPolicy(policy.current.elements, result, saved?.action === 'settings' ? null : data)
-          setData(result)
+          deviceCodes.current = deviceTags(result.sessions, deviceCodes.current)
+          setData({ ...result, tags: deviceCodes.current })
           setReadback(null)
           if (saved?.changes.some(([name, value]) => result[name] !== value)) {
             setError('服务器设置与本次提交不一致。已显示最新设置，请核对后重试。')
+          } else if (saved?.uncertain) {
+            setNotice('已重新读取设置，请核对当前值。')
           } else if (saved) setNotice(saved.action === 'revoke' ? '已撤销该设备的登录。' : '设置已保存。')
         } catch (err) {
           if (request.signal.aborted) return
+          const status = err?.cause
+          if (action === 'settings' && !saved && !(status >= 400 && status < 500)) {
+            saved = { action, changes, uncertain: true }
+          }
           if (saved || !action) {
             setReadback(saved)
             if (saved?.action !== 'revoke') setData(null)
-            setError(saved ? '已提交操作，但重新读取设置失败。请重试以核对结果。' : '无法加载认证设置，请检查连接或重新登录。')
+            if (saved?.uncertain) setError('保存结果不明。请点击“重试”重新读取当前设置。')
+            else setError(saved ? '已提交操作，但重新读取设置失败。请重试以核对结果。' : '无法加载认证设置，请检查连接或重新登录。')
           } else {
-            setError(err.cause === 401 ? '请检查当前密码，或重新登录后重试。' : err.cause === 429 ? '尝试次数过多，请稍后再试。' : '操作失败，请检查连接后重试。')
+            setError(status === 401 ? '请检查当前密码，或重新登录后重试。' : status === 429 ? '尝试次数过多，请稍后再试。' : '操作失败，请检查连接后重试。')
           }
         } finally {
           if (pending.current === request) {
@@ -279,11 +320,11 @@ window.__ModuleLoader__.load({
       return h('section', { className: 'dwa-section' },
         React.createElement('style', { 'data-plugin': '@mzzsfy/dsh-web-auth' }, CSS),
         h('header', null, h('h2', null, 'Web 认证'), h('p', null, data ? `当前账号：${data.username}` : '管理账号、登录设备与访问入口。')),
-        error && h('div', { className: 'dwa-row' }, h('p', { role: 'alert' }, error), (!data || readback) && h('button', { type: 'button', onClick: () => run() }, '重试')),
+        error && h('div', { className: 'dwa-row' }, h('p', { role: 'alert' }, error), (!data || readback) && h('button', { type: 'button', autoFocus: Boolean(readback), onClick: () => run() }, '重试')),
         !error && (!data || busy || notice) && h('p', { role: 'status' }, !data ? '加载中…' : busy ? '正在处理…' : notice),
         data && h(Policy, { formRef: policy, data, busy: formBusy, run }),
         data && h(Account, { data, busy: formBusy, run }),
-        data && !readback && h(Devices, { data, busy, run }))
+        data && h(Devices, { data, busy: formBusy, hidden: Boolean(readback), run }))
     }
 
     return {
