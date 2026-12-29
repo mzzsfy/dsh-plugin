@@ -10,10 +10,10 @@ import { z } from 'zod'
 
 import { PROVIDER_UNSET, splitRequestSegments } from './pricing.js'
 import { normalizeSessionId } from './session-id.js'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { unlink, writeFile } from 'node:fs/promises'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { openUsageStorage, usageStoreRoot } from './usage-storage.js'
+import { JOURNAL_FILE_NAME, MutationJournal } from './journal.js'
 
 export const GRANULARITY_DAILY = 'D'
 export const GRANULARITY_HOURLY = 'H'
@@ -35,9 +35,8 @@ const MINUTE_BUCKET_SPAN_MS = MINUTE_BUCKET_SPAN_MINUTES * MS_PER_MINUTE
 export const HOUR_RETENTION_DAYS = 30
 export const MINUTE_RETENTION_MAX_DAYS = 7
 
-// 写合并周期:pending 样本最长延迟该时长落盘;统计可由会话重扫重建,容忍窗口内丢失。
-// 单布局存储域每次持久化写都全量重发布 unit 文档,周期直接决定整份文档的重写次数,
-// 而一次 flush 的真实内容只是脏行(数十 KB 级)
+// 写合并周期:pending 样本最长延迟该时长落进本地分片文件;期间数据由写前日志承载,
+// 进程退出不丢。周期只决定脏分片的重写频率
 export const FLUSH_INTERVAL_MS = 20 * 1000
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -245,6 +244,14 @@ function countLegacyRows(table) {
 // 主域表键是落盘形态(已编码),按语义判断前先还原成行键
 const logicalKey = (key) => decodePerRecordKey(key)
 
+// 行键 → 粒度:三档桶键以前缀区分
+function bucketGranularityOf(key) {
+  const logical = logicalKey(key)
+  if (logical.startsWith(DAILY_KEY_PREFIX)) return GRANULARITY_DAILY
+  if (logical.startsWith(HOUR_KEY_PREFIX)) return GRANULARITY_HOURLY
+  return GRANULARITY_MINUTE
+}
+
 // per-record 布局把行键当路径段,宿主的合法字符集只有 [A-Za-z0-9_-](见 storage-json 的
 // SAFE_KEY_RE),行键里的 | ( ) [ ] . @ : / 都写不进去。需要转义的键整体编码成
 // `<前缀><hex>`,前缀只用安全字符。为了不与「本来就叫 __enc-... 的原样键」碰撞,
@@ -358,7 +365,7 @@ function isMissingRecord(err) {
   return err instanceof Error && MISSING_RECORD_PATTERN.test(err.message)
 }
 
-// 迁移一次写几千个小文档:并发度固定,避免压垮文件系统队列,又不必逐条等 fsync
+// 迁移一次写几千行:按批记日志并改内存,批大小固定,避免单条日志过大
 const LEGACY_WRITE_CONCURRENCY = 16
 // 迁移推迟到宿主启动完成之后:启动阶段会话解压占满磁盘,抢 I/O 会拖慢整个 dsh
 
@@ -532,32 +539,36 @@ export class UsageStore {
     this.cursorDocument = undefined
     this.backupDocument = undefined
     this.openError = undefined
-    // 游标空而已有行:启动时只标记,待本轮回扫成功读完任一会话后再清,
-    // 防宿主全面拒读时每次启动清空历史(清库不再假定回扫必然可重建)
+    // 游标 seen 与 liveFirstSeq 都空而已有行:启动时只标记,待本轮回扫成功读完
+    // 任一会话后再清,防宿主全面拒读时每次启动清空历史;有实时边界则实时行由日志持有
     this.orphanResetPending = false
     // 旧版行键没有工作区段,按工作区过滤会整体漏掉;启动时记录,重建后归零
     this.legacyRows = 0
     this.lastPruneDay = ''
     this.markChain = Promise.resolve()
+    // 分片/游标/备份的异步写盘统一串行,避免迁移或恢复与周期 flush 交叉覆盖
+    this.flushChain = Promise.resolve()
+    // 备份回退期间到达的样本等回退结束后再写入,避免清表窗口丢样本
+    this.writeGate = undefined
     this.pending = new Map()
     // 本 boot 实时增量累积器:清表(孤儿清理/重建)会删掉本 boot 实时行,而回扫
     // 按 liveFirstSeq 跳过实时拥区间不再重放,只能由此整体重建;全程保留不清,
     // 任一步失败或清表期间新到的实时写入都留在累积器里,重试即可恢复
     this.bootLive = { buckets: new Map(), sessions: new Map() }
-    // 清表事务进行中:此窗口内的写入必须同时进累积器,否则会被事务末尾的重建覆盖
-    this.wipeInFlight = false
     // 会话索引 pending:<g>|<bucket> → { bucket, sessions:Set };seen 防同桶重复入队
     this.sessionPending = new Map()
     this.sessionSeen = new Set()
     this.flushTimer = undefined
     // 内存行已改、但分片落盘失败:待下轮只重试落盘,不重放增量
     this.storageDirty = false
-    // 实时增量落盘确认标记:有未确认落盘的实时写入时存在,崩溃后据此在下次启动重建
-    this.liveDirtyPath = undefined
-    this.liveDirty = false
-    this.liveDirtyGen = 0
-    this.liveDirtyWrite = undefined
-    this.recoveringLive = false
+    // 写前日志:进程崩溃后按日志重放未落盘变更,不再依赖宿主日志重建整库
+    this.journal = undefined
+    // 游标是否有未落盘变更,以及内存/磁盘各自覆盖到的日志序号
+    this.cursorDirty = false
+    this.cursorSeq = 0
+    this.cursorSeqPersisted = 0
+    // 回填会话暂存:会话完整读完后由 markSeenSessions 原子提交(数据 + 游标同一条日志)
+    this.backfillBuffers = new Map()
     // ready 永远 resolve:打开失败转降级,操作按调用失败,逃逸拒绝会拖垮宿主
     // storage 是存储服务本身(非域层):只有一个用途——绕开域层的 name 独占去读老单文件库
     this.ready = this.initialize(facility, options.storage).catch((err) => {
@@ -576,9 +587,10 @@ export class UsageStore {
     this.minuteTable = this.storage.minute
     this.cursorDocument = this.storage.cursor
     this.backupDocument = this.storage.backup
-    this.liveDirtyPath = join(this.storage.root, '.live-dirty')
-    this.liveDirty = existsSync(this.liveDirtyPath)
-    this.recoveringLive = this.liveDirty
+    // 旧版本用 .live-dirty 标记触发整库重建;该机制已由写前日志取代,清掉遗留标记
+    rmSync(join(this.storage.root, '.live-dirty'), { force: true })
+    this.journal = new MutationJournal(join(this.storage.root, JOURNAL_FILE_NAME))
+    this.replayJournal()
     this.legacySnapshot = await readLegacySnapshot(resolveKvFacet(storage), storage)
     const minuteLegacy = await readMinuteLegacySnapshot(resolveKvFacet(storage), storage)
     // 主域没读到但分钟域有数据:只补行,不覆盖已经读到的 global
@@ -626,11 +638,110 @@ export class UsageStore {
     const cursor = this.readCursor()
     // 老库还没搬完时「行有、游标空」是半搬的正常形态,不能判成孤儿清掉
     const halfMigrated = ['pending', 'pending-write', 'blocked', 'failed'].includes(this.legacyMigration?.state)
+    // liveFirstSeq 非空说明日志已恢复实时边界:实时区间由日志持有,不能再判成旧孤儿清掉
     this.orphanResetPending = !halfMigrated
-      && (cursor?.backfilledSessions?.length ?? 0) === 0 && (
+      && (cursor?.backfilledSessions?.length ?? 0) === 0
+      && Object.keys(cursor?.liveFirstSeq ?? {}).length === 0 && (
         !this.table.keys().next().done || !this.minuteTable?.keys().next().done
       )
     if (this.legacySnapshot?.state === 'read') this.migrationTask = this.scheduleLegacyMigration()
+  }
+
+  // 游标整值归一:游标文件缺失/字段不全都按空游标处理
+  cursorState() {
+    const current = this.readCursor() ?? {}
+    return {
+      backfilledSessions: Array.isArray(current.backfilledSessions) ? current.backfilledSessions : [],
+      liveFirstSeq: current.liveFirstSeq ?? {},
+      subagentIndexVersion: current.subagentIndexVersion ?? 0,
+      sessionIdFormatVersion: current.sessionIdFormatVersion ?? 0,
+    }
+  }
+
+  // 游标写入内存并记下覆盖到的日志序号;真正落盘由 flushCursor 完成
+  putCursor(next, seq) {
+    let failure
+    try {
+      this.cursorDocument.put(next)
+    } catch (error) {
+      // 游标写入钩子失败也要让内存与日志一致:崩溃后日志重放会把这份游标补回来
+      failure = error
+      this.cursorDocument.value = next
+    }
+    this.cursorDirty = true
+    this.cursorSeq = Math.max(this.cursorSeq, seq ?? this.journal.lastSeq)
+    if (failure !== undefined) throw failure
+  }
+
+  enqueueFlush(run) {
+    const next = this.flushChain.then(run, run)
+    this.flushChain = next.then(() => {}, () => {})
+    return next
+  }
+
+  async #flushCursorNow() {
+    if (!this.cursorDirty) return
+    const writing = this.cursorSeq
+    await this.cursorDocument.flush()
+    this.cursorSeqPersisted = Math.max(this.cursorSeqPersisted, writing)
+    this.cursorDirty = this.cursorSeq > this.cursorSeqPersisted
+  }
+
+  flushCursor() {
+    return this.enqueueFlush(() => this.#flushCursorNow())
+  }
+
+  // 启动时重放写前日志:桶行绝对写、会话集合合并、游标按日志恢复
+  replayJournal() {
+    const entries = this.journal.load()
+    if (entries.length === 0) return
+    for (const entry of entries) {
+      this.applyJournalOps(entry.ops)
+      if (entry.cursor !== undefined) this.putCursor({ ...entry.cursor }, entry.seq)
+      if (entry.live !== undefined) {
+        const cursor = this.cursorState()
+        const liveFirstSeq = { ...cursor.liveFirstSeq }
+        const seq = entry.live.seq
+        if (liveFirstSeq[entry.live.sid] === undefined || seq < liveFirstSeq[entry.live.sid]) liveFirstSeq[entry.live.sid] = seq
+        this.putCursor({ ...cursor, liveFirstSeq }, entry.seq)
+      }
+      if (entry.seen !== undefined) {
+        const cursor = this.cursorState()
+        const seen = new Set(cursor.backfilledSessions)
+        for (const id of entry.seen) seen.add(normalizeSessionId(id))
+        this.putCursor({ ...cursor, backfilledSessions: [...seen] }, entry.seq)
+      }
+    }
+    this.cursorDirty = true
+    this.scheduleFlush()
+  }
+
+  // 把一条日志的操作应用到内存表(不追加日志、不经过 pending)
+  applyJournalOps(ops) {
+    for (const op of ops ?? []) {
+      const table = op.t === 'm' ? this.minuteTable : op.t === 's' ? this.sessionTable : this.table
+      if (table === undefined) continue
+      if (op.del === true) {
+        table.delete(op.k)
+        continue
+      }
+      if (op.put !== undefined) {
+        table.put(op.k, op.put)
+        continue
+      }
+      if (Array.isArray(op.add)) {
+        const current = table.get(op.k)
+        const row = current ?? { bucket: op.bucket, workspaceId: op.workspaceId, sessions: [], subagents: [] }
+        const column = op.col === 'subagents' ? 'subagents' : 'sessions'
+        const merged = new Set(row[column] ?? [])
+        for (const id of op.add) merged.add(id)
+        table.put(op.k, { ...row, sessions: row.sessions ?? [], subagents: row.subagents ?? [], [column]: [...merged] })
+      }
+    }
+  }
+
+  appendJournal(entry) {
+    return this.journal.append(entry)
   }
 
   // 迁移不能跟启动抢磁盘:宿主启动期在解压会话、灌历史,迁移是几千行带 fsync 的写。
@@ -665,11 +776,12 @@ export class UsageStore {
         // 旧库的行键是 per-record 编码键(为文件系统安全编码),新存储按逻辑键存:
         // 不还原会写出两套键形态,同一份数据在表里出现两次
         const rows = entries.map(([key, row]) => [decodePerRecordKey(key), row])
-        // 分批并发:逐条等 fsync 时,几千行的迁移要六分钟以上;并发度沿用
-        // 实测较优的 16,再高会被磁盘队列吃掉收益
+        const tableId = table === this.table ? 'b' : table === this.minuteTable ? 'm' : 's'
+        // 分批写:每批先记写前日志再改内存,崩溃后按日志幂等恢复
         for (let i = 0; i < rows.length; i += LEGACY_WRITE_CONCURRENCY) {
           const batch = rows.slice(i, i + LEGACY_WRITE_CONCURRENCY)
-          await Promise.all(batch.map(([key, row]) => table.put(key, row)))
+          this.appendJournal({ ops: batch.map(([key, row]) => ({ t: tableId, k: key, put: row })) })
+          for (const [key, row] of batch) table.put(key, row)
           done += batch.length
           this.legacyMigration = { state: 'pending-write', rows: total, done }
         }
@@ -731,33 +843,55 @@ export class UsageStore {
     return this.readCursor() ?? {}
   }
 
-  // 同步合并进 pending,不等待持久化;崩溃丢失窗口 = flush 周期。
-  // 入队按档保留资格过滤(F14):超出该档留存期的样本不写入——
-  // 写后即被 prune 删除是纯 IO 浪费;回扫历史导入经同一通道自动受控。
-  // options.live 标记实时路径写入:额外累积进本 boot 累积器,供清表后整体重建
+  // 样本先写写前日志,再合并进 pending。日志是崩溃恢复的依据,不再依赖宿主日志整库重建。
+  // 入队按档保留资格过滤(F14):超出该档留存期的样本不写入。
+  // options.live 标记实时路径写入:额外累积进本 boot 累积器,供清表后整体回填;
+  // options.liveSession/liveSeq 标明样本来自哪个会话的哪个事件,崩溃后据此恢复回扫边界。
+  // options.backfillSession 标记回填路径:样本暂存在会话缓冲区,由 markSeenSessions 原子提交。
   async record(sample, options = {}) {
     await this.ready
+    if (this.writeGate !== undefined) await this.writeGate
     this.requireTable()
-    if (options.live === true) await this.markLiveDirty()
     const nowMs = this.now()
     const model = sample.turn ? MODEL_TURNS : sample.model ? sample.model : MODEL_UNKNOWN
     const provider = sample.turn ? PROVIDER_UNSET : providerOf(model)
     const workspaceId = normalizeWorkspaceId(options.workspaceId)
     const delta = deltaOf(sample, nowMs)
+    const targets = []
     for (const [g, bucketOf] of GRANULARITIES) {
       // 分钟域不可用时分钟档入队只会每轮 flush 失败、滑出留存期后被静默丢弃,
       // 不如入队时就跳过:丢掉的行数与实时视图本来就一致
       if (g === GRANULARITY_MINUTE && this.minuteTable === undefined) continue
-      if (!withinRetention(g, bucketOf(sample.time), nowMs, this.retentionDays())) continue
       const bucket = bucketOf(sample.time)
-      const entry = { ...delta, workspaceId, bucket, provider, model }
-      const key = rowKey(g, workspaceId, bucket, provider, model)
-      const existing = this.pending.get(key)
-      this.pending.set(key, existing ? addDelta(existing, entry) : entry)
-      // 清表事务进行中到达的写入同样要进累积器:事务末尾按累积器覆盖 pending,
-      // 不记进来的行会被覆盖掉。实时样本本就该记,回扫样本只在这个窗口特殊对待
-      if (options.live === true || this.wipeInFlight) this.accumulateBootLive(key, entry)
+      if (!withinRetention(g, bucket, nowMs, this.retentionDays())) continue
+      targets.push({ g, bucket, key: rowKey(g, workspaceId, bucket, provider, model), entry: { ...delta, workspaceId, bucket, provider, model } })
     }
+    if (targets.length === 0) return
+    if (options.backfillSession !== undefined) {
+      const buffer = this.#backfillBuffer(options.backfillSession)
+      for (const { key, entry } of targets) {
+        const existing = buffer.buckets.get(key)
+        buffer.buckets.set(key, existing ? addDelta(existing, entry) : entry)
+      }
+      return
+    }
+    const plans = []
+    const ops = []
+    for (const { g, bucket, key, entry } of targets) {
+      const existing = this.pending.get(key)
+      const nextPending = existing ? addDelta(existing, entry) : entry
+      const table = g === GRANULARITY_MINUTE ? this.minuteTable : this.table
+      const base = table.get(key) ?? emptyRow(bucket, workspaceId, provider, model, nowMs)
+      plans.push({ key, nextPending, entry })
+      ops.push({ t: g === GRANULARITY_MINUTE ? 'm' : 'b', k: key, put: addDelta(base, nextPending) })
+    }
+    const origin = this.#liveOrigin(options)
+    this.appendJournal(this.#withLiveOrigin({ ops }, origin))
+    for (const { key, nextPending, entry } of plans) {
+      this.pending.set(key, nextPending)
+      if (options.live === true) this.accumulateBootLive(key, entry)
+    }
+    this.#noteLiveOrigin(origin)
     this.scheduleFlush()
   }
 
@@ -766,43 +900,82 @@ export class UsageStore {
     this.bootLive.buckets.set(key, existing ? addDelta(existing, entry) : entry)
   }
 
-  // 表已清空后按累积器整体重建本 boot 行:累积器是同键本 boot 全量实时增量,
-  // 清表期间新到的实时写入已并入其中,故按 key 覆盖 pending 而非累加(否则双计);
-  // 去重内存按「表内现存行」重建,已随表删除的键允许回扫重新入队。
-  // 不清累积器:重建后再清表仍能恢复,失败重试也不会丢
-  rebuildFromBootLive() {
-    for (const [key, delta] of this.bootLive.buckets) this.pending.set(key, { ...delta })
-    this.sessionSeen.clear()
-    for (const [key, entry] of this.bootLive.sessions) {
-      this.sessionPending.set(key, { bucket: entry.bucket, workspaceId: entry.workspaceId, sessions: new Set(entry.sessions), subagents: new Set(entry.subagents) })
-      // 去重内存的键与 recordSession 同源(未编码的逻辑键),否则重建后去重整体失效
-      const logical = logicalKey(key)
-      for (const id of entry.sessions) this.sessionSeen.add(`${logical}|${id}`)
-      for (const id of entry.subagents) this.sessionSeen.add(`${logical}|${id}`)
+  #backfillBuffer(sessionId) {
+    const id = normalizeSessionId(sessionId)
+    let buffer = this.backfillBuffers.get(id)
+    if (buffer === undefined) {
+      buffer = { buckets: new Map(), sessions: new Map() }
+      this.backfillBuffers.set(id, buffer)
     }
+    return buffer
+  }
+
+  // 回填会话失败/中止时丢弃暂存,下次重扫从零开始
+  discardBackfillSession(sessionId) {
+    this.backfillBuffers.delete(normalizeSessionId(sessionId))
+  }
+
+  // 只有边界实际下降才让条目带游标效果,否则没有游标变更的实时条目也能随数据落盘轮转
+  #liveOrigin(options) {
+    if (options.live !== true || typeof options.liveSession !== 'string' || options.liveSession === '') return undefined
+    const sid = normalizeSessionId(options.liveSession)
+    const seq = typeof options.liveSeq === 'number' ? options.liveSeq : -1
+    const current = this.cursorState().liveFirstSeq?.[sid]
+    if (current !== undefined && current <= seq) return undefined
+    return { sid, seq }
+  }
+
+  #withLiveOrigin(entry, origin) {
+    if (origin !== undefined) entry.live = origin
+    return entry
+  }
+
+  // 实时来源的会话序号并入游标:回扫只重放该序号之前的历史,实时段由日志承载
+  #noteLiveOrigin(origin) {
+    if (origin === undefined) return
+    const cursor = this.cursorState()
+    this.putCursor({ ...cursor, liveFirstSeq: { ...cursor.liveFirstSeq, [origin.sid]: origin.seq } }, this.journal.lastSeq)
   }
 
   // 会话索引:桶内去重的会话 id,主会话与子 agent 派生会话分列。重复记录由
   // 内存 seen 短路,跨 boot 由行内 set 合并兜底;小时档超保留期只落天档。
-  // options.live 同 record;options.subagent 决定写入哪一列
+  // options.live 同 record;options.subagent 决定写入哪一列;
+  // options.backfillSession 标记回填暂存,由 markSeenSessions 原子提交
   async recordSession(sessionId, time, options = {}) {
     const normalized = normalizeSessionId(sessionId)
     if (typeof normalized !== 'string' || normalized === '' || !Number.isFinite(time)) return
     await this.ready
+    if (this.writeGate !== undefined) await this.writeGate
     this.requireSessionTable()
-    if (options.live === true) await this.markLiveDirty()
     const nowMs = this.now()
     const workspaceId = normalizeWorkspaceId(options.workspaceId)
     const column = options.subagent === true ? 'subagents' : 'sessions'
-    let added = false
+    const targets = []
     for (const [g, bucketOf] of SESSION_GRANULARITIES) {
       const bucket = bucketOf(time)
       if (!sessionWithinRetention(g, bucket, nowMs)) continue
-      const seenKey = `${g}|${workspaceId}|${bucket}|${normalized}`
-      if (this.sessionSeen.has(seenKey)) continue
+      targets.push({ g, bucket, key: sessionKey(g, workspaceId, bucket), seenKey: `${g}|${workspaceId}|${bucket}|${normalized}` })
+    }
+    if (targets.length === 0) return
+    if (options.backfillSession !== undefined) {
+      const buffer = this.#backfillBuffer(options.backfillSession)
+      for (const { key, bucket } of targets) {
+        let entry = buffer.sessions.get(key)
+        if (entry === undefined) {
+          entry = { bucket, workspaceId, sessions: new Set(), subagents: new Set() }
+          buffer.sessions.set(key, entry)
+        }
+        entry[column].add(normalized)
+      }
+      return
+    }
+    const plans = targets.filter(({ seenKey }) => !this.sessionSeen.has(seenKey))
+    if (plans.length === 0) return
+    const ops = plans.map(({ key, bucket }) => ({ t: 's', k: key, bucket, workspaceId, col: column, add: [normalized] }))
+    const origin = this.#liveOrigin(options)
+    this.appendJournal(this.#withLiveOrigin({ ops }, origin))
+    for (const { bucket, key, seenKey } of plans) {
       this.sessionSeen.add(seenKey)
-      added = true
-      const key = sessionKey(g, workspaceId, bucket)
       const existing = this.sessionPending.get(key)
       if (existing !== undefined) existing[column].add(normalized)
       else {
@@ -810,8 +983,7 @@ export class UsageStore {
         entry[column].add(normalized)
         this.sessionPending.set(key, entry)
       }
-      // 清表事务进行中到达的会话同样要进累积器,否则会被事务末尾的重建覆盖掉
-      if (options.live === true || this.wipeInFlight) {
+      if (options.live === true) {
         let live = this.bootLive.sessions.get(key)
         if (live === undefined) {
           live = { bucket, workspaceId, sessions: new Set(), subagents: new Set() }
@@ -820,61 +992,8 @@ export class UsageStore {
         live[column].add(normalized)
       }
     }
-    if (added) this.scheduleFlush()
-  }
-
-  // 首个未确认落盘的实时写入先落标记:崩溃后下次启动据此重建,已确认落盘才清
-  async markLiveDirty() {
-    if (this.liveDirtyPath === undefined) return
-    this.liveDirtyGen += 1
-    if (this.liveDirtyWrite !== undefined) return this.liveDirtyWrite
-    if (this.liveDirty) return
-    this.liveDirty = true
-    const write = writeFile(this.liveDirtyPath, '').catch((error) => {
-      this.liveDirty = false
-      throw error
-    })
-    try {
-      this.liveDirtyWrite = write
-      await write
-    } finally {
-      if (this.liveDirtyWrite === write) this.liveDirtyWrite = undefined
-    }
-  }
-
-  liveRecoveryNeeded() {
-    return this.recoveringLive
-  }
-
-  async finishLiveRecovery() {
-    if (this.liveDirtyPath === undefined) {
-      this.recoveringLive = false
-      return
-    }
-    await this.markChain.catch(() => {})
-    this.recoveringLive = false
-    await this.clearLiveDirtyIfSettled()
-  }
-
-  async clearLiveDirtyIfSettled() {
-    if (!this.liveDirty || this.recoveringLive || this.liveDirtyPath === undefined || this.liveDirtyWrite !== undefined) return
-    if (this.pending.size > 0 || this.sessionPending.size > 0 || this.storageDirty || this.wipeInFlight) return
-    const gen = this.liveDirtyGen
-    try {
-      await unlink(this.liveDirtyPath)
-    } catch (error) {
-      if (error?.code !== 'ENOENT') return
-    }
-    if (this.liveDirtyGen !== gen) {
-      // 删除期间新实时写入到达:重写标记,不能丢崩溃恢复依据
-      try {
-        await writeFile(this.liveDirtyPath, '')
-      } catch {
-        // 保持 dirty,下轮落盘后重试清理
-      }
-      return
-    }
-    this.liveDirty = false
+    this.#noteLiveOrigin(origin)
+    this.scheduleFlush()
   }
 
   scheduleFlush() {
@@ -885,19 +1004,27 @@ export class UsageStore {
     }, this.flushIntervalMs)
   }
 
-  // pending 批量落盘:每脏行一次原子读改写,失败的行并回 pending 下轮重试,
-  // 错误聚合后经 onFlushError 上抛;与游标写同链串行
+  hasUnsavedWork() {
+    return this.pending.size > 0
+      || this.sessionPending.size > 0
+      || this.storageDirty
+      || this.cursorDirty
+      || (this.journal !== undefined && this.journal.entries.length > 0)
+      || (this.storage !== undefined && (
+        this.storage.buckets.dirty.size > 0
+        || this.storage.minute.dirty.size > 0
+        || this.storage.sessions.dirty.size > 0
+      ))
+  }
+
+  // pending 批量落盘:每脏行一次原子读改写,失败的行并回 pending 下轮重试;
+  // 数据与游标都落盘后才轮转写前日志;与游标写同链串行
   flushNow() {
     const run = this.markChain.then(async () => {
       await this.ready
-      if (this.pending.size === 0 && this.sessionPending.size === 0 && !this.storageDirty) {
-        await this.clearLiveDirtyIfSettled()
-        return
-      }
+      if (!this.hasUnsavedWork()) return
       try {
         await this.flushBatch()
-        this.storageDirty = false
-        await this.clearLiveDirtyIfSettled()
       } catch (err) {
         this.onFlushError?.(err)
         // applyDelta 失败已重排回 pending;分片落盘失败则保留脏标记,两者都需下轮重试
@@ -909,29 +1036,38 @@ export class UsageStore {
     return run
   }
 
-  async flushBatch() {
+  async #flushBatchNow() {
     await this.pruneOncePerDay()
+    const seqAtFlush = this.journal?.lastSeq ?? 0
     await this.flushBuckets()
     await this.flushSessions()
+    this.storageDirty = false
+    await this.#flushCursorNow()
+    this.journal?.rotate(seqAtFlush, this.cursorSeqPersisted)
+  }
+
+  flushBatch() {
+    return this.enqueueFlush(() => this.#flushBatchNow())
   }
 
   async flushBuckets() {
     this.requireTable()
     const batch = this.pending
     this.pending = new Map()
-    const outcomes = await Promise.allSettled([...batch].map(([key, delta]) => this.applyDelta(key, delta)))
-    const failures = outcomes.flatMap((outcome, index) => {
-      if (outcome.status !== 'rejected') return []
-      const key = [...batch.keys()][index]
-      const [entryKey, entry] = [key, batch.get(key)]
+    const failures = []
+    for (const [key, entry] of batch) {
       // 重排前复核保留资格(F14):失败重试期间样本可能已滑出留存期,不再重排
-      const logical = logicalKey(key)
-      const g = logical.startsWith(DAILY_KEY_PREFIX) ? GRANULARITY_DAILY : logical.startsWith(HOUR_KEY_PREFIX) ? GRANULARITY_HOURLY : GRANULARITY_MINUTE
-      if (!withinRetention(g, entry.bucket, this.now(), this.retentionDays())) return []
-      const existing = this.pending.get(entryKey)
-      this.pending.set(entryKey, existing ? addDelta(existing, entry) : entry)
-      return [outcome.reason]
-    })
+      const g = bucketGranularityOf(key)
+      try {
+        this.applyDeltaSync(key, entry)
+      } catch (err) {
+        if (withinRetention(g, entry.bucket, this.now(), this.retentionDays())) {
+          const existing = this.pending.get(key)
+          this.pending.set(key, existing ? addDelta(existing, entry) : entry)
+        }
+        failures.push(err)
+      }
+    }
     if (failures.length > 0) throw new AggregateError(failures, 'usage store flush failed')
     // applyDelta 只改内存分片;真正落盘在每个脏分片一次整份替换
     try {
@@ -944,23 +1080,24 @@ export class UsageStore {
   }
 
   async flushSessions() {
-    if (this.sessionPending.size === 0 && !this.storageDirty) return
+    if (this.sessionPending.size === 0 && !this.storageDirty && this.storage.sessions.dirty.size === 0) return
     const table = this.requireSessionTable()
     const batch = this.sessionPending
     this.sessionPending = new Map()
-    const entries = [...batch]
-    const outcomes = await Promise.allSettled(entries.map(([key, entry]) => this.applySessionEntry(table, key, entry)))
     const failures = []
-    for (const [index, outcome] of outcomes.entries()) {
-      if (outcome.status !== 'rejected') continue
-      const [key, entry] = entries[index]
+    for (const [key, entry] of batch) {
       // 重排前复核保留资格:重试窗口内小时桶可能已滑出留存期
       const g = logicalKey(key).startsWith(DAILY_KEY_PREFIX) ? GRANULARITY_DAILY : GRANULARITY_HOURLY
-      if (!sessionWithinRetention(g, entry.bucket, this.now())) continue
-      const existing = this.sessionPending.get(key)
-      if (existing !== undefined) mergeSessionEntry(existing, entry)
-      else this.sessionPending.set(key, entry)
-      failures.push(outcome.reason)
+      try {
+        this.applySessionEntrySync(table, key, entry)
+      } catch (err) {
+        if (sessionWithinRetention(g, entry.bucket, this.now())) {
+          const existing = this.sessionPending.get(key)
+          if (existing !== undefined) mergeSessionEntry(existing, entry)
+          else this.sessionPending.set(key, entry)
+        }
+        failures.push(err)
+      }
     }
     if (failures.length > 0) throw new AggregateError(failures, 'usage store session flush failed')
     try {
@@ -971,20 +1108,18 @@ export class UsageStore {
     }
   }
 
-  async applySessionEntry(table, key, entry) {
+  applySessionEntrySync(table, key, entry) {
     const apply = (current) => ({
       bucket: entry.bucket,
       workspaceId: entry.workspaceId,
       sessions: mergeSessionIds(current?.sessions, entry.sessions),
       subagents: mergeSessionIds(current?.subagents, entry.subagents),
     })
-    try {
-      await table.update(key, apply)
-    } catch (err) {
-      if (!isMissingRecord(err)) throw err
-      await table.put(key, { bucket: entry.bucket, workspaceId: entry.workspaceId, sessions: [], subagents: [] })
-      await table.update(key, apply)
+    if (table.get(key) === undefined) {
+      table.put(key, apply(undefined))
+      return
     }
+    table.update(key, apply)
   }
 
   // 分钟行落在独立域:按键前缀分派,主域只留 D/H
@@ -997,22 +1132,22 @@ export class UsageStore {
     return table
   }
 
-  // 分钟域的条目按表分组批量落盘:同域连续写,避免一次 flush 内反复切换
-  async applyDelta(key, delta) {
+  // 把一条 pending 增量并入内存表(同步,flush 期间不会被并发 record 穿插)
+  applyDeltaSync(key, delta) {
     const table = this.requireTableFor(key)
     const apply = (current) => addDelta(current ?? emptyRow(delta.bucket, delta.workspaceId, delta.provider, delta.model, delta.lastSeen), delta)
     // 先看内存表:新行(分钟档每 10 分钟换一批键)占多数,走 update 会先因缺键报错
     // 再 put 再 update,是两次 fsync。内存表在启动时已 loadAll 全量,查表即准
     if (table.get(key) === undefined) {
-      await table.put(key, apply(undefined))
+      table.put(key, apply(undefined))
       return
     }
     try {
-      await table.update(key, apply)
+      table.update(key, apply)
     } catch (err) {
       if (!isMissingRecord(err)) throw err
       // 内存视图过期(并发删行等)才会走到这里:补写一次即可,不再 update 第二遍
-      await table.put(key, apply(undefined))
+      table.put(key, apply(undefined))
     }
   }
 
@@ -1040,14 +1175,17 @@ export class UsageStore {
     const stray = this.table === undefined
       ? []
       : [...this.table.keys()].filter((key) => logicalKey(key).startsWith(MINUTE_KEY_PREFIX) && expired(this.table.get(key)))
-    if (stray.length > 0) await this.table.deleteMany(stray)
     const table = this.minuteTable
-    if (table === undefined) return
-    await table.deleteMany([...table.keys()].filter((key) => expired(table.get(key))))
-    // 清理是破坏性动作,立即落盘:否则要等到下轮 flush 才真正删掉文件,
-    // 期间进程退出会让已删的行又回到磁盘
-    await this.storage.buckets.flush()
-    await this.storage.minute.flush()
+    const expiredMinutes = table === undefined ? [] : [...table.keys()].filter((key) => expired(table.get(key)))
+    const ops = [
+      ...stray.map((key) => ({ t: 'b', k: key, del: true })),
+      ...expiredMinutes.map((key) => ({ t: 'm', k: key, del: true })),
+    ]
+    if (ops.length === 0) return
+    this.appendJournal({ ops })
+    if (stray.length > 0) this.table.deleteMany(stray)
+    if (expiredMinutes.length > 0) table.deleteMany(expiredMinutes)
+    this.scheduleFlush()
   }
 
   // 小时桶保留期固定,无配置项;会话索引小时行同窗口清理
@@ -1059,14 +1197,19 @@ export class UsageStore {
     const expiredBuckets = [...table.entries()]
       .filter(([key, existing]) => key.startsWith(HOUR_KEY_PREFIX) && existing.bucket < cutoff)
       .map(([key]) => key)
-    if (expiredBuckets.length > 0) await table.deleteMany(expiredBuckets)
     const sessions = this.requireSessionTable()
     const expiredSessions = [...sessions.entries()]
       .filter(([key, existing]) => key.startsWith(HOUR_KEY_PREFIX) && existing.bucket < cutoff)
       .map(([key]) => key)
-    if (expiredSessions.length > 0) await sessions.deleteMany(expiredSessions)
-    await this.storage.buckets.flush()
-    await this.storage.sessions.flush()
+    const ops = [
+      ...expiredBuckets.map((key) => ({ t: 'b', k: key, del: true })),
+      ...expiredSessions.map((key) => ({ t: 's', k: key, del: true })),
+    ]
+    if (ops.length === 0) return
+    this.appendJournal({ ops })
+    if (expiredBuckets.length > 0) table.deleteMany(expiredBuckets)
+    if (expiredSessions.length > 0) sessions.deleteMany(expiredSessions)
+    this.scheduleFlush()
   }
 
   async rangeRows(g, from, to, workspaceId) {
@@ -1158,17 +1301,55 @@ export class UsageStore {
       const cursor = this.requireCursor()
       // 游标与回扫目标必须同一 id 形态,否则永远不相交,每轮 boot 全量重扫
       const incoming = [...new Set([...ids].map(normalizeSessionId))]
+      const ops = []
+      const bucketPlan = new Map()
+      const sessionPlan = new Map()
+      // 回填样本按会话暂存,这里与会话 seen 标记写进同一条日志:崩溃后要么都生效,要么都回扫
+      for (const id of incoming) {
+        const buffer = this.backfillBuffers.get(id)
+        if (buffer === undefined) continue
+        this.backfillBuffers.delete(id)
+        for (const [key, entry] of buffer.buckets) {
+          const existing = bucketPlan.get(key) ?? this.pending.get(key)
+          const nextPending = existing ? addDelta(existing, entry) : entry
+          bucketPlan.set(key, nextPending)
+          const table = this.requireTableFor(key)
+          const base = table.get(key) ?? emptyRow(entry.bucket, entry.workspaceId, entry.provider, entry.model, entry.lastSeen)
+          ops.push({ t: logicalKey(key).startsWith(MINUTE_KEY_PREFIX) ? 'm' : 'b', k: key, put: addDelta(base, nextPending) })
+        }
+        for (const [key, entry] of buffer.sessions) {
+          const tableRow = this.requireSessionTable().get(key)
+          const pendingEntry = sessionPlan.get(key) ?? this.sessionPending.get(key)
+          const sessions = new Set([...(tableRow?.sessions ?? []), ...(pendingEntry?.sessions ?? []), ...entry.sessions])
+          const subagents = new Set([...(tableRow?.subagents ?? []), ...(pendingEntry?.subagents ?? []), ...entry.subagents])
+          const planned = { bucket: entry.bucket, workspaceId: entry.workspaceId, sessions, subagents }
+          sessionPlan.set(key, planned)
+          ops.push({ t: 's', k: key, put: { bucket: entry.bucket, workspaceId: entry.workspaceId, sessions: [...sessions], subagents: [...subagents] } })
+        }
+      }
       const seen = new Set(cursor.backfilledSessions ?? [])
-      let added = false
+      const added = []
       for (const id of incoming) {
         if (seen.has(id)) continue
         seen.add(id)
-        added = true
+        added.push(id)
       }
-      // 没有新 id 时不写:单布局存储的每次写入都重发布整份文档,空写一次等于
-      // 把上万条游标连同全部行重写一遍
-      if (!added) return
-      await this.writeGlobal([...seen], cursor.liveFirstSeq ?? {}, cursor.subagentIndexVersion ?? 0, cursor.sessionIdFormatVersion ?? 0)
+      // 没有新 id 且无回填数据时不写,避免空写日志与游标
+      if (added.length === 0 && ops.length === 0) return
+      const seq = this.appendJournal({ ops, ...(added.length > 0 ? { seen: added } : {}) })
+      for (const [key, nextPending] of bucketPlan) this.pending.set(key, nextPending)
+      for (const [key, planned] of sessionPlan) {
+        const entry = { bucket: planned.bucket, workspaceId: planned.workspaceId, sessions: planned.sessions, subagents: planned.subagents }
+        const existing = this.sessionPending.get(key)
+        if (existing !== undefined) mergeSessionEntry(existing, entry)
+        else this.sessionPending.set(key, entry)
+      }
+      if (added.length > 0) {
+        this.putCursor({ ...this.cursorState(), backfilledSessions: [...seen] }, seq)
+        // 游标立即落盘:它是唯一不可从日志重建的加速状态;失败时日志保留,启动重放补齐
+        await this.flushCursor()
+      }
+      this.scheduleFlush()
     })
   }
 
@@ -1183,15 +1364,26 @@ export class UsageStore {
     await this.ready
     if ((this.readCursor()?.sessionIdFormatVersion ?? 0) >= SESSION_ID_FORMAT_VERSION) return false
     const table = this.requireSessionTable()
+    const ops = []
+    const updates = []
     for (const key of [...table.keys()]) {
       const row = table.get(key)
       if (row === undefined) continue
-      const sessions = [...new Set((row.sessions ?? []).map(normalizeSessionId))]
-      const subagents = [...new Set((row.subagents ?? []).map(normalizeSessionId))]
+      // pending 里的新增尚未并入表:绝对写要与日志后续重放一致,先把它们并进来
+      const pendingEntry = this.sessionPending.get(key)
+      const sessions = [...new Set([...(row.sessions ?? []), ...(pendingEntry?.sessions ?? [])].map(normalizeSessionId))]
+      const subagents = [...new Set([...(row.subagents ?? []), ...(pendingEntry?.subagents ?? [])].map(normalizeSessionId))]
       const sameSessions = sessions.length === (row.sessions ?? []).length
       const sameSubagents = subagents.length === (row.subagents ?? []).length
       if (sameSessions && sameSubagents) continue
-      await table.update(key, (current) => ({ ...current, sessions, subagents }))
+      const next = { ...row, sessions, subagents }
+      ops.push({ t: 's', k: key, put: next })
+      updates.push([key, next])
+    }
+    if (ops.length > 0) {
+      this.appendJournal({ ops })
+      for (const [key, row] of updates) table.put(key, row)
+      this.scheduleFlush()
     }
     await this.enqueueGlobalWrite(async () => {
       const cursor = this.readCursor() ?? {}
@@ -1231,19 +1423,65 @@ export class UsageStore {
     })
   }
 
-  // 清空两张表(保留游标):孤儿行清理与重建共用。分钟行在独立文件,必须一并清空,
-  // 否则清理/重建后旧分钟行残留。
-  // 清表前后之间到达的写入必须同时进累积器(事务末尾按累积器覆盖 pending),
-  // 故整个清表窗口置 wipeInFlight;窗口覆盖到调用方的重建 flush 结束由调用方负责
-  async wipeTables() {
-    this.wipeInFlight = true
-    const table = this.requireTable()
-    await table.deleteMany([...table.keys()])
-    const sessions = this.requireSessionTable()
-    await sessions.deleteMany([...sessions.keys()])
-    if (this.minuteTable !== undefined) {
-      await this.minuteTable.deleteMany([...this.minuteTable.keys()])
+  // 清表事务的操作列表:主表、会话表与分钟表全删(分钟行在独立文件,必须一并清空)
+  wipeOps() {
+    const ops = []
+    const planned = new Set()
+    const push = (t, k) => {
+      const id = `${t}|${k}`
+      if (planned.has(id)) return
+      planned.add(id)
+      ops.push({ t, k, del: true })
     }
+    for (const key of this.requireTable().keys()) push('b', key)
+    for (const key of this.pending.keys()) push(logicalKey(key).startsWith(MINUTE_KEY_PREFIX) ? 'm' : 'b', key)
+    for (const key of this.requireSessionTable().keys()) push('s', key)
+    for (const key of this.sessionPending.keys()) push('s', key)
+    if (this.minuteTable !== undefined) {
+      for (const key of this.minuteTable.keys()) push('m', key)
+    }
+    return ops
+  }
+
+  // 实时累积器 → 绝对行事务:清表后写回,重复重放结果不变
+  #liveOps(bucketEntries, sessionEntries) {
+    const ops = []
+    for (const [key, entry] of bucketEntries) {
+      const isMinute = logicalKey(key).startsWith(MINUTE_KEY_PREFIX)
+      const table = isMinute ? this.minuteTable : this.table
+      if (table === undefined) continue
+      const base = emptyRow(entry.bucket, entry.workspaceId, entry.provider, entry.model, entry.lastSeen)
+      ops.push({ t: isMinute ? 'm' : 'b', k: key, put: addDelta(base, entry) })
+    }
+    for (const [key, entry] of sessionEntries) {
+      ops.push({
+        t: 's',
+        k: key,
+        put: { bucket: entry.bucket, workspaceId: entry.workspaceId, sessions: [...entry.sessions], subagents: [...entry.subagents] },
+      })
+    }
+    return ops
+  }
+
+  bootLiveOps() {
+    return this.#liveOps(this.bootLive.buckets, this.bootLive.sessions)
+  }
+
+  // 清表事务:清表与游标重置写进同一条日志并同步应用到内存;事务之前的 pending
+  // 已由调用方落盘(实时增量同时留在累积器里),这里清空后由事务内绝对行覆盖
+  settleWipe(ops, cursorNext) {
+    const seq = this.appendJournal({ ops, cursor: cursorNext })
+    this.pending = new Map()
+    this.sessionPending = new Map()
+    this.applyJournalOps(ops)
+    this.putCursor({ ...cursorNext }, seq)
+    this.sessionSeen.clear()
+    for (const [key, entry] of this.bootLive.sessions) {
+      const logical = logicalKey(key)
+      for (const id of entry.sessions) this.sessionSeen.add(`${logical}|${id}`)
+      for (const id of entry.subagents) this.sessionSeen.add(`${logical}|${id}`)
+    }
+    this.legacyRows = 0
   }
 
   // 清理启动时发现的半写孤儿行:仅当本轮回扫已成功读完至少一个会话才调用。
@@ -1252,44 +1490,38 @@ export class UsageStore {
   // 整体重建;累积器不清,writeGlobal/落盘任一步失败后重试仍能恢复
   async clearOrphanRows() {
     if (!this.orphanResetPending) return false
-    await this.enqueueGlobalWrite(async () => {
-      await this.flushBatch()
-      await this.wipeTables()
-      this.legacyRows = 0
-      const cursor = this.readCursor() ?? {}
+    await this.enqueueGlobalWrite(() => this.enqueueFlush(async () => {
+      await this.#flushBatchNow()
+      const cursor = this.cursorState()
       // 清表连带删掉子会话索引:版本归零,由后续回扫重建后再标记
-      await this.writeGlobal([], cursor.liveFirstSeq ?? {}, 0, 0)
-      this.rebuildFromBootLive()
-      await this.flushBatch()
-      this.wipeInFlight = false
-    })
+      const ops = [...this.wipeOps(), ...this.bootLiveOps()]
+      this.settleWipe(ops, { ...cursor, backfilledSessions: [], subagentIndexVersion: 0, sessionIdFormatVersion: 0 })
+      await this.#flushBatchNow()
+    }))
     this.orphanResetPending = false
     return true
   }
 
   reset(boundaries) {
-    return this.enqueueGlobalWrite(async () => {
-      await this.flushBatch()
+    return this.enqueueGlobalWrite(() => this.enqueueFlush(async () => {
+      await this.#flushBatchNow()
       // 清空前快照到备份域:重建丢数据(规则缺陷/中断/口径变化)可整体回退;
-      // 备份域不可用时跳过(仅失去回退点,backupInfo 透明展示),重建不被卡死
+      // 备份快照先落盘,写不进去就不清表(保住现态,不拿无恢复点的清空冒险)
       await this.snapshotToBackup()
-      await this.wipeTables()
-      this.legacyRows = 0
       const liveFirstSeq = {}
       if (boundaries) for (const [id, seq] of boundaries) liveFirstSeq[id] = seq
-      await this.writeGlobal([], liveFirstSeq, 0, 0)
       // 重建只重放 [0,watermark),实时拥区间由累积器整体回填;累积器不清,
       // 快照/清表/落盘任一步失败后重试仍能恢复
-      this.rebuildFromBootLive()
-      await this.flushBatch()
-      this.wipeInFlight = false
+      const ops = [...this.wipeOps(), ...this.bootLiveOps()]
+      this.settleWipe(ops, { backfilledSessions: [], liveFirstSeq, subagentIndexVersion: 0, sessionIdFormatVersion: 0 })
+      await this.#flushBatchNow()
       this.orphanResetPending = false
-    })
+    }))
   }
 
   // 当前全量(表行 + 会话索引 + 游标 + 时刻)写入备份域,覆盖旧备份:恢复点恒为最近一次清空/恢复前。
   // 整份放进一次 global 写:single 布局逐行 put 是整份重发布,行数与写量成平方关系。
-  // 备份域不可用时跳过(重建不被卡死,仅失去回退点,backupInfo 透明展示)
+  // 备份域未挂载时跳过;写入或落盘失败则抛错,由调用方中止清表
   async snapshotToBackup() {
     if (this.backupDocument === undefined) return
     const cursor = this.readCursor() ?? {}
@@ -1310,19 +1542,23 @@ export class UsageStore {
       rows,
       sessionRows: Object.fromEntries(this.requireSessionTable().entries()),
     })
+    // 恢复点必须先落盘:清表后重启若备份还在内存里,回退点就丢了
+    await this.backupDocument.flush()
   }
 
   // 备份写回主域;当前态先入备份(恢复动作自身可回退),故必须先取备份内容
   // 再覆盖备份域;返回快照时刻与回写行数
   async restoreFromBackup() {
-    return this.enqueueGlobalWrite(async () => {
+    return this.enqueueGlobalWrite(() => {
+      let releaseGate
+      this.writeGate = new Promise((resolve) => { releaseGate = resolve })
+      return this.enqueueFlush(async () => {
+        try {
       if (this.backupDocument === undefined) throw new Error('usage backup unavailable')
       // 资格必须在队列内复核:调用时刻与真正执行时刻之间,排在链上的 reset 可能已经
       // 用"刚重建后的空状态"覆盖了快照,那时回退等于把用户退到空库
       if (!this.backupInfo().available) throw new Error('usage backup snapshot unavailable')
-      await this.flushBatch()
-      // 接下来要清空三个域再写回;此窗口内的实时样本必须同时进累积器,否则会被清掉
-      this.wipeInFlight = true
+      await this.#flushBatchNow()
       // 备份里的键来自任意历史版本(未编码原样键或已编码落盘键),写回前一律归一:
       // 原样键含 | / 会被 assertSafeKey 拒绝,而那时主域已被清空
       const saved = this.backupDocument.get()
@@ -1331,32 +1567,32 @@ export class UsageStore {
       const savedMain = savedRows.filter(([key]) => !logicalKey(key).startsWith(MINUTE_KEY_PREFIX))
       const savedSessions = Object.entries(saved?.sessionRows ?? {})
       await this.snapshotToBackup()
-      const table = this.requireTable()
-      await table.deleteMany([...table.keys()])
-      for (const [key, row] of savedMain) await table.put(canonicalKey(key), row)
-      if (this.minuteTable !== undefined) {
-        await this.minuteTable.deleteMany([...this.minuteTable.keys()])
-        for (const [key, row] of savedMinute) await this.minuteTable.put(canonicalKey(key), row)
-      }
-      const sessions = this.requireSessionTable()
-      await sessions.deleteMany([...sessions.keys()])
-      for (const [key, row] of savedSessions) await sessions.put(canonicalKey(key), row)
-      this.legacyRows = countLegacyRows(table) + countLegacyRows(sessions)
-      this.sessionPending = new Map()
-      this.sessionSeen.clear()
-      // 回退后表内容为快照时刻状态。累积器里此刻只有清表窗口内新到达的样本
-      // (其余实时行已随快照写回),保留它们,否则这段窗口的采集永久丢失
-      this.bootLive = { buckets: new Map(this.bootLive.buckets), sessions: new Map(this.bootLive.sessions) }
-      // 恢复只写主域与游标域,不能再动备份域:takenAt 是回退点,被清掉等于丢失回退能力
-      this.cursorDocument?.put({
+      const ops = [...this.wipeOps()]
+      for (const [key, row] of savedMain) ops.push({ t: 'b', k: logicalKey(key), put: row })
+      for (const [key, row] of savedMinute) ops.push({ t: 'm', k: logicalKey(key), put: row })
+      for (const [key, row] of savedSessions) ops.push({ t: 's', k: logicalKey(key), put: row })
+      const cursorNext = {
         backfilledSessions: saved?.backfilledSessions ?? [],
         liveFirstSeq: saved?.liveFirstSeq ?? {},
         subagentIndexVersion: saved?.subagentIndexVersion ?? 0,
         sessionIdFormatVersion: saved?.sessionIdFormatVersion ?? 0,
-      })
+      }
+      this.appendJournal({ ops, cursor: cursorNext })
+      this.pending = new Map()
+      this.sessionPending = new Map()
+      this.applyJournalOps(ops)
+      this.putCursor(cursorNext)
+      this.legacyRows = countLegacyRows(this.requireTable()) + countLegacyRows(this.requireSessionTable())
+      this.sessionSeen.clear()
+      // 恢复只写主域与游标域,不能再动备份域:takenAt 是回退点,被清掉等于丢失回退能力
       this.orphanResetPending = false
-      this.wipeInFlight = false
+      await this.#flushBatchNow()
       return { takenAt: saved?.takenAt, rows: savedMain.length + savedMinute.length }
+        } finally {
+          this.writeGate = undefined
+          releaseGate()
+        }
+      })
     })
   }
 
@@ -1395,23 +1631,40 @@ export class UsageStore {
     if (typeof sessionIdFormatVersion !== 'number') {
       throw new Error('usage store writeGlobal: sessionIdFormatVersion is required')
     }
-    this.cursorDocument?.put({
-      backfilledSessions,
-      liveFirstSeq,
-      subagentIndexVersion,
-      sessionIdFormatVersion,
+    // 游标是多个异步写入方共用的整值文档:这里按并集/最小值/版本最大值合并,
+    // 避免旧快照迁移或迟到的写入覆盖当前实时边界与会话进度
+    const current = this.cursorState()
+    const seen = new Set((current.backfilledSessions ?? []).map(normalizeSessionId))
+    for (const id of backfilledSessions ?? []) seen.add(normalizeSessionId(id))
+    const live = { ...current.liveFirstSeq }
+    for (const [id, seq] of Object.entries(liveFirstSeq ?? {})) {
+      if (typeof seq !== 'number' || !Number.isFinite(seq)) continue
+      const key = normalizeSessionId(id)
+      if (live[key] === undefined || seq < live[key]) live[key] = seq
+    }
+    this.putCursor({
+      backfilledSessions: [...seen],
+      liveFirstSeq: live,
+      subagentIndexVersion: Math.max(current.subagentIndexVersion ?? 0, subagentIndexVersion),
+      sessionIdFormatVersion: Math.max(current.sessionIdFormatVersion ?? 0, sessionIdFormatVersion),
     })
-    // 游标必须立即落盘:丢了会全量重扫(行可重建但耗时长),它是唯一不幂等的东西
-    await this.cursorDocument?.flush()
+    // 游标立即落盘:带游标效果的日志条目在其持久化前不会被轮转,启动重放可补齐
+    await this.flushCursor()
   }
 
-  /** 把所有分片的脏数据与游标、备份写盘。 */
-  async flushAll() {
-    await this.storage.buckets.flush()
-    await this.storage.sessions.flush()
-    await this.storage.minute.flush()
-    await this.storage.cursor.flush()
+  /** 把所有分片的脏数据与游标、备份写盘,并轮转已落盘的日志。 */
+  async #flushAllNow() {
+    const seqAtFlush = this.journal?.lastSeq ?? 0
+    await this.flushBuckets()
+    await this.flushSessions()
+    this.storageDirty = false
+    await this.#flushCursorNow()
+    this.journal?.rotate(seqAtFlush, this.cursorSeqPersisted)
     await this.storage.backup.flush()
+  }
+
+  flushAll() {
+    return this.enqueueFlush(() => this.#flushAllNow())
   }
 }
 

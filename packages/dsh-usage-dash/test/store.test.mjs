@@ -334,7 +334,7 @@ test('并发 markSeenSessions 不丢 id', async () => {
   assert.deepEqual([...(await store.seenSessions())].sort(), ['a', 'b', 'c', 'd'])
 })
 
-test('游标写单次失败不断链:后续写入不被前一次失败拖死', async () => {
+test('游标写单次失败不断链:内存与日志保持一致,后续写入正常', async () => {
   const root = freshRoot()
   const store = makeStore({ root })
   await store.readyPromise()
@@ -349,7 +349,11 @@ test('游标写单次失败不断链:后续写入不被前一次失败拖死', a
   }
   await assert.rejects(store.markSeenSessions(['a']))
   await store.markSeenSessions(['b'])
-  assert.deepEqual([...(await store.seenSessions())], ['b'])
+  // 第一次的 seen 已写进日志,游标照常落盘,不因写入钩子失败丢标记或卡死后续链
+  assert.deepEqual([...(await store.seenSessions())].sort(), ['a', 'b'])
+  const reopened = makeStore({ root })
+  await reopened.readyPromise()
+  assert.deepEqual([...(await reopened.seenSessions())].sort(), ['a', 'b'], '重启重放不丢游标')
 })
 
 test('markLiveSequences 保留最小 seq 且无变化不写盘', async () => {
@@ -630,27 +634,29 @@ test('跨天并块目标写失败:内存不变、源日文件不删,重启可恢
   assert.equal(existsSync(dayFile), false, '已由目标块承载的残留日文件被回收')
 })
 
-test('实时写入未确认落盘时留下崩溃恢复标记,落盘成功后清除', async () => {
+test('实时写入未落盘即崩溃:重启按写前日志恢复,重复重放不双计', async () => {
   const root = freshRoot()
-  const marker = join(root, '.live-dirty')
   const crashed = makeStore({ root })
   await crashed.readyPromise()
   await crashed.record(tokenSample(FIXED_NOW), { live: true })
-  assert.equal(existsSync(marker), true, '实时写入待落盘时标记存在')
+  await crashed.recordSession('session-live', FIXED_NOW, { live: true })
   clearTimeout(crashed.flushTimer)
-  // 模拟进程崩溃:未 flush 直接在同一目录重启
+  // 模拟进程崩溃:未 flush 直接在同一目录重启,日志仍在
   const restarted = makeStore({ root })
   await restarted.readyPromise()
-  assert.equal(restarted.liveRecoveryNeeded(), true, '重启感知上次实时增量未确认落盘')
-  await restarted.finishLiveRecovery()
-  assert.equal(existsSync(marker), false, '重建完成清掉恢复标记')
+  const rows = await restarted.rangeRows(GRANULARITY_DAILY, '2026-08-03', '2026-08-03')
+  assert.equal(rows.length, 1, '未落盘行由日志恢复')
+  assert.equal(rows[0].inputTokens, 10)
+  assert.equal(rows[0].outputTokens, 20)
+  const sessions = await restarted.sessionRangeRows(GRANULARITY_DAILY, '2026-08-03', '2026-08-03')
+  assert.deepEqual(sessions[0].sessions, ['session-live'], '未落盘会话索引一并恢复')
+  assert.equal(existsSync(join(root, 'journal.jsonl')), false, '完整落盘后日志轮转清空')
 
+  // 再次重启:数据来自日文件,不重复计数
   const clean = makeStore({ root })
   await clean.readyPromise()
-  assert.equal(clean.liveRecoveryNeeded(), false, '正常启动不需要恢复')
-  await clean.record(tokenSample(FIXED_NOW), { live: true })
-  assert.equal(existsSync(marker), true)
-  await clean.flushNow()
-  clearTimeout(clean.flushTimer)
-  assert.equal(existsSync(marker), false, '实时增量确认落盘后标记清除')
+  const again = await clean.rangeRows(GRANULARITY_DAILY, '2026-08-03', '2026-08-03')
+  assert.equal(again.length, 1)
+  assert.equal(again[0].inputTokens, 10)
+  assert.equal(again[0].outputTokens, 20)
 })

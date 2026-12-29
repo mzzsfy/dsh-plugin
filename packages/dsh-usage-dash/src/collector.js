@@ -593,8 +593,9 @@ export class UsageCollector {
       }
       const entries = this.foldFor(sid).foldForStore(event, () => fromSource ?? this.routeFor(sid), () => this.workspaceOf(sid, session?.header))
       if (!entries.length) return
+      const origin = { liveSession: sid, liveSeq: event?.seq }
       for (const entry of entries) {
-        void this.store.record(entry.sample, { live: true, workspaceId: entry.workspaceId }).catch((error) => {
+        void this.store.record(entry.sample, { live: true, workspaceId: entry.workspaceId, ...origin }).catch((error) => {
           this.pushLog('record', error?.message ?? String(error))
         })
       }
@@ -603,7 +604,7 @@ export class UsageCollector {
       // 不分类会让子会话混进主计数(口径缺陷),丢弃则子代理数永远缺失
       if (sid !== UNKNOWN_SESSION_ID) {
         const subagent = isDerivedSessionHeader(session?.header)
-        void this.store.recordSession(sid, sample.time, { live: true, workspaceId, subagent }).catch((error) => {
+        void this.store.recordSession(sid, sample.time, { live: true, workspaceId, subagent, ...origin }).catch((error) => {
           this.pushLog('record', error?.message ?? String(error))
         })
       }
@@ -692,13 +693,8 @@ export class UsageCollector {
     })
   }
 
-  // 启动回扫:上次退出有未确认落盘的实时增量时先整体重建,否则增量补齐
+  // 启动只做增量回扫:未落盘的实时/回填数据由写前日志恢复,不再整库重建
   async rescanForBoot() {
-    if (this.store.liveRecoveryNeeded?.() === true) {
-      await this.resetAndRescan()
-      await this.store.finishLiveRecovery?.()
-      return
-    }
     await this.rescan()
   }
 
@@ -818,7 +814,10 @@ export class UsageCollector {
             let sawSample = false
             let sliceStart = performance.now()
             for (const event of inspection.events) {
-              if (signal?.aborted) return
+              if (signal?.aborted) {
+                this.store.discardBackfillSession?.(header.id)
+                return
+              }
               // 判据在循环顶部:被跳过的继承前缀同样是同步工作,不能在 continue 后绕过让出
               if (performance.now() - sliceStart >= SCAN_YIELD_SLICE_MS) {
                 sliceStart = performance.now()
@@ -836,22 +835,27 @@ export class UsageCollector {
               }
               const entries = fold.foldForStore(event, () => route || undefined, () => workspaceId)
               if (entries.length) {
-                for (const entry of entries) await this.store.record(entry.sample, { workspaceId: entry.workspaceId })
-                await this.store.recordSession(header.id, event.time, { workspaceId, subagent: derived })
+                for (const entry of entries) await this.store.record(entry.sample, { workspaceId: entry.workspaceId, backfillSession: header.id })
+                await this.store.recordSession(header.id, event.time, { workspaceId, subagent: derived, backfillSession: header.id })
                 sawSample = true
               }
+            }
+            if (signal?.aborted) {
+              this.store.discardBackfillSession?.(header.id)
+              return
             }
             // 会话本身要进索引,与它有没有产出 token 无关:只跑工具/被中断/空回合的
             // 会话一样占一个会话位,漏记会让「会话数量」系统性偏少。没有样本时用
             // 会话首个事件的时间落桶,取不到就跳过(无从判断归属哪一天)
             if (!sawSample) {
               const first = firstEventTime(inspection.events)
-              if (first !== undefined) await this.store.recordSession(header.id, first, { workspaceId, subagent: derived })
+              if (first !== undefined) await this.store.recordSession(header.id, first, { workspaceId, subagent: derived, backfillSession: header.id })
             }
             completed.push(header.id)
             if (completed.length >= MARK_BATCH) await flushCompleted()
             this.#state.scannedSessions += 1
           } catch (error) {
+            this.store.discardBackfillSession?.(header.id)
             // 读取失败(如宿主报会话日志损坏)按定案跳过:记日志并继续,不中断回扫、不挂错误横幅
             this.pushLog('skipped', error?.message ? `${header.id} ${error.message}` : header.id)
           } finally {

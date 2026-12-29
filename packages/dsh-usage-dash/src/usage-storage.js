@@ -13,8 +13,9 @@
 //   cursor.json                    回扫游标
 //   backup.json                    重建回退快照
 //
-// 每个文件都是整份 JSON,写入走 tmp + fsync + rename:中途崩溃只会丢这一次
-// 未落盘的增量,不会出现半写文件。
+// 每个文件都是整份 JSON,写入走 tmp + fsync + rename,不会出现半写文件。
+// 尚未落到分片文件的增量由写前日志(journal.js)承载:进程意外退出后重放补齐,
+// 分片全部落盘成功后才轮转日志。
 
 import { open, readFile, readdir, rename, rm, unlink, mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
