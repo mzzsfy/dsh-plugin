@@ -79,6 +79,7 @@ export function createLogWriter({ file, onFailure, onDropped, onRecovery, onRepl
   let failedReason = null
   let failedDetail = null
   let closed = false
+  let truncateGeneration = 0
   // 打开那一刻的文件身份,以及是否已经为「文件被换掉」通知过一次
   let openedIdentity = null
   let replacedNotified = false
@@ -205,6 +206,7 @@ export function createLogWriter({ file, onFailure, onDropped, onRecovery, onRepl
           } else if (onPath && onPath.size < writtenPos) {
             // 读取之前也可能先来输出，按写队列当下看到的文件尾对齐。
             resetPosition(Number(onPath.size))
+            truncateGeneration++
             await onTruncate?.(writtenPos, target)
           }
         }
@@ -306,15 +308,22 @@ export function createLogWriter({ file, onFailure, onDropped, onRecovery, onRepl
     return writtenPos
   }
 
-  // 读取时看到的截短不能覆盖其后成功的写入，串到写队列里复核实际长度。
-  function syncPosition({ identity, fileSize }) {
-    if (!handle || closed || replacedNotified || openedIdentity !== identity || fileSize >= writtenPos) return
-    writeChain = writeChain.then(async () => {
-      if (!handle || closed || replacedNotified || openedIdentity !== identity) return
+  // 复核与窗口重建占同一个队列位置。若排在前面的输出已处理截短，不重复回退。
+  function syncPosition({ identity, fileSize, generation = truncateGeneration, applyShrink }) {
+    const task = writeChain.then(async () => {
+      if (!handle || closed || replacedNotified || openedIdentity !== identity) return false
       const current = await handle.stat().catch(() => null)
-      if (current && current.size < writtenPos) resetPosition(current.size)
+      if (generation !== truncateGeneration) return true
+      if (current && fileSize < writtenPos) {
+        const prior = writtenPos
+        const boundary = Math.min(fileSize, current.size)
+        if (current.size < prior) resetPosition(boundary)
+        await applyShrink(boundary, failed, current.size >= prior)
+      }
+      return true
     })
-    return writeChain
+    writeChain = task.catch(() => {})
+    return task
   }
 
   return {
@@ -327,6 +336,7 @@ export function createLogWriter({ file, onFailure, onDropped, onRecovery, onRepl
     finishStartup,
     write,
     syncPosition,
+    truncateGeneration: () => truncateGeneration,
     resetPosition,
     freeze,
     close,

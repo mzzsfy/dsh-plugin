@@ -12,7 +12,7 @@
 //       身份变 → 换代:旧窗口转死,新窗口按当前文件从第 1 行重建,写入位置回到文件长度;
 //       同身份截短 → 不换代:活窗口清空并按当前整个文件从第 1 行重建(写入位置收到新长度),
 //                    写失败进行中的那一档保留既有的重置与统计口径。
-//     一次解析只判一次身份,不反复 stat。写入继续走旧句柄,新代只认重建后的边界,不混入旧代字节。
+//     一次解析只判一次身份；疑似截短时还要复核长度。新代只认重建后的边界，不混入旧代字节。
 
 import { createFrameWindow, WINDOW_BYTES } from './frame-buffer.mjs'
 import { closeQuietly, measureLog, openLogFile } from './log-reader.mjs'
@@ -57,9 +57,9 @@ export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, curr
   // 这一代窗口重建:清空保留内容,按当前文件的现有字节从第 1 行重新开始。
   // 读取上界固定为本次 stat 得到的文件长度,内容从**这一次解析已打开的句柄**读,
   // 不再按路径重开——两次打开之间文件可能又被轮转,重建的边界就来自另一个文件
-  const rebaseTo = async (window, fileSize, handle) => {
+  const rebaseTo = async (window, fileSize, handle, { writtenPos = fileSize } = {}) => {
     window.reset({ runSeq: window.runSeq(), writtenPos: 0, capacity: capacity() })
-    window.setWritten(fileSize)
+    window.setWritten(writtenPos)
     if (fileSize > 0) await window.restore({ fileSize, handle })
   }
 
@@ -172,6 +172,8 @@ export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, curr
         return { clean: false, reason: 'log/unreadable', detail: opened.detail, file, cleared: true, runSeq }
       }
       try {
+        // 写端若在读取期间处理过截短，由它重建窗口；这份旧 stat 不再回退新内容。
+        const writerGeneration = syncWriter?.(record.runId, { generation: true })
         const { dev, ino, size } = await opened.handle.stat({ bigint: true })
         const stat = { dev, ino, size: Number(size) }
         // 身份只判一次:这一次解析里所有判断都用同一份 stat。
@@ -235,21 +237,20 @@ export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, curr
           // 这一代写入位置仍是 0(刚清空、还没写过)时窗口必须保持为空,不能回灌外部追加的字节
           if (bound > 0) await window.restore({ fileSize: bound, handle: opened.handle })
         }
-        let written = window.writtenPosition()
         let shrink = null
-        if (stat.size < written) {
-          if (!isSettled(record)) await syncWriter?.(record.runId, { identity, fileSize: stat.size })
-          const failing = record.logWriteFailed === true
-          if (failing && isConfirmedTerminal(record.state) === false) {
-            // 写失败进行中被外部截短:写入位置重置到新文件末尾,之前的空洞一并作废
-            window.resetPosition(stat.size)
-            written = window.writtenPosition()
-            shrink = { fileSize: stat.size, wasFailing: true }
-          } else {
-            // 同身份的截短(外部 truncate 后重写):不换代、不发换代通知,
-            // 活窗口清空并按当前整个文件从第 1 行重建,写入位置收到新长度
-            await rebaseTo(window, stat.size, opened.handle)
-            written = window.writtenPosition()
+        if (stat.size < window.writtenPosition()) {
+          const applyShrink = (fileSize, failing, force = false) => {
+            if (!force && fileSize >= window.writtenPosition()) return
+            if (!failing) return rebaseTo(window, fileSize, opened.handle, force ? { writtenPos: window.writtenPosition() } : undefined)
+            window.resetPosition(fileSize)
+            shrink = { fileSize, wasFailing: true }
+          }
+          const active = !isSettled(record)
+          const synced = active && await syncWriter?.(record.runId, { identity, fileSize: stat.size, generation: writerGeneration, applyShrink })
+          if (!synced) {
+            // 读取期间写入器也可能刚退出。本页仍按初始快照封顶，不用旧长度重置共享窗口。
+            const size = active && syncWriter ? (await opened.handle.stat()).size : stat.size
+            await applyShrink(size, active && record.logWriteFailed === true)
           }
         }
         // 同一页的行号、字节与窗口起点必须在统计行数之前一起固定。活跃的半字等补齐再读。

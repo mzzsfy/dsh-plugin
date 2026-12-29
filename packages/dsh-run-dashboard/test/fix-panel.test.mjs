@@ -144,6 +144,28 @@ test('17 运行菜单打开期间账本转为损坏，不能从旧菜单启动',
   assert.equal(q('[data-menu-item="run"]:enabled'), null)
 })
 
+for (const cleared of [false, true]) {
+  test(`17 慢扫描期间断线，旧停止帧不能覆盖重连后${cleared ? '已清理' : '已停止'}的快照`, async t => {
+    const scan = Promise.withResolvers()
+    let hold = false
+    const runs = [run('a', 'running')]
+    const { p, click, row } = await panel(t, { runs, routes: ({ path }) => path === '/scan' && hold ? scan.promise : undefined })
+    const source = p.sources.find(item => !item.url.includes('runId='))
+    hold = true
+    await click('[data-role="reload"]')
+    await p.emitFrame({ kind: 'state', ...run('a', 'stopping') })
+    await p.deliverRaw(source, 'error', {})
+    if (cleared) runs.length = 0
+    else runs[0] = run('a', 'stopped')
+    await p.deliverRaw(source, 'open', {})
+    const expected = cleared ? undefined : 'stopped'
+    assert.equal(row('run-a')?.dataset.state, expected)
+    scan.resolve(scanOf(WS_A.path, [a, b], [], []))
+    await p.refresh()
+    assert.equal(row('run-a')?.dataset.state, expected)
+  })
+}
+
 test('17 重连的旧快照延迟返回时，不覆盖手动刷新后的全局列表及后续清理帧', async t => {
   let mode = 'initial'
   const pending = Promise.withResolvers()
@@ -212,6 +234,65 @@ test('17 重连得到新运行后，旧操作回读只合入配置，不能撤�
   await p.refresh()
   assert.equal(row('new')?.dataset.state, 'running')
   assert.match(row('new').textContent, /已改名/)
+})
+
+for (const late of [false, true]) {
+  test(`31 操作回读确认配置已删，${late ? '迟到的摘要' : '旧标题和已打开的菜单'}不能恢复配置级操作`, async t => {
+    const scan = Promise.withResolvers(), display = Promise.withResolvers()
+    const runs = [run('a', 'running')]
+    const summary = { ok: true, config: entry('c', '临时新建', 3000) }
+    let stopping = false
+    const { p, q, row, menu } = await panel(t, { runs, routes({ path }) {
+      if (path.endsWith('/stop')) {
+        stopping = true
+        runs[0] = run('a', 'stopped')
+      }
+      if (path === '/scan' && stopping) return scan.promise
+      if (path === '/runs/run-c/restart') return { ok: false, code: 'config/not-found' }
+      if (path.endsWith('/display')) return stopping ? { ok: true, config: null } : late ? display.promise : summary
+    } })
+    runs.push(run('c', 'running'))
+    await p.emitFrame({ kind: 'state', ...runs[1] })
+    if (!late) assert.match(row('run-c').textContent, /临时新建/)
+    await menu('run-a', 'stop')
+    if (!late) {
+      await p.contextMenu(row('run-c'))
+      assert.ok(q('[data-menu-item="editConfig"]:enabled'))
+    }
+    scan.resolve({ ...scanOf(WS_A.path, [a, b], [], []), revision: 3 })
+    await p.refresh()
+    display.resolve(summary)
+    await p.refresh()
+    assert.match(row('run-c').textContent, /配置已删除/)
+    assert.equal(q('[data-role="row-menu"]'), null)
+    await p.contextMenu(row('run-c'))
+    assert.equal(q('[data-menu-item="editConfig"]'), null)
+    assert.equal(q('[data-menu-item="copyConfigId"]'), null)
+    assert.ok(q('[data-menu-item="stop"]:enabled'))
+    await p.click(q('[data-menu-item="restart"]:enabled'))
+    assert.match(q('.rd-panel').textContent, /config\/not-found/)
+    assert.equal(row('run-c').dataset.state, 'running')
+  })
+}
+
+test('31 操作回读等待扫描期间重连新增运行，保留补读的配置标题', async t => {
+  const pending = Promise.withResolvers()
+  let stopping = false
+  const runs = [run('a', 'running')]
+  const { p, row, menu } = await panel(t, { runs, routes({ path }) {
+    if (path.endsWith('/stop')) stopping = true
+    if (path === '/scan' && stopping) return pending.promise
+    if (path.endsWith('/display')) return { ok: true, config: entry('c', '重连新增', 3000) }
+  } })
+  await menu('run-a', 'stop')
+  const source = p.sources.find(item => !item.url.includes('runId='))
+  await p.deliverRaw(source, 'error', {})
+  runs.push(run('c', 'running'))
+  await p.deliverRaw(source, 'open', {})
+  assert.match(row('run-c').textContent, /重连新增/)
+  pending.resolve(scanOf(WS_A.path, [a, b], [], []))
+  await p.refresh()
+  assert.match(row('run-c').textContent, /重连新增/)
 })
 
 test('31 老扫描响应来得比重放晚，不能抹掉重放新增的标题', async t => {

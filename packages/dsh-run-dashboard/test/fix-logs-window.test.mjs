@@ -1,13 +1,14 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendFile, mkdtemp, readFile, rename, rm, truncate, writeFile } from 'node:fs/promises'
+import { once } from 'node:events'
+import { appendFile, mkdtemp, open, readFile, rename, rm, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createService } from '../src/lib/service.mjs'
 import { createLogWindows } from '../src/lib/log-windows.mjs'
 import { readAfterByte, readTailPage } from '../src/lib/log-reader.mjs'
 
-async function fixture(t) {
+async function fixture(t, windowBytes) {
   const workspace = await mkdtemp(join(tmpdir(), 'rd-log-bounds-'))
   const dataDir = join(workspace, 'store')
   const exits = []
@@ -21,7 +22,7 @@ async function fixture(t) {
   })
   async function reload() {
     await close()
-    service = createService({ dataDir,
+    service = createService({ dataDir, windowBytes,
       loadWorkspace: async () => ({ ok: true, configs: [{ configId: 'demo', label: '日志', command: 'fixture' }] }),
       spawnProcess() {
         const exit = Promise.withResolvers()
@@ -33,6 +34,7 @@ async function fixture(t) {
   }
   await reload()
   return { workspace, get service() { return service }, reload,
+    exit: () => exits.at(-1).resolve({ exitCode: 0 }),
     start: async () => (await service.start({ configId: 'demo', workspace })).runId,
     search: (runId, q) => service.runAction('log.search', { runId, q }, { workspace, workspaceScoped: true, sessionId: 'test' }) }
 }
@@ -73,6 +75,121 @@ test('15 截短后先写：保留前缀可续读、可搜索，不凭空产生�
   assert.deepEqual(page.lines.map(line => line.text), ['A', 'C'])
   assert.notEqual(page.lossy, true)
   assert.equal((await f.search(runId, 'A')).totalMatches, 1)
+})
+
+test('15 扩容补读未完成时截短又写回相同长度，帧重放不得恢复旧行', async t => {
+  let capacity = 2
+  const f = await fixture(t, () => capacity)
+  const runId = await f.start()
+  const { service } = f
+  const file = service.logPathOf(service.recordOf(runId))
+  await service.processes.appendOutput(runId, 'A\nB\n')
+  capacity = 8
+  const fd = await open(file)
+  const proto = Object.getPrototypeOf(fd)
+  await fd.close()
+  const read = proto.read
+  t.mock.method(proto, 'read', async function (...args) {
+    const result = await read.apply(this, args)
+    await truncate(file, 2)
+    await service.processes.appendOutput(runId, 'C\n')
+    return result
+  }, { times: 1 })
+  const page = await service.readLog({ runId })
+  assert.deepEqual(page.lines.map(line => line.text), ['A', 'C'])
+  assert.equal(service.frames.cursorOf(runId).slice(0, 4).toString(), 'A\nC\n')
+})
+
+test('15 读到截短后外部补回原长度，不能把同长度重写尾部当作本轮日志', async t => {
+  const f = await fixture(t)
+  const runId = await f.start()
+  const { service } = f
+  const file = service.logPathOf(service.recordOf(runId))
+  await service.processes.appendOutput(runId, 'A\nB\n')
+  await truncate(file, 2)
+  const fd = await open(file)
+  const proto = Object.getPrototypeOf(fd)
+  await fd.close()
+  const stat = proto.stat
+  let restored = false
+  t.mock.method(proto, 'stat', async function (...args) {
+    const result = await stat.apply(this, args)
+    if (!restored && result.size === 2) {
+      restored = true
+      await writeFile(file, 'X\nY\n')
+    }
+    return result
+  }, { times: 2 })
+  const page = await service.readLog({ runId })
+  assert.ok(restored)
+  assert.deepEqual(page.lines.map(line => line.text), ['X'])
+  assert.equal(service.frames.cursorOf(runId).slice(0, 4).toString(), 'X\n')
+})
+
+test('15 截短后写队列核实前文件再次缩短，按实际前缀封存，不混入外部追加', async t => {
+  const f = await fixture(t)
+  const runId = await f.start()
+  const { service } = f
+  const file = service.logPathOf(service.recordOf(runId))
+  await service.processes.appendOutput(runId, 'A\nB\nC\n')
+  await truncate(file, 4)
+  const writer = service.processes.writerOf(runId)
+  const sync = writer.syncPosition
+  t.mock.method(writer, 'syncPosition', async info => {
+    await truncate(file, 2)
+    return sync(info)
+  }, { times: 1 })
+  const first = await service.readLog({ runId })
+  assert.equal(first.totalBytes, 2)
+  await appendFile(file, 'external\n')
+  const ended = once(service.events, 'terminal')
+  f.exit()
+  await ended
+  assert.equal(service.recordOf(runId).logEndByte, 2)
+  assert.deepEqual((await service.readLog({ runId })).lines.map(line => line.text), ['A'])
+})
+
+test('15 截短的读快照晚于追加返回，本页保留原上界，续读、终态、冷开和归档均保留新行', async t => {
+  const f = await fixture(t)
+  const runId = await f.start()
+  const { service } = f
+  const record = service.recordOf(runId)
+  const file = service.logPathOf(record)
+  await service.processes.appendOutput(runId, 'A\nB\n')
+  await truncate(file, 2)
+
+  // 只延迟读句柄返回真实长度，写入器、帧和归档都走原路径。追加后长度恰好回到截短前。
+  const fd = await open(file)
+  const proto = Object.getPrototypeOf(fd)
+  const original = await fd.stat({ bigint: true })
+  await fd.close()
+  const stat = proto.stat
+  let interleaved = false
+  const gate = t.mock.method(proto, 'stat', async function (...args) {
+    const observed = await stat.apply(this, args)
+    if (!interleaved && observed.ino === original.ino && observed.dev === original.dev && observed.size === 2n) {
+      interleaved = true
+      await service.processes.appendOutput(runId, 'C\n')
+      await appendFile(file, 'external\n')
+    }
+    return observed
+  })
+  const first = await service.readLog({ runId })
+  gate.mock.restore()
+  assert.ok(interleaved)
+  assert.equal(await readFile(file, 'utf8'), 'A\nC\nexternal\n')
+  assert.deepEqual(first.lines.map(line => line.text), ['A'])
+  const next = await service.readLog({ runId, runSeq: record.runSeq, afterByte: first.nextByte })
+  assert.deepEqual(next.lines.map(line => line.text), ['C'])
+  assert.equal((await f.search(runId, 'C')).totalMatches, 1)
+  const ended = once(service.events, 'terminal')
+  f.exit()
+  await ended
+  assert.equal(service.recordOf(runId).logEndByte, 4)
+  await f.reload()
+  assert.equal((await f.service.readLog({ runId })).totalBytes, 4)
+  await f.start()
+  assert.equal(await readFile(f.service.runsState().runs[0].previous.logPath, 'utf8'), 'A\nC\n')
 })
 
 for (const [payload, cold, before] of [['first\n', false], ['first\n', true], ['', true], ['first\n', true, true], ['', true, true]]) {

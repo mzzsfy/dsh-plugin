@@ -473,7 +473,11 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     currentRecord: runId => logRecords.byRunId(runId),
     pathOf: logPathForRecord,
     onSettledRead: runId => frameHub.releaseIdle(runId),
-    syncWriter: (runId, info) => (processes.writerOf(runId) ?? onceTasks.writerOf(runId))?.syncPosition(info),
+    syncWriter: (runId, info) => {
+      const writer = processes.writerOf(runId) ?? onceTasks.writerOf(runId)
+      if (info?.generation === true) return writer?.truncateGeneration()
+      return writer?.syncPosition(info)
+    },
     // 文件被外部替换:这是记录的一代更替(L859),新代要落进记录再广播——
     // 不落盘的话重启后又回到旧代,快照与游标判断都会对着旧代算。
     // 落盘用可等待的那条链:调用方(log/深搜)要靠它保证「读到的新代已经持久化」

@@ -14295,7 +14295,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             frames.length = keep;
           };
           reconcile(pageSession.replayResidue);
-          for (const [frames, readingSnapshot] of pendingRunReads) if (readingSnapshot) reconcile(frames);
+          for (const [frames, read] of pendingRunReads) if (read.snapshot) reconcile(frames);
         }
         function checkedRuns(body, hint, frames, sequence2) {
           if (sequence2 < runReads.current.applied) return null;
@@ -14325,10 +14325,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           else if (result?.corrupted) badgeRuns.current = null;
         }
         const panelRead = (path, workspaceId, request) => readPanelSnapshot(fetchJson, path, workspaceId, request);
-        function beginRunRead(snapshot = true) {
+        function beginRunRead({ snapshot = true, displayIds } = {}) {
           const frames = [];
           if (snapshot) badgeRead.current = frames;
-          pendingRunReads.set(frames, snapshot);
+          pendingRunReads.set(frames, { snapshot, displayIds });
           return frames;
         }
         function noteRunFrame(frame) {
@@ -14448,7 +14448,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           }
           const generation = pageGeneration;
           const token = ++pageSession.readToken;
-          const readFrames = beginRunRead();
+          const displayIds = /* @__PURE__ */ new Set();
+          const readFrames = beginRunRead({ displayIds });
           let onceRead;
           const current = () => generation === pageGeneration && token === pageSession.readToken;
           setBusy(true);
@@ -14481,9 +14482,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             onceRead = onceReads.begin(readId);
             onceRefresh.loading = onceRead;
             const scanSequence = ++scanReads.current.issued;
-            onceRead.incremental = /* @__PURE__ */ new Set();
             const scanBody = await panelRead(probe === true ? "/scan?probe=1" : "/scan", readId);
             if (current() === false || channelUnavailable(scanBody)) return;
+            for (const frame of readFrames) displayIds.add(frame.runId);
+            readFrames.length = 0;
             const sequence2 = ++runReads.current.issued;
             const [runsBody, settingsBody] = await Promise.all([
               panelRead("/runs", readId),
@@ -14504,15 +14506,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (pageSession.state.loaded?.id !== next.loaded?.id || pageSession.state.loaded?.path !== next.loaded?.path) cancelOnceRefresh();
             if (onceRead.reconcile && next.loaded?.id === readId) onceRefresh.reconcile = true;
             mergeOnce(onceRead, next, runsBody, scanBody);
-            if (!keepScan && runs && pageSession.state.loadFailure === null && pageSession.state.targetUnreachable === false) {
-              pageSession.displayRows = /* @__PURE__ */ new Map();
-              displayReads.clear();
-            }
             if (runs) pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) };
-            if (runs) {
-              for (const frame of readFrames) onceRead.incremental.add(frame.runId);
-              readMissingDisplay(pageSession.state.runs, onceRead.incremental);
-            }
+            if (!keepScan) settleDisplay(displayIds, readFrames);
             confirmBadge(readFrames, runs);
             if (isOnceRunId(pageSession.selectedRunId) || pageSession.state.loadState === "ok" && !pageSession.state.targetUnreachable) correctSelection();
             pageSession.endNotices = pruneEndNotices(pageSession.endNotices, {
@@ -14533,6 +14528,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           }
         }, []);
         const displayReads = useMemo(() => /* @__PURE__ */ new Map(), []);
+        function settleDisplay(ids, frames) {
+          const state2 = pageSession.state;
+          if (state2.loadFailure !== null || state2.targetUnreachable || state2.staleError) return;
+          pageSession.displayRows = /* @__PURE__ */ new Map();
+          displayReads.clear();
+          for (const frame of frames) ids.add(frame.runId);
+          readMissingDisplay(state2.runs, ids);
+        }
         function readMissingDisplay(records, ids) {
           const { loaded, configs } = pageSession.state;
           if (!loaded || !ids.size) return;
@@ -14584,7 +14587,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           onCounts.current = async (snapshot) => {
             badgeRead.current = null;
             badgeRuns.current = snapshot.ok ? snapshot.runs : null;
-            queuedCounts.current = !!replayRequest.current || [...pendingRunReads.values()].includes(true);
+            queuedCounts.current = !!replayRequest.current || [...pendingRunReads.values()].some((read2) => read2.snapshot);
             if (snapshot.ok && queuedCounts.current) reconcileBufferedFrames(snapshot);
             if (queuedCounts.current || pageSession.state.staleError === "subprocess-unavailable") return;
             const state2 = pageSession.state;
@@ -14713,7 +14716,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             pageSession.state = { ...pageSession.state, runs: applyRunFrame(pageSession.state.runs, frame) };
           }
           const missing = new Set(pageSession.state.runs.filter((run) => !older.has(run.runId) || displayReads.has(run.runId)).map((run) => run.runId));
-          for (const id of missing) onceRefresh.loading?.incremental?.add(id);
+          for (const { displayIds } of pendingRunReads.values()) {
+            if (displayIds) for (const id of missing) displayIds.add(id);
+          }
           readMissingDisplay(pageSession.state.runs, missing);
           confirmBadge(request, read);
           if (read?.ok || residue.length) correctSelection();
@@ -15429,7 +15434,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const token = ++rowRead.current;
           const scanSequence = ++scanReads.current.issued;
           const onceRead = before && onceReads.begin(before.id);
-          const readFrames = beginRunRead();
+          const displayIds = /* @__PURE__ */ new Set();
+          const readFrames = beginRunRead({ displayIds });
           const sequence2 = ++runReads.current.issued;
           const [runsBody, scanBody] = await fetchBoth(before);
           finishRunRead(readFrames);
@@ -15453,6 +15459,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           }
           if (onceRead) mergeOnce(onceRead, next, runsBody, scanBody);
           else pageSession.state = next;
+          if (applyScan) settleDisplay(displayIds, readFrames);
           confirmBadge(readFrames, runs);
           if (reread === true) {
             pageSession.notices = pageSession.notices.filter((item) => item.kind === "reject" && item.rejectId !== rejectToken);
@@ -15480,7 +15487,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             let result = null;
             let startFrames;
             if (action === "start") {
-              startFrames = beginRunRead(false);
+              startFrames = beginRunRead({ snapshot: false });
               try {
                 result = await fetchJson("/runs", { method: "POST", body: JSON.stringify({ configId: args.configId }) }, before.id);
               } finally {
@@ -15807,6 +15814,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (target.kind === "group") return true;
           const { record, config } = target;
           const live = pageSession.state.runs;
+          if (target.kind === "config" && !pageSession.state.configs.some((item) => item.configId === config.configId) && pageSession.displayRows?.get(record?.runId)?.configId !== config.configId) return false;
           if (!record) return !live.some((run2) => run2.workspace === workspace?.path && run2.configId === config?.configId);
           if (isOnceRunId(record.runId)) return !!findOnce(pageSession.state, record.runId);
           if (record.archived) return archived && previous.runId === record.runId && previous.runSeq === record.runSeq;

@@ -136,6 +136,7 @@ export function createFrameWindow({ file = '', runSeq = 1, capacity = WINDOW_BYT
   let chunks = []
   let buffered = 0
   let written = Math.max(0, writtenPos)
+  let resetVersion = 0
   let lineNo = 1
 
   // 淘汰之前保留切口两侧的字节，以免切断合法字符。
@@ -164,6 +165,7 @@ export function createFrameWindow({ file = '', runSeq = 1, capacity = WINDOW_BYT
   }
 
   function clearTo(position) {
+    resetVersion++
     startByte = Math.max(0, position)
     endByte = startByte
     replayStart = startByte
@@ -243,6 +245,7 @@ export function createFrameWindow({ file = '', runSeq = 1, capacity = WINDOW_BYT
     // 窗口为空时按文件里已经有的内容重建:覆盖 [0, min(文件长度, 写入位置)),
     // 窗口起点就是第 1 行。宿主重启、外部截短、文件删除后重建都走这里
     async restore({ fileSize, handle: given } = {}) {
+      const version = resetVersion
       const upper = fileSize === undefined ? written : Math.min(fileSize, written)
       if (upper <= 0) {
         clearTo(upper)
@@ -255,6 +258,8 @@ export function createFrameWindow({ file = '', runSeq = 1, capacity = WINDOW_BYT
       const cut = buffer.start + keep
       const first = cut === buffer.end ? cut : await lineStartOfFile(currentFile, cut, given)
       const line = await lineNumberOfFile(currentFile, first, given)
+      // 同代截短后可能已经写回原长度，旧前缀不能再与新内容拼接。
+      if (version !== resetVersion) return { startByte, endByte, line: lineNo }
       // 文件回读期间仍可收到实时输出，保留已经追加的后缀。
       const suffix = endByte > upper ? slice(upper, endByte) : null
       if (suffix && suffix.length < endByte - upper) return { startByte, endByte, line: lineNo }
