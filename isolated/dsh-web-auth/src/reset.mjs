@@ -1,7 +1,7 @@
 import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, unlinkSync } from 'node:fs'
 import { Socket } from 'node:net'
 import { join } from 'node:path'
-import { checkNewPassword, openAccounts } from './accounts.mjs'
+import { checkNewPassword, openAccounts, usernameOf } from './accounts.mjs'
 import { isolationDirectory } from './isolation.mjs'
 
 const MAX_INPUT = 4 * 1024
@@ -57,6 +57,7 @@ async function prepareReset(env, args) {
   const directory = isolationDirectory(env, { host: '127.0.0.1', port: Number(env.DSH_WEB_AUTH_LAB_PORT) })
   requireStore(directory)
   const input = await readCredentials()
+  usernameOf(input.username)
   checkNewPassword(input.password)
   return { directory, input }
 }

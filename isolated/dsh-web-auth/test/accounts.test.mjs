@@ -172,6 +172,27 @@ test('AUTH-15 改设置校验当前口令和取值；天数仅作用于新会话
   assert.equal(second.expiresAt, clock.time + DAY)
 })
 
+test('AUTH-15 设置读取跨过期边界时仍列出当前设备，下一次读取拒绝过期会话', async t => {
+  const { accounts, clock } = fixture(t)
+  const { id, expiresAt } = await accounts.setup(client)
+  let time = expiresAt - 1
+  Object.defineProperty(clock, 'time', { get: () => time++ })
+
+  const { sessions } = accounts.settings({ id })
+  assert.ok(sessions.some(session => session.id === id))
+  assert.throws(() => accounts.settings({ id }), { status: 401 })
+})
+
+test('AUTH-03 设置写入在口令校验期间过期，提交时按最新时间拒绝', async t => {
+  const { accounts, clock } = fixture(t)
+  const { id, expiresAt } = await accounts.setup(client)
+  clock.time = expiresAt - 1
+  const pending = accounts.configure({ id, currentPassword: client.password, autoTrust: true })
+  clock.time = expiresAt
+  await assert.rejects(pending, { status: 401 })
+  assert.equal(accounts.policy().autoTrust, false)
+})
+
 test('AUTH-03 撤指定会话只通知一次；在途设置请求不能越过撤销', async t => {
   const { accounts, revoked, open } = fixture(t)
   const first = await accounts.setup(client)

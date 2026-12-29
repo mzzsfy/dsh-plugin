@@ -22,7 +22,7 @@ const failure = (status, message) => Object.assign(new Error(message), { status 
 const unavailable = () => failure(503, '账号存储不可用，请联系本机管理员')
 const unauthorized = () => failure(401, '请重新登录')
 
-function usernameOf(value) {
+export function usernameOf(value) {
   const name = typeof value === 'string' ? value.trim() : ''
   if (!name || [...name].length > 64 || /[\p{Cc}\p{Cs}]/u.test(name)) throw failure(400, '用户名无效')
   return name
@@ -292,9 +292,9 @@ export function openAccounts({ directory, onRevoke = () => {}, onFault = () => {
 
   function settings({ id }) {
     return access(() => {
-      requireSession(id)
       const sessions = db.prepare(`SELECT id, label, created AS createdAt, expires AS expiresAt
         FROM sessions WHERE expires>? ORDER BY created DESC`).all(now()).map(row => ({ ...row }))
+      if (!sessions.some(session => session.id === id)) throw unauthorized()
       const row = admin()
       return { username: row.username, ...row.policy, sessions }
     })

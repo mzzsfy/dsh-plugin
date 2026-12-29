@@ -17,6 +17,10 @@ function requestHostname(headers) {
   return hostname
 }
 
+function hasWritableLength(hosts) {
+  return Object.getOwnPropertyDescriptor(hosts, 'length')?.writable === true
+}
+
 export function createTrust(ctx) {
   const owned = new Set()
   let hosts
@@ -25,12 +29,29 @@ export function createTrust(ctx) {
   let offPlugin
   let reason = '未启用'
 
+  function reconcile() {
+    if (!owned.size) return
+    const present = new Set(hosts)
+    for (const host of owned) if (!present.has(host)) owned.delete(host)
+  }
+
   function trim(limit) {
     while (owned.size > limit) {
       const host = owned.values().next().value
       const index = hosts.indexOf(host)
       if (index !== -1) hosts.splice(index, 1)
       owned.delete(host)
+    }
+  }
+
+  function releaseHosts() {
+    try {
+      // splice 可能先移动元素再因长度只读或末项不可删除而失败。
+      if (owned.size && (!hasWritableLength(hosts) || Object.isSealed(hosts))) return
+      trim(0)
+      hosts = undefined
+    } catch {
+      // 保留原表以便重试，未撤回项以读取时的实际归属为准。
     }
   }
 
@@ -42,22 +63,18 @@ export function createTrust(ctx) {
     } catch {
       reason += '，未能移除监听'
     }
-    try {
-      trim(0)
-      hosts = undefined
-    } catch {
-      // 保留原表以便重试，未撤回项以读取时的实际归属为准。
-    }
+    releaseHosts()
   }
 
   function refresh() {
     const current = ctx.get('connection')?.trustedHosts
     if (current !== hosts) {
       // 已经脱离宿主的原表即使不能清理，也不能把归属带到下一张表。
-      try { trim(0) } catch { owned.clear() }
+      releaseHosts()
+      owned.clear()
       hosts = current
     }
-    return Array.isArray(current) && Object.isExtensible(current)
+    return Array.isArray(current) && Object.isExtensible(current) && hasWritableLength(current)
   }
 
   function configure(config) {
@@ -78,8 +95,11 @@ export function createTrust(ctx) {
         if (typeof off !== 'function') return stop(UNAVAILABLE)
         offPlugin = off
       }
+      if (maxHosts < capacity) {
+        reconcile()
+        trim(maxHosts)
+      }
       capacity = maxHosts
-      trim(capacity)
       reason = ''
     } catch {
       stop(UNAVAILABLE)
@@ -96,7 +116,10 @@ export function createTrust(ctx) {
       if (exists && !owned.has(hostname)) return
       owned.delete(hostname)
       if (!exists) {
-        trim(capacity - 1)
+        if (owned.size >= capacity) {
+          reconcile()
+          trim(capacity - 1)
+        }
         hosts.push(hostname)
       }
       owned.add(hostname)
@@ -108,10 +131,7 @@ export function createTrust(ctx) {
   function status() {
     try {
       // 先对原表核减归属，换表或撤回失败时也不把缺失项记成残留。
-      if (owned.size) {
-        const present = new Set(hosts)
-        for (const host of owned) if (!present.has(host)) owned.delete(host)
-      }
+      reconcile()
       if (!reason) {
         if (!refresh()) stop(UNAVAILABLE)
       } else if (owned.size) refresh()

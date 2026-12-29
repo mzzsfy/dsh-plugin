@@ -82,18 +82,26 @@ test('AUTH-13 已停机的健康工位只从管道完成改密，旧会话与旧
   } finally { accounts.close(); release() }
 })
 
-test('AUTH-13 重置拒绝含回车或换行的口令，校验失败不写入账号库或清理会话', async t => {
+test('AUTH-13 重置拒绝非法用户名或含回车换行的口令，不写入账号库或清理过期会话', async t => {
   const { directory, run } = station(t)
   const first = await setup(directory)
-  const store = new DatabaseSync(join(directory, 'accounts.sqlite'))
+  const path = join(directory, 'accounts.sqlite')
+  const store = new DatabaseSync(path)
   try {
     store.exec('UPDATE sessions SET expires=0')
-    for (const separator of ['\r', '\n']) {
-      const result = run({ input: JSON.stringify({ ...replacement, password: replacement.password + separator }) })
+    const before = readFileSync(path)
+    const invalid = [
+      { username: '' }, { username: ' \t\u3000' }, { username: replacement.username.padEnd(65, '名') },
+      { username: replacement.username + '\0' }, { username: replacement.username + '\uD800' },
+      { password: replacement.password + '\r' }, { password: replacement.password + '\n' },
+    ]
+    for (const fields of invalid) {
+      const result = run({ input: JSON.stringify({ ...replacement, ...fields }) })
       assert.equal(result.status, 1)
       assert.equal(result.stdout, '')
       assert.match(result.stderr, /重置失败/)
-      assert.equal(store.prepare('SELECT id FROM sessions').get()?.id, first.id)
+      assert.ok(store.prepare('SELECT id FROM sessions').get()?.id === first.id)
+      assert.ok(readFileSync(path).equals(before))
     }
   } finally { store.close() }
   const accounts = openAccounts({ directory })

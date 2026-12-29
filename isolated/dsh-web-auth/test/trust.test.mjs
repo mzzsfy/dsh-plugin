@@ -52,6 +52,36 @@ test('AUTH-12 热入口续期，淘汰与容量缩减按 LRU 生效，宿主入�
   assert.deepEqual(trust.status().hosts, ['a.invalid'])
 })
 
+for (const [action, maxHosts, shrinkTo] of [['新增', 2], ['缩容到单项', 2, 1], ['缩容仍有余位', 3, 2]]) {
+  test(`AUTH-12 宿主已删较新入口，未读状态直接${action}时准确保留归属`, () => {
+    const { trust, visit, connection } = fixture()
+    trust.configure({ autoTrust: true, maxHosts })
+    visit('a.invalid')
+    visit('b.invalid')
+    connection.trustedHosts.pop()
+
+    if (shrinkTo) trust.configure({ autoTrust: true, maxHosts: shrinkTo })
+    else visit('c.invalid')
+
+    const remaining = shrinkTo ? ['a.invalid'] : ['a.invalid', 'c.invalid']
+    assert.deepEqual(connection.trustedHosts, ['static.invalid', ...remaining])
+    connection.trustedHosts.push('b.invalid')
+    assert.deepEqual(trust.status(), { active: true, reason: '', hosts: remaining })
+    trust.close()
+    assert.deepEqual(connection.trustedHosts, ['static.invalid', 'b.invalid'])
+  })
+}
+
+test('AUTH-12 核减宿主删除项后仍需淘汰，按剩余入口的访问顺序而非数组顺序缩容', () => {
+  const { trust, visit, connection } = fixture()
+  trust.configure({ autoTrust: true, maxHosts: 3 })
+  for (const host of ['a.invalid', 'b.invalid', 'a.invalid', 'c.invalid']) visit(host)
+  connection.trustedHosts.pop()
+  trust.configure({ autoTrust: true, maxHosts: 1 })
+  assert.deepEqual(connection.trustedHosts, ['static.invalid', 'a.invalid'])
+  assert.deepEqual(trust.status().hosts, ['a.invalid'])
+})
+
 test('AUTH-12 未填容量按默认上限，非法容量不继续登记', () => {
   const { trust, visit, connection } = fixture()
   trust.configure({ autoTrust: true })
@@ -206,6 +236,54 @@ test('AUTH-10 读取时原表冻结，失去归属的条目不在未撤回清单
   assert.deepEqual(state.hosts, ['a.invalid'])
   assert.equal(listeners.size, 0)
   assert.deepEqual(trust.status(), state)
+})
+
+for (const loopback of [true, false]) {
+  test(`AUTH-10 可扩展入口表长度只读，${loopback ? '回环读取状态' : '新增请求'}停用登记且原表完整`, () => {
+    const { trust, connection, visit, listeners } = fixture()
+    const hosts = connection.trustedHosts
+    trust.configure({ autoTrust: true, maxHosts: 2 })
+    visit('a.invalid')
+    visit('b.invalid')
+    hosts.push('other.invalid')
+    Object.defineProperty(hosts, 'length', { writable: false })
+
+    visit(loopback ? 'localhost' : 'c.invalid')
+    const state = trust.status()
+    assert.equal(state.active, false)
+    assert.deepEqual(hosts, ['static.invalid', 'a.invalid', 'b.invalid', 'other.invalid'])
+    assert.deepEqual(state.hosts, ['a.invalid', 'b.invalid'])
+    assert.match(state.reason, /不可用/)
+    assert.match(state.reason, /撤回/)
+    assert.equal(listeners.size, 0)
+    assert.deepEqual(trust.status(), state)
+  })
+}
+
+test('AUTH-10 密封宿主表时只报告残留，不在移除失败前移动其他项', () => {
+  const { trust, connection, visit } = fixture()
+  trust.configure({ autoTrust: true })
+  visit('a.invalid')
+  connection.trustedHosts.push('other.invalid')
+  Object.seal(connection.trustedHosts)
+  const state = trust.status()
+  assert.equal(state.active, false)
+  assert.deepEqual(connection.trustedHosts, ['static.invalid', 'a.invalid', 'other.invalid'])
+  assert.deepEqual(state.hosts, ['a.invalid'])
+})
+
+test('AUTH-10 未读状态直接换表时，不改动长度只读的旧表，也不认领新表同名入口', () => {
+  const { trust, connection, visit } = fixture()
+  const old = connection.trustedHosts
+  trust.configure({ autoTrust: true })
+  visit('a.invalid')
+  old.push('other.invalid')
+  Object.defineProperty(old, 'length', { writable: false })
+  connection.trustedHosts = ['a.invalid']
+  assert.deepEqual(trust.status(), { active: true, reason: '', hosts: [] })
+  assert.deepEqual(old, ['static.invalid', 'a.invalid', 'other.invalid'])
+  trust.close()
+  assert.deepEqual(connection.trustedHosts, ['a.invalid'])
 })
 
 test('AUTH-10 冻结后切换入口表，不把旧表残留计入新表，重新启用不认领同名项', () => {
