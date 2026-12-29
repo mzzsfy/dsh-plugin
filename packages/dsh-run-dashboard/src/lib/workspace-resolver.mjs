@@ -9,7 +9,7 @@ const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? va
 const pathOf = (value) => textOf(value) === null ? null : value
 const AMBIGUOUS = Symbol('ambiguous-workspace')
 
-// 宿主实体状态:0.2.2-rc.5 @deepseek-ai/dsh-workspace 的 `{id,path,title,sessionIds,status()}`。
+// 直接提供工作目录的实体同时通过 status 报告目录状态。
 // status 给 ok / missing-dir;没有这个方法或抛错时按「未知」处理,不据此判不可访问
 function statusOf(record) {
   if (typeof record?.status !== 'function') return 'unknown'
@@ -29,6 +29,22 @@ function statusOf(record) {
 export function createWorkspaceResolver({ ctx, fallbackDir, allowFallback = true, platform = process.platform } = {}) {
   const notes = []
   const paths = platform === 'win32' ? win32 : posix
+  const registryOf = () => typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : undefined
+
+  function mainDirectory(record) {
+    if (record?.defaultEnvironmentId === undefined) return pathOf(record?.path)
+    try {
+      return pathOf(registryOf().environments.mainDirectory(record.defaultEnvironmentId))
+    } catch { return null }
+  }
+
+  async function usable(record, path) {
+    if (record.defaultEnvironmentId === undefined) return statusOf(record) !== 'missing-dir'
+    try {
+      const missing = await registryOf().environments.unavailable([{ kind: 'dir', path }])
+      return missing.length === 0 && mainDirectory(record) === path
+    } catch { return false }
+  }
 
   function directoryKey(path) {
     if (typeof path !== 'string' || !paths.isAbsolute(path)) return null
@@ -37,7 +53,7 @@ export function createWorkspaceResolver({ ctx, fallbackDir, allowFallback = true
   }
 
   async function registryRecords() {
-    const registry = typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : undefined
+    const registry = registryOf()
     if (typeof registry?.list !== 'function') return null
     try {
       const records = await registry.list()
@@ -48,7 +64,7 @@ export function createWorkspaceResolver({ ctx, fallbackDir, allowFallback = true
   }
 
   async function findById(workspaceId) {
-    const registry = typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : undefined
+    const registry = registryOf()
     if (typeof registry?.get === 'function') {
       try {
         const record = await registry.get(workspaceId)
@@ -74,13 +90,13 @@ export function createWorkspaceResolver({ ctx, fallbackDir, allowFallback = true
     }
     const key = directoryKey(cwd)
     if (key === null) return null
-    if (paths === posix) return records.find((record) => directoryKey(record?.path) === key) ?? null
+    if (paths === posix) return records.find((record) => directoryKey(mainDirectory(record)) === key) ?? null
 
     // Windows 也能有区分大小写的目录。先按原拼写消歧，只有唯一候选才允许折叠匹配。
     const folded = key.toLowerCase()
-    const matches = records.filter((record) => directoryKey(record?.path)?.toLowerCase() === folded)
+    const matches = records.filter((record) => directoryKey(mainDirectory(record))?.toLowerCase() === folded)
     if (matches.length <= 1) return matches[0] ?? null
-    const exact = matches.filter((record) => directoryKey(record.path) === key)
+    const exact = matches.filter((record) => directoryKey(mainDirectory(record)) === key)
     return exact.length === 1 ? exact[0] : AMBIGUOUS
   }
 
@@ -94,9 +110,8 @@ export function createWorkspaceResolver({ ctx, fallbackDir, allowFallback = true
       const record = workspaceId !== null ? await findById(workspaceId) : await findByIdentity({ sessionId, cwd })
       if (record === AMBIGUOUS) return { ok: false, reason: 'workspace/unavailable', detail: 'no-workspace' }
       if (record !== null) {
-        const path = pathOf(record?.path)
-        const status = statusOf(record)
-        if (path !== null && status !== 'missing-dir') {
+        const path = mainDirectory(record)
+        if (path !== null && await usable(record, path)) {
           return { ok: true, workspace: path, workspaceId: textOf(record?.workspaceId ?? record?.id), source: 'registry' }
         }
         // 宿主登记过这个工作区(实体存在),只是目录此刻不可访问或没有可用路径。
@@ -118,7 +133,7 @@ export function createWorkspaceResolver({ ctx, fallbackDir, allowFallback = true
       return records
         .map((record) => ({
           workspaceId: textOf(record?.workspaceId ?? record?.id),
-          path: pathOf(record?.path),
+          path: mainDirectory(record),
           sessionIds: Array.isArray(record?.sessionIds) ? record.sessionIds.map(String) : [],
         }))
         .filter((record) => record.path !== null)

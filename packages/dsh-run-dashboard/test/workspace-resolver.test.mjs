@@ -1,7 +1,7 @@
 // 工作区身份解析:r24 L776 的四种 workspace/unavailable reason 只有这一处说话。
 //
 // 这一组只测 resolver 本身(它能独立验证的部分),不拉 service:
-// 宿主实体形状按 0.2.2-rc.5 的 `{id,path,title,sessionIds,status()}`。
+// 分别验证宿主工作区的默认环境和直接给出路径的工作区实体。
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -28,6 +28,34 @@ const resolverWith = (records, options = {}) =>
 
 const healthy = (id, path, sessionIds = []) => ({ id, path, title: id, sessionIds, status: () => 'ok' })
 const missingDir = (id, path, sessionIds = []) => ({ id, path, title: id, sessionIds, status: () => 'missing-dir' })
+
+test('默认环境：面板、工具、目录和枚举都以宿主当前主目录为准，失效时不猜路径', async () => {
+  const entry = { id: 'app', sessionIds: ['current'], defaultEnvironmentId: 'local' }
+  let directory = '/repo/app'
+  const registry = { ...registryOf([entry]), environments: {
+    mainDirectory(id) {
+      assert.equal(id, 'local')
+      if (!directory) throw new Error('环境已移除')
+      return directory
+    },
+    async unavailable(resources) {
+      assert.deepEqual(resources, [{ kind: 'dir', path: directory }])
+      return directory === '/gone' ? resources : []
+    },
+  } }
+  const resolver = createWorkspaceResolver({ ctx: { get: () => registry }, platform: 'linux', allowFallback: false })
+  for (const identity of [{ workspaceId: 'app' }, { sessionId: 'current' }, { cwd: directory }]) {
+    assert.equal((await resolver.resolve(identity)).workspace, directory)
+  }
+  directory = '/new'
+  assert.deepEqual(await resolver.list(), [{ workspaceId: 'app', path: directory, sessionIds: ['current'] }])
+  assert.equal((await resolver.resolve({ sessionId: 'current' })).workspace, directory)
+  entry.path = '/stale'
+  for (directory of ['/gone', null]) {
+    assert.equal((await resolver.resolve({ workspaceId: 'app' })).detail, 'directory-unreadable')
+  }
+  assert.deepEqual(await resolver.list(), [])
+})
 
 test('解析:宿主实体正常时给出真实路径与 id', async () => {
   const resolver = resolverWith([healthy('ws-1', '/repo/app', ['s-1'])])
