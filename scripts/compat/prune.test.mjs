@@ -31,6 +31,10 @@ function makeWorkstation(dir, { host = true, bytes = 1024 } = {}) {
   if (host) writeFile(join(dir, 'dsh-host', 'node_modules', 'blob.bin'), 'x'.repeat(bytes))
 }
 
+function cleanupFixture(root, ...args) {
+  return JSON.parse(execFileSync(process.execPath, [join(import.meta.dirname, 'cleanup.mjs'), ...args], { cwd: root, encoding: 'utf8' }))
+}
+
 test('parsePruneArgs:默认值、--all、--dry-run、--keep 逗号拆分、未知参数报错', () => {
   const defaults = parsePruneArgs([])
   assert.equal(defaults.all, false)
@@ -80,6 +84,18 @@ test('planPrune:默认只挑宿主安装,保留 home 与测试证据', () => {
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('默认回收不把同名嵌套工位作为可重建安装整删', t => {
+  const root = makeRoot()
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const parent = join(root, 'manual')
+  const nested = join(parent, 'host-042')
+  makeWorkstation(parent)
+  makeWorkstation(nested)
+  applyPrune(planPrune({ workRoot: root }))
+  assert.ok(existsSync(join(nested, 'home', 'profile.json')))
+  assert.equal(existsSync(join(parent, 'dsh-host')), false)
 })
 
 test('planPrune:--all 删整个工位,--keep 跳过指定工位', () => {
@@ -222,7 +238,7 @@ for (const path of ['web-auth-040', '0.4.0-rc.1', 'manual/0.4.0-rc.1', '0.4.0-rc
     const clean = () => {
       utimesSync(dir, 1, 1)
       utimesSync(join(dir, '..'), 1, 1)
-      execFileSync(process.execPath, [join(import.meta.dirname, 'cleanup.mjs')], { cwd: root })
+      cleanupFixture(root)
     }
     const release = acquireWorkstationUse(dir, join(root, '.compat'))
     try {
@@ -232,8 +248,89 @@ for (const path of ['web-auth-040', '0.4.0-rc.1', 'manual/0.4.0-rc.1', '0.4.0-rc
     } finally { release() }
     clean()
     assert.equal(existsSync(join(dir, 'dsh-host')), false)
+    assert.equal(existsSync(join(dir, 'home', 'profile.json')), path !== '0.4.0-rc.1')
   })
 }
+
+for (const parent of ['manual', '0.4.0-rc.1']) {
+  test(`定期清理 ${parent} 时按子工位自身的写入时间和存活凭证跳过`, t => {
+    const root = makeRoot()
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const dir = join(root, '.compat', parent)
+    const recent = join(dir, 'recent')
+    const live = join(dir, 'host-live')
+    const idle = join(dir, 'idle')
+    for (const child of [recent, live, idle]) makeWorkstation(child)
+    writeFile(join(live, 'live.json'), JSON.stringify({ pid: process.pid }))
+    for (const old of [live, idle, dir]) utimesSync(old, 1, 1)
+
+    cleanupFixture(root)
+    assert.ok(existsSync(join(recent, 'dsh-host')))
+    assert.ok(existsSync(join(live, 'dsh-host')))
+    assert.equal(existsSync(join(idle, 'dsh-host')), false)
+    assert.ok(existsSync(join(idle, 'home', 'profile.json')))
+  })
+
+  test(`定期清理 ${parent} 不在普通子目录中按前缀删除`, t => {
+    const root = makeRoot()
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const dir = join(root, '.compat', parent)
+    const notes = join(dir, 'notes')
+    writeFile(join(notes, 'host-report', 'keep.txt'))
+    writeFile(join(notes, 'nm-backup', 'keep.txt'))
+    for (const old of [notes, dir]) utimesSync(old, 1, 1)
+
+    cleanupFixture(root)
+    assert.ok(existsSync(join(notes, 'host-report', 'keep.txt')))
+    assert.ok(existsSync(join(notes, 'nm-backup', 'keep.txt')))
+  })
+}
+
+for (const path of ['manual', '0.4.0-rc.1', 'manual/slot']) {
+  test(`定期清理 ${path} 只回收真实安装目录，保留同名文件、日志和链接`, t => {
+    const root = makeRoot()
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const dir = join(root, '.compat', path)
+    makeWorkstation(dir)
+    writeFile(join(dir, 'host-cache', 'blob.bin'))
+    writeFile(join(dir, 'host-run.log'))
+    writeFile(join(dir, 'nm-backup'))
+    const target = join(root, 'elsewhere')
+    writeFile(join(target, 'keep.txt'))
+    symlinkSync(target, join(dir, 'host-link'), process.platform === 'win32' ? 'junction' : 'dir')
+    for (const old of [dir, join(dir, '..')]) utimesSync(old, 1, 1)
+
+    const preview = cleanupFixture(root, '--dry-run')
+    assert.ok(existsSync(join(dir, 'dsh-host')))
+    const actual = cleanupFixture(root)
+    assert.ok(existsSync(join(dir, 'host-run.log')))
+    assert.ok(existsSync(join(dir, 'nm-backup')))
+    assert.ok(existsSync(join(dir, 'host-link', 'keep.txt')))
+    assert.equal(existsSync(join(dir, 'host-cache')), false)
+    assert.equal(existsSync(join(dir, 'dsh-host')), false)
+    assert.equal(actual.removed, path === '0.4.0-rc.1' ? 3 : 2)
+    assert.equal(preview.removed, actual.removed)
+  })
+}
+
+test('退役只删除本级的隔离目录与启动日志，保留同名子工位的 home 和判定证据', t => {
+  const root = makeRoot()
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const dir = join(root, '.compat', '0.4.0-rc.1')
+  makeWorkstation(dir)
+  makeWorkstation(join(dir, 'data'))
+  utimesSync(join(dir, 'data'), 1, 1)
+  writeFile(join(dir, 'screenshots', 'screen.png'))
+  writeFile(join(dir, 'boot-run.log'))
+  writeFile(join(dir, 'result.json'), '{}')
+
+  cleanupFixture(root)
+  for (const name of ['home', 'dsh-host', 'screenshots', 'boot-run.log', 'data/dsh-host']) {
+    assert.equal(existsSync(join(dir, name)), false, name)
+  }
+  assert.ok(existsSync(join(dir, 'data', 'home', 'profile.json')))
+  assert.ok(existsSync(join(dir, 'result.json')))
+})
 
 // 工位 home 里的 @mzzsfy 是指向仓库 packages 的 junction:删除必须只删链接,不得穿透到目标
 test('applyPrune:--all 删工位时不跟随 junction 删除目标内容', () => {

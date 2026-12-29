@@ -64,8 +64,8 @@ function readJsonObject(path) {
 }
 
 // 使用者和回收者先各自登记、再检查对方。标记与工位同级，整目录回收时仍可见。
-function claim(dir, kind) {
-  const name = `.compat-${kind}-${process.pid}-${randomUUID()}-${basename(dir)}`
+function claim(dir, kind, pid = process.pid) {
+  const name = `.compat-${kind}-${pid}-${randomUUID()}-${basename(dir)}`
   const path = join(dirname(dir), name)
   writeFileSync(path, '', { flag: 'wx' })
   return { name, release: () => rmSync(path, { force: true }) }
@@ -82,7 +82,8 @@ function conflict(dir, self, onlyPrune, isAlive) {
   return null
 }
 
-export function acquireWorkstationUse(dir, workRoot = COMPAT_ROOT) {
+export function acquireWorkstationUse(dir, workRoot = COMPAT_ROOT, pid = process.pid) {
+  if (!Number.isInteger(pid) || pid <= 0) throw new Error('工位占用进程无效')
   const path = relative(workRoot, dir)
   if (!path || isAbsolute(path) || path === '..' || path.startsWith(`..${sep}`)) throw new Error('工位必须位于指定工作根目录内')
   const locks = new DisposableStack()
@@ -91,7 +92,7 @@ export function acquireWorkstationUse(dir, workRoot = COMPAT_ROOT) {
     let current = resolve(workRoot)
     for (const part of path.split(sep)) {
       current = join(current, part)
-      const owner = claim(current, 'use')
+      const owner = claim(current, 'use', pid)
       locks.defer(owner.release)
       if (conflict(current, owner.name, true, isProcessAlive)) throw new Error('工位正在回收，请稍后重试')
     }
@@ -147,6 +148,7 @@ function rebuildableChildren(dir) {
     .filter((entry) => REBUILDABLE_DIR_NAMES.includes(entry.name)
       || REBUILDABLE_DIR_PREFIXES.some((prefix) => entry.name.startsWith(prefix)))
     .map((entry) => join(dir, entry.name))
+    .filter(path => !isWorkstationDir(path))
 }
 
 export function planPrune({ workRoot = COMPAT_ROOT, all = false, keep = [], isAlive = isProcessAlive } = {}) {

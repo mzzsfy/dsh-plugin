@@ -7,7 +7,7 @@
 //   - 永不动:state.json、日报与周报、scripts/compat/*
 import { readdirSync, readFileSync, existsSync, rmSync, statSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { withReclaim, workstationBusyReason } from './prune.mjs'
+import { isWorkstationDir, withReclaim, workstationBusyReason } from './prune.mjs'
 
 const COMPAT_ROOT = resolve('.compat')
 const WATCH_DIR = join(COMPAT_ROOT, 'version-watch')
@@ -84,41 +84,26 @@ function reclaim(dir, stats, action) {
   } else if (withReclaim(dir, action)) stats.skipped++
 }
 
-function pruneNested(dir, stats) {
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (!entry.isDirectory() || REBUILDABLE.test(entry.name)) continue
-    const path = join(dir, entry.name)
-    const targets = readdirSync(path).filter(name => REBUILDABLE.test(name))
-    if (targets.length) reclaim(path, stats, () => {
-      for (const child of targets) remove(join(path, child), stats)
-    })
-  }
-}
-
-function retireOldVersion(dir, stats, evidence) {
-  for (const name of readdirSync(dir)) {
-    const path = join(dir, name)
-    if (evidence.has(path.replace(/\\/g, '/')) || evidence.has(join('.compat', name).replace(/\\/g, '/'))) continue
-    if (REBUILDABLE.test(name) || ['home', 'data', 'shots', 'screenshots'].includes(name)) {
-      remove(path, stats)
-      continue
-    }
-    if (/^boot.*\.log$/.test(name)) remove(path, stats)
-  }
-  pruneNested(dir, stats)
-}
-
-function pruneUnknown(dir, stats) {
-  if (Date.now() - writeAt(dir) < RECENT_MS) {
+function pruneInactive(dir, stats, { retiredEvidence, nested = false } = {}) {
+  if (!retiredEvidence && Date.now() - writeAt(dir) < RECENT_MS) {
     stats.skipped += 1
     return
   }
-  for (const name of readdirSync(dir)) {
-    if (!REBUILDABLE.test(name)) continue
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const { name } = entry
     const path = join(dir, name)
-    if (existsSync(path) && statSync(path).isDirectory()) remove(path, stats)
+    if (retiredEvidence?.has(path.replace(/\\/g, '/')) || retiredEvidence?.has(join('.compat', name).replace(/\\/g, '/'))) continue
+    if (!entry.isDirectory()) {
+      if (retiredEvidence && entry.isFile() && /^boot.*\.log$/.test(name)) remove(path, stats)
+      continue
+    }
+    // 工位名也可能命中安装目录或退役目录名；子工位不继承父级的退役资格。
+    if (isWorkstationDir(path)) {
+      if (!nested) reclaim(path, stats, () => pruneInactive(path, stats, { nested: true }))
+    } else if (REBUILDABLE.test(name) || (retiredEvidence && ['home', 'data', 'shots', 'screenshots'].includes(name))) {
+      remove(path, stats)
+    }
   }
-  pruneNested(dir, stats)
 }
 
 function main() {
@@ -140,11 +125,11 @@ function main() {
       continue
     }
     if (/^\d+\.\d+\.\d+/.test(name)) {
-      reclaim(dir, stats, () => retireOldVersion(dir, stats, evidence))
+      reclaim(dir, stats, () => pruneInactive(dir, stats, { retiredEvidence: evidence }))
       continue
     }
     stats.unknownDirs.push(name)
-    reclaim(dir, stats, () => pruneUnknown(dir, stats))
+    reclaim(dir, stats, () => pruneInactive(dir, stats))
   }
 
   const summary = {

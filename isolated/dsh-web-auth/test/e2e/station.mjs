@@ -57,11 +57,16 @@ async function runStation({ mode, hostDir }, run, fault) {
   check(lstatSync(compat).isDirectory(), 'compat-root')
   const dir = resolve(hostDir ?? join(compat, mode === 'A' ? 'web-auth-030' : 'web-auth-040', 'dsh-host'))
   check(inside(compat, dirname(dir)) && basename(dir) === 'dsh-host' && realpathSync.native(dir) === dir, 'host-root')
-  const release = acquireWorkstationUse(dirname(dir))
+  const uses = new DisposableStack()
+  uses.defer(acquireWorkstationUse(dirname(dir)))
   try {
     const files = hostFiles(mode, dir, hostDir)
-    return await runInstance(mode, files, run, fault)
-  } finally { release() }
+    const abort = new AbortController()
+    const result = await runInstance(mode, files, run, fault, abort, uses)
+    // 停机也是本次执行的一部分，不能在清理完成前认定通过。
+    abort.signal.throwIfAborted()
+    return result
+  } finally { uses.dispose() }
 }
 
 function hostFiles(mode, dir, hostDir) {
@@ -86,7 +91,7 @@ function hostFiles(mode, dir, hostDir) {
   if (mode === 'A') check(inside(modules, source), 'original-root')
   const pkg = plugin && manifest(source)
   if (plugin) check(pkg.name === plugin && (mode !== 'A' || pkg.version === '0.2.2'), 'plugin-version')
-  return { bin, version, modules, source, plugin, pluginVersion: pkg?.version ?? null }
+  return { bin, version, modules, source, plugin, pluginVersion: pkg?.version ?? null, install: dirname(dir) }
 }
 
 function provision(root, files) {
@@ -183,7 +188,7 @@ function launch({ bin, modules }, env, port) {
   })
   const alive = () => Boolean(child.pid) && child.exitCode === null && child.signalCode === null
   const owns = () => alive() && listening && !busy && !failed && child.connected
-  async function stop() {
+  async function stopHost() {
     lines.close()
     errors.close()
     if (child.pid && alive()) {
@@ -208,7 +213,26 @@ function launch({ bin, modules }, env, port) {
     check(!alive(), 'host-exit')
     if (listening) check(await free(port), 'port-not-released')
   }
-  return { base, port, stop, owns, alive, busy: () => busy, nativeToken: () => token,
+  // 子进程独立占用，启动器先结束也不影响回收器识别存活宿主。
+  const holds = new DisposableStack()
+  function protect(root, install) {
+    if (!child.pid) return
+    for (const dir of [root, install]) holds.defer(acquireWorkstationUse(dir, compat, child.pid))
+  }
+  async function stop(uses) {
+    try { await stopHost() } finally {
+      if (!alive()) holds.dispose()
+      else if (uses) {
+        // 子进程登记本身也可能中途失败，未停机时连同启动器的两处占用一起保留。
+        holds.use(uses.move())
+        // 已向调用方报告停机失败；迟到退出时仍尝试撤销标记。
+        child.once('exit', () => {
+          try { holds.dispose() } catch { process.exitCode = 1 }
+        })
+      }
+    }
+  }
+  return { base, port, protect, stop, owns, alive, busy: () => busy, nativeToken: () => token,
     diagnostic: () => ({ exitCode: child.exitCode, categories: [...diagnostics] }) }
 }
 
@@ -248,12 +272,11 @@ function seedCorruptStore(home, fault) {
   }
 }
 
-async function runInstance(mode, files, run, fault) {
+async function runInstance(mode, files, run, fault, abort, uses) {
   const root = mkdtempSync(join(compat, `web-auth-${mode}-`))
-  const release = acquireWorkstationUse(root)
+  uses.defer(acquireWorkstationUse(root))
   let station
   let linked = false
-  const abort = new AbortController()
   const interrupt = () => { abort.abort() }
   process.once('SIGINT', interrupt)
   process.once('SIGTERM', interrupt)
@@ -271,6 +294,7 @@ async function runInstance(mode, files, run, fault) {
       if (!await free(port)) continue
       abort.signal.throwIfAborted()
       station = launch(files, hostEnv, port)
+      station.protect(root, files.install)
       const deadline = Date.now() + BOOT_MS
       while (!station.owns() && !station.busy()) {
         abort.signal.throwIfAborted()
@@ -300,14 +324,12 @@ async function runInstance(mode, files, run, fault) {
     throw error
   } finally {
     try {
-      fault?.close?.()
-      await station?.stop()
+      try { fault?.close?.() } finally { await station?.stop(uses) }
       if (linked) unlinkSync(join(root, 'node_modules'))
       rmSync(root, { recursive: true, force: true, maxRetries: 3 })
     } finally {
       process.off('SIGINT', interrupt)
       process.off('SIGTERM', interrupt)
-      release()
     }
   }
 }
