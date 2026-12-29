@@ -55,8 +55,9 @@ test('Given 四桶用量 When 求总 token Then 四项相加', () => {
 })
 
 const t = createTranslator(MESSAGES_ZH)
+const requestTableColumns = new Function(`return ${CLIENT_BODY.match(/const REQUEST_TABLE_COLUMNS = (\[[^\]]+\])/)?.[1]}`)()
 
-function renderSummary(rows) {
+function renderModal(view, rules = []) {
   const source = CLIENT_BODY.match(/^    function RequestDetailsModal\([\s\S]*?^    }/m)[0]
   const formatters = CLIENT_BODY.match(/^    const request(?:Cost|Duration|Token)Text = .+$/gm).join('\n')
   const h = (type, props, ...children) => typeof type === 'function'
@@ -64,11 +65,76 @@ function renderSummary(rows) {
     : { type, props, children: children.flat(Infinity).filter(Boolean) }
   const noop = () => {}
   const modal = new Function(...Object.keys(core), 'h', 'useState', 'useEffect', 'useRef', 'HintText', 'Icon', 'ICONS', 'REQUEST_TABLE_COLUMNS', 'cx',
-    `${formatters}\n${source}\nreturn RequestDetailsModal`)(...Object.values(core), h, (init) => [init, noop], noop, () => ({}),
-    ({ tag, children, ...props }) => h(tag, props, ...children), () => null, {}, [], (...classes) => classes.filter(Boolean).join(' '))
-  const nodes = (tree) => typeof tree === 'object' && tree ? [tree, ...tree.children.flatMap(nodes)] : []
-  return nodes(modal({ view: { rows }, rules: [], t })).filter((node) => node.props?.className === 'ud-request-metric')
+    `${formatters}\n${source}\nreturn RequestDetailsModal`)(...Object.values(core), h, (init) => [typeof init === 'function' ? init() : init, noop], noop, () => ({}),
+    ({ tag, children, ...props }) => h(tag, props, ...children), () => null, {}, requestTableColumns, (...classes) => classes.filter(Boolean).join(' '))
+  return modal({ view, rules, t })
 }
+
+const treeNodes = (tree) => typeof tree === 'object' && tree ? [tree, ...tree.children.flatMap(treeNodes)] : []
+const textOf = (node) => typeof node === 'string' ? node : (node?.children ?? []).map(textOf).join('')
+
+function renderSummary(rows) {
+  return treeNodes(renderModal({ rows })).filter((node) => node.props?.className === 'ud-request-metric')
+}
+
+function requestTable(view, rules = []) {
+  const table = treeNodes(renderModal(view, rules)).find((node) => node.props?.className === 'ud-request-table')
+  const thead = table.children.find((node) => node.type === 'thead')
+  const tbody = table.children.find((node) => node.type === 'tbody')
+  const headers = thead.children[0].children.map(textOf)
+  const rows = tbody.children
+  const cellNode = (row, label) => row.children[headers.indexOf(label)]
+  return { headers, rows, cellNode, cell: (row, label) => textOf(cellNode(row, label)) }
+}
+
+test('Given 带用量的已完成请求 When 渲染列表 Then 用时与命中率直接显示在各行', () => {
+  const { headers, rows, cell } = requestTable({ rows: [row()] })
+  assert.deepEqual(headers, ['#', '时间', '模型', '首字', '用时', '命中率', '速度', '输出', '总 Token', '预估'])
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].children.length, headers.length)
+  assert.equal(cell(rows[0], '首字'), '2秒')
+  assert.equal(cell(rows[0], '用时'), '7秒')
+  assert.equal(cell(rows[0], '命中率'), '16.0%')
+})
+
+test('Given 请求缺用量或时长 When 渲染列表 Then 用时与命中率显示占位', () => {
+  const { rows, cell } = requestTable({ rows: [row({ usage: null, elapsedMs: null })] })
+  assert.equal(cell(rows[0], '用时'), '—')
+  assert.equal(cell(rows[0], '命中率'), '—')
+})
+
+test('Given 无完成行且有生成中请求 When 渲染列表 Then 首行显示实时用时与带估算标记的命中率', () => {
+  const current = {
+    turn: 9,
+    step: 3,
+    startTime: 7_500,
+    firstTokenTime: null,
+    model: 'deepseek/deepseek-chat',
+    usage: { uncachedInputTokens: 100, outputTokens: 40, cacheReadTokens: 20, cacheWriteTokens: 5 },
+  }
+  const realNow = Date.now
+  Date.now = () => 10_000
+  const { headers, rows, cell, cellNode } = (() => {
+    try {
+      return requestTable({ rows: [], open: current })
+    } finally {
+      Date.now = realNow
+    }
+  })()
+  assert.equal(headers.includes('状态'), false, '状态列对所有完成行恒为「完成」，应从列表移除')
+  const live = rows.find((node) => String(node.props?.className).includes('ud-request-row--live'))
+  assert.equal(live.children.length, headers.length)
+  assert.equal(cell(live, '用时'), '2.5秒')
+  assert.equal(cellNode(live, '用时').props.title, '2.5秒')
+  assert.equal(cellNode(live, '用时').props['aria-label'], '生成中 2.5秒')
+  assert.equal(cell(live, '命中率'), '~16.0%')
+})
+
+test('Given 空列表 When 渲染列表 Then 占位行跨满全部列', () => {
+  const { headers, rows } = requestTable({ rows: [] })
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].children[0].props.colSpan, headers.length)
+})
 
 test('最近请求的六张汇总卡分别提示统计口径，速度显示可信样本数', () => {
   const cards = renderSummary([row()])

@@ -21,6 +21,13 @@ test('Given 最近请求详情表格 When 读取列宽 Then 首列同时容纳�
   assert.ok(first >= required, `首列 ${first}px 放不下箭头与两位序号(需 ${required}px)`)
 })
 
+test('Given 最近请求详情表格 When 汇总列宽 Then 不超过弹窗宽度以免横向滑动', () => {
+  const modalWidth = cssNumber(/\.ud-request-modal\{width:min\((\d+)px,100%\)/, NaN)
+  assert.ok(Number.isFinite(modalWidth), '缺少弹窗宽度定义')
+  const total = columns.reduce((sum, width) => sum + width, 0)
+  assert.ok(total <= modalWidth, `列宽总和 ${total}px 超出弹窗宽度 ${modalWidth}px`)
+})
+
 test('Given 最近请求详情表格 When 声明表宽下限 Then 等于列宽总和且由常量派生', () => {
   const declaration = CLIENT_SOURCE.match(/const REQUEST_TABLE_MIN_WIDTH = ([^\n]+)/)?.[1]
   assert.ok(declaration, '缺少 REQUEST_TABLE_MIN_WIDTH 常量')

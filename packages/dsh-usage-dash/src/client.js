@@ -782,6 +782,8 @@ const MESSAGES_ZH = {
   requestStatus: '状态',
   requestModel: '模型',
   requestFirstToken: '首字',
+  requestElapsedColumn: '用时',
+  requestHitRate: '命中率',
   requestFirstDelay: '首字延迟',
   requestSpeed: '速度',
   requestOutput: '输出',
@@ -816,7 +818,6 @@ const MESSAGES_ZH = {
   requestClose: '关闭',
   requestExpand: '展开明细',
   requestCollapse: '收起明细',
-  requestElapsed: '已 {duration}',
   requestLiveEstimate: '生成中估算',
   requestCostHint: '按当前定价规则估算,不代表账单',
   requestUnavailable: '本会话暂无请求指标',
@@ -1182,6 +1183,8 @@ const MESSAGES_EN = {
   requestStatus: 'Status',
   requestModel: 'Model',
   requestFirstToken: 'TTFT',
+  requestElapsedColumn: 'Elapsed',
+  requestHitRate: 'Hit rate',
   requestFirstDelay: 'TTFT',
   requestSpeed: 'Speed',
   requestOutput: 'Output',
@@ -1216,7 +1219,6 @@ const MESSAGES_EN = {
   requestClose: 'Close',
   requestExpand: 'Expand details',
   requestCollapse: 'Collapse details',
-  requestElapsed: '{duration} elapsed',
   requestLiveEstimate: 'Live estimate',
   requestCostHint: 'Estimated from current pricing rules, not a bill',
   requestUnavailable: 'No request metrics in this session',
@@ -4236,7 +4238,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     const SWITCH_THUMB_TRAVEL = SWITCH_TRACK_WIDTH - SWITCH_THUMB_SIZE - SWITCH_EDGE_INSET * 2
     const SWITCH_TRANSITION_MS = 120
     // 最近请求详情表格列宽:首列同时容纳展开箭头与两位序号,表宽下限取列宽总和,窄屏横向滚动而不是压扁列宽
-    const REQUEST_TABLE_COLUMNS = ['64px', '72px', '72px', '132px', '64px', '84px', '72px', '88px', '88px']
+    const REQUEST_TABLE_COLUMNS = ['56px', '72px', '112px', '56px', '68px', '64px', '84px', '64px', '84px', '76px']
     const REQUEST_TABLE_MIN_WIDTH = REQUEST_TABLE_COLUMNS.reduce((total, width) => total + Number.parseFloat(width), 0)
     // 遮蔽语义:同 id 同 priority 属注册冲突(注册表抛错),需取更低值压过
     // 同格竞争者;usp 同款接管注册用 -1,本插件取次低值,官方无显式 priority(默认 0)
@@ -4804,11 +4806,8 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-request-row--live td{background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 7%,transparent)}
 .ud-request-row--open td{background:var(--dsw-alias-bg-layer-2)}
 .ud-request-time{color:var(--dsw-alias-label-secondary)}
-.ud-request-status{display:inline-flex;align-items:center;gap:6px;color:var(--dsw-alias-label-tertiary)}
-.ud-request-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-state-success-primary)}
-.ud-request-dot--live{background:var(--dsw-alias-state-business-primary);animation:ud-request-pulse 1.2s ease-in-out infinite}
+.ud-request-dot--live{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-state-business-primary);animation:ud-request-pulse 1.2s ease-in-out infinite}
 @keyframes ud-request-pulse{0%,100%{opacity:.35}50%{opacity:1}}
-.ud-request-live-note{display:block;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);margin-top:2px}
 .ud-request-number{text-align:right}
 .ud-request-speed--uncertain{display:inline-flex;max-width:100%;vertical-align:middle;color:var(--dsw-alias-state-error-primary);cursor:help;white-space:nowrap}
 .ud-request-speed-value{min-width:0;overflow:hidden;text-overflow:ellipsis}
@@ -5849,6 +5848,8 @@ ${HUD_CSS}
       const currentTotal = currentUsage ? currentUsage.uncachedInputTokens + currentUsage.outputTokens + currentUsage.cacheReadTokens + currentUsage.cacheWriteTokens : null
       const currentFirst = current?.firstTokenTime ?? null
       const currentTtft = currentFirst === null ? null : Math.max(0, currentFirst - current.startTime)
+      const currentHit = cacheHitRateOf(currentUsage)
+      const currentElapsedText = current ? formatDuration(Math.max(0, now - current.startTime), t) : null
       const currentCost = currentUsage && current
         ? requestCostOf({
             startedAt: current.startTime,
@@ -5859,13 +5860,12 @@ ${HUD_CSS}
 
       const liveRow = current
         ? h('tr', { className: 'ud-request-row ud-request-row--live' },
-            h('td', null, h('span', { className: 'ud-request-dot ud-request-dot--live', 'aria-hidden': true })),
+            h('td', null, h('span', { className: 'ud-request-dot--live', 'aria-hidden': true })),
             h('td', null, h('span', { className: 'ud-request-time' }, formatClock(current.startTime))),
-            h('td', null,
-              h('span', { className: 'ud-request-status' }, t('requestGenerating')),
-              h('span', { className: 'ud-request-live-note' }, t('requestElapsed', { duration: formatDuration(Math.max(0, now - current.startTime), t) }))),
             h('td', { className: 'ud-request-model', title: current.model ?? '' }, formatRequestRowModel(current.model)),
             h('td', { className: 'ud-request-number' }, requestDurationText(currentTtft, t)),
+            h('td', { className: 'ud-request-number', title: currentElapsedText, 'aria-label': `${t('requestGenerating')} ${currentElapsedText}` }, currentElapsedText),
+            h('td', { className: 'ud-request-number' }, currentHit === null ? COST_PLACEHOLDER : `~${formatPercent(currentHit)}`),
             h('td', { className: 'ud-request-number' }, COST_PLACEHOLDER),
             h('td', { className: 'ud-request-number' }, currentUsage ? `~${requestTokenText(currentUsage.outputTokens)}` : COST_PLACEHOLDER),
             h('td', { className: 'ud-request-number' }, currentTotal === null ? COST_PLACEHOLDER : `~${requestTokenText(currentTotal)}`),
@@ -5879,6 +5879,7 @@ ${HUD_CSS}
         const cost = requestCostOf(row, rules)
         const usage = row.usage
         const speed = requestSpeedReading(row, t)
+        const hit = cacheHitRateOf(usage)
         bodyRows.push(h('tr', {
           key,
           className: cx('ud-request-row', open && 'ud-request-row--open'),
@@ -5896,10 +5897,10 @@ ${HUD_CSS}
             h('span', { className: 'ud-request-chevron', 'aria-hidden': true }, '›'),
             h('span', { className: 'ud-request-time' }, index + 1)),
           h('td', { className: 'ud-request-time' }, formatClock(row.startedAt)),
-          h('td', null, h('span', { className: 'ud-request-status' },
-            h('span', { className: 'ud-request-dot', 'aria-hidden': true }), t('requestCompleted'))),
           h('td', { className: 'ud-request-model', title: row.model ?? '' }, formatRequestRowModel(row.model)),
           h('td', { className: 'ud-request-number' }, requestDurationText(row.ttftMs, t)),
+          h('td', { className: 'ud-request-number' }, requestDurationText(row.elapsedMs, t)),
+          h('td', { className: 'ud-request-number' }, hit === null ? COST_PLACEHOLDER : formatPercent(hit)),
           h('td', { className: 'ud-request-number' }, speed.hint
             ? h(HintText, { className: 'ud-request-speed--uncertain', tipClassName: 'ud-request-speed-hint', title: speed.text, text: speed.hint },
                 h('span', { className: 'ud-request-speed-value' }, speed.text),
@@ -5910,10 +5911,9 @@ ${HUD_CSS}
           h('td', { className: 'ud-request-price' }, cost ? requestCostText(cost.total, currency) : COST_PLACEHOLDER)))
         if (open) {
           const inputTotal = usage ? usage.uncachedInputTokens + usage.cacheReadTokens + usage.cacheWriteTokens : null
-          const hit = cacheHitRateOf(usage)
           const priced = cost !== null
           bodyRows.push(h('tr', { key: `${key}:detail`, className: 'ud-request-expanded' },
-            h('td', { colSpan: 9 },
+            h('td', { colSpan: REQUEST_TABLE_COLUMNS.length },
               h('div', { className: 'ud-request-detail' },
                 h('div', { className: 'ud-request-detail-col' },
                   requestDetailSection(t('requestInfo'), [
@@ -5996,12 +5996,12 @@ ${HUD_CSS}
             h('colgroup', null,
               REQUEST_TABLE_COLUMNS.map((width, index) => h('col', { key: index, style: { width } }))),
             h('thead', null, h('tr', null,
-              ['#', t('requestTime'), t('requestStatus'), t('requestModel'), t('requestFirstToken'), t('requestSpeed'), t('requestOutput'), t('requestTotalTokens'), t('requestEstimate')]
+              ['#', t('requestTime'), t('requestModel'), t('requestFirstToken'), t('requestElapsedColumn'), t('requestHitRate'), t('requestSpeed'), t('requestOutput'), t('requestTotalTokens'), t('requestEstimate')]
                 .map((label, index) => h('th', { key: index, scope: 'col' }, label)))),
             h('tbody', null,
               liveRow,
               bodyRows.length > 0 ? bodyRows : h('tr', null,
-                h('td', { colSpan: 9, className: 'ud-request-empty' }, t('requestEmpty')))))),
+                h('td', { colSpan: REQUEST_TABLE_COLUMNS.length, className: 'ud-request-empty' }, t('requestEmpty')))))),
         h('div', { className: 'ud-request-foot' },
           h('span', null, `${t('requestMean', { n: summary.count })}${summary.unpricedCount > 0 ? ` · ${t('requestPartialUnpriced', { n: summary.unpricedCount })}` : ''}`),
           h('span', { title: t('requestCostHint') }, `${t('requestCost')} ${requestCostText(summary.cost, currency, summary.unpricedCount > 0)}`))))
