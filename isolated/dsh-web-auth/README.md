@@ -4,23 +4,54 @@
 
 ## 认证边界
 
-- 首次初始化须由本机操作员授权。使用隔离工位生成的一次性初始化凭据，不能只凭“首个访问者”或回环代理身份注册。所有入口都要求账号登录，包括本机。首次注册与登录交给匿名端点，仍由宿主校验来源；不读写上游凭据。密码只在当前请求参与校验。
-- 验证器按首个有效身份放行，单独增加 Provider 不足以强制登录。选用**只拒绝、不返回允许**的前置准入检查，并注册会话 Provider；宿主继续决定 Host、Origin、路由策略与身份。保留原生协议，不仿写 Cookie、不修改路由表。无会话、存储错误、尚未就绪时拒绝受保护业务，撤销时回收对应 Peer 与连接。
-- 可选入口登记默认关闭。启用时仅在普通 HTTP 分发前登记入口，不能授予身份；新域名先打开页面再建 WS。独立自动信任插件与内置模块不能重复负责登记。只在受控网络使用，路径隧道仅限可信目标。穿透的转发行为不变。
-- 监听、TLS、公开地址由宿主控制，不更改默认绑定，不绕过宿主拒绝的通配地址。不能通过现有部署验收时禁止替换；评估精简 fork 仍须通过同一套认证测试。
+- 初始化仅允许持有本次工位一次性初始化码的操作员，不以首访或回环地址作为注册资格。账号登录适用于宿主标为 `required` 的业务，包括本机。宿主 `anonymous` 路由仍按各自策略处理；登录页、初始化、登录、最小状态端点也接受宿主来源检查。
+- 原生验证器并联，单独增加 Provider 不能要求同时满足账号登录。候选包在 `webserver/authorize` 先检查账号会话：**只能拒绝，不能返回允许**。其余裁决留给宿主；自有 Provider 只为合法会话创建 Peer。组合补丁使原生 Token 行依赖 `webAuthReady`，因此不能在账号准入前激活。保持宿主自己的签发流程，不解析原生 Cookie，不改路由表。退出、过期、撤销及卸载时回收本包的 Peer 和已登记的 WS。
+- **仅限回环实验。** 没有打开外网监听，不绕过宿主的通配地址限制。写操作要求 Origin 与实际监听协议、请求 Host 一致；不信任转发头，HTTPS 代理到 HTTP 回源目前不支持。移除整个组合也会删除原生行的注入约束，未证明故障和切换全过程都能阻断外部入口。不得据此切换生产。
+- 入口登记默认关闭。显式启用后，仅在普通 HTTP 分发前登记主机名；它不会授予身份。按主机名而非端口计数，默认 100、范围 1–4096，容量缩减时先撤回最久未使用的自有项。新域名先发 HTTP 再建 WS。已知限制：宿主的 `connection.trustedHosts` 是非稳定可变数组，缺失或不可写时停用登记并显示原因；同一数组中同名条目被外部删除又重新加入时无法可靠识别归属。
+- 原独立自动信任包没有可复用的纯登记导出，整包加载还会接管路由。因此实验模块仅实现最小登记逻辑，不装载或修改旧插件。发现独立插件时让位，移除它后需重新应用偏好。新旧组合真实共存仍需验证。穿透独立，路径模式仅限可信目标，不承诺保护直接转发的服务。
+
+## 与原生远程连接互斥
+
+启用本包后，请在「设置 → Web 认证」管理登录。原生「远程连接」整项停用，不会同时出现复制私密登录链接、二维码登录、设备配对或审批入口。该项的宿主端和客户端属于同一个组件，专属配对端点也不装载。保留通用连接服务、设备目录和独立的原生 Token 与 `/connect` 交换；交换成功不等于已通过账号登录。
+
+互斥由本包组合补丁精确停用 `remote-connection` 行，不更改宿主文件或擦除原有凭据。移除整个候选组合并重新装配时，恢复宿主原有配置；单独停止认证进程或关闭自动登记不会恢复原生分区。
+
+## 隔离复跑
+
+在仓库根执行。要求 Node 24.24、pnpm、根测试依赖和可用的 Playwright Chromium、Chrome 或 Edge。准备步骤只创建新的 `.compat/web-auth-*/dsh-host`，已存在的目录不覆盖。常规兼容运行器和 `dev-link` 不发现本包。
+
+```sh
+npm --prefix isolated/dsh-web-auth test
+node isolated/dsh-web-auth/test/prepare.mjs 030
+node isolated/dsh-web-auth/test/prepare.mjs 040
+node isolated/dsh-web-auth/test/prepare.mjs 042
+node isolated/dsh-web-auth/test/e2e/run.mjs --mode A
+node isolated/dsh-web-auth/test/e2e/run.mjs --mode B
+node isolated/dsh-web-auth/test/e2e/run.mjs --mode C
+node isolated/dsh-web-auth/test/e2e/run.mjs --mode B --host-dir .compat/web-auth-042/dsh-host
+node isolated/dsh-web-auth/test/e2e/run.mjs --mode C --host-dir .compat/web-auth-042/dsh-host
+```
+
+A 为旧版对照（0.3.0-rc.5 和旧插件 0.2.2）；B 为裸宿主；C 只增加本包。B/C 默认目标为 0.4.0-rc.1，末两条复核 0.4.0-rc.2。每次新建临时工位并检查监听归属，端口在 9296–9310 中随机选择。脚本自行准备互不重叠的 `DSH_HOME`、`DSH_CRON_BOARD_DATA_DIR`、`DSH_HISTORY_CACHE_DIR` 和 `DSH_USAGE_PANEL_DATA_DIR`。仅 C 的子进程设置 `DSH_WEB_AUTH_LAB=1` 和随机 `DSH_WEB_AUTH_SETUP_CODE`，测试收到的原生入口仅在内存中做原生协议对照。
+
+正常收尾会删除临时账号和 profile；中断或清理失败时可能残留，须先核实进程已退出。等所有准备和验收任务结束、确认宿主闭包无人占用后，再用 `node scripts/compat/prune.mjs` 回收可重建依赖。默认回收不删除 home；依赖准备中断后也要先核实、回收再重试。
 
 ## 交互契约
 
-浏览器使用 `/login`；认证 API 前缀 `/api/web-auth`。所有写入要求同源、JSON。除登录、首次初始化和最小状态外，管理请求经宿主 required 裁决。错误用非成功状态与 `{error}` 返回，响应和页面禁止缓存，日志不记录凭据。会话绑定访问入口，账号修改和本机重置使所有旧会话失效。设备列表只显示可撤销的会话标识与时间，不返回认证凭据。
+浏览器使用 `/login`；设置分区为“Web 认证”。认证 API 前缀 `/api/web-auth`。写入要求同源 JSON，限 8 KiB。处理器返回的错误为非成功状态与 `{error}`；宿主提前拒绝可能返回文本。认证响应禁止缓存。设备只返回撤销用标识、浏览器标签和时间，不返回认证凭据。
 
 | 操作 | 约定 |
 |---|---|
 | `GET /status` | 初始化状态，不返回账号、凭据或设备信息 |
 | `POST /setup`、`POST /login` | 初始化另需 `setupCode`；接受 `username`、`password`，成功建立会话 |
 | `GET /settings` | 读取账号、会话有效期、设备、自动登记偏好及实际状态 |
-| `POST /settings` | 修改有效期或自动登记；敏感修改要求当前密码 |
+| `POST /settings` | 必须提供 `currentPassword`；`sessionDays` 仅影响新会话，`autoTrust` 和 `maxHosts` 不重置登录 |
 | `POST /account` | 校验当前密码，更新账号并要求重新登录 |
 | `POST /revoke`、`POST /logout` | 撤销指定会话或退出当前浏览器 |
+
+用户名去除两端空白后限 1–64 个字符；密码为 12–128 个 Unicode 码点，不裁剪空白。SQLite 保存带独立盐的 scrypt 验证值和会话凭据摘要，不保存原始密码及令牌。会话绑定访问入口，默认 30 天，可选 1–180 天，最多 32 个，超额撤销最旧登录。进程内滑动窗口为 1 分钟，每来源 5 次、全局 20 次，计算失败和在途校验。独立实验数据在 `DSH_HOME/web-auth-lab`，不迁移上游数据。
+
+**本机恢复**只用于停机后仍保留的健康隔离库。保留同一工位的四目录和实验开关，把 `DSH_WEB_AUTH_LAB_PORT` 设为该工位端口，由可信本地程序将只含 `username`、`password` 的 UTF-8 JSON 通过管道送入 `node isolated/dsh-web-auth/src/reset.mjs --confirm-stopped`。不通过命令行、终端回显、环境变量或普通文件传入口令。在线互斥锁、损坏或未初始化时拒绝重置；崩溃残留的锁不得自动抢占。成功会撤销所有旧会话。临时验收工位已被自动删除时不要执行该命令。
 
 ## 可验证的设计决策
 
