@@ -18,7 +18,7 @@
 
 ## 隔离复跑
 
-在仓库根执行。要求 Node 24.24、pnpm、根测试依赖和可用的 Playwright Chromium、Chrome 或 Edge。准备步骤只创建新的 `.compat/web-auth-*/dsh-host`，已存在的目录不覆盖。常规兼容运行器和 `dev-link` 不发现本包。
+在仓库根执行。Node 要求与宿主一致，实测 Node 24.24、pnpm 12；另需可用的 Playwright Chromium、Chrome 或 Edge。干净工作区先在仓库根安装含开发依赖的解析桥（`npm install --legacy-peer-deps --include=dev`），无需给候选包单独装依赖。准备步骤只创建新的 `.compat/web-auth-*/dsh-host`，已存在的目录不覆盖。常规兼容运行器和 `dev-link` 不发现本包。
 
 ```sh
 npm --prefix isolated/dsh-web-auth test
@@ -30,9 +30,18 @@ node isolated/dsh-web-auth/test/e2e/run.mjs --mode B
 node isolated/dsh-web-auth/test/e2e/run.mjs --mode C
 node isolated/dsh-web-auth/test/e2e/run.mjs --mode B --host-dir .compat/web-auth-042/dsh-host
 node isolated/dsh-web-auth/test/e2e/run.mjs --mode C --host-dir .compat/web-auth-042/dsh-host
+node isolated/dsh-web-auth/test/behavior/composition.mjs
+node isolated/dsh-web-auth/test/behavior/native.mjs
+node isolated/dsh-web-auth/test/behavior/first-run.mjs
+node isolated/dsh-web-auth/test/behavior/fault.mjs
+node isolated/dsh-web-auth/test/behavior/native.mjs .compat/web-auth-042/dsh-host
+node isolated/dsh-web-auth/test/behavior/first-run.mjs .compat/web-auth-042/dsh-host
+node isolated/dsh-web-auth/test/behavior/fault.mjs .compat/web-auth-042/dsh-host
 ```
 
-A 为旧版对照（0.3.0-rc.5 和旧插件 0.2.2）；B 为裸宿主；C 只增加本包。B/C 默认目标为 0.4.0-rc.1，末两条复核 0.4.0-rc.2。每次新建临时工位并检查监听归属，端口在 9296–9310 中随机选择。脚本自行准备互不重叠的 `DSH_HOME`、`DSH_CRON_BOARD_DATA_DIR`、`DSH_HISTORY_CACHE_DIR` 和 `DSH_USAGE_PANEL_DATA_DIR`。仅 C 的子进程设置 `DSH_WEB_AUTH_LAB=1` 和随机 `DSH_WEB_AUTH_SETUP_CODE`，测试收到的原生入口仅在内存中做原生协议对照。
+A 为旧版对照（0.3.0-rc.5 和旧插件 0.2.2）；B 为裸宿主；C 只增加本包。B/C 默认目标为 0.4.0-rc.1，指定 `web-auth-042` 复核 0.4.0-rc.2。`composition` 比较装配前后配置，`native` 只检查原生设置导航，`first-run` 从首次访问走到设置操作，`fault` 仅在新建工位预置损坏的测试库。
+
+每次新建临时工位并检查监听归属，端口在 9296–9310 中随机选择。脚本自行准备互不重叠的 `DSH_HOME`、`DSH_CRON_BOARD_DATA_DIR`、`DSH_HISTORY_CACHE_DIR` 和 `DSH_USAGE_PANEL_DATA_DIR`。仅 C 的子进程设置 `DSH_WEB_AUTH_LAB=1` 和随机 `DSH_WEB_AUTH_SETUP_CODE`，测试收到的原生入口仅在内存中做原生协议对照。
 
 正常收尾会删除临时账号和 profile；中断或清理失败时可能残留，须先核实进程已退出。等所有准备和验收任务结束、确认宿主闭包无人占用后，再用 `node scripts/compat/prune.mjs` 回收可重建依赖。默认回收不删除 home；依赖准备中断后也要先核实、回收再重试。
 
