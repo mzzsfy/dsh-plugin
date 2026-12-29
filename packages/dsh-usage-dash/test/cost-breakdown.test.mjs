@@ -231,6 +231,12 @@ test('Given 面板模型 When 生成视图 Then 两档金额、今日小计、�
   assert.deepEqual(view.footnotes, ['估算值,不构成账单;每模型按最新用量时刻匹配单价'])
 })
 
+test('Given 请求模型只命中拓展表达式 When 生成费用提示 Then 命中规则展示整组表达式', () => {
+  const model = panelModel({ rules: [{ ...rule('x/*', price(1, 2, 0.5, 0)), extraModels: ['a/b'] }] })
+  const view = costPanelViewOf(model, zhT)
+  assert.equal(view.sections[0].rows[0].terms[0].rule, 'x/* + a/b')
+})
+
 test('Given 未定价模型与缺失子代理 When 生成视图 Then 脚注按模型计数且空态不矛盾', () => {
   const model = panelModel({
     usage: { routes: [{ provider: 'x', model: 'y' }] },

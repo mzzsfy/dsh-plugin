@@ -1664,3 +1664,37 @@ test('已有拓展表达式的规则在编辑表单回显,规则视图按整组�
   assert.equal(field(editor, '主表达式').props.value, 'p/')
   assert.equal(nodes(editor.tree).filter(n => n.type?.name === 'PricingSuggestInput' && n.props.label === '拓展表达式').length, 0)
 }))
+
+test('定价 GET 的拓展表达式元素非字符串时转入不可用态而不崩溃', t => withFixture(t, async f => {
+  const editor = f.editor()
+  f.resolve(f.gets[0], { revision: 1, rules: [{ ...rule(1, 'p/m'), extraModels: [1] }] })
+  await f.settle()
+  assert.match(text(editor.tree), /定价规则不可用/)
+  assert.equal(row(editor, 'p/m'), undefined)
+}))
+
+test('存量多层规则带拓展表达式时整组编辑并保存所有层,复制时各层都清空拓展表达式', t => withFixture(t, async f => {
+  const layers = [
+    { ...rule(1, 'p/m'), extraModels: ['q/x'] },
+    { ...rule(2, 'p/m', weekdays), extraModels: ['q/x'] },
+  ]
+  const editor = await start(f, layers, 'p/m + q/x')
+  await set(f, editor, '拓展表达式', 'r/y')
+  await press(f, editor, '完成')
+  const saved = await acknowledge(f)
+  const edited = saved.filter((item) => item.model === 'p/m')
+  assert.equal(edited.length, 2)
+  for (const layer of edited) assert.deepEqual(layer.extraModels, ['r/y'])
+  assert.ok(edited.some((layer) => layer.conditions.length === 1), '时段层条件保留')
+  await press(f, editor, '复制模型 p/m + r/y')
+  assert.equal(field(editor, '主表达式').props.value, 'p/')
+  assert.equal(nodes(editor.tree).filter(n => n.type?.name === 'PricingSuggestInput' && n.props.label === '拓展表达式').length, 0)
+}))
+
+test('模型视图列入拓展表达式中的精确型号,通配表达式不列为型号', t => withFixture(t, async f => {
+  const editor = await list(f, [{ ...rule(1, 'a/*'), extraModels: ['x/y', 'z/*'] }], null)
+  const models = modelRows(editor).map((node) => node.props['data-ud-price-model'])
+  assert.ok(models.includes('x/y'))
+  assert.ok(!models.includes('z/*'))
+  assert.match(text(modelRows(editor).find((node) => node.props['data-ud-price-model'] === 'x/y')), /#1 · 输入 ¥1/)
+}))

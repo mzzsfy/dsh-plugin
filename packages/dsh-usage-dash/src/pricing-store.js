@@ -6,7 +6,7 @@
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { z } from 'zod'
 
-import { CURRENCIES, GLOBAL_DEFAULT_MODEL, UNIT_PER_MILLION, isTwoSegmentModel, completePricingRules } from './pricing.js'
+import { CURRENCIES, GLOBAL_DEFAULT_MODEL, UNIT_PER_MILLION, expressionSetKey, isTwoSegmentModel, completePricingRules } from './pricing.js'
 
 const DOMAIN_NAME = 'usage_pricing'
 const TABLE_RULES = 'rules'
@@ -38,11 +38,25 @@ const ruleFields = {
 const validateRuleExpressions = (rule) => (rule.extraModels ?? []).every((value) => value !== rule.model)
   && (rule.model !== GLOBAL_DEFAULT_MODEL || !(rule.extraModels?.length))
 const ruleSchema = z.object(ruleFields).refine(validateRuleExpressions)
+// 同一表达式只能属于一个表达式集合;同集合的多层规则(条件不同)仍共享表达式
+const uniqueExpressionOwners = (rules) => {
+  const owners = new Map()
+  for (const rule of rules) {
+    const owner = expressionSetKey(rule)
+    for (const expression of [rule.model, ...(Array.isArray(rule.extraModels) ? rule.extraModels : [])]) {
+      if (typeof expression !== 'string') continue
+      const previous = owners.get(expression)
+      if (previous !== undefined && previous !== owner) return false
+      owners.set(expression, owner)
+    }
+  }
+  return true
+}
 const singleCurrency = rules => new Set(rules.map(rule => rule.currency).filter(Boolean)).size <= 1
-export const pricingRulesSchema = z.array(ruleSchema).refine(singleCurrency)
+export const pricingRulesSchema = z.array(ruleSchema).refine(uniqueExpressionOwners).refine(singleCurrency)
 const storedRulesSchema = z.array(z.object(ruleFields).partial({ currency: true }).extend({
   conditions: ruleFields.conditions.nullish(),
-}).refine(validateRuleExpressions)).refine(singleCurrency)
+}).refine(validateRuleExpressions)).refine(uniqueExpressionOwners).refine(singleCurrency)
 
 // 域只约束容器，可读的坏表仍允许用户主动重置。
 export const pricingDomain = defineDomain({

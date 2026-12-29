@@ -204,3 +204,16 @@ test('拓展表达式非法形状拒绝整次写入并保持旧表', async () =>
   assert.equal(facility.rows('usage_pricing.rules').get('current'), before)
   assert.deepEqual(store.rules(), [RULE, ZERO])
 })
+
+test('跨规则重复表达式拒绝写入,同表达式组多层允许', async () => {
+  const facility = makeFacility()
+  const store = new PricingStore(facility)
+  const shared = { ...RULE, model: 'p/*', extraModels: ['q/x'] }
+  const timed = { ...shared, conditions: [{ kind: 'weekdays', days: [1] }] }
+  const saved = await store.replace([shared, timed])
+  assert.equal(saved.filter((rule) => rule.model === 'p/*').length, 2)
+  const before = facility.rows('usage_pricing.rules').get('current')
+  await assert.rejects(() => store.replace([shared, { ...RULE, model: 'q/x' }]))
+  await assert.rejects(() => store.replace([shared, { ...RULE, model: 'r/*', extraModels: ['q/x'] }]))
+  assert.equal(facility.rows('usage_pricing.rules').get('current'), before)
+})

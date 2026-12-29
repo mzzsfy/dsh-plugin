@@ -90,7 +90,7 @@ const isRuleShaped = (rule) =>
   && (rule.extraModels === undefined || rule.extraModels === null || Array.isArray(rule.extraModels))
 
 // 同一规则可以有多条匹配表达式;表达式顺序不影响语义,归一按排序后的表达式集合认同一规则。
-const expressionSetKey = (rule) => JSON.stringify([
+export const expressionSetKey = (rule) => JSON.stringify([
   rule.model,
   ...(Array.isArray(rule.extraModels) ? rule.extraModels : []),
 ].sort())
@@ -150,14 +150,17 @@ export const isTwoSegmentModel = (pattern) => compilePricingModel(pattern) !== n
 // 请求侧无斜杠或首位斜杠时沿用缺省供应商。
 export const splitRequestSegments = (model) => splitRuleSegments(model) ?? [PROVIDER_UNSET, model]
 
-// 只缓存规则的表达式编译结果,条目随规则引用回收,改写主表达式或替换拓展表达式数组时重新编译。
+// 只缓存规则的表达式编译结果,条目随规则引用回收,主表达式或拓展表达式内容变化时重新编译。
+const sameExpressions = (left, right) =>
+  left.length === right.length && left.every((value, index) => value === right[index])
 const pricingPatternCache = new WeakMap()
 const compiledPricingModels = (rule) => {
   const extras = Array.isArray(rule.extraModels) ? rule.extraModels : null
   const cached = pricingPatternCache.get(rule)
-  if (cached?.model === rule.model && cached.extras === extras) return cached.patterns
+  if (cached?.model === rule.model && cached.extras === extras
+    && (extras === null || sameExpressions(cached.values, extras))) return cached.patterns
   const patterns = (extras ? [rule.model, ...extras] : [rule.model]).map(compilePricingModel).filter(Boolean)
-  pricingPatternCache.set(rule, { model: rule.model, extras, patterns })
+  pricingPatternCache.set(rule, { model: rule.model, extras, values: extras ? [...extras] : null, patterns })
   return patterns
 }
 

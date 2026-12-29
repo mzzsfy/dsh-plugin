@@ -9,6 +9,7 @@ import {
   matchPrice as hostMatchPrice,
   costOf as hostCostOf,
   conditionMatches as hostConditionMatches,
+  expressionSetKey as hostExpressionSetKey,
   isTwoSegmentModel as hostIsTwoSegmentModel,
   normalizePricingRules as hostNormalizePricingRules,
   completePricingRules,
@@ -507,4 +508,27 @@ test('同一规则多表达式匹配双侧一致', () => {
     )
     assert.deepEqual(hostMatchPrice(rules, model, MATCH_SUNDAY_1000), clientMatchPrice(rules, model, MATCH_SUNDAY_1000), model)
   }
+})
+
+test('拓展表达式原地修改后双侧都按当前值匹配', () => {
+  const make = () => ({
+    model: 'p/a', extraModels: ['x/y'], currency: '¥',
+    price: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 1 }, conditions: [],
+  })
+  const hostRule = make()
+  const clientRule = make()
+  assert.deepEqual(hostMatchPrice([hostRule], 'x/y', MATCH_SUNDAY_1000), clientMatchPrice([clientRule], 'x/y', MATCH_SUNDAY_1000))
+  hostRule.extraModels[0] = 'z/w'
+  clientRule.extraModels[0] = 'z/w'
+  assert.equal(hostMatchPrice([hostRule], 'x/y', MATCH_SUNDAY_1000), null)
+  assert.equal(clientMatchPrice([clientRule], 'x/y', MATCH_SUNDAY_1000), null)
+  assert.deepEqual(hostMatchPrice([hostRule], 'z/w', MATCH_SUNDAY_1000), clientMatchPrice([clientRule], 'z/w', MATCH_SUNDAY_1000))
+})
+
+test('表达式集合键双侧一致且与表达式录入顺序无关', () => {
+  const a = { model: 'a/*', extraModels: ['x/y', 'z/*'] }
+  const b = { model: 'z/*', extraModels: ['a/*', 'x/y'] }
+  assert.equal(hostExpressionSetKey(a), core.expressionSetKey(a))
+  assert.equal(hostExpressionSetKey(a), hostExpressionSetKey(b))
+  assert.equal(core.expressionSetKey(a), core.expressionSetKey(b))
 })

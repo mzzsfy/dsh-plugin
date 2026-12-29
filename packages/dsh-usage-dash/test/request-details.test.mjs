@@ -249,6 +249,11 @@ test('Given 命中规则 When 求费用 Then 四桶分别计价且保留命中�
   assert.equal(requestCostOf(row(), null), null)
 })
 
+test('Given 请求只命中拓展表达式 When 求费用 Then 返回同一规则对象', () => {
+  const extended = { ...rules[0], model: 'other/*', extraModels: ['deepseek/*'] }
+  assert.equal(requestCostOf(row(), [extended]).rule, extended)
+})
+
 test('请求跨越分时边界时，按开始时刻选择实际费率，分别保留免费与未定价', () => {
   const peak = { model: 'p/abcd', currency: '¥', conditions: [{ kind: 'dailyWindow', from: '09:00', to: '09:59' }],
     price: { input: 0, output: 2, cacheRead: 3, cacheWrite: 4 } }

@@ -563,3 +563,13 @@ test('归一:同表达式集合的无条件规则只留首条,条件层与不同
   const other = makeRule({ model: 'a/*', extraModels: ['x/*'], price: { input: 4 } })
   assert.deepEqual(normalizePricingRules([first, sameSet, timed, other]), [first, timed, other])
 })
+
+test('规则拓展表达式原地修改后按当前值匹配', () => {
+  const rule = makeRule({ model: 'p/a', extraModels: ['x/y'] })
+  assert.deepEqual(matchPrice([rule], 'x/y', SUNDAY), rule.price)
+  rule.extraModels[0] = 'z/w'
+  assert.equal(matchPrice([rule], 'x/y', SUNDAY), null)
+  assert.deepEqual(matchPrice([rule], 'z/w', SUNDAY), rule.price)
+  rule.extraModels.push('q/r')
+  assert.deepEqual(matchPrice([rule], 'q/r', SUNDAY), rule.price)
+})

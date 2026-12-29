@@ -1024,7 +1024,7 @@ const MESSAGES_ZH = {
   'pricing.monthDayToPlaceholder': '31',
   'pricing.datePlaceholder': 'YYYY-MM-DD',
   'pricing.helpLabel': '匹配规则说明',
-  'pricing.help': '先比较平台，再比较型号。每段精确优先，其次是带 * 的模式（更长优先；同长度按前缀、后缀、中缀），最后才是单独的 *。条件必须全部成立，同档条件多者优先，仍并列时按规则编号选择第一条。每段最多一个 *，可匹配零个或多个字符。',
+  'pricing.help': '先比较平台，再比较型号。每段精确优先，其次是带 * 的模式（更长优先；同长度按前缀、后缀、中缀），最后才是单独的 *。条件必须全部成立，同档条件多者优先，仍并列时按规则编号选择第一条。每段最多一个 *，可匹配零个或多个字符。同一规则可配主表达式与多个拓展表达式，任一表达式命中即命中该规则；规则内多条表达式同时命中时取优先级最高的一条参与跨规则比较，规则内不判冲突。',
   'pricing.extraExpressions': '拓展表达式',
   'pricing.extraExpressionsHint': '与主表达式共用同一组价格和条件；每段最多一个 *。',
   'pricing.extraExpression': '拓展表达式',
@@ -1032,7 +1032,6 @@ const MESSAGES_ZH = {
   'pricing.removeExpression': '删除此表达式',
   'pricing.extraExpressionDuplicate': '表达式重复。',
   'pricing.extraFallback': '*/* 是全局兜底表达式，不能用在拓展表达式中。',
-  'pricing.modelPlaceholder': '平台/型号',
   pricingModel: '主表达式',
   pricingModelPlaceholder: '平台/型号，可含通配符 *',
   pricingCurrency: '货币',
@@ -1435,7 +1434,7 @@ const MESSAGES_EN = {
   'pricing.monthDayToPlaceholder': '31',
   'pricing.datePlaceholder': 'YYYY-MM-DD',
   'pricing.helpLabel': 'Matching syntax and priority',
-  'pricing.help': 'Compare the provider first, then the model. In each segment, exact comes first, then patterns with * (longer first; for equal lengths, prefix, suffix, then infix), then a lone *. All conditions must match. More conditions take priority on a tie. Remaining ties go to the first rule by number. Each segment accepts at most one *, which matches zero or more characters.',
+  'pricing.help': 'Compare the provider first, then the model. In each segment, exact comes first, then patterns with * (longer first; for equal lengths, prefix, suffix, then infix), then a lone *. All conditions must match. More conditions take priority on a tie. Remaining ties go to the first rule by number. Each segment accepts at most one *, which matches zero or more characters. A rule may combine a primary expression with extra expressions; any matching expression hits the rule, and the highest-priority matching expression represents the rule in cross-rule comparison without conflicts inside the rule.',
   'pricing.extraExpressions': 'Extra expressions',
   'pricing.extraExpressionsHint': 'Share the same prices and conditions as the primary expression; each segment allows at most one *.',
   'pricing.extraExpression': 'Extra expression',
@@ -1443,7 +1442,6 @@ const MESSAGES_EN = {
   'pricing.removeExpression': 'Remove this expression',
   'pricing.extraExpressionDuplicate': 'Duplicate expression.',
   'pricing.extraFallback': '*/* is reserved for the global fallback and cannot be an extra expression.',
-  'pricing.modelPlaceholder': 'provider/model',
   pricingModel: 'Primary expression',
   pricingModelPlaceholder: 'provider/model, may contain *',
   pricingCurrency: 'Currency',
@@ -2906,14 +2904,17 @@ const isTwoSegmentModel = (pattern) => compilePricingModel(pattern) !== null
 // 请求侧无斜杠或首位斜杠时沿用缺省供应商。
 const splitRequestSegments = (model) => splitRuleSegments(model) ?? [PROVIDER_UNSET, model]
 
-// 只缓存规则的表达式编译结果,条目随规则引用回收,改写主表达式或替换拓展表达式数组时重新编译。
+// 只缓存规则的表达式编译结果,条目随规则引用回收,主表达式或拓展表达式内容变化时重新编译。
+const sameExpressions = (left, right) =>
+  left.length === right.length && left.every((value, index) => value === right[index])
 const pricingPatternCache = new WeakMap()
 const compiledPricingModels = (rule) => {
   const extras = Array.isArray(rule.extraModels) ? rule.extraModels : null
   const cached = pricingPatternCache.get(rule)
-  if (cached?.model === rule.model && cached.extras === extras) return cached.patterns
+  if (cached?.model === rule.model && cached.extras === extras
+    && (extras === null || sameExpressions(cached.values, extras))) return cached.patterns
   const patterns = (extras ? [rule.model, ...extras] : [rule.model]).map(compilePricingModel).filter(Boolean)
-  pricingPatternCache.set(rule, { model: rule.model, extras, patterns })
+  pricingPatternCache.set(rule, { model: rule.model, extras, values: extras ? [...extras] : null, patterns })
   return patterns
 }
 
@@ -3671,7 +3672,7 @@ function conditionSummaryOf(condition, t) {
 function costExpressionTermsOf(buckets, price, rule, currency, t) {
   const conditions = Array.isArray(rule?.conditions) ? rule.conditions.map((condition) => conditionSummaryOf(condition, t)).filter(Boolean) : []
   const ruleText = typeof rule?.model === 'string'
-    ? `${rule.model}${conditions.length > 0 ? ` · ${conditions.join('、')}` : ''}`
+    ? `${pricingExpressionText(rule)}${conditions.length > 0 ? ` · ${conditions.join('、')}` : ''}`
     : ''
   return BUCKET_PRICE_KEYS.map(({ tokens, price: priceKey }) => {
     const count = toFiniteNumber(buckets?.[tokens])
@@ -4075,7 +4076,11 @@ function validatePricingRules(rules) {
     const extraModels = Array.isArray(rule.extraModels) ? rule.extraModels : []
     extraModels.forEach((value, index) => {
       const path = `${ruleIndex}.extraModels.${index}`
-      const model = typeof value === 'string' ? value.trim() : ''
+      if (typeof value !== 'string') {
+        errors.set(path, 'modelFormat')
+        return
+      }
+      const model = value.trim()
       if (!model) return
       if (!isTwoSegmentModel(model)) errors.set(path, 'modelFormat')
       else if (model === MODEL_UNROUTED) errors.set(path, 'pricing.extraFallback')
@@ -4104,7 +4109,7 @@ function coercePricingRules(rules) {
       conditions: coerceConditions(rule.conditions ?? []),
     }
     const extraModels = (Array.isArray(rule.extraModels) ? rule.extraModels : [])
-      .map((value) => value.trim()).filter(Boolean)
+      .map((value) => (typeof value === 'string' ? value.trim() : '')).filter(Boolean)
     if (extraModels.length) next.extraModels = extraModels
     else delete next.extraModels
     return next
@@ -4239,6 +4244,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     }
     const validPricing = (value) => value && value.invalid !== true && Number.isFinite(value.revision) && Array.isArray(value.rules)
       && value.rules.every((rule) => isRuleShaped(rule)
+        && (rule.extraModels ?? []).every((expression) => typeof expression === 'string')
         && (rule.currency == null || CURRENCIES.includes(rule.currency))
         && PRICE_KEYS.every((key) => Number.isFinite(rule.price[key]) && rule.price[key] >= 0)
         && (rule.conditions ?? []).every(validStoredCondition))
@@ -6156,7 +6162,7 @@ ${HUD_CSS}
                     requestDetailLine(t('requestCostOutput'), requestCostText(bucketCostOf(cost.price, 'output', usage?.outputTokens), currency)),
                     requestDetailLine(t('requestCost'), requestCostText(cost.total, currency)),
                     requestDetailLine(t('requestPriceTime'), formatClock(row.startedAt)),
-                    requestDetailLine(t('requestRule'), `${cost.rule.model} · ${cost.rule.currency || '—'}`),
+                    requestDetailLine(t('requestRule'), `${pricingExpressionText(cost.rule)} · ${cost.rule.currency || '—'}`),
                   ] : [requestDetailLine(t('requestCost'), t('requestUnpriced'))], 'cost'))))))
         }
       })
@@ -7331,7 +7337,7 @@ ${HUD_CSS}
       }, [items])
       const search = query.trim().toLowerCase()
       const visibleRows = useMemo(() => search
-        ? rows.filter(({ expressions }) => expressions.some((expression) => expression.toLowerCase().includes(search)))
+        ? rows.filter(({ expressions }) => expressions.some((expression) => typeof expression === 'string' && expression.toLowerCase().includes(search)))
         : rows, [rows, search])
       const statsByKey = useMemo(() => new Map([...analysis.ruleStats].map(([rule, stats]) => [ruleStatsKey(rule), stats])), [analysis])
       const statsOf = (layers) => {
@@ -7461,7 +7467,7 @@ ${HUD_CSS}
       const ownersByExpression = new Map()
       for (const rule of normalized) {
         for (const value of pricingExpressionsOf(rule)) {
-          const expression = value.trim()
+          const expression = typeof value === 'string' ? value.trim() : ''
           if (!expression) continue
           const owners = ownersByExpression.get(expression) ?? new Set()
           owners.add(ownerOf(rule))
@@ -7483,9 +7489,9 @@ ${HUD_CSS}
           const owners = ownersByExpression.get(expression)
           if (owners && [...owners].some((owner) => owner !== self)) errors.set(path, 'pricing.modelExists')
         }
-        check(rule.model.trim(), `${target}.model`, 'pricing.modelExists')
+        check(typeof rule.model === 'string' ? rule.model.trim() : '', `${target}.model`, 'pricing.modelExists')
         rule.extraModels.forEach((value, index) => {
-          check(value.trim(), `${target}.extraModels.${index}`, 'pricing.extraExpressionDuplicate')
+          check(typeof value === 'string' ? value.trim() : '', `${target}.extraModels.${index}`, 'pricing.extraExpressionDuplicate')
         })
       }
       const active = normalized.filter(rule => activeSlots.has(rule[DRAFT_SLOT]))

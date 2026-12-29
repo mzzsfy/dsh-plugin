@@ -824,6 +824,33 @@ test('pricing POST 保留同一规则的拓展表达式数组,缺字段的旧规
   assert.deepEqual(JSON.parse(read.body).value.rules, rules)
 })
 
+test('pricing POST 允许同一表达式组的多层,拒绝不同规则共享表达式', async () => {
+  const pricing = makePricing()
+  const { routes } = mount({ pricing })
+  const layers = [
+    { ...ruleWithInputPrice(1), model: 'p/*', extraModels: ['q/x'] },
+    { ...ruleWithInputPrice(2), model: 'p/*', extraModels: ['q/x'], conditions: [{ kind: 'weekdays', days: [1] }] },
+    FALLBACK_RULE,
+  ]
+  const saved = await invokeJson(routes, PATH_PRICING, { payload: { rules: layers } })
+  assert.equal(saved.statusCode, 200)
+  assert.deepEqual(JSON.parse(saved.body).value.rules, layers)
+  for (const rules of [
+    [
+      { ...ruleWithInputPrice(1), model: 'p/*', extraModels: ['q/x'] },
+      { ...ruleWithInputPrice(2), model: 'q/x' },
+    ],
+    [
+      { ...ruleWithInputPrice(1), model: 'p/*', extraModels: ['q/x'] },
+      { ...ruleWithInputPrice(2), model: 'r/*', extraModels: ['q/x'] },
+    ],
+  ]) {
+    const res = await invokeJson(routes, PATH_PRICING, { payload: { rules } })
+    assert.equal(res.statusCode, 400)
+    assert.equal(JSON.parse(res.body).error.message, 'usage stats: invalid pricing rules')
+  }
+})
+
 for (const [label, rules] of [
   ['单个精确模型', [ruleWithInputPrice(2)]],
   ['只有条件价的模型', [PRICING_RULE]],
