@@ -39,7 +39,7 @@ function trackMux(page, endpoint) {
   const connections = []
   page.on('websocket', socket => {
     if (socket.url() !== endpoint) return
-    const state = { ready: false, closed: false }
+    const state = { ready: false, failed: false, get closed() { return socket.isClosed() } }
     connections.push(state)
     const streams = new Set()
     socket.on('framesent', ({ payload }) => {
@@ -54,9 +54,26 @@ function trackMux(page, endpoint) {
         if (streams.has(frame.streamId) && frame.type === 'item' && frame.value?.type === 'ready' && frame.value.clientId) state.ready = true
       } catch { /* 只认匹配的就绪帧 */ }
     })
-    socket.on('close', () => { state.closed = true })
+    socket.on('socketerror', () => { state.failed = true })
   })
   return connections
+}
+
+export async function browserLogout(station, active, post, { stage, record, requireHost }) {
+  const { signal, mode } = station
+  stage('AUTH-06:before-logout-ws')
+  requireHost(station)
+  const live = active.ready && !active.failed && !active.closed
+  record({ live }, live)
+  // 保持同一观测对象；退出请求在途时发生的关闭也计入，不能等响应后再监听。
+  stage('AUTH-03:browser-logout')
+  const logout = await post()
+  record({ status: logout.status() }, logout.status() === 200 && (await logout.json()).ok === true)
+  stage('AUTH-06:logout-ws')
+  const closeDeadline = Date.now() + 5 * 1000
+  while (!active.closed && Date.now() < closeDeadline) await delay(100, undefined, { signal })
+  requireHost(station)
+  record({ closed: active.closed }, mode === 'A' ? undefined : active.closed)
 }
 
 export async function passwordBrowser(station, credentials, tools) {
@@ -100,12 +117,12 @@ export async function passwordBrowser(station, credentials, tools) {
     let active
     for (const action of ['login', 'refresh']) {
       stage(`AUTH-06:${action}:browser-ws`)
+      const start = action === 'refresh' ? connections.length : 0
       if (action === 'refresh') await page.reload({ waitUntil: 'domcontentloaded' })
       const deadline = Date.now() + IO_MS * 3
-      const previous = active
       do {
         requireHost(station)
-        active = connections.findLast(ws => ws !== previous && ws.ready && !ws.closed)
+        active = connections.findLast((ws, index) => index >= start && ws.ready && !ws.failed && !ws.closed)
         if (!active) await delay(100, undefined, { signal })
       } while (!active && Date.now() < deadline)
       record({ ready: Boolean(active), sockets: connections.length }, Boolean(active))
@@ -126,14 +143,7 @@ export async function passwordBrowser(station, credentials, tools) {
     const body = await settings.json()
     const current = mode === 'A' ? body.session === true : Boolean(body.currentId) && body.autoTrust === false
     record({ status: settings.status(), current }, settings.status() === 200 && current && body.username === credentials.username)
-    stage('AUTH-03:browser-logout')
-    requireHost(station)
-    const logout = await context.request.post(`${base}${api}/logout`, { ...options, data: {} })
-    record({ status: logout.status() }, logout.status() === 200 && (await logout.json()).ok === true)
-    stage('AUTH-06:logout-ws')
-    const closeDeadline = Date.now() + 5 * 1000
-    while (!active.closed && Date.now() < closeDeadline) await delay(100, undefined, { signal })
-    record({ closed: active.closed }, mode === 'A' ? undefined : active.closed)
+    await browserLogout(station, active, () => context.request.post(`${base}${api}/logout`, { ...options, data: {} }), tools)
     stage('AUTH-03:browser-after-logout')
     requireHost(station)
     const denied = await context.request.post(`${base}/api/${RPC}`, { ...options, data: rpcEnvelope() })

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { launch } from '../e2e/password.mjs'
 import { check, withStation } from '../e2e/station.mjs'
+import { openSettings } from './settings.mjs'
 
 const result = { case: 'AUTH-16', mode: 'B' }
 let phase = 'station'
@@ -56,32 +57,14 @@ async function verify(station) {
     const page = await context.newPage()
     const samePage = () => check(owns() && new URL(page.url()).origin === base, 'origin')
     await page.goto(base, { waitUntil: 'domcontentloaded' })
-    for (const [name, action] of [
-      [/^(预览版说明|Preview Notice)$/, /^(继续|Continue)$/],
-      [/^(开始使用|Get started)$/, /^(关闭|Close)$/],
-      [/^(添加一个 API Key 开始使用|Add an API key to get started)$/, /^(稍后配置|Configure later)$/],
-    ]) {
-      const modal = page.getByRole('dialog', { name })
-      await page.addLocatorHandler(modal, async () => {
-        samePage()
-        await modal.getByRole('button', { name: action }).click()
-      }, { times: 1 })
-    }
-    const menu = page.locator('button[aria-haspopup="menu"][data-signed-out]')
-    const direct = page.getByRole('button', { name: /^(设置|Settings)$/ })
-    samePage()
-    await menu.or(direct).first().click()
-    if (await menu.isVisible()) {
-      phase = 'menu'
-      await page.getByRole('menuitem', { name: /^(设置|Settings)/ }).click()
-    }
+    result.dismissed = await openSettings(page, samePage)
     // 只核对导航，不打开远程面板：进入面板会自动请求私密登录链接。
     phase = 'navigation'
     const navigation = page.locator('[role="dialog"][data-shortcut-modal="settings"]').getByRole('navigation')
     const remote = navigation.getByRole('button', { name: /^(远程连接|Remote connection)$/ })
     await remote.waitFor({ state: 'visible' })
     samePage()
-    result.label = await navigation.getByRole('button', { name: '远程连接', exact: true }).isVisible() ? '远程连接' : 'Remote connection'
+    result.label = (await remote.innerText()).trim() === '远程连接' ? '远程连接' : 'Remote connection'
     result.remoteButtons = await remote.count()
     result.authButtons = await navigation.getByRole('button', { name: 'Web 认证', exact: true, includeHidden: true }).count()
     check(result.remoteButtons === 1 && await remote.isEnabled() && result.authButtons === 0, 'navigation')

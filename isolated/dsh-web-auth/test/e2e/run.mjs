@@ -230,4 +230,6 @@ try {
   if (error.startup) report.startup = error.startup
   process.exitCode = 1
 }
+report.counts = { pass: 0, fail: 0, observed: 0 }
+for (const { verdict } of report.results) report.counts[verdict]++
 console.log(JSON.stringify(report, null, 2))

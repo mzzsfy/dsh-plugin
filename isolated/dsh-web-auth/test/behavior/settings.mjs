@@ -1,15 +1,46 @@
 import { check } from '../e2e/station.mjs'
 
+// 两组均先完成新工位的首启说明，再操作设置，防止导航刚显示便被另一个对话框替换。
+export async function openSettings(page, samePage) {
+  const dismissed = { welcome: 0, account: 0, later: 0 }
+  async function dismiss(kind, dialog, action) {
+    samePage()
+    await dialog.getByRole('button', { name: action }).click()
+    await dialog.waitFor({ state: 'hidden' })
+    dismissed[kind]++
+  }
+  const welcome = page.getByRole('dialog', { name: /^(预览版说明|Preview Notice)$/ })
+  const account = page.getByRole('dialog', { name: /^(开始使用|Get started)$/ })
+  const provider = page.getByRole('dialog', { name: /^(添加一个 API Key 开始使用|Add an API key to get started)$/ })
+  await welcome.or(account).or(provider).first().waitFor({ timeout: 30 * 1000 })
+  if (await welcome.isVisible()) await dismiss('welcome', welcome, /^(继续|Continue)$/)
+  await account.or(provider).first().waitFor()
+  if (await account.isVisible()) await dismiss('account', account, /^(关闭|Close)$/)
+  else await dismiss('later', provider, /^(稍后配置|Configure later)$/)
+  const menu = page.locator('button[aria-haspopup="menu"][data-signed-out]')
+  const direct = page.getByRole('button', { name: /^(设置|Settings)$/ })
+  samePage()
+  await menu.or(direct).first().click()
+  if (await menu.isVisible()) await page.getByRole('menuitem', { name: /^(设置|Settings)/ }).click()
+  return dismissed
+}
+
 // 仅在 C 组隔离页面执行，沿用调用方的工位归属检查、同源路由和超时。
 export async function verifySettings(page, credentials) {
   let phase = 'origin'
   let navigation
-  const dismissed = { welcome: 0, account: 0, later: 0 }
+  let dismissed
   try {
     const { origin, hostname, protocol, port } = new URL(page.url())
     check(protocol === 'http:' && hostname === '127.0.0.1' && Number(port) >= 9296 && Number(port) <= 9310, 'settings-origin')
     const samePage = () => check(new URL(page.url()).origin === origin, 'settings-origin')
     const endpoint = `${origin}/api/web-auth/settings`
+    const network = { GET: 0, POST: 0 }
+    const devtools = await page.context().newCDPSession(page)
+    await devtools.send('Network.enable')
+    devtools.on('Network.requestWillBeSent', ({ request }) => {
+      if (request.url === endpoint && Object.hasOwn(network, request.method)) network[request.method]++
+    })
     const response = method => page.waitForResponse(res => res.url() === endpoint && res.request().method() === method && res.frame() === page.mainFrame())
     const panel = page.locator('[role="dialog"][data-shortcut-modal="settings"]')
     const nav = panel.getByRole('navigation')
@@ -29,32 +60,8 @@ export async function verifySettings(page, credentials) {
     const password = form.locator('[name="currentPassword"]')
     const submit = form.getByRole('button', { name: '保存设置', exact: true })
 
-    // 独立新工位先完成首启说明再进入设置，避免两个对话框互相遮挡。
-    async function dismiss(kind, dialog, action) {
-      phase = kind
-      samePage()
-      await dialog.getByRole('button', { name: action }).click()
-      await dialog.waitFor({ state: 'hidden' })
-      dismissed[kind]++
-    }
-    phase = 'welcome'
-    const welcome = page.getByRole('dialog', { name: /^(预览版说明|Preview Notice)$/ })
-    const account = page.getByRole('dialog', { name: /^(开始使用|Get started)$/ })
-    const provider = page.getByRole('dialog', { name: /^(添加一个 API Key 开始使用|Add an API key to get started)$/ })
-    await welcome.or(account).or(provider).first().waitFor({ timeout: 30 * 1000 })
-    if (await welcome.isVisible()) await dismiss('welcome', welcome, /^(继续|Continue)$/)
-    phase = 'onboarding'
-    await account.or(provider).first().waitFor()
-    if (await account.isVisible()) await dismiss('account', account, /^(关闭|Close)$/)
-    else await dismiss('later', provider, /^(稍后配置|Configure later)$/)
     phase = 'launcher'
-    const menu = page.locator('button[aria-haspopup="menu"][data-signed-out]')
-    const direct = page.getByRole('button', { name: /^(设置|Settings)$/ })
-    await menu.or(direct).first().click()
-    if (await menu.isVisible()) {
-      phase = 'menu'
-      await page.getByRole('menuitem', { name: /^(设置|Settings)/ }).click()
-    }
+    dismissed = await openSettings(page, samePage)
     phase = 'navigation'
     await webAuth.waitFor()
     await checkNavigation()
@@ -72,7 +79,7 @@ export async function verifySettings(page, credentials) {
     await status(false).waitFor()
     check(!await toggle.isChecked() && await capacity.inputValue() === String(original), 'settings-controls')
 
-    async function save(step, active, limit) {
+    async function save(step, active, limit, field) {
       phase = `${step}-toggle`
       samePage()
       if (await toggle.isChecked() !== active) await form.locator('label.dwa-switch').click()
@@ -93,6 +100,8 @@ export async function verifySettings(page, credentials) {
       ])
       samePage()
       check((await write.json()).ok === true, 'settings-write')
+      const keys = Object.keys(write.request().postDataJSON())
+      check(keys.length === 2 && keys.includes('currentPassword') && keys.includes(field), 'settings-delta')
       const after = await read.json()
       check(read.status() === 200 && after.currentId === before.currentId && after.username === before.username &&
         after.sessionDays === before.sessionDays && after.autoTrust === active && after.maxHosts === limit &&
@@ -106,16 +115,19 @@ export async function verifySettings(page, credentials) {
         await password.inputValue() === '' && !await section.getByRole('alert').isVisible(), 'settings-render')
     }
 
-    await save('enable', true, original)
-    await save('capacity', true, changed)
-    await save('disable', false, changed)
-    await save('restore', false, original)
+    await save('enable', true, original, 'autoTrust')
+    await save('capacity', true, changed, 'maxHosts')
+    await save('disable', false, changed, 'autoTrust')
+    await save('restore', false, original, 'maxHosts')
+    phase = 'network'
+    check(network.GET === 5 && network.POST === 4, 'settings-requests')
+    await devtools.detach()
     phase = 'close'
     await checkNavigation()
     await page.keyboard.press('Escape')
     await panel.waitFor({ state: 'hidden' })
     samePage()
-    return { navigation, dismissed, enabled: true, capacityChanged: true, disabled: true, restored: true, sameSession: true }
+    return { navigation, dismissed, network, enabled: true, capacityChanged: true, disabled: true, restored: true, sameSession: true }
   } catch (error) {
     // Playwright 的原始诊断可能携带输入值或页面内容。
     const detail = error.fixture ?? (error.name === 'TimeoutError' ? 'timeout' : 'failed')
