@@ -1025,16 +1025,16 @@ const MESSAGES_ZH = {
   'pricing.datePlaceholder': 'YYYY-MM-DD',
   'pricing.helpLabel': '匹配规则说明',
   'pricing.help': '先比较平台，再比较型号。每段精确优先，其次是带 * 的模式（更长优先；同长度按前缀、后缀、中缀），最后才是单独的 *。条件必须全部成立，同档条件多者优先，仍并列时按规则编号选择第一条。每段最多一个 *，可匹配零个或多个字符。',
-  'pricing.moreModels': '更多型号',
-  'pricing.moreModelsHint': '这些型号使用相同的默认价，不复制时段价。请输入不含 * 的「平台/型号」。',
-  'pricing.addModel': '添加型号',
-  'pricing.removeModel': '删除此型号',
-  'pricing.extraModelInvalid': '额外型号需为不含 * 的精确「平台/型号」。',
-  'pricing.modelName': '型号',
-  'pricing.extraModelDuplicate': '型号重复。',
+  'pricing.extraExpressions': '拓展表达式',
+  'pricing.extraExpressionsHint': '与主表达式共用同一组价格和条件；每段最多一个 *。',
+  'pricing.extraExpression': '拓展表达式',
+  'pricing.addExpression': '添加表达式',
+  'pricing.removeExpression': '删除此表达式',
+  'pricing.extraExpressionDuplicate': '表达式重复。',
+  'pricing.extraFallback': '*/* 是全局兜底表达式，不能用在拓展表达式中。',
   'pricing.modelPlaceholder': '平台/型号',
-  pricingModel: '模型',
-  pricingModelPlaceholder: 'provider/model,段可通配如 */*',
+  pricingModel: '主表达式',
+  pricingModelPlaceholder: '平台/型号，可含通配符 *',
   pricingCurrency: '货币',
   pricingUnit: '每百万 token 定价',
   priceInput: '输入',
@@ -1436,16 +1436,16 @@ const MESSAGES_EN = {
   'pricing.datePlaceholder': 'YYYY-MM-DD',
   'pricing.helpLabel': 'Matching syntax and priority',
   'pricing.help': 'Compare the provider first, then the model. In each segment, exact comes first, then patterns with * (longer first; for equal lengths, prefix, suffix, then infix), then a lone *. All conditions must match. More conditions take priority on a tie. Remaining ties go to the first rule by number. Each segment accepts at most one *, which matches zero or more characters.',
-  'pricing.moreModels': 'More models',
-  'pricing.moreModelsHint': 'These models share the default prices, not the time-based prices. Enter exact provider/model names without *.',
-  'pricing.addModel': 'Add model',
-  'pricing.removeModel': 'Remove this model',
-  'pricing.extraModelInvalid': 'Use an exact provider/model name without *.',
-  'pricing.modelName': 'Model',
-  'pricing.extraModelDuplicate': 'Duplicate model.',
+  'pricing.extraExpressions': 'Extra expressions',
+  'pricing.extraExpressionsHint': 'Share the same prices and conditions as the primary expression; each segment allows at most one *.',
+  'pricing.extraExpression': 'Extra expression',
+  'pricing.addExpression': 'Add expression',
+  'pricing.removeExpression': 'Remove this expression',
+  'pricing.extraExpressionDuplicate': 'Duplicate expression.',
+  'pricing.extraFallback': '*/* is reserved for the global fallback and cannot be an extra expression.',
   'pricing.modelPlaceholder': 'provider/model',
-  pricingModel: 'Model',
-  pricingModelPlaceholder: 'provider/model, segments may be */*',
+  pricingModel: 'Primary expression',
+  pricingModelPlaceholder: 'provider/model, may contain *',
   pricingCurrency: 'Currency',
   pricingUnit: 'per million tokens pricing',
   priceInput: 'Input',
@@ -2848,6 +2848,31 @@ function isRuleShaped(rule) {
     && (rule.unit === undefined || rule.unit === UNIT_PER_MILLION)
     && !!rule.price && typeof rule.price === 'object' && !Array.isArray(rule.price)
     && (rule.conditions === undefined || rule.conditions === null || Array.isArray(rule.conditions))
+    && (rule.extraModels === undefined || rule.extraModels === null || Array.isArray(rule.extraModels))
+}
+
+// 同一规则可以有多条匹配表达式;表达式顺序不影响语义,归一按排序后的表达式集合认同一规则。
+const expressionSetKey = (rule) => JSON.stringify([
+  rule.model,
+  ...(Array.isArray(rule.extraModels) ? rule.extraModels : []),
+].sort())
+// 规则的匹配表达式组:主表达式在前,拓展表达式按录入顺序。
+const pricingExpressionsOf = (rule) => [rule.model, ...(Array.isArray(rule.extraModels) ? rule.extraModels : [])]
+const pricingRuleGroupKey = expressionSetKey
+const pricingExpressionText = (rule) => pricingExpressionsOf(rule).join(' + ')
+
+// 只去除同表达式集合后续无条件规则,保留其余原序,避免归一改变不同模式间的平局结果。
+function normalizePricingRules(rules) {
+  if (!Array.isArray(rules)) return []
+  const seen = new Set()
+  return rules.filter((rule) => {
+    if (!rule || typeof rule !== 'object') return false
+    if (rule.conditions != null && (!Array.isArray(rule.conditions) || rule.conditions.length !== 0)) return true
+    const key = expressionSetKey(rule)
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
 }
 
 // 规则以首个斜杠分段,其后的斜杠属于型号。
@@ -2881,15 +2906,15 @@ const isTwoSegmentModel = (pattern) => compilePricingModel(pattern) !== null
 // 请求侧无斜杠或首位斜杠时沿用缺省供应商。
 const splitRequestSegments = (model) => splitRuleSegments(model) ?? [PROVIDER_UNSET, model]
 
-// 只缓存规则的模式编译结果,条目随规则引用回收,改写 model 时重新编译。
+// 只缓存规则的表达式编译结果,条目随规则引用回收,改写主表达式或替换拓展表达式数组时重新编译。
 const pricingPatternCache = new WeakMap()
-const compiledPricingModel = (rule) => {
-  const source = rule.model
+const compiledPricingModels = (rule) => {
+  const extras = Array.isArray(rule.extraModels) ? rule.extraModels : null
   const cached = pricingPatternCache.get(rule)
-  if (cached?.source === source) return cached.pattern
-  const pattern = compilePricingModel(source)
-  pricingPatternCache.set(rule, { source, pattern })
-  return pattern
+  if (cached?.model === rule.model && cached.extras === extras) return cached.patterns
+  const patterns = (extras ? [rule.model, ...extras] : [rule.model]).map(compilePricingModel).filter(Boolean)
+  pricingPatternCache.set(rule, { model: rule.model, extras, patterns })
+  return patterns
 }
 
 const pricingSegmentMatches = (segment, value) => {
@@ -2905,6 +2930,17 @@ const comparePricingSegments = (a, b) => {
 
 const comparePricingPriority = (a, aCount, b, bCount) =>
   comparePricingSegments(a.provider, b.provider) || comparePricingSegments(a.model, b.model) || bCount - aCount
+
+// 同一条规则内命中多条表达式时取优先级最高的一条;并列取先列出的表达式。
+const matchPricingPattern = (patterns, requestProvider, requestModel) => {
+  let best = null
+  for (const pattern of patterns) {
+    if (!pricingSegmentMatches(pattern.provider, requestProvider)
+      || !pricingSegmentMatches(pattern.model, requestModel)) continue
+    if (best === null || comparePricingPriority(pattern, 0, best, 0) < 0) best = pattern
+  }
+  return best
+}
 
 const toLocalDate = (timestamp) => {
   const date = timestamp instanceof Date ? timestamp : new Date(timestamp)
@@ -2929,9 +2965,8 @@ const selectPricingRule = (rules, model, timestamp, candidates) => {
   let bestCount = 0
   for (const rule of rules) {
     if (!isRuleShaped(rule)) continue
-    const pattern = compiledPricingModel(rule)
-    if (!pattern || !pricingSegmentMatches(pattern.provider, requestProvider)
-      || !pricingSegmentMatches(pattern.model, requestModel)) continue
+    const pattern = matchPricingPattern(compiledPricingModels(rule), requestProvider, requestModel)
+    if (!pattern) continue
     const conditions = rule.conditions
     const conditionCount = conditions?.length ?? 0
     // 只取胜者时,无法超越当前胜者的规则不再评估条件。
@@ -4030,13 +4065,21 @@ function coerceConditions(conditions) {
   })
 }
 
-// 就地校验:字段路径 → 文案键;仅覆盖编辑器可编辑字段(模型/四桶价格/时间条件);模型须两段式
+// 就地校验:字段路径 → 文案键;仅覆盖编辑器可编辑字段(主表达式/拓展表达式/四桶价格/时间条件)
 function validatePricingRules(rules) {
   const errors = new Map()
   if (!Array.isArray(rules)) return errors
   rules.forEach((rule, ruleIndex) => {
     if (typeof rule.model !== 'string' || rule.model.trim().length === 0) errors.set(`${ruleIndex}.model`, 'required')
     else if (!isTwoSegmentModel(rule.model)) errors.set(`${ruleIndex}.model`, 'modelFormat')
+    const extraModels = Array.isArray(rule.extraModels) ? rule.extraModels : []
+    extraModels.forEach((value, index) => {
+      const path = `${ruleIndex}.extraModels.${index}`
+      const model = typeof value === 'string' ? value.trim() : ''
+      if (!model) return
+      if (!isTwoSegmentModel(model)) errors.set(path, 'modelFormat')
+      else if (model === MODEL_UNROUTED) errors.set(path, 'pricing.extraFallback')
+    })
     PRICE_KEYS.forEach((key) => {
       const value = rule.price?.[key]
       const path = `${ruleIndex}.price.${key}`
@@ -4051,32 +4094,25 @@ function validatePricingRules(rules) {
   return errors
 }
 
-// POST 前规整:输入框字符串值转数值;模型已校验确保两段式且无空白,原样提交
+// POST 前规整:输入框字符串值转数值;去掉空的拓展表达式,无拓展时不写字段以兼容旧价表形状
 function coercePricingRules(rules) {
-  return rules.map((rule) => ({
-    ...rule,
-    currency: rule.currency ?? null,
-    price: PRICE_KEYS.reduce((price, key) => ({ ...price, [key]: Number(rule.price[key]) }), {}),
-    conditions: coerceConditions(rule.conditions ?? []),
-  }))
+  return rules.map((rule) => {
+    const next = {
+      ...rule,
+      currency: rule.currency ?? null,
+      price: PRICE_KEYS.reduce((price, key) => ({ ...price, [key]: Number(rule.price[key]) }), {}),
+      conditions: coerceConditions(rule.conditions ?? []),
+    }
+    const extraModels = (Array.isArray(rule.extraModels) ? rule.extraModels : [])
+      .map((value) => value.trim()).filter(Boolean)
+    if (extraModels.length) next.extraModels = extraModels
+    else delete next.extraModels
+    return next
+  })
 }
 
 // 服务端规则为纯 JSON,编辑副本深拷贝与缓存脱钩
 const copyRules = (rules) => JSON.parse(JSON.stringify(rules))
-
-// 只去除同模型后续无条件规则,保留其余原序,避免归一改变不同模式间的平局结果。
-const normalizePricingRules = (rules) => {
-  if (!Array.isArray(rules)) return []
-  const seen = new Set()
-  return rules.filter((rule) => {
-    if (!rule || typeof rule !== 'object') return false
-    if (rule.conditions != null && (!Array.isArray(rule.conditions) || rule.conditions.length !== 0)) return true
-    const model = rule.model
-    if (seen.has(model)) return false
-    seen.add(model)
-    return true
-  })
-}
 
 // 与宿主 completePricingRules 对拍：只在有效价表缺少无条件兜底时补齐。
 const completePricingRules = (input) => {
@@ -4130,7 +4166,7 @@ function groupRulesOf(rules) {
 // UI 禁条件/排序/删除;其余为附加计费规则。归一只删除同模式后续无条件副本、不重排,
 // 因此渲染层按「组内首条无条件」取槽,与计费胜者同口径。
 // 草稿行与已发布行的身份键:草稿是副本,统计表按内容而非对象引用对应
-const ruleStatsKey = (rule) => `${rule.model}\u0000${JSON.stringify(rule.conditions ?? [])}`
+const ruleStatsKey = (rule) => `${pricingRuleGroupKey(rule)}\u0000${JSON.stringify(rule.conditions ?? [])}`
 
 function partitionGroupOf(group) {
   const fallbackIndex = group.slots.findIndex((slot) => (slot.rule.conditions ?? []).length === 0)
@@ -4768,8 +4804,9 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 .ud-model-form h4{margin:0;font:inherit;font-weight:600}
 .ud-model-form .ud-price-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
 .ud-model-form .ud-pricing-line>.ud-group{margin-inline-start:auto}
-.ud-pricing-extra-models{border-top:.5px solid var(--ud-card-border)}
-.ud-pricing-extra-models>summary{padding:8px 0;cursor:pointer;color:var(--dsw-alias-label-secondary)}
+.ud-pricing-extra-models{display:grid;gap:8px;border-top:.5px solid var(--ud-card-border);padding-top:4px}
+.ud-pricing-extra-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;padding:4px 0}
+.ud-pricing-extra-head h4{margin:0;font:inherit;font-weight:600}
 .ud-pricing-toolbar,.ud-pricing-line,.ud-pricing-clock{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
 .ud-pricing-search{display:flex;gap:8px;align-items:end;min-width:0}
 .ud-pricing-search .ud-field{flex:1}
@@ -6988,36 +7025,36 @@ ${HUD_CSS}
           }, option))) : null)
     }
 
-    function PricingExtraModels({ rule, suggestions, t, actions, configuredModels }) {
+    function PricingExtraExpressions({ rule, suggestions, errors, t, actions }) {
       const slot = rule[DRAFT_SLOT]
       const values = Array.isArray(rule.extraModels) ? rule.extraModels : []
-      const patch = (next) => actions.patch(slot, { extraModels: next })
-      const errorOf = (value, index) => extraModelIssueOf(value, [...values.slice(0, index), rule.model], configuredModels)
-      return h('details', { className: 'ud-pricing-extra-models' },
-        h('summary', null, t('pricing.moreModels')),
-        h('p', { className: 'ud-pricing-note' }, t('pricing.moreModelsHint')),
+      const patch = (next) => actions.patchExpressions(next)
+      const options = suggestions.filter((model) => model !== rule.model && !values.includes(model))
+      return h('div', { className: 'ud-pricing-extra-models' },
+        h('div', { className: 'ud-pricing-extra-head' },
+          h('h4', null, t('pricing.extraExpressions')),
+          h('span', { className: 'ud-pricing-note' }, t('pricing.extraExpressionsHint'))),
         values.map((value, index) => {
-          const error = errorOf(value, index)
+          const error = errors.get(`${slot}.extraModels.${index}`)
           const errorId = `${slot}-extra-${index}-error`
           return h('div', { key: index, className: 'ud-pricing-extra-row' },
             h(PricingSuggestInput, {
-              label: t('pricing.modelName'), value,
-              options: suggestions.filter(model => model !== rule.model && !values.includes(model)),
-              placeholder: t('pricing.modelPlaceholder'), inputProps: { 'data-ud-extra-model': index },
+              label: t('pricing.extraExpression'), value, options,
+              placeholder: t('pricingModelPlaceholder'), inputProps: { 'data-ud-extra-model': index },
               invalid: Boolean(error), describedBy: error ? errorId : undefined,
               onChange: (next) => patch(values.map((item, i) => (i === index ? next : item))),
             }),
             error ? h('span', { id: errorId, className: 'ud-field-error' }, t(error)) : null,
             h('button', {
               type: 'button', className: 'ud-btn ud-btn--text ud-pricing-icon',
-              'aria-label': t('pricing.removeModel'), title: t('pricing.removeModel'),
+              'aria-label': t('pricing.removeExpression'), title: t('pricing.removeExpression'),
               onClick: () => patch(values.filter((_, i) => i !== index)),
             }, h(Icon, { paths: ICONS.close })))
         }),
         h('button', {
           type: 'button', className: 'ud-btn ud-btn--text',
           onClick: () => patch([...values, '']),
-        }, `+ ${t('pricing.addModel')}`))
+        }, `+ ${t('pricing.addExpression')}`))
     }
 
     function PricingLayerBlock({ rule, base, multiple, errors, t, actions }) {
@@ -7046,13 +7083,6 @@ ${HUD_CSS}
     const fallbackLast = (a, b) => Number(a.model === MODEL_UNROUTED) - Number(b.model === MODEL_UNROUTED)
     const isPricingFallback = (rule) => rule.model === MODEL_UNROUTED && !rule.conditions?.length
     const isExactPricingModel = (model) => isTwoSegmentModel(model) && !model.includes(MODEL_WILDCARD)
-    const extraModelIssueOf = (value, taken, configuredModels) => {
-      const model = value.trim()
-      if (!model) return null
-      if (!isExactPricingModel(model)) return 'pricing.extraModelInvalid'
-      if (configuredModels.has(model)) return 'pricing.modelExists'
-      return taken.some((item) => item.trim() === model) ? 'pricing.extraModelDuplicate' : null
-    }
     const pricingRuleNumber = (rules, rule) => `#${rules.findIndex(item => item === rule || ruleStatsKey(item) === ruleStatsKey(rule)) + 1}`
 
     function pricingSnapshotOf(rules, observed, moment) {
@@ -7068,9 +7098,11 @@ ${HUD_CSS}
         rows.set(usage.model, row)
         if (row.winner) ruleStats.get(row.winner).billing.push(row)
         const taken = new Set()
+        const winnerKey = row.winner ? pricingRuleGroupKey(row.winner) : null
         for (const rule of row.candidates) {
-          if (!row.winner || rule.model === row.winner.model || taken.has(rule.model)) continue
-          taken.add(rule.model)
+          const groupKey = pricingRuleGroupKey(rule)
+          if (!row.winner || groupKey === winnerKey || taken.has(groupKey)) continue
+          taken.add(groupKey)
           ruleStats.get(rule).taken.push(row)
         }
         for (const rule of row.conflictRules) ruleStats.get(rule).conflict = true
@@ -7097,7 +7129,7 @@ ${HUD_CSS}
       const others = (row.candidates ?? []).filter((rule) => rule !== row.winner)
       const entry = (rule) => h('li', { key: pricingRuleNumber(rules, rule), className: cx('ud-pricing-tree-row', rule === row.winner && 'ud-pricing-tree-row--winner') },
         h('div', { className: 'ud-pricing-line' },
-          h('span', { className: 'ud-pricing-tree-title' }, `${pricingRuleNumber(rules, rule)} ${rule.model}`),
+          h('span', { className: 'ud-pricing-tree-title' }, `${pricingRuleNumber(rules, rule)} ${pricingExpressionText(rule)}`),
           h('span', { className: 'ud-pricing-chip' }, t(rule === row.winner ? 'pricing.active' : 'pricing.inactive')),
           row.conflictRules.includes(rule) ? h('span', { className: 'ud-pricing-chip ud-pricing-warn' }, t('pricing.conflict')) : null),
         h('span', { className: 'ud-pricing-note' }, pricingConditionsText(rule, t)),
@@ -7284,18 +7316,23 @@ ${HUD_CSS}
       const listId = React.useId()
       const items = useMemo(() => rules.map((rule, index) => ({ rule, index, segments: splitRuleSegments(rule.model) ?? ['', rule.model] }))
         .sort((a, b) => fallbackLast(a.rule, b.rule) || a.segments[0].localeCompare(b.segments[0], 'en') || a.segments[1].localeCompare(b.segments[1], 'en') || a.index - b.index), [rules])
-      // 同一模型的多层价格折叠成一行,展开后逐层列出
+      // 同一表达式组的多层价格折叠成一行,展开后逐层列出
       const rows = useMemo(() => {
-        const byModel = new Map()
+        const byGroup = new Map()
         for (const item of items) {
-          const model = item.rule.model
-          if (!byModel.has(model)) byModel.set(model, { model, layers: [] })
-          byModel.get(model).layers.push(item)
+          const key = pricingRuleGroupKey(item.rule)
+          if (!byGroup.has(key)) {
+            const expressions = pricingExpressionsOf(item.rule)
+            byGroup.set(key, { key, model: expressions.join(' + '), expressions, layers: [] })
+          }
+          byGroup.get(key).layers.push(item)
         }
-        return [...byModel.values()]
+        return [...byGroup.values()]
       }, [items])
       const search = query.trim().toLowerCase()
-      const visibleRows = useMemo(() => search ? rows.filter(({ model }) => model.toLowerCase().includes(search)) : rows, [rows, search])
+      const visibleRows = useMemo(() => search
+        ? rows.filter(({ expressions }) => expressions.some((expression) => expression.toLowerCase().includes(search)))
+        : rows, [rows, search])
       const statsByKey = useMemo(() => new Map([...analysis.ruleStats].map(([rule, stats]) => [ruleStatsKey(rule), stats])), [analysis])
       const statsOf = (layers) => {
         const merged = { billing: [], taken: [], conflict: false }
@@ -7334,7 +7371,7 @@ ${HUD_CSS}
             })
             const defaultLayer = layers.find(({ rule }) => isDefaultLayer(rule))?.rule ?? null
             // 折叠价跟随估算时点:取该时刻真正生效的那一层
-            const resolved = resolvePricingRule(layers.map(({ rule }) => rule), model, moment)
+            const resolved = resolvePricingRule(layers.map(({ rule }) => rule), first.rule.model, moment)
             const activeRule = resolved.winner
               ? layers.find(({ rule }) => ruleStatsKey(rule) === ruleStatsKey(resolved.winner))?.rule ?? null
               : null
@@ -7368,7 +7405,7 @@ ${HUD_CSS}
                   h('button', {
                     type: 'button', className: 'ud-btn ud-btn--text ud-pricing-icon',
                     'aria-label': `${t('pricing.copyGroup')} ${model}`,
-                    title: t('pricing.copyGroup'), disabled: !onCopyGroup, onClick: () => onCopyGroup?.(model),
+                    title: t('pricing.copyGroup'), disabled: !onCopyGroup, onClick: () => onCopyGroup?.(first.index),
                   }, h(Icon, { paths: ICONS.copy })),
                   h('button', {
                     type: 'button', className: 'ud-btn ud-btn--text ud-pricing-icon',
@@ -7385,75 +7422,82 @@ ${HUD_CSS}
     const DRAFT_SLOT = Symbol('pricing draft slot')
 
     function pricingDraftOf(rules, allocateSlot) {
-      return copyRules(rules).map((rule) => ({ ...rule, [DRAFT_SLOT]: allocateSlot() }))
+      return copyRules(rules).map((rule) => ({
+        ...rule,
+        extraModels: Array.isArray(rule.extraModels) ? rule.extraModels : [],
+        [DRAFT_SLOT]: allocateSlot(),
+      }))
     }
 
     // wire 上省略的默认单位、对象属性顺序不构成一次价格变更。
-    const pricingContentKey = (rows) => JSON.stringify(rows.map(({ model, currency, price, conditions }) =>
-      [model, currency, PRICE_KEYS.map(key => price?.[key]), conditions ?? []]))
+    const pricingContentKey = (rows) => JSON.stringify(rows.map(({ model, extraModels, currency, price, conditions }) =>
+      [model, [...(extraModels ?? [])].sort(), currency, PRICE_KEYS.map(key => price?.[key]), conditions ?? []]))
 
     // 旧表的兜底可能夹在中间；仅位置不同不构成一次保存。
     const publishedPricingKey = rows => pricingContentKey([...rows].sort(fallbackLast))
 
-    function preparePricingChange(draft, editor, configured) {
+    function preparePricingChange(draft, editor) {
       const errors = new Map()
       const activeSlots = new Set(editor?.slots)
-      const configuredModels = configured instanceof Set ? configured : new Set()
-      const expanded = []
-      const expandedSources = []
-      const addRule = (rule, model, sourcePath) => {
+      const normalized = draft.map((rule) => {
         const price = { ...rule.price }
         for (const key of ['cacheRead', 'cacheWrite']) if (price[key] === '') price[key] = price.input
-        const expandedRule = { ...rule, model, price }
-        delete expandedRule.extraModels
-        expanded.push(expandedRule)
-        expandedSources.push({ rule, sourcePath })
-      }
-      for (const rule of draft) {
-        const extras = Array.isArray(rule.extraModels) ? rule.extraModels : []
-        addRule(rule, rule.model, `${rule[DRAFT_SLOT]}.model`)
-        if (!isDefaultLayer(rule)) {
-          for (const [index, value] of extras.entries()) {
-            if (value.trim()) errors.set(`${rule[DRAFT_SLOT]}.extraModels.${index}`, 'pricing.extraModelInvalid')
-          }
-          continue
+        return {
+          ...rule,
+          price,
+          extraModels: Array.isArray(rule.extraModels) ? rule.extraModels : [],
         }
-        const taken = [rule.model]
-        for (const [index, value] of extras.entries()) {
-          const model = value.trim()
-          if (!model) continue
-          const issue = extraModelIssueOf(model, taken, configuredModels)
-          if (issue) {
-            errors.set(`${rule[DRAFT_SLOT]}.extraModels.${index}`, issue)
-            continue
-          }
-          taken.push(model)
-          addRule(rule, model, `${rule[DRAFT_SLOT]}.extraModels.${index}`)
-        }
-      }
-      const sourceByExpandedIndex = expandedSources
+      })
       let invalidStoredModel = null
-      for (const [path, error] of validatePricingRules(expanded)) {
+      for (const [path, error] of validatePricingRules(normalized)) {
         const [index, ...suffix] = path.split('.')
-        const source = sourceByExpandedIndex[Number(index)]
-        const target = source.rule[DRAFT_SLOT]
-        const isExtraModel = source.sourcePath.startsWith(`${target}.extraModels.`)
-        if (isExtraModel && suffix[0] !== 'model') continue
-        const errorPath = isExtraModel ? source.sourcePath : [target, ...suffix].join('.')
-        errors.set(errorPath, error)
-        if (!activeSlots.has(target)) invalidStoredModel = source.rule.model
+        const rule = normalized[Number(index)]
+        const target = rule[DRAFT_SLOT]
+        errors.set(`${target}.${suffix.join('.')}`, error)
+        if (!activeSlots.has(target)) invalidStoredModel = rule.model
       }
-      const active = draft.filter(rule => activeSlots.has(rule[DRAFT_SLOT]))
+      // 同一次编辑的各层共享表达式组;不同规则的表达式不能重复,同规则内也不能重复
+      const ownerOf = (rule) => activeSlots.has(rule[DRAFT_SLOT]) ? '\u0000active' : pricingRuleGroupKey(rule)
+      const ownersByExpression = new Map()
+      for (const rule of normalized) {
+        for (const value of pricingExpressionsOf(rule)) {
+          const expression = value.trim()
+          if (!expression) continue
+          const owners = ownersByExpression.get(expression) ?? new Set()
+          owners.add(ownerOf(rule))
+          ownersByExpression.set(expression, owners)
+        }
+      }
+      for (const rule of normalized) {
+        const target = rule[DRAFT_SLOT]
+        if (!activeSlots.has(target)) continue
+        const self = ownerOf(rule)
+        const seen = new Set()
+        const check = (expression, path, duplicateKey) => {
+          if (!expression || errors.has(path)) return
+          if (seen.has(expression)) {
+            errors.set(path, duplicateKey)
+            return
+          }
+          seen.add(expression)
+          const owners = ownersByExpression.get(expression)
+          if (owners && [...owners].some((owner) => owner !== self)) errors.set(path, 'pricing.modelExists')
+        }
+        check(rule.model.trim(), `${target}.model`, 'pricing.modelExists')
+        rule.extraModels.forEach((value, index) => {
+          check(value.trim(), `${target}.extraModels.${index}`, 'pricing.extraExpressionDuplicate')
+        })
+      }
+      const active = normalized.filter(rule => activeSlots.has(rule[DRAFT_SLOT]))
       if (active.length) {
         const { model } = active[0]
         const modelPath = `${active[0][DRAFT_SLOT]}.model`
         if (active.filter(isDefaultLayer).length > 1) errors.set(modelPath, 'pricing.duplicateDefault')
         if (!isExactPricingModel(model) && !model.includes(MODEL_WILDCARD)) errors.set(modelPath, 'pricing.enterModel')
         if (model === MODEL_UNROUTED && !editsFallback(editor)) errors.set(modelPath, 'pricing.reservedFallback')
-        else if (draft.some(rule => !activeSlots.has(rule[DRAFT_SLOT]) && rule.model === model)) errors.set(modelPath, 'pricing.modelExists')
       }
       if (errors.size) return { errors, issue: invalidStoredModel ? 'pricing.fixStoredRule' : null, model: invalidStoredModel }
-      const rules = coercePricingRules(expanded).sort(fallbackLast)
+      const rules = coercePricingRules(normalized).sort(fallbackLast)
       const key = pricingContentKey(rules)
       return { errors, entry: { rules, key, draft } }
     }
@@ -7472,7 +7516,7 @@ ${HUD_CSS}
     const editsFallback = (editor) => Boolean(editor) && !editor.creating
       && editor.before.some(rule => editor.slots.includes(rule[DRAFT_SLOT]) && rule.model === MODEL_UNROUTED)
 
-    function PricingModelForm({ layers, suggestions, configuredModels, creating, fallbackLocked, canAddLayer, currencyPicker, saving, errors, validationMessage, saveFeedback, actions, t, canDone, onCancel, onDone, onRemove }) {
+    function PricingModelForm({ layers, suggestions, creating, fallbackLocked, canAddLayer, currencyPicker, saving, errors, validationMessage, saveFeedback, actions, t, canDone, onCancel, onDone, onRemove }) {
       const anchor = layers[0]
       const slot = anchor[DRAFT_SLOT]
       const modelError = errors.get(`${slot}.model`)
@@ -7490,12 +7534,12 @@ ${HUD_CSS}
             placeholder: t('pricing.pickModel'), describedBy: modelError ? `${slot}-name-error` : undefined,
             onChange: (model) => actions.rename(model.trim()) }),
         !fallbackLocked && modelError ? h('span', { id: `${slot}-name-error`, className: 'ud-field-error' }, t(modelError)) : null,
+        fallbackLocked ? null : h(PricingExtraExpressions, { rule: anchor, suggestions, errors, t, actions }),
         h('div', { className: 'ud-pricing-line' }, h('h4', null, t('pricingUnit')), currencyPicker),
         ordered.map(rule => h(PricingLayerBlock, { key: rule[DRAFT_SLOT], rule, base: rule === base, multiple: layers.length > 1, errors, t, actions })),
         canAddLayer ? h('div', { className: 'ud-pricing-layer-add' },
           !base ? h('button', { type: 'button', className: 'ud-btn ud-btn--text', onClick: actions.addDefault }, `+ ${t('pricing.addBase')}`) : null,
           h('button', { type: 'button', className: 'ud-btn ud-btn--text', onClick: actions.addLayer }, `+ ${t('pricing.addLayer')}`)) : null,
-        creating && base ? h(PricingExtraModels, { rule: base, suggestions, configuredModels, t, actions }) : null,
         validationMessage ? h('p', { className: 'ud-error', role: 'alert' }, validationMessage) : null,
         saveFeedback,
         h('div', { className: 'ud-pricing-toolrow' },
@@ -7579,10 +7623,15 @@ ${HUD_CSS}
       }, [])
       const activeLayers = ruleEditor ? rules.filter((rule) => ruleEditor.slots.includes(rule[DRAFT_SLOT])) : []
       const activeModel = activeLayers[0]?.model ?? ''
-      const configuredBeforeEdit = useMemo(() => new Set(ruleEditor?.before.map((rule) => rule.model)), [ruleEditor?.before])
+      const configuredBeforeEdit = useMemo(() => new Set(ruleEditor?.before.flatMap(pricingExpressionsOf) ?? []), [ruleEditor?.before])
       const addLayer = (source) => {
         const id = allocateSlot()
-        editRules((previous) => [...previous, { ...source, model: activeModel, [DRAFT_SLOT]: id }])
+        editRules((previous) => [...previous, {
+          ...source,
+          model: activeModel,
+          extraModels: [...(activeLayers[0]?.extraModels ?? [])],
+          [DRAFT_SLOT]: id,
+        }])
         setRuleEditor((editor) => ({ ...editor, slots: [...editor.slots, id] }))
       }
       const actions = {
@@ -7590,6 +7639,11 @@ ${HUD_CSS}
         rename: (nextModel) => {
           editRules((previous) => previous.map((rule) => ruleEditor.slots.includes(rule[DRAFT_SLOT])
             ? { ...rule, model: nextModel }
+            : rule))
+        },
+        patchExpressions: (extraModels) => {
+          editRules((previous) => previous.map((rule) => ruleEditor.slots.includes(rule[DRAFT_SLOT])
+            ? { ...rule, extraModels: [...extraModels] }
             : rule))
         },
         patch: (id, patch) => editRules((previous) => previous.map((rule) => rule[DRAFT_SLOT] === id ? { ...rule, ...patch } : rule)),
@@ -7697,8 +7751,8 @@ ${HUD_CSS}
         return () => { alive = false }
       }, [loadAttempt])
 
-      const change = useMemo(() => (dirty || checking) && rules ? preparePricingChange(rules, ruleEditor, configuredBeforeEdit) : null,
-        [dirty, checking, rules, ruleEditor, configuredBeforeEdit])
+      const change = useMemo(() => (dirty || checking) && rules ? preparePricingChange(rules, ruleEditor) : null,
+        [dirty, checking, rules, ruleEditor])
       const errors = checking && change ? change.errors : new Map()
       const validationMessage = checking && change?.issue ? t(change.issue, { model: change.model }) : ''
       // 点保存/完成时才算一次「检查」:此前既不报错也不写
@@ -7716,14 +7770,15 @@ ${HUD_CSS}
         setRuleEditor({ slots: layers.map((rule) => rule[DRAFT_SLOT]), creating, before: rules, origin: tab })
         if (creating) setRules((previous) => [...previous, ...layers])
       }
-      const openEditRule = (index) => beginEditing(rules.filter((rule) => rule.model === rules[index].model), false)
-      const openCreateRule = () => beginEditing([{ ...defaultPricingRule(currency), [DRAFT_SLOT]: allocateSlot() }], true)
-      // 复制模型:整组层照搬,模型键留空待填,平台段保留
-      const copyGroup = (model) => {
-        const sources = rules?.filter((rule) => rule.model === model) ?? []
+      const openEditRule = (index) => beginEditing(rules.filter((rule) => pricingRuleGroupKey(rule) === pricingRuleGroupKey(rules[index])), false)
+      const openCreateRule = () => beginEditing([{ ...defaultPricingRule(currency), extraModels: [], [DRAFT_SLOT]: allocateSlot() }], true)
+      // 复制模型:整组层照搬,主表达式留空待填,平台段保留,拓展表达式清空待填
+      const copyGroup = (index) => {
+        const source = rules?.[index]
+        const sources = source ? rules.filter((rule) => pricingRuleGroupKey(rule) === pricingRuleGroupKey(source)) : []
         if (!sources.length) return
-        const [provider] = splitRuleSegments(model) ?? []
-        const prefix = model === MODEL_UNROUTED || model.includes(MODEL_WILDCARD) ? '' : provider ? `${provider}/` : ''
+        const [provider] = splitRuleSegments(source.model) ?? []
+        const prefix = source.model === MODEL_UNROUTED || source.model.includes(MODEL_WILDCARD) ? '' : provider ? `${provider}/` : ''
         const copies = sources.map((rule) => ({
           ...copyRules([rule])[0],
           model: prefix,
@@ -7852,7 +7907,7 @@ ${HUD_CSS}
         onCancel: closeRuleEditor, onDone: finishEditor, onRemove: removeActive,
       }
       const editorPanel = !status && ruleEditor && activeLayers.length ? h(PricingModelForm, {
-        ...editorProps, layers: activeLayers, suggestions, configuredModels: configuredBeforeEdit,
+        ...editorProps, layers: activeLayers, suggestions,
         currencyPicker: ruleEditor.before.every(isPricingFallback) ? currencyPicker : null,
         canAddLayer: !ruleEditor.creating || activeLayers.length > 1 || Boolean(change?.entry),
       }) : null
@@ -7907,11 +7962,13 @@ ${HUD_CSS}
       const seen = new Set()
       const rows = []
       for (const rule of rules) {
-        const model = rule?.model
-        if (typeof model !== 'string' || model === MODEL_UNROUTED || model === OTHER_MODEL
-          || model.includes(MODEL_WILDCARD) || !isTwoSegmentModel(model) || seen.has(model)) continue
-        seen.add(model)
-        rows.push({ model })
+        if (!rule) continue
+        for (const model of pricingExpressionsOf(rule)) {
+          if (typeof model !== 'string' || model === MODEL_UNROUTED || model === OTHER_MODEL
+            || model.includes(MODEL_WILDCARD) || !isTwoSegmentModel(model) || seen.has(model)) continue
+          seen.add(model)
+          rows.push({ model })
+        }
       }
       return rows
     }

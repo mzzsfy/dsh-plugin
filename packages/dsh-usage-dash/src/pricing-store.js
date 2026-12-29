@@ -6,7 +6,7 @@
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { z } from 'zod'
 
-import { CURRENCIES, UNIT_PER_MILLION, isTwoSegmentModel, completePricingRules } from './pricing.js'
+import { CURRENCIES, GLOBAL_DEFAULT_MODEL, UNIT_PER_MILLION, isTwoSegmentModel, completePricingRules } from './pricing.js'
 
 const DOMAIN_NAME = 'usage_pricing'
 const TABLE_RULES = 'rules'
@@ -22,18 +22,27 @@ const condition = z.union([
   z.object({ kind: z.literal('dateRange'), from: z.iso.date(), to: z.iso.date() }).refine(({ from, to }) => from <= to),
 ])
 const amount = z.number().nonnegative()
-const ruleSchema = z.object({
+const expression = z.string().refine(isTwoSegmentModel)
+// 拓展表达式与主表达式共用一条规则:同类表达式不能重复,全局兜底只能作主表达式
+const ruleFields = {
   model: z.string().refine(isTwoSegmentModel),
+  extraModels: z.array(expression)
+    .refine((values) => new Set(values).size === values.length)
+    .refine((values) => !values.includes(GLOBAL_DEFAULT_MODEL))
+    .optional(),
   unit: z.literal(UNIT_PER_MILLION).optional(),
   currency: z.enum(CURRENCIES).nullable(),
   price: z.object({ input: amount, output: amount, cacheRead: amount, cacheWrite: amount }),
   conditions: z.array(condition),
-})
+}
+const validateRuleExpressions = (rule) => (rule.extraModels ?? []).every((value) => value !== rule.model)
+  && (rule.model !== GLOBAL_DEFAULT_MODEL || !(rule.extraModels?.length))
+const ruleSchema = z.object(ruleFields).refine(validateRuleExpressions)
 const singleCurrency = rules => new Set(rules.map(rule => rule.currency).filter(Boolean)).size <= 1
 export const pricingRulesSchema = z.array(ruleSchema).refine(singleCurrency)
-const storedRulesSchema = z.array(ruleSchema.partial({ currency: true }).extend({
-  conditions: ruleSchema.shape.conditions.nullish(),
-})).refine(singleCurrency)
+const storedRulesSchema = z.array(z.object(ruleFields).partial({ currency: true }).extend({
+  conditions: ruleFields.conditions.nullish(),
+}).refine(validateRuleExpressions)).refine(singleCurrency)
 
 // 域只约束容器，可读的坏表仍允许用户主动重置。
 export const pricingDomain = defineDomain({

@@ -10,6 +10,7 @@ import {
   costOf,
   isTwoSegmentModel,
   matchPrice,
+  normalizePricingRules,
   resolvePricingRule,
 } from '../src/pricing.js'
 
@@ -500,4 +501,65 @@ test('费用保留原始浮点不圆整', () => {
   const price = { input: 0.1, output: 0.2 }
   const buckets = { inputTokens: TOKENS_PER_MILLION, outputTokens: TOKENS_PER_MILLION }
   assert.ok(Math.abs(costOf(price, buckets) - 0.3) < EPSILON)
+})
+
+test('同一规则多表达式:主表达式不命中时拓展表达式命中', () => {
+  // Given 规则主表达式 a/* 附加 x/y 与 */* 附加 z/* When 分别匹配 Then 均得同一规则价
+  const first = makeRule({ model: 'a/*', extraModels: ['x/y'], price: { input: 3 } })
+  const second = makeRule({ model: '*/*', extraModels: ['z/*'], price: { input: 5 } })
+  assert.deepEqual(matchPrice([first], 'x/y', SUNDAY), first.price)
+  assert.deepEqual(matchPrice([second], 'z/q', SUNDAY), second.price)
+})
+
+test('同一规则多表达式:命中表达式按自身优先级参与跨规则竞争', () => {
+  // Given A 主表达式 */b 附带精确 x/y,B 主表达式 x/* When 请求 x/y Then A 凭精确拓展表达式胜出
+  const a = makeRule({ model: '*/b', extraModels: ['x/y'], price: { input: 1 } })
+  const b = makeRule({ model: 'x/*', price: { input: 2 } })
+  assert.deepEqual(matchPrice([a, b], 'x/y', SUNDAY), a.price)
+})
+
+test('同一规则多表达式:命中多条表达式只算一条规则', () => {
+  // Given A 同时含 x/* 与 x/y 两条命中表达式 When 解析 Then 无冲突且只列 A 一次
+  const a = makeRule({ model: 'x/*', extraModels: ['x/y'] })
+  const result = resolvePricingRule([a], 'x/y', SUNDAY)
+  assert.equal(result.winner, a)
+  assert.deepEqual(result.candidates, [a])
+  assert.deepEqual(result.conflictRules, [])
+})
+
+test('同一规则多表达式:规则内取最优表达式后与别的规则并列才报冲突', () => {
+  // Given A 主表达式 */b 附带 x/*,B 主表达式 x/* When 请求 x/b Then 两者最高表达式同为 x/* 而冲突
+  const a = makeRule({ model: '*/b', extraModels: ['x/*'], price: { input: 1 } })
+  const b = makeRule({ model: 'x/*', price: { input: 2 } })
+  const result = resolvePricingRule([a, b], 'x/b', SUNDAY)
+  assert.deepEqual(result.conflictRules, [a, b])
+})
+
+test('同一规则多表达式:时段条件按同一规则作用于全部表达式', () => {
+  // Given 带周日条件的多表达式规则 When 周日与周一分别匹配两个表达式 Then 条件共同生效
+  const rule = makeRule({
+    model: 'a/*', extraModels: ['x/y'],
+    conditions: [{ kind: 'weekdays', days: [0] }],
+  })
+  assert.deepEqual(matchPrice([rule], 'x/y', SUNDAY), rule.price)
+  assert.deepEqual(matchPrice([rule], 'a/b', SUNDAY), rule.price)
+  assert.equal(matchPrice([rule], 'x/y', MONDAY), null)
+  assert.equal(matchPrice([rule], 'a/b', MONDAY), null)
+})
+
+test('同一规则多表达式:缺拓展字段沿用单表达式,畸形拓展字段跳过规则', () => {
+  // Given 旧规则无 extraModels 与 extraModels 非数组 When 匹配 Then 旧规则命中、畸形规则跳过
+  const legacy = makeRule({ model: 'a/b' })
+  assert.deepEqual(matchPrice([legacy], 'a/b', SUNDAY), legacy.price)
+  const broken = makeRule({ model: 'a/b', extraModels: 'x/y', price: { input: 9 } })
+  assert.equal(matchPrice([broken], 'a/b', SUNDAY), null)
+})
+
+test('归一:同表达式集合的无条件规则只留首条,条件层与不同集合保留', () => {
+  // Given 主/拓展顺序不同的两条无条件规则、一条条件层与另一集合规则 When 归一 Then 只去重等价无条件规则
+  const first = makeRule({ model: 'a/*', extraModels: ['x/y'], price: { input: 1 } })
+  const sameSet = makeRule({ model: 'x/y', extraModels: ['a/*'], price: { input: 2 } })
+  const timed = makeRule({ model: 'a/*', extraModels: ['x/y'], conditions: [{ kind: 'weekdays', days: [1] }], price: { input: 3 } })
+  const other = makeRule({ model: 'a/*', extraModels: ['x/*'], price: { input: 4 } })
+  assert.deepEqual(normalizePricingRules([first, sameSet, timed, other]), [first, timed, other])
 })

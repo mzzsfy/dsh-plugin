@@ -812,6 +812,18 @@ test('pricing POST 合法规则写入并回读自增 revision', async () => {
   assert.deepEqual(pricing.rules(), rules)
 })
 
+test('pricing POST 保留同一规则的拓展表达式数组,缺字段的旧规则原样回读', async () => {
+  const pricing = makePricing()
+  const { routes } = mount({ pricing })
+  const withExtras = { ...PRICING_RULE, model: 'openai/*', extraModels: ['anthropic/*', '*/gpt-*'] }
+  const rules = [withExtras, PRICING_RULE, FALLBACK_RULE]
+  const res = await invokeJson(routes, PATH_PRICING, { payload: { rules } })
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(JSON.parse(res.body).value.rules, rules)
+  const read = await invoke(routes, PATH_PRICING, { method: 'GET' })
+  assert.deepEqual(JSON.parse(read.body).value.rules, rules)
+})
+
 for (const [label, rules] of [
   ['单个精确模型', [ruleWithInputPrice(2)]],
   ['只有条件价的模型', [PRICING_RULE]],
@@ -858,6 +870,13 @@ test('pricing POST 非法规则拒绝 400 且不写入', async () => {
     { rules: [{ model: 'openai/default', currency: '¥', price: PRICING_RULE.price }] },
     { rules: [{ ...PRICING_RULE, conditions: null }] },
     { rules: [{ ...PRICING_RULE, currency: '€' }] },
+    // 拓展表达式:必须是两段式数组、不重复、不含全局兜底、不与主表达式重复、主表达式为兜底时不得携带
+    { rules: [{ ...PRICING_RULE, extraModels: 'openai/*' }] },
+    { rules: [{ ...PRICING_RULE, extraModels: ['openai-chat'] }] },
+    { rules: [{ ...PRICING_RULE, extraModels: ['*/*'] }] },
+    { rules: [{ ...PRICING_RULE, extraModels: ['openai/a', 'openai/a'] }] },
+    { rules: [{ ...PRICING_RULE, extraModels: [PRICING_RULE.model] }] },
+    { rules: [{ ...PRICING_RULE, model: '*/*', extraModels: ['openai/*'] }] },
     // F15 表级单币:非空币种混用整表拒绝;null 与单币并存合法
     { rules: [{ ...PRICING_RULE, currency: '¥' }, { ...PRICING_RULE, model: 'openai/gpt-x', currency: '$' }] },
   ]

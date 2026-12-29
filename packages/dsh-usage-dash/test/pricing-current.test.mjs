@@ -301,7 +301,7 @@ test('无观察也无规则时仍在模型页显示空态，可直接配置首�
   assert.deepEqual(modelRows(editor), [])
   assert.match(text(editor.tree), /暂无已观察到的模型/)
   await press(f, editor, '配置定价'); await expectNoPost(f)
-  await set(f, editor, '模型', 'p/new'); await set(f, editor, '输入', '3'); await set(f, editor, '输出', '0')
+  await set(f, editor, '主表达式', 'p/new'); await set(f, editor, '输入', '3'); await set(f, editor, '输出', '0')
   await press(f, editor, '完成')
   assert.deepEqual(beforeZeroFallback(await acknowledge(f)), [{ model: 'p/new', currency: '¥', conditions: [], price: { input: 3, output: 0, cacheRead: 0, cacheWrite: 0 } }])
   assert.equal(selectedTab(editor), '模型视图')
@@ -465,10 +465,10 @@ test('复制模型的默认价和时段价进入统一表单，填新键后只�
   const timed = { ...rule(5, 'p/m', weekdays), price: { input: 5, output: 6, cacheRead: 0, cacheWrite: 7 } }
   const editor = await list(f, [base, timed])
   await press(f, editor, '复制模型 p/m')
-  assert.equal(field(editor, '模型').props.value, 'p/')
+  assert.equal(field(editor, '主表达式').props.value, 'p/')
   assert.equal(Number(field(editor, '输入').props.value), 3); assert.equal(Number(field(editor, '输入', 1).props.value), 5)
   assert.equal(button(editor, '一').props['aria-pressed'], true)
-  await expectNoPost(f); await set(f, editor, '模型', 'p/copy')
+  await expectNoPost(f); await set(f, editor, '主表达式', 'p/copy')
   await press(f, editor, '完成')
   const posted = beforeZeroFallback(await acknowledge(f))
   assert.deepEqual(posted, [base, timed, { ...base, model: 'p/copy' }, { ...timed, model: 'p/copy' }])
@@ -496,7 +496,7 @@ test('规则搜索按完整模型键忽略大小写和首尾空白，保留列�
   assert.deepEqual(numbered, [['Orion/Flash-Air', '#4'], [target, '#2']])
   assert.match(text(row(editor, target)), /2 个价格层/)
   await openRow(f, editor, target)
-  assert.equal(field(editor, '模型').props.value, target)
+  assert.equal(field(editor, '主表达式').props.value, target)
   assert.deepEqual([0, 1].map(i => Number(field(editor, '输入', i).props.value)), [2, 5])
   assert.equal(field(editor, '从').props.value, '09:00')
   await press(f, editor, '取消')
@@ -566,8 +566,8 @@ test('编辑表单底部只有取消与完成两个按键，不再出现第三�
 }))
 
 for (const [locale, configure, modelLabel, syntax, limit, meaning] of [
-  ['zh', '配置定价', '模型', /平台\s*\/\s*型号/, /每段.{0,8}(?:一|1)\s*个?\s*\*/, /匹配.{0,12}(?:多个|任意).*字符/],
-  ['en', 'Configure pricing', 'Model', /provider\s*\/\s*model/i, /(?:one|1)\s*\*\s*(?:per|in each) segment/i, /match\w*\s+(?:zero or more|multiple|any number of) characters/i],
+  ['zh', '配置定价', '主表达式', /平台\s*\/\s*型号/, /每段.{0,8}(?:一|1)\s*个?\s*\*/, /匹配.{0,12}(?:多个|任意).*字符/],
+  ['en', 'Configure pricing', 'Primary expression', /provider\s*\/\s*model/i, /(?:one|1)\s*\*\s*(?:per|in each) segment/i, /match\w*\s+(?:zero or more|multiple|any number of) characters/i],
 ]) {
   test(`${locale} 新增规则的模型输入框提示键格式、通配符限制、含义及示例`, t => withFixture(t, async f => {
     const editor = f.editor(locale)
@@ -584,7 +584,7 @@ test('新安装只有观察记录时，打开新增规则表单双价及两项�
   assert.deepEqual(listedModels(editor), ['*/*'])
   await press(f, editor, '新增规则')
   assert.equal(byRole(editor, 'combobox').length, 1)
-  assert.equal(field(editor, '模型').props.value, '')
+  assert.equal(field(editor, '主表达式').props.value, '')
   for (const label of ['输入', '输出', '缓存读', '缓存写']) assert.equal(field(editor, label).props.value, 0, `${label}的实际初值应为数字零`)
   await expectNoPost(f)
   const disclosures = nodes(editor.tree).filter(n => n.type === 'details')
@@ -631,7 +631,7 @@ for (const leave of ['取消', '卸载']) {
       await press(f, editor, '取消')
       assert.deepEqual(listedModels(editor), ['*/*'])
       await press(f, editor, '新增规则')
-      assert.equal(field(editor, '模型').props.value, '')
+      assert.equal(field(editor, '主表达式').props.value, '')
       assert.equal(button(editor, '设置全局默认价'), undefined)
     }
     await expectNoPost(f)
@@ -660,11 +660,11 @@ test('空表自定 */* 点完成遇断网，保存重试原草稿成功后直接
 
 test('首次新增不可重建 */*，取消不写入，已有兜底保留', t => withFixture(t, async f => {
   const editor = await start(f)
-  await set(f, editor, '模型', 'p/m'); await set(f, editor, '输入', '7'); await set(f, editor, '输出', '0')
+  await set(f, editor, '主表达式', 'p/m'); await set(f, editor, '输入', '7'); await set(f, editor, '输出', '0')
   await f.advance(AUTOSAVE_MS - 1)
-  await set(f, editor, '模型', '*/*')
+  await set(f, editor, '主表达式', '*/*')
   await press(f, editor, '完成')
-  assert.equal(field(editor, '模型').props['aria-invalid'], true)
+  assert.equal(field(editor, '主表达式').props['aria-invalid'], true)
   await expectNoPost(f)
   await press(f, editor, '取消')
   assert.deepEqual(listedModels(editor), ['*/*'])
@@ -674,7 +674,7 @@ test('首次新增不可重建 */*，取消不写入，已有兜底保留', t =>
 
 test('空表普通模型首写已发后改为自定 */*，标无效且不得追加全局写入', t => withFixture(t, async f => {
   const editor = await start(f)
-  await set(f, editor, '模型', 'p/m'); await set(f, editor, '输入', '7'); await set(f, editor, '输出', '0')
+  await set(f, editor, '主表达式', 'p/m'); await set(f, editor, '输入', '7'); await set(f, editor, '输出', '0')
   await press(f, editor, '完成')
   assert.equal(f.saves.length, 1)
   const first = f.saves[0].body.rules
@@ -682,12 +682,12 @@ test('空表普通模型首写已发后改为自定 */*，标无效且不得追�
     ['p/m', { input: 7, output: 0, cacheRead: 0, cacheWrite: 0 }],
   ])
   await acknowledge(f); await openRow(f, editor, 'p/m')
-  await set(f, editor, '模型', '*/*')
+  await set(f, editor, '主表达式', '*/*')
   await f.advance(AUTOSAVE_MS * 2)
   assert.equal(f.saves.length, 1, '已落盘的普通首写不能借空表资格追加 */*')
   // 重名草稿:点完成才标错且不发请求
   button(editor, '完成').props.onClick(); await f.settle()
-  assert.equal(field(editor, '模型').props['aria-invalid'], true, '已落盘后 */* 不再是空表首个草稿')
+  assert.equal(field(editor, '主表达式').props['aria-invalid'], true, '已落盘后 */* 不再是空表首个草稿')
   await f.advance(AUTOSAVE_MS * 2); assert.equal(f.saves.length, 1, '重名草稿不写')
   await press(f, editor, '取消')
   assert.deepEqual(listedModels(editor), ['*/*', 'p/m'])
@@ -697,7 +697,7 @@ test('空表普通模型首写已发后改为自定 */*，标无效且不得追�
 for (const model of ['provider/group/model', 'p/*', '*/m']) {
   test(`新增 ${model} 经同一个模型字段保存，空缓存价继承输入，显式零保留`, t => withFixture(t, async f => {
     const editor = await start(f)
-    await set(f, editor, '模型', model); await press(f, editor, '$')
+    await set(f, editor, '主表达式', model); await press(f, editor, '$')
     await set(f, editor, '输入', '2.5'); await set(f, editor, '缓存读', ''); await set(f, editor, '缓存写', '0')
     await expectNoPost(f)
     await press(f, editor, '完成')
@@ -761,7 +761,7 @@ test('规则视图可编辑 */*:表达式固定不可输入、改价完成保存
   assert.ok(fixed, '兜底以静态文本展示表达式')
   assert.match(text(fixed), /\*\/\*/)
   assert.match(text(fixed), /全局兜底表达式固定/)
-  assert.equal(nodes(editor.tree).filter(n => n.type?.name === 'PricingSuggestInput' && n.props.label === '模型').length, 0, '兜底不渲染可输入的表达式框')
+  assert.equal(nodes(editor.tree).filter(n => n.type?.name === 'PricingSuggestInput' && n.props.label === '主表达式').length, 0, '兜底不渲染可输入的表达式框')
   assert.equal(button(editor, '删除模型价格'), undefined, '兜底不给删除入口')
   await set(f, editor, '输入', '6'); await set(f, editor, '输出', '8')
   await press(f, editor, '完成')
@@ -777,19 +777,19 @@ test('表达式不允许重复:新建或改名撞到已配置键时不写入并�
   const errorText = () => text(nodes(editor.tree).find(n => n.props.className === 'ud-field-error'))
   await press(f, editor, '新增规则')
   await set(f, editor, '输入', '4'); await set(f, editor, '输出', '0')
-  await set(f, editor, '模型', 'p/m')
+  await set(f, editor, '主表达式', 'p/m')
   // 未点完成前不提前报错,点了才标错,校验不通过留在表单且不发请求
-  assert.ok(!field(editor, '模型').props['aria-invalid'], '未点完成不标错')
+  assert.ok(!field(editor, '主表达式').props['aria-invalid'], '未点完成不标错')
   button(editor, '完成').props.onClick(); await f.settle()
-  assert.equal(field(editor, '模型').props['aria-invalid'], true)
+  assert.equal(field(editor, '主表达式').props['aria-invalid'], true)
   assert.match(errorText(), /不能重复/)
-  assert.ok(field(editor, '模型'), '校验不通过时仍在表单里')
+  assert.ok(field(editor, '主表达式'), '校验不通过时仍在表单里')
   await expectNoPost(f)
   await press(f, editor, '取消')
   await openRow(f, editor, 'p/m')
-  await set(f, editor, '模型', 'p/*')
+  await set(f, editor, '主表达式', 'p/*')
   button(editor, '完成').props.onClick(); await f.settle()
-  assert.equal(field(editor, '模型').props['aria-invalid'], true)
+  assert.equal(field(editor, '主表达式').props['aria-invalid'], true)
   assert.match(errorText(), /不能重复/)
   await expectNoPost(f)
 }))
@@ -798,12 +798,12 @@ test('复制 */* 兜底:带入四桶与条件、模型键留空待填，保存�
   const timed = { ...rule(6, '*/*', weekdays), price: { input: 6, output: 2, cacheRead: 0.5, cacheWrite: 3 } }
   const editor = await list(f, [rule(2, 'p/m'), rule(1, '*/*'), timed])
   await press(f, editor, '复制模型 */*')
-  const key = field(editor, '模型')
+  const key = field(editor, '主表达式')
   assert.equal(key.props.value, '', '复制出的模型键留空待填')
   assert.ok(!key.props.readOnly, '复制出的目标键可填')
   assert.equal(Number(field(editor, '输入').props.value), 1)
   assert.equal(Number(field(editor, '输入', 1).props.value), 6, '条件层价格一并带入')
-  await set(f, editor, '模型', 'q/copy')
+  await set(f, editor, '主表达式', 'q/copy')
   await press(f, editor, '完成')
   assert.deepEqual(await autosavedRules(f), [rule(2, 'p/m'), rule(1, 'q/copy'), { ...timed, model: 'q/copy' }, rule(1, '*/*'), timed])
   assert.deepEqual(ruleArticles(editor).map(ruleName), ['p/m', 'q/copy', '*/*'])
@@ -838,7 +838,7 @@ for (const copy of [false, true]) {
     else {
       await press(f, editor, '新增规则'); await set(f, editor, '输入', '3'); await set(f, editor, '输出', '0')
     }
-    await set(f, editor, '模型', 'q/new')
+    await set(f, editor, '主表达式', 'q/new')
     const inserted = copy ? { ...source, model: 'q/new' } : {
       model: 'q/new', currency: '¥', conditions: [], price: { input: 3, output: 0, cacheRead: 0, cacheWrite: 0 },
     }
@@ -860,11 +860,11 @@ for (const existing of [false, true]) {
       else {
         await press(f, editor, '新增规则'); await set(f, editor, '输入', '4'); await set(f, editor, '输出', '0')
       }
-      await set(f, editor, '模型', '*/*'); await expectNoPost(f)
+      await set(f, editor, '主表达式', '*/*'); await expectNoPost(f)
       const done = button(editor, '完成'); assert.ok(done)
       if (!done.props.disabled) await click(f, done)
       await expectNoPost(f)
-      assert.ok(field(editor, '模型').props['aria-invalid'])
+      assert.ok(field(editor, '主表达式').props['aria-invalid'])
       await press(f, editor, '取消')
       assert.deepEqual(listedModels(editor), ['*/*', 'p/m'])
     }))
@@ -880,14 +880,14 @@ for (const inFlight of [false, true]) {
     assert.deepEqual(beforeZeroFallback(f.saves[0].body.rules), [rule(7, 'p/m')])
     // 确认后分支先让写回落定并回到列表;在飞分支保持请求挂起
     if (!inFlight) { await acknowledge(f); await openRow(f, editor, 'p/m') }
-    await set(f, editor, '模型', '*/*')
+    await set(f, editor, '主表达式', '*/*')
     assert.equal(f.saves.length, 1, '重名草稿不能覆盖已经提交的兜底')
     const done = button(editor, '完成'); assert.ok(done)
     // 在飞时按钮置灰;确认后完成可点,点了只标错不提交
     assert.equal(done.props.disabled, inFlight, inFlight ? '写入在飞时完成置灰' : '空闲时完成可点')
     if (!done.props.disabled) await click(f, done)
     assert.equal(f.saves.length, 1, '点完成也不能提交重名价格')
-    assert.equal(field(editor, '模型').props['aria-invalid'], true, '重名草稿标为无效')
+    assert.equal(field(editor, '主表达式').props['aria-invalid'], true, '重名草稿标为无效')
     await f.advance(AUTOSAVE_MS * 2)
     assert.equal(f.saves.length, 1, '等过了防抖窗口也不会补写')
     if (inFlight) {
@@ -965,7 +965,7 @@ for (const persisted of [false, true]) {
 
 test('新建首个普通模型只填模型键，点完成才写入四桶零价', t => withFixture(t, async f => {
   const editor = await start(f)
-  await set(f, editor, '模型', 'p/free')
+  await set(f, editor, '主表达式', 'p/free')
   await expectNoPost(f)
   await press(f, editor, '完成')
   assert.equal(f.saves.length, 1)
@@ -978,10 +978,10 @@ test('新建首个普通模型只填模型键，点完成才写入四桶零价',
   assert.equal(f.saves.length, 1, '已无改动时不再写')
 }))
 
-for (const missing of ['模型', '输入', '输出']) {
+for (const missing of ['主表达式', '输入', '输出']) {
   test(`新建时显式清空${missing}会阻止自动保存`, t => withFixture(t, async f => {
     const editor = await start(f)
-    await set(f, editor, '模型', 'p/m'); await set(f, editor, missing, '')
+    await set(f, editor, '主表达式', 'p/m'); await set(f, editor, missing, '')
     await expectNoPost(f)
     assert.equal(field(editor, missing).props.value, '')
   }))
@@ -989,7 +989,7 @@ for (const missing of ['模型', '输入', '输出']) {
 
 test('有同名旧时段价时，新建不能覆盖它；取消后直接点击该行编辑原时段', t => withFixture(t, async f => {
   const editor = await start(f, [rule(2, 'a/b', weekdays)])
-  await set(f, editor, '模型', 'a/b'); await set(f, editor, '输入', '8'); await set(f, editor, '输出', '9')
+  await set(f, editor, '主表达式', 'a/b'); await set(f, editor, '输入', '8'); await set(f, editor, '输出', '9')
   await expectNoPost(f)
   await press(f, editor, '取消'); await openRow(f, editor, 'a/b')
   assert.equal(Number(field(editor, '输入').props.value), 2)
@@ -1017,8 +1017,8 @@ test('多层通配同表单允许改名并改时段，其他模型和默认缓�
   const base = { ...rule(2, 'p/*'), price: { input: 2, output: 3, cacheRead: 0, cacheWrite: 0.75 } }
   const monthly = [{ kind: 'monthDays', from: 1, to: 31 }]
   const editor = await start(f, [base, rule(9, 'q/other'), rule(4, 'p/*', monthly)], 'p/*')
-  await set(f, editor, '模型', 'q/other'); await expectNoPost(f)
-  await set(f, editor, '模型', 'p/new-*'); await set(f, editor, '输入', '8', 1); await set(f, editor, '从', '26')
+  await set(f, editor, '主表达式', 'q/other'); await expectNoPost(f)
+  await set(f, editor, '主表达式', 'p/new-*'); await set(f, editor, '输入', '8', 1); await set(f, editor, '从', '26')
   await press(f, editor, '完成')
   const posted = beforeZeroFallback(await autosavedRules(f))
   assert.deepEqual(posted.map(r => [r.model, r.price, r.conditions]), [
@@ -1093,11 +1093,11 @@ test('取消后切换另一模型与添加表单，各自恢复确认数据或�
 for (const navigate of [false, true]) {
   test(`模型候选键盘${navigate ? '选中后回车采用建议' : '直接回车保留手输键'}`, t => withFixture(t, async f => {
     const editor = await start(f)
-    await set(f, editor, '模型', 'p/m')
-    const key = async value => { field(editor, '模型').props.onKeyDown({ key: value, preventDefault() {}, stopPropagation() {} }); await f.settle() }
+    await set(f, editor, '主表达式', 'p/m')
+    const key = async value => { field(editor, '主表达式').props.onKeyDown({ key: value, preventDefault() {}, stopPropagation() {} }); await f.settle() }
     assert.deepEqual(byRole(editor, 'option').map(text), ['a/p/m'])
     if (navigate) await key('ArrowDown')
-    await key('Enter'); assert.equal(field(editor, '模型').props.value, navigate ? 'a/p/m' : 'p/m')
+    await key('Enter'); assert.equal(field(editor, '主表达式').props.value, navigate ? 'a/p/m' : 'p/m')
   }, { observed: [{ model: 'a/p/m' }] }))
 }
 
@@ -1128,7 +1128,7 @@ test('完成会立即提交并返回列表，重新打开无改动再完成不�
 }))
 
 test('首次保存后重新打开再改输入价，两项显式清空的缓存价保留首次落盘值', t => withFixture(t, async f => {
-  const editor = await start(f); await set(f, editor, '模型', 'p/*'); await set(f, editor, '输入', '2'); await set(f, editor, '输出', '8')
+  const editor = await start(f); await set(f, editor, '主表达式', 'p/*'); await set(f, editor, '输入', '2'); await set(f, editor, '输出', '8')
   await set(f, editor, '缓存读', ''); await set(f, editor, '缓存写', '')
   await press(f, editor, '完成')
   assert.deepEqual(beforeZeroFallback(await autosavedRules(f)).map(r => r.price), [{ input: 2, output: 8, cacheRead: 2, cacheWrite: 2 }])
@@ -1594,4 +1594,73 @@ test('P10-GET 卸载后迟到的 GET 不再写消费者状态', t => withFixture
 test('P12 初次取价失败后新消费者可以重试', t => withFixture(t, async f => {
   f.stats(); f.gets[0].reject(new Error('断网')); await f.settle()
   const stats = f.stats(); assert.equal(f.gets.length, 2); f.resolve(f.gets[1], price(2)); await f.settle(); assert.match(text(stats.tree), /¥2\.00/)
+}))
+
+test('新增规则可带多个拓展表达式,保存时仍是同一规则的数组而不展开成多条', t => withFixture(t, async f => {
+  const editor = await start(f)
+  await set(f, editor, '主表达式', 'p/gpt-*')
+  await press(f, editor, '+ 添加表达式')
+  await press(f, editor, '+ 添加表达式')
+  await set(f, editor, '拓展表达式', 'q/*', 0)
+  await set(f, editor, '拓展表达式', '*/claude-*', 1)
+  await set(f, editor, '输入', '3')
+  await press(f, editor, '完成')
+  const saved = await acknowledge(f)
+  assert.deepEqual(saved[0], {
+    model: 'p/gpt-*', extraModels: ['q/*', '*/claude-*'], currency: '¥',
+    price: { input: 3, output: 0, cacheRead: 0, cacheWrite: 0 }, conditions: [],
+  })
+  assert.equal(saved.length, 2)
+  assert.deepEqual(listedModels(editor).sort(), ['*/*', 'p/gpt-* + q/* + */claude-*'].sort())
+}))
+
+test('拓展表达式校验:格式、跨规则重复、全局兜底与规则内重复均在点完成后标错且不写入', t => withFixture(t, async f => {
+  const editor = await start(f, [rule(1, 'p/m')])
+  await set(f, editor, '主表达式', 'q/new')
+  await press(f, editor, '+ 添加表达式')
+  await set(f, editor, '拓展表达式', 'bad')
+  assert.ok(!field(editor, '拓展表达式').props['aria-invalid'], '未点完成不提前标错')
+  await press(f, editor, '完成')
+  assert.equal(field(editor, '拓展表达式').props['aria-invalid'], true)
+  assert.equal(f.saves.length, 0)
+  for (const value of ['p/m', '*/*']) {
+    await set(f, editor, '拓展表达式', value)
+    await press(f, editor, '完成')
+    assert.equal(field(editor, '拓展表达式').props['aria-invalid'], true, `${value} 应被拒绝`)
+    assert.equal(f.saves.length, 0)
+  }
+  await set(f, editor, '拓展表达式', 'q/*')
+  await press(f, editor, '+ 添加表达式')
+  await set(f, editor, '拓展表达式', 'q/*', 1)
+  await press(f, editor, '完成')
+  assert.equal(field(editor, '拓展表达式', 1).props['aria-invalid'], true)
+  assert.equal(f.saves.length, 0)
+}))
+
+test('同一规则的拓展表达式由各价格层共享,新增时段层沿用当前表达式组', t => withFixture(t, async f => {
+  const editor = await start(f, [rule(1, 'p/m')], 'p/m')
+  await press(f, editor, '+ 添加时段价')
+  await press(f, editor, '+ 添加表达式')
+  await set(f, editor, '拓展表达式', 'q/*', 0)
+  await press(f, editor, '完成')
+  const saved = await acknowledge(f)
+  const layers = saved.filter((item) => item.model === 'p/m')
+  assert.equal(layers.length, 2)
+  for (const layer of layers) assert.deepEqual(layer.extraModels, ['q/*'])
+}))
+
+test('已有拓展表达式的规则在编辑表单回显,规则视图按整组显示、可搜索、复制时清空', t => withFixture(t, async f => {
+  const existing = { ...rule(1, 'p/m'), extraModels: ['q/x'] }
+  const editor = await start(f, [existing], 'p/m + q/x')
+  assert.equal(field(editor, '主表达式').props.value, 'p/m')
+  assert.equal(field(editor, '拓展表达式').props.value, 'q/x')
+  await set(f, editor, '拓展表达式', 'q/y')
+  await press(f, editor, '完成')
+  const saved = await acknowledge(f)
+  assert.deepEqual(saved[0].extraModels, ['q/y'])
+  await change(f, searchInput(editor, '搜索规则'), 'q/y')
+  assert.deepEqual(listedModels(editor), ['p/m + q/y'])
+  await press(f, editor, '复制模型 p/m + q/y')
+  assert.equal(field(editor, '主表达式').props.value, 'p/')
+  assert.equal(nodes(editor.tree).filter(n => n.type?.name === 'PricingSuggestInput' && n.props.label === '拓展表达式').length, 0)
 }))

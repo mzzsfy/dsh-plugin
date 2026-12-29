@@ -177,3 +177,30 @@ test('sharedPricingStore:同 facility 复用,异 facility 新建,降级实例重
   assert.notEqual(sharedPricingStore(broken), degraded)
   __resetSharedPricingStoreForTests()
 })
+
+test('拓展表达式数组随规则落盘并重开回读,旧规则无字段不受影响', async () => {
+  const facility = makeFacility()
+  const store = new PricingStore(facility)
+  await store.readyPromise()
+  const withExtras = { ...RULE, model: 'a/*', extraModels: ['x/y', 'z/*'] }
+  const saved = await store.replace([withExtras, RULE])
+  assert.deepEqual(saved.find((rule) => rule.model === 'a/*').extraModels, ['x/y', 'z/*'])
+  assert.equal(Object.hasOwn(saved.find((rule) => rule.model === RULE.model), 'extraModels'), false)
+  const reopened = new PricingStore(facility)
+  await reopened.readyPromise()
+  assert.deepEqual(reopened.rules().find((rule) => rule.model === 'a/*').extraModels, ['x/y', 'z/*'])
+})
+
+test('拓展表达式非法形状拒绝整次写入并保持旧表', async () => {
+  const facility = makeFacility()
+  const store = new PricingStore(facility)
+  await store.readyPromise()
+  await store.replace([RULE])
+  const before = facility.rows('usage_pricing.rules').get('current')
+  for (const extraModels of ['x/y', ['x'], ['*/*'], ['x/y', 'x/y'], [RULE.model]]) {
+    await assert.rejects(() => store.replace([{ ...RULE, extraModels }]))
+  }
+  await assert.rejects(() => store.replace([{ ...ZERO, extraModels: ['x/y'] }]))
+  assert.equal(facility.rows('usage_pricing.rules').get('current'), before)
+  assert.deepEqual(store.rules(), [RULE, ZERO])
+})

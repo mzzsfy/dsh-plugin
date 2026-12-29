@@ -81,23 +81,30 @@ export const conditionMatches = (condition, date) => {
   return CONDITION_MATCHERS[condition.kind](condition, date)
 }
 
-// 跳过形状残缺的规则,旧规则缺 conditions 或为 null 时视为无条件。
+// 跳过形状残缺的规则,旧规则缺 conditions 或为 null 时视为无条件,缺拓展表达式视为没有。
 const isRuleShaped = (rule) =>
   !!rule && typeof rule === 'object' && typeof rule.model === 'string'
   && (rule.unit === undefined || rule.unit === UNIT_PER_MILLION)
   && !!rule.price && typeof rule.price === 'object' && !Array.isArray(rule.price)
   && (rule.conditions === undefined || rule.conditions === null || Array.isArray(rule.conditions))
+  && (rule.extraModels === undefined || rule.extraModels === null || Array.isArray(rule.extraModels))
 
-// 只去除同模型后续无条件规则,保留其余原序,避免归一改变不同模式间的平局结果。
+// 同一规则可以有多条匹配表达式;表达式顺序不影响语义,归一按排序后的表达式集合认同一规则。
+const expressionSetKey = (rule) => JSON.stringify([
+  rule.model,
+  ...(Array.isArray(rule.extraModels) ? rule.extraModels : []),
+].sort())
+
+// 只去除同表达式集合后续无条件规则,保留其余原序,避免归一改变不同模式间的平局结果。
 export const normalizePricingRules = (rules) => {
   if (!Array.isArray(rules)) return []
   const seen = new Set()
   return rules.filter((rule) => {
     if (!rule || typeof rule !== 'object') return false
     if (rule.conditions != null && (!Array.isArray(rule.conditions) || rule.conditions.length !== 0)) return true
-    const model = rule.model
-    if (seen.has(model)) return false
-    seen.add(model)
+    const key = expressionSetKey(rule)
+    if (seen.has(key)) return false
+    seen.add(key)
     return true
   })
 }
@@ -143,15 +150,15 @@ export const isTwoSegmentModel = (pattern) => compilePricingModel(pattern) !== n
 // 请求侧无斜杠或首位斜杠时沿用缺省供应商。
 export const splitRequestSegments = (model) => splitRuleSegments(model) ?? [PROVIDER_UNSET, model]
 
-// 只缓存规则的模式编译结果,条目随规则引用回收,改写 model 时重新编译。
+// 只缓存规则的表达式编译结果,条目随规则引用回收,改写主表达式或替换拓展表达式数组时重新编译。
 const pricingPatternCache = new WeakMap()
-const compiledPricingModel = (rule) => {
-  const source = rule.model
+const compiledPricingModels = (rule) => {
+  const extras = Array.isArray(rule.extraModels) ? rule.extraModels : null
   const cached = pricingPatternCache.get(rule)
-  if (cached?.source === source) return cached.pattern
-  const pattern = compilePricingModel(source)
-  pricingPatternCache.set(rule, { source, pattern })
-  return pattern
+  if (cached?.model === rule.model && cached.extras === extras) return cached.patterns
+  const patterns = (extras ? [rule.model, ...extras] : [rule.model]).map(compilePricingModel).filter(Boolean)
+  pricingPatternCache.set(rule, { model: rule.model, extras, patterns })
+  return patterns
 }
 
 const pricingSegmentMatches = (segment, value) => {
@@ -167,6 +174,17 @@ const comparePricingSegments = (a, b) => {
 
 const comparePricingPriority = (a, aCount, b, bCount) =>
   comparePricingSegments(a.provider, b.provider) || comparePricingSegments(a.model, b.model) || bCount - aCount
+
+// 同一条规则内命中多条表达式时取优先级最高的一条;并列取先列出的表达式。
+const matchPricingPattern = (patterns, requestProvider, requestModel) => {
+  let best = null
+  for (const pattern of patterns) {
+    if (!pricingSegmentMatches(pattern.provider, requestProvider)
+      || !pricingSegmentMatches(pattern.model, requestModel)) continue
+    if (best === null || comparePricingPriority(pattern, 0, best, 0) < 0) best = pattern
+  }
+  return best
+}
 
 const toLocalDate = (timestamp) => {
   const date = timestamp instanceof Date ? timestamp : new Date(timestamp)
@@ -191,9 +209,8 @@ const selectPricingRule = (rules, model, timestamp, candidates) => {
   let bestCount = 0
   for (const rule of rules) {
     if (!isRuleShaped(rule)) continue
-    const pattern = compiledPricingModel(rule)
-    if (!pattern || !pricingSegmentMatches(pattern.provider, requestProvider)
-      || !pricingSegmentMatches(pattern.model, requestModel)) continue
+    const pattern = matchPricingPattern(compiledPricingModels(rule), requestProvider, requestModel)
+    if (!pattern) continue
     const conditions = rule.conditions
     const conditionCount = conditions?.length ?? 0
     // 只取胜者时,无法超越当前胜者的规则不再评估条件。

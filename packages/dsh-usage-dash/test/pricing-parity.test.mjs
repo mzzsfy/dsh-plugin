@@ -460,6 +460,15 @@ const NORMALIZE_VECTORS = [
     rules: null,
     expected: [],
   },
+  {
+    name: '主表达式与拓展表达式组成的同一集合去重,条件层保留',
+    rules: [
+      { model: 'a/*', extraModels: ['x/y'], price: { input: 1 }, conditions: [] },
+      { model: 'x/y', extraModels: ['a/*'], price: { input: 2 }, conditions: [] },
+      { model: 'a/*', extraModels: ['x/y'], price: { input: 3 }, conditions: [{ kind: 'weekdays', days: [1] }] },
+    ],
+    expected: [['a/*', 1], ['a/*', 3]],
+  },
 ]
 
 test(`规则归一双侧一致(${NORMALIZE_VECTORS.length} 向量)`, () => {
@@ -479,4 +488,23 @@ test('Given 规则货币缺省或为 null, When 格式化费用, Then 只输出�
     assert.equal(text, '1.50', `currency=${String(currency)}`)
   }
   assert.equal(core.formatCost(1.5, '¥'), '¥1.50')
+})
+
+test('同一规则多表达式匹配双侧一致', () => {
+  const price = { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 1 }
+  const rules = [
+    { model: 'a/*', extraModels: ['x/y', 'z/*'], currency: '¥', price, conditions: [] },
+    { model: 'x/*', currency: '¥', price: { ...price, input: 2 }, conditions: [] },
+    { model: 'b/*', extraModels: ['q/*'], currency: '¥', price: { ...price, input: 3 }, conditions: [{ kind: 'weekdays', days: [0] }] },
+  ]
+  for (const model of ['a/b', 'x/y', 'z/k', 'x/z', 'b/m', 'q/r', 'none/none']) {
+    const host = hostResolvePricingRule(rules, model, MATCH_SUNDAY_1000)
+    const client = clientResolvePricingRule(rules, model, MATCH_SUNDAY_1000)
+    assert.deepEqual(
+      { winner: host.winner?.model, candidates: host.candidates.map((rule) => rule.model), conflicts: host.conflictRules.map((rule) => rule.model) },
+      { winner: client.winner?.model, candidates: client.candidates.map((rule) => rule.model), conflicts: client.conflictRules.map((rule) => rule.model) },
+      model,
+    )
+    assert.deepEqual(hostMatchPrice(rules, model, MATCH_SUNDAY_1000), clientMatchPrice(rules, model, MATCH_SUNDAY_1000), model)
+  }
 })
