@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { apply } from '../src/index.js'
+import { DEFAULTS, RECOVERY_MAX_DELAY_MS } from '../src/config.mjs'
 
 // 路由测试会登记真实待发回执，不能读写外部会话或上次中断的测试记录。
 const home = mkdtempSync(join(tmpdir(), 'kw-route-'))
@@ -146,7 +147,7 @@ test('不继续接口：按实际整数上限下发次数和剩余时间，取�
     assert.equal(await read('other'), null)
     const item = await read(session.id)
     assert.deepEqual(item, { seq: events.length - 1, remainingMs: item.remainingMs, attempt: 1, limit: 7 })
-    assert.ok(item.remainingMs >= 0 && item.remainingMs <= 1_000)
+    assert.ok(item.remainingMs >= 0 && item.remainingMs <= RECOVERY_MAX_DELAY_MS)
     const click = seq => post(retry, { sessionId: session.id, seq })
     if (turn === 2) assert.deepEqual((await click(1)).payload, { ok: true, stopped: false })
     assert.deepEqual((await click(item.seq)).payload, { ok: true, stopped: true })
@@ -179,13 +180,13 @@ test('不继续接口：复用宿主授权、同源和 JSON 闸门，校验会�
   await check({ method: 'POST' }, 401)
 })
 
-test('设置接口：下发报错重试间隔，不作为设置项保存', async () => {
+test('设置接口：不再下发或保存重试间隔表', async () => {
   const { handler, writes } = await makeHarness()
   const get = makeRes()
   await handler(makeReq({ method: 'GET' }), get)
-  assert.deepEqual(get.payload.retryDelaysMs, [1000, 4000, 16000, 64000, 180000])
   assert.equal(get.payload.defaults.maxGoalFailures, 4)
   assert.ok(!Object.hasOwn(get.payload.defaults, 'retryDelaysMs'))
+  assert.ok(!Object.hasOwn(get.payload, 'retryDelaysMs'))
   await post(handler, { retryDelaysMs: [9999], maxGoalFailures: 3 })
   assert.deepEqual(writes.map(({ patch }) => patch), [{ maxGoalFailures: 3 }])
 })
@@ -194,15 +195,15 @@ test('目标开关不一致时 GET 与无关保存如实回读,不允许直接�
   const { handler, writes } = await makeHarness({ value: { resumeGoals: false, resumePausedGoals: true } })
   const get = makeRes()
   await handler(makeReq({ method: 'GET' }), get)
-  const saved = await post(handler, { scanLimit: 1, freshMs: 0, resumeGoals: true, backoffFactor: 7, unknown: 0 })
+  const saved = await post(handler, { scanLimit: 1, freshMs: 0, resumeGoals: true, graceMs: 7, unknown: 0 })
   assert.deepEqual(writes.map(({ patch }) => patch), [{ scanLimit: 1, freshMs: 0 }])
   for (const { status, payload } of [get, saved]) {
     assert.equal(status, 200)
-    assert.equal(Object.keys(payload.value).length, 27)
+    assert.equal(Object.keys(payload.value).length, 15)
     assert.equal(payload.value.resumeGoals, false)
     assert.equal(payload.value.resumePausedGoals, true)
   }
-  assert.equal(Object.keys(get.payload.defaults).length, 19)
+  assert.equal(Object.keys(get.payload.defaults).length, 10)
   assert.equal(Object.hasOwn(get.payload.defaults, 'resumeGoals'), false)
 })
 
@@ -221,7 +222,7 @@ test('显式编辑目标开关时只写一次,两个目标键同步且不能被�
 
 test('只有未知字段或非面板字段不调用设置更新', async () => {
   const { handler, writes } = await makeHarness()
-  const res = await post(handler, { resumeGoals: false, retryableErrorPatterns: 42, unknown: null })
+  const res = await post(handler, { resumeGoals: false, graceMs: 42, unknown: null })
   assert.equal(res.status, 200)
   assert.equal(res.payload.value.resumeGoals, true)
   assert.equal(writes.length, 0)
@@ -230,11 +231,10 @@ test('只有未知字段或非面板字段不调用设置更新', async () => {
 test('面板非法输入整批拒绝,合法字段也不写入', async () => {
   const { handler, writes } = await makeHarness()
   const invalid = [
-    { resumePausedGoals: 'false' }, { scanOnBoot: 0 }, { closureText: null }, { restartText: [] },
-    { graceMs: 300_001 }, { cooldownMs: 3_600_001 }, { freshMs: 604_800_001 },
-    { graceMs: -0.1 }, { cooldownMs: '10' }, { freshMs: null },
+    { resumePausedGoals: 'false' }, { scanOnBoot: 0 }, { closureText: null }, { continueText: [] },
+    { freshMs: 604_800_001 }, { freshMs: -0.1 }, { freshMs: '10' }, { freshMs: null },
   ]
-  for (const key of ['maxConsecutive', 'maxGoalFailures', 'scanLimit']) {
+  for (const key of ['maxGoalFailures', 'scanLimit']) {
     for (const value of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, '2']) invalid.push({ [key]: value })
   }
   for (const patch of invalid) {
@@ -249,28 +249,28 @@ test('面板非法输入整批拒绝,合法字段也不写入', async () => {
 test('面板允许计数边界、零和小数时长,空白模板回读默认值', async () => {
   const { handler } = await makeHarness()
   for (const patch of [
-    { maxConsecutive: 1, maxGoalFailures: 1, scanLimit: Number.MAX_SAFE_INTEGER },
-    { graceMs: 0, cooldownMs: 0, freshMs: 0 },
-    { graceMs: 0.25, cooldownMs: 2.5, freshMs: 3.75 },
-    { graceMs: 300_000, cooldownMs: 3_600_000, freshMs: 604_800_000 },
+    { maxGoalFailures: 1, scanLimit: Number.MAX_SAFE_INTEGER },
+    { freshMs: 0 },
+    { freshMs: 3.75 },
+    { freshMs: 604_800_000 },
   ]) {
-    const res = await post(handler, { ...patch, restartText: '  ' })
+    const res = await post(handler, { ...patch, continueText: '  ' })
     assert.equal(res.status, 200)
     for (const [key, value] of Object.entries(patch)) assert.equal(res.payload.value[key], value)
-    assert.equal(res.payload.value.restartText, '[keepWork] 继续,dsh已重启')
+    assert.equal(res.payload.value.continueText, DEFAULTS.continueText)
   }
 })
 
 test('接线:同源 JSON 写入生效', async () => {
   const { handler, writes } = await makeHarness()
   const res = makeRes()
-  await handler(makeReq({ body: { maxConsecutive: 5 }, headers: { origin: 'http://localhost:3080', 'content-type': 'application/json' } }), res)
+  await handler(makeReq({ body: { maxGoalFailures: 5 }, headers: { origin: 'http://localhost:3080', 'content-type': 'application/json' } }), res)
   assert.equal(res.status, 200)
   assert.equal(writes.length, 1)
-  assert.equal(writes[0].patch.maxConsecutive, 5)
+  assert.equal(writes[0].patch.maxGoalFailures, 5)
 })
 
-test('接线:结案强制开关可经面板关闭', async () => {
+test('接线:已删除的异常分类开关不再写入', async () => {
   const { handler, writes } = await makeHarness()
   const res = makeRes()
   await handler(
@@ -278,10 +278,10 @@ test('接线:结案强制开关可经面板关闭', async () => {
     res,
   )
   assert.equal(res.status, 200)
-  assert.equal(writes[0].patch.enforceClosure, false)
+  assert.equal(writes.length, 0)
 })
 
-test('接线:结案强制关闭时提示词段落照常注册,GET 回读为 false', async () => {
+test('接线:提示词段落始终注册,GET 不再包含已删除字段', async () => {
   const settings = {
     describe: () => [{ ns: 'keep-working', value: { enforceClosure: false }, revision: 1 }],
   }
@@ -289,13 +289,13 @@ test('接线:结案强制关闭时提示词段落照常注册,GET 回读为 fals
   assert.equal(sections.length, 1, '提示词段落不随开关变化')
   const res = makeRes()
   await handler(makeReq({ method: 'GET' }), res)
-  assert.equal(res.payload.value.enforceClosure, false)
+  assert.equal(Object.hasOwn(res.payload.value, 'enforceClosure'), false)
 })
 
 test('接线:跨源 Origin 回 403 且不写设置', async () => {
   const { handler, writes } = await makeHarness()
   const res = makeRes()
-  await handler(makeReq({ body: { maxConsecutive: 5 }, headers: { origin: 'http://evil.example', 'content-type': 'application/json' } }), res)
+  await handler(makeReq({ body: { maxGoalFailures: 5 }, headers: { origin: 'http://evil.example', 'content-type': 'application/json' } }), res)
   assert.equal(res.status, 403)
   assert.match(res.payload.error, /跨源/)
   assert.equal(writes.length, 0)
@@ -305,7 +305,7 @@ test('接线:非 JSON 体回 400 且不写设置', async () => {
   const { handler, writes } = await makeHarness()
   const res = makeRes()
   await handler(
-    makeReq({ body: { maxConsecutive: 5 }, headers: { origin: 'http://localhost:3080', 'content-type': 'text/plain' } }),
+    makeReq({ body: { maxGoalFailures: 5 }, headers: { origin: 'http://localhost:3080', 'content-type': 'text/plain' } }),
     res,
   )
   assert.equal(res.status, 400)
@@ -316,9 +316,9 @@ test('接线:非 JSON 体回 400 且不写设置', async () => {
 test('接线:无 Origin 的本地调用放行', async () => {
   const { handler, writes } = await makeHarness()
   const res = makeRes()
-  await handler(makeReq({ body: { maxConsecutive: 7 }, headers: { 'content-type': 'application/json' } }), res)
+  await handler(makeReq({ body: { maxGoalFailures: 7 }, headers: { 'content-type': 'application/json' } }), res)
   assert.equal(res.status, 200)
-  assert.equal(writes[0].patch.maxConsecutive, 7)
+  assert.equal(writes[0].patch.maxGoalFailures, 7)
 })
 
 test('接线:GET 回读走默认值,非 POST 方法 405', async () => {
@@ -326,8 +326,8 @@ test('接线:GET 回读走默认值,非 POST 方法 405', async () => {
   const get = makeRes()
   await handler(makeReq({ method: 'GET' }), get)
   assert.equal(get.status, 200)
-  assert.equal(typeof get.payload.value.graceMs, 'number')
-  assert.equal(get.payload.value.enforceClosure, true)
+  assert.equal(typeof get.payload.value.maxGoalFailures, 'number')
+  assert.equal(Object.hasOwn(get.payload.value, 'enforceClosure'), false)
   const put = makeRes()
   await handler(makeReq({ method: 'PUT', headers: { 'content-type': 'application/json' } }), put)
   assert.equal(put.status, 405)
@@ -336,7 +336,7 @@ test('接线:GET 回读走默认值,非 POST 方法 405', async () => {
 test('接线:设置服务缺失回 503', async () => {
   const { handler } = await makeHarness({ settings: null })
   const res = makeRes()
-  await handler(makeReq({ body: { maxConsecutive: 2 }, headers: { 'content-type': 'application/json' } }), res)
+  await handler(makeReq({ body: { maxGoalFailures: 2 }, headers: { 'content-type': 'application/json' } }), res)
   assert.equal(res.status, 503)
 })
 
@@ -368,7 +368,7 @@ test('接线:设置修订冲突回 409 并带原因', async () => {
   })
   const res = makeRes()
   await handler(
-    makeReq({ body: { maxConsecutive: 5 }, headers: { origin: 'http://localhost:3080', 'content-type': 'application/json' } }),
+    makeReq({ body: { maxGoalFailures: 5 }, headers: { origin: 'http://localhost:3080', 'content-type': 'application/json' } }),
     res,
   )
   assert.equal(res.status, 409)

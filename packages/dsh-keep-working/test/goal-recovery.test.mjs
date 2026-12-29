@@ -15,10 +15,10 @@ after(() => {
   rmSync(isolatedHome, { recursive: true, force: true })
 })
 
-import { resolveConfig } from '../src/config.mjs'
+import { DEFAULTS, resolveConfig } from '../src/config.mjs'
 import { RESUME_SOURCE } from '../src/inbox.mjs'
-import { goalOwnsRecovery, isRecoveryBoundary } from '../src/goal.mjs'
-import { coldResumeReason, goalViewOf, resumeText, scanStoredSessions, tailVerdict } from '../src/scan.mjs'
+import { goalOwnsRecovery } from '../src/goal.mjs'
+import { coldResumeReason, goalViewOf, scanStoredSessions, tailVerdict } from '../src/scan.mjs'
 
 const TURN = 7
 const NOW = 100
@@ -117,22 +117,6 @@ async function scan(h, { overrides = {}, ...extra } = {}) {
   })
 }
 
-test('恢复边界:异常终态、宿主级取消与未闭合算边界,人的停止与正常收尾不算', () => {
-  for (const kind of ['error', 'max-tokens', 'blocked', 'interrupted']) {
-    assert.equal(isRecoveryBoundary(turnEnd(1, { kind })), true, kind)
-  }
-  assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'aborted', reason: { kind: 'disposed' } })), true)
-  assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'aborted', reason: { kind: 'parent' } })), true)
-  assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'aborted' })), false, '缺原因不得授权恢复')
-  assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'aborted', reason: { kind: 'user' } })), false)
-  assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'completed' })), false)
-  assert.equal(isRecoveryBoundary(turnEnd(2, { kind: 'forked' })), false)
-  assert.equal(isRecoveryBoundary(turnEnd(2, {})), false)
-  assert.equal(isRecoveryBoundary(turnStart(2)), true)
-  assert.equal(isRecoveryBoundary(goalChange(2, 'active')), false)
-  assert.equal(isRecoveryBoundary(undefined), false)
-})
-
 test('目标归属:只有 active 相位归目标路径', () => {
   for (const activation of ['armed', 'disarmed', undefined]) {
     assert.equal(goalOwnsRecovery(activation === undefined
@@ -145,25 +129,24 @@ test('目标归属:只有 active 相位归目标路径', () => {
   assert.equal(goalOwnsRecovery(undefined), false)
 })
 
-test('尾态裁定:末行标记、可见回答、空回合、排队、窗口与人的停止', () => {
+test('尾态裁定:末行标记与人的停止不可恢复,其余一律恢复', () => {
   const cfg = CONFIG()
   const completedAt = (tail) => [turnStart(1), ...(tail === undefined ? [] : [assistantAt(2, tail)]), turnEnd(3, { kind: 'completed' })]
   assert.equal(tailVerdict(completedAt('结论\nTASK_DONE'), NOW, cfg), 'skip:已结案')
-  assert.equal(tailVerdict(completedAt('结论\n(TASK_DONE)'), NOW, cfg), 'skip:有可见回答', '装饰标记不算结案')
-  assert.equal(tailVerdict(completedAt('正常交代'), NOW, cfg), 'skip:有可见回答')
-  assert.equal(tailVerdict(completedAt('   '), NOW, cfg), 'resume:silent')
-  assert.equal(tailVerdict(completedAt('   '), NOW, resolveConfig({ resumeSilentTurns: false })), 'skip:无可见输出')
-  assert.equal(tailVerdict(completedAt(undefined), NOW, cfg), 'resume:silent', '末步无 assistant 消息按空回合')
-  const failedAt = (kind, tail) => [turnStart(1), ...(tail ? [assistantAt(2, tail)] : []), turnEnd(3, { kind })]
-  assert.equal(tailVerdict(failedAt('error'), NOW, cfg), 'resume:error')
-  assert.equal(tailVerdict(failedAt('error', '结论\nTASK_DONE'), NOW, cfg), 'skip:已结案', '失败回合末行标记算声明')
-  assert.equal(tailVerdict(failedAt('error', '受阻\nTASK_BLOCKED: 依赖缺失'), NOW, cfg), 'skip:已结案')
-  assert.equal(tailVerdict(failedAt('max-tokens'), NOW, cfg), 'resume:max-tokens')
-  assert.equal(tailVerdict(failedAt('max-tokens', '结论\nTASK_DONE'), NOW, cfg), 'skip:已结案')
-  assert.equal(tailVerdict(failedAt('blocked'), NOW, cfg), 'resume:interrupted')
-  assert.equal(tailVerdict(failedAt('interrupted', '结论\nTASK_DONE'), NOW, cfg), 'resume:interrupted', '被打断的回合不认标记')
-  assert.equal(tailVerdict([turnStart(1), doneLine(2)], NOW, cfg), 'resume:interrupted', '未闭合等同被打断')
-  assert.equal(tailVerdict([turnStart(1), turnEnd(2, { kind: 'aborted', reason: { kind: 'disposed' } })], NOW, cfg), 'resume:interrupted')
+  assert.equal(tailVerdict(completedAt('结论\n(TASK_DONE)'), NOW, cfg), 'resume', '装饰标记不算结案')
+  assert.equal(tailVerdict(completedAt('正常交代'), NOW, cfg), 'resume', '无标记继续')
+  assert.equal(tailVerdict(completedAt('   '), NOW, cfg), 'resume')
+  assert.equal(tailVerdict(completedAt(undefined), NOW, cfg), 'resume', '末步无 assistant 消息也继续')
+  const endedAt = (kind, tail) => [turnStart(1), ...(tail ? [assistantAt(2, tail)] : []), turnEnd(3, { kind })]
+  assert.equal(tailVerdict(endedAt('error'), NOW, cfg), 'resume')
+  assert.equal(tailVerdict(endedAt('error', '结论\nTASK_DONE'), NOW, cfg), 'skip:已结案', '失败回合末行标记算声明')
+  assert.equal(tailVerdict(endedAt('error', '受阻\nTASK_BLOCKED: 依赖缺失'), NOW, cfg), 'skip:已结案')
+  assert.equal(tailVerdict(endedAt('max-tokens'), NOW, cfg), 'resume')
+  assert.equal(tailVerdict(endedAt('max-tokens', '结论\nTASK_DONE'), NOW, cfg), 'skip:已结案')
+  assert.equal(tailVerdict(endedAt('blocked'), NOW, cfg), 'resume')
+  assert.equal(tailVerdict(endedAt('interrupted', '结论\nTASK_DONE'), NOW, cfg), 'skip:已结案', '末行标记统一算结案')
+  assert.equal(tailVerdict([turnStart(1), doneLine(2)], NOW, cfg), 'resume', '未闭合回合按恢复处理')
+  assert.equal(tailVerdict([turnStart(1), turnEnd(2, { kind: 'aborted', reason: { kind: 'disposed' } })], NOW, cfg), 'resume')
   assert.equal(tailVerdict([turnStart(1), turnEnd(2, { kind: 'aborted', reason: { kind: 'user' } })], NOW, cfg), 'skip:用户取消')
   const queueAfter = (end) => [...end, inboxSpliced(4, [queuedMessage(4)])]
   assert.equal(tailVerdict(queueAfter([turnStart(1), turnEnd(2, { kind: 'completed' })]), NOW, cfg), 'skip:等待输入')
@@ -173,25 +156,24 @@ test('尾态裁定:末行标记、可见回答、空回合、排队、窗口与�
   const stale = [turnStart(1), assistantAt(2, '   '), turnEnd(3, { kind: 'completed' })]
   assert.equal(tailVerdict(stale, stale.at(-1).time + cfg.freshMs + 1, cfg), 'skip:超出时间窗口')
   const declared = [turnStart(1), doneLine(2), turnEnd(3, { kind: 'completed' }, { declared: { marker: 'TASK_DONE' } })]
-  assert.equal(tailVerdict(declared, declared.at(-1).time + cfg.freshMs + 1, cfg), 'resume:interrupted', '等收尾边界凭声明豁免窗口并按中断恢复')
+  assert.equal(tailVerdict(declared, declared.at(-1).time + cfg.freshMs + 1, cfg), 'resume', '声明豁免窗口')
 })
 
-test('冷扫目标口径:active 异常按边界原因改判,正常收尾剔除,其余相位原判直通', () => {
+test('冷扫目标口径:active 正常收尾交给目标驱动,其余恢复判定不变', () => {
   const withGoal = (phase, ...tail) => [turnStart(1), goalChange(2, phase), ...tail]
-  assert.equal(coldResumeReason(withGoal('active', turnEnd(3, { kind: 'interrupted' })), 'resume:interrupted', ACTIVE_VIEW, CONFIG()), 'resume:interrupted')
-  assert.equal(coldResumeReason(withGoal('active', turnEnd(3, { kind: 'error' })), 'resume:error', ACTIVE_VIEW, CONFIG()), 'resume:error', '原判带 resume 沿用')
-  assert.equal(coldResumeReason(withGoal('active', doneLine(3), turnEnd(4, { kind: 'error' })), 'skip:已结案', ACTIVE_VIEW, CONFIG()), 'resume:error', 'error 末标被翻案')
-  assert.equal(coldResumeReason(withGoal('active', doneLine(3), turnEnd(4, { kind: 'max-tokens' })), 'skip:已结案', ACTIVE_VIEW, CONFIG()), 'resume:max-tokens')
-  assert.equal(coldResumeReason(withGoal('active', doneLine(3), turnEnd(4, { kind: 'blocked' })), 'skip:已结案', ACTIVE_VIEW, CONFIG()), 'resume:interrupted', 'blocked 拒绝按中断')
-  assert.equal(coldResumeReason(withGoal('active'), 'resume:interrupted', ACTIVE_VIEW, CONFIG()), 'resume:interrupted', '未闭合回合是恢复边界')
-  assert.equal(coldResumeReason(withGoal('active', turnEnd(3, { kind: 'completed' })), 'resume:silent', ACTIVE_VIEW, CONFIG()), undefined, '正常收尾连同队列归 driver')
-  assert.equal(coldResumeReason(withGoal('active', turnEnd(3, { kind: 'aborted', reason: { kind: 'user' } })), 'skip:用户取消', ACTIVE_VIEW, CONFIG()), undefined)
+  assert.equal(coldResumeReason(withGoal('active', turnEnd(3, { kind: 'interrupted' })), 'resume', ACTIVE_VIEW), 'resume')
+  assert.equal(coldResumeReason(withGoal('active', turnEnd(3, { kind: 'error' })), 'resume', ACTIVE_VIEW), 'resume')
+  assert.equal(coldResumeReason(withGoal('active', doneLine(3), turnEnd(4, { kind: 'error' })), 'skip:已结案', ACTIVE_VIEW), undefined, '末行标记结案')
+  assert.equal(coldResumeReason(withGoal('active', doneLine(3), turnEnd(4, { kind: 'blocked' })), 'skip:已结案', ACTIVE_VIEW), undefined, '末行标记结案')
+  assert.equal(coldResumeReason(withGoal('active'), 'resume', ACTIVE_VIEW), 'resume', '未闭合回合恢复')
+  assert.equal(coldResumeReason(withGoal('active', turnEnd(3, { kind: 'completed' })), 'resume', ACTIVE_VIEW), undefined, '正常收尾归 driver')
+  assert.equal(coldResumeReason(withGoal('active', turnEnd(3, { kind: 'aborted', reason: { kind: 'user' } })), 'skip:用户取消', ACTIVE_VIEW), undefined)
   for (const phase of ['paused', 'blocked', 'complete']) {
-    assert.equal(coldResumeReason(withGoal(phase, turnEnd(3, { kind: 'completed' })), 'resume:silent', { id: 'g1', revision: 5, phase }, CONFIG()), 'resume:silent', phase)
-    assert.equal(coldResumeReason(withGoal(phase, turnEnd(3, { kind: 'completed' })), 'skip:已结案', { id: 'g1', revision: 5, phase }, CONFIG()), undefined, `${phase}: 结案不复活`)
+    assert.equal(coldResumeReason(withGoal(phase, turnEnd(3, { kind: 'completed' })), 'resume', { id: 'g1', revision: 5, phase }), 'resume', phase)
+    assert.equal(coldResumeReason(withGoal(phase, turnEnd(3, { kind: 'completed' })), 'skip:已结案', { id: 'g1', revision: 5, phase }), undefined, `${phase}: 结案不复活`)
   }
   const cleared = [turnStart(1), goalChange(2, 'active'), goalClear(3), turnEnd(4, { kind: 'completed' })]
-  assert.equal(coldResumeReason(cleared, 'skip:有可见回答', goalViewOf(cleared), CONFIG()), undefined, 'clear 后按普通规则')
+  assert.equal(coldResumeReason(cleared, 'resume', goalViewOf(cleared)), 'resume', 'clear 后按普通规则')
 })
 
 test('目标视图折叠:末次 change 生效,clear 之后无目标', () => {
@@ -199,18 +181,6 @@ test('目标视图折叠:末次 change 生效,clear 之后无目标', () => {
   assert.equal(goalViewOf([goalChange(1, 'active'), goalClear(2)]), undefined)
   assert.equal(goalViewOf([goalChange(1, 'active')]).id, 'g1')
   assert.equal(goalViewOf([]), undefined)
-})
-
-test('恢复文案:截断与空回合专用模板,其余重启文案', () => {
-  const cfg = CONFIG()
-  assert.match(resumeText(cfg, 'resume:interrupted'), /dsh已重启/)
-  assert.match(resumeText(cfg, 'resume:error'), /dsh已重启/)
-  assert.match(resumeText(cfg, 'resume:max-tokens'), /输出上限截断/)
-  assert.match(resumeText(cfg, 'resume:silent'), /没有可见输出/)
-  assert.equal(resumeText(cfg, 'skip:等待输入'), '[keepWork] 继续,dsh已重启')
-  for (const text of ['resume:error', 'resume:interrupted', 'resume:max-tokens', 'resume:silent'].map((v) => resumeText(cfg, v))) {
-    assert.ok(text.startsWith('[keepWork] '), '恢复文案共用前缀')
-  }
 })
 
 test('冷扫 active:正常收尾静默且零接触', async () => {
@@ -244,18 +214,14 @@ test('冷扫 active:错误回合已有子任务回灌，撤回也不再补发', 
   assert.equal(h.agents.size, 0)
 })
 
-test('冷扫 active:异常边界补发对应文案,目标零改动', async () => {
-  for (const [label, tail, textPattern] of [
-    ['error', [turnEnd(3, { kind: 'error' })], /dsh已重启/],
-    ['max-tokens', [turnEnd(3, { kind: 'max-tokens' })], /输出上限截断/],
-    ['blocked', [turnEnd(3, { kind: 'blocked' })], /dsh已重启/],
-    ['error 带 TASK_DONE', [doneLine(3), turnEnd(4, { kind: 'error' })], /dsh已重启/],
-    ['max-tokens 带 TASK_BLOCKED', [blockedLine(3), turnEnd(4, { kind: 'max-tokens' })], /输出上限截断/],
-    ['blocked 带 TASK_DONE', [doneLine(3), turnEnd(4, { kind: 'blocked' })], /dsh已重启/],
-    ['interrupted', [turnEnd(3, { kind: 'interrupted' })], /dsh已重启/],
-    ['interrupted 带 TASK_DONE', [doneLine(3), turnEnd(4, { kind: 'interrupted' })], /dsh已重启/],
-    ['宿主 disposed', [turnEnd(3, { kind: 'aborted', reason: { kind: 'disposed' } })], /dsh已重启/],
-    ['回合未闭合', [assistantAt(3, '话说到一半')], /dsh已重启/],
+test('冷扫 active:无结案标记一律补同一条文案,目标零改动', async () => {
+  for (const [label, tail] of [
+    ['error', [turnEnd(3, { kind: 'error' })]],
+    ['max-tokens', [turnEnd(3, { kind: 'max-tokens' })]],
+    ['blocked', [turnEnd(3, { kind: 'blocked' })]],
+    ['interrupted', [turnEnd(3, { kind: 'interrupted' })]],
+    ['宿主 disposed', [turnEnd(3, { kind: 'aborted', reason: { kind: 'disposed' } })]],
+    ['回合未闭合', [assistantAt(3, '话说到一半')]],
   ]) {
     const events = [turnStart(1), goalChange(2, 'active'), ...tail]
     const h = stubHost({ records: [{ header: { id: 's1' }, events }], goalsView: ACTIVE_VIEW })
@@ -263,10 +229,26 @@ test('冷扫 active:异常边界补发对应文案,目标零改动', async () =>
     assert.equal(result.resumed, 1, `${label}: 异常回合补发`)
     assert.equal(h.sent.length, 1, label)
     assert.equal(h.sent[0].via, 'followup', label)
-    assert.match(h.sent[0].message.content[0].text, textPattern, label)
+    assert.equal(h.sent[0].message.content[0].text, DEFAULTS.continueText, label)
     assert.equal(h.sent[0].message.source.kind, RESUME_SOURCE, label)
     assert.deepEqual(h.goalWrites, [], `${label}: active 目标零写`)
     assert.ok(h.goalReads.length >= 1, `${label}: live 视图只读复核`)
+  }
+})
+
+test('冷扫 active:末行结案标记一律不可恢复', async () => {
+  for (const [label, tail] of [
+    ['error 带 TASK_DONE', [doneLine(3), turnEnd(4, { kind: 'error' })]],
+    ['max-tokens 带 TASK_BLOCKED', [blockedLine(3), turnEnd(4, { kind: 'max-tokens' })]],
+    ['blocked 带 TASK_DONE', [doneLine(3), turnEnd(4, { kind: 'blocked' })]],
+    ['interrupted 带 TASK_DONE', [doneLine(3), turnEnd(4, { kind: 'interrupted' })]],
+  ]) {
+    const events = [turnStart(1), goalChange(2, 'active'), ...tail]
+    const h = stubHost({ records: [{ header: { id: 's1' }, events }], goalsView: ACTIVE_VIEW })
+    const result = await scan(h)
+    assert.equal(result.resumed, 0, label)
+    assert.equal(h.sent.length, 0, label)
+    assert.deepEqual(h.goalWrites, [], `${label}: active 目标零写`)
   }
 })
 
@@ -297,13 +279,12 @@ test('冷扫 live 优先:物化后只读当前相位复判补发资格', async (
   assert.deepEqual(h2.goalWrites, [], 'live paused 不写目标')
 })
 
-test('冷扫 live 优先:折叠无目标而 live 已挂 active,失败回合末标不拦补发', async () => {
+test('冷扫 live 优先:失败回合末行结案标记不再补发', async () => {
   const events = [turnStart(1), doneLine(2), turnEnd(3, { kind: 'error' })]
   const h = stubHost({ records: [{ header: { id: 's1' }, events }], goalsView: ACTIVE_VIEW })
   await h.ctx.agents.resume({ resumeSessionId: 's1' })
   await scan(h)
-  assert.equal(h.sent.length, 1, 'live active 翻案 skip:已结案')
-  assert.match(h.sent[0].message.content[0].text, /dsh已重启/)
+  assert.equal(h.sent.length, 0, '末行标记算结案')
   assert.deepEqual(h.goalWrites, [])
 })
 
@@ -312,14 +293,14 @@ test('冷扫目标切换:末次 goal/change 决定相位,clear 后按普通规�
   const h1 = stubHost({ records: [{ header: { id: 's1' }, events: switched }] })
   await scan(h1)
   assert.equal(h1.sent.length, 1)
-  assert.match(h1.sent[0].message.content[0].text, /没有可见输出/, '切换到 paused 后按普通空回合补发')
+  assert.equal(h1.sent[0].message.content[0].text, DEFAULTS.continueText, '切换到 paused 后按统一文案补发')
   assert.deepEqual(h1.goalWrites, [])
 
   const cleared = [turnStart(1), goalChange(2, 'active'), goalClear(3), turnEnd(4, { kind: 'completed' })]
   const h2 = stubHost({ records: [{ header: { id: 's1' }, events: cleared }], goalsView: undefined })
   await scan(h2)
   assert.equal(h2.sent.length, 1, 'clear 后无目标按普通规则补发')
-  assert.match(h2.sent[0].message.content[0].text, /没有可见输出/)
+  assert.equal(h2.sent[0].message.content[0].text, DEFAULTS.continueText)
   assert.deepEqual(h2.goalWrites, [])
 })
 
@@ -340,27 +321,27 @@ test('冷扫非 active:按普通规则裁决,所有相位零目标写', async ()
     {
       const { h, result } = await run([turnEnd(3, { kind: 'interrupted' })])
       assert.equal(result.resumed, 1, `${phase}/interrupted`)
-      assert.match(h.sent[0].message.content[0].text, /dsh已重启/, `${phase}/interrupted`)
+      assert.equal(h.sent[0].message.content[0].text, DEFAULTS.continueText, `${phase}/interrupted`)
       assert.deepEqual(h.goalWrites, [], `${phase}/interrupted 目标写`)
     }
     {
       const { h } = await run([turnEnd(3, { kind: 'error' })])
       assert.equal(h.sent.length, 1, `${phase}/error`)
-      assert.match(h.sent[0].message.content[0].text, /dsh已重启/, `${phase}/error`)
+      assert.equal(h.sent[0].message.content[0].text, DEFAULTS.continueText, `${phase}/error`)
       assert.deepEqual(h.goalWrites, [], `${phase}/error 目标写`)
     }
     {
       const { h, result } = await run([assistantAt(3, '   '), turnEnd(4, { kind: 'completed' })])
       assert.equal(result.resumed, 1, `${phase}/空回合`)
-      assert.match(h.sent[0].message.content[0].text, /没有可见输出/, `${phase}/空回合`)
+      assert.equal(h.sent[0].message.content[0].text, DEFAULTS.continueText, `${phase}/空回合`)
       assert.deepEqual(h.goalWrites, [], `${phase}/空回合 目标写`)
     }
-    for (const [label, tail] of [
-      ['可见回答', [assistantAt(3, '正常交代'), turnEnd(4, { kind: 'completed' })]],
-      ['TASK_DONE', [doneLine(3), turnEnd(4, { kind: 'completed' })]],
+    for (const [label, tail, expected] of [
+      ['可见回答', [assistantAt(3, '正常交代'), turnEnd(4, { kind: 'completed' })], 1],
+      ['TASK_DONE', [doneLine(3), turnEnd(4, { kind: 'completed' })], 0],
     ]) {
       const { h } = await run(tail)
-      assert.equal(h.sent.length, 0, `${phase}/${label}`)
+      assert.equal(h.sent.length, expected, `${phase}/${label}`)
       assert.deepEqual(h.goalWrites, [], `${phase}/${label}`)
     }
     {
@@ -374,12 +355,12 @@ test('冷扫非 active:按普通规则裁决,所有相位零目标写', async ()
       assert.equal(h.goalWrites.length, 0, `${phase}/人停 目标写`)
     }
   }
-  const silentOff = stubHost({
+  const silent = stubHost({
     records: [{ header: { id: 's1' }, events: [turnStart(1), assistantAt(2, '   '), turnEnd(3, { kind: 'completed' })] }],
     goalsView: undefined,
   })
-  await scan(silentOff, { overrides: { resumeSilentTurns: false } })
-  assert.equal(silentOff.sent.length, 0, 'resumeSilentTurns 关闭时空回合不补')
+  await scan(silent)
+  assert.equal(silent.sent.length, 1, '空回合始终按未结案恢复')
 })
 
 test('冷扫 paused：目标恢复开关不影响消息投递，投递后不再读写目标', async () => {
@@ -404,11 +385,11 @@ test('冷扫无 goals 服务:事件折叠回退裁决,发送零目标写', async
   await scan(h1)
   assert.equal(h1.sent.length, 0, 'active 折叠视图正常收尾静默')
 
-  const anomaly = [turnStart(1), goalChange(2, 'active'), doneLine(3), turnEnd(4, { kind: 'error' })]
+  const anomaly = [turnStart(1), goalChange(2, 'active'), turnEnd(3, { kind: 'error' })]
   const h2 = stubHost({ records: [{ header: { id: 's1' }, events: anomaly }], noGoalsService: true })
   const result = await scan(h2)
   assert.equal(result.resumed, 1, 'active 折叠异常补发')
-  assert.match(h2.sent[0].message.content[0].text, /dsh已重启/)
+  assert.equal(h2.sent[0].message.content[0].text, DEFAULTS.continueText)
 })
 
 test('跨代接管:队列输入直接跳过,非 active 无队列重放尾态投递', async () => {
@@ -416,7 +397,7 @@ test('跨代接管:队列输入直接跳过,非 active 无队列重放尾态投�
   const h1 = stubHost({ records: [{ header: { id: 's1' }, events: occupied }], noGoalsService: true })
   const pending1 = (await h1.ctx.agents.resume({ resumeSessionId: 's1' })).agent
   const takeovers1 = new Map([['s1', {
-    sessionId: 's1', agent: pending1, verdict: 'resume:interrupted', at: 50,
+    sessionId: 's1', agent: pending1, verdict: 'resume', at: 50,
   }]])
   assert.equal((await scan(h1, { pendingTakeovers: takeovers1 })).scanned, 0)
   assert.equal(h1.sent.length, 0)
@@ -427,14 +408,14 @@ test('跨代接管:队列输入直接跳过,非 active 无队列重放尾态投�
   const h2 = stubHost({ records: [{ header: { id: 's1' }, events: pausedInterrupted }], goalsView: PAUSED_VIEW })
   const pending2 = (await h2.ctx.agents.resume({ resumeSessionId: 's1' })).agent
   const takeovers2 = new Map([['s1', {
-    sessionId: 's1', agent: pending2, verdict: 'resume:goal:handoff', at: 50,
+    sessionId: 's1', agent: pending2, verdict: 'resume', at: 50,
   }]])
   const result2 = await scan(h2, { pendingTakeovers: takeovers2 })
   assert.equal(result2.resumed, 1, '非 active 按重放尾态投递')
   assert.equal(takeovers2.size, 0)
   assert.equal(h2.sent.length, 1)
   assert.equal(h2.sent[0].via, 'followup')
-  assert.match(h2.sent[0].message.content[0].text, /dsh已重启/, '重放尾态取代陈旧 goal 裁决')
+  assert.equal(h2.sent[0].message.content[0].text, DEFAULTS.continueText, '重放尾态取代陈旧 goal 裁决')
   assert.deepEqual(h2.goalWrites, [], '接管只补发消息')
 })
 
@@ -465,7 +446,7 @@ test('跨代接管:发送抛错保留条目重试,本轮不再投第二次', asy
 })
 
 test('冷扫 live 目标读取抛错：回退到事件折叠的 active 判定，只补发一次', async () => {
-  const events = [turnStart(1), goalChange(2, 'active'), doneLine(3), turnEnd(4, { kind: 'error' })]
+  const events = [turnStart(1), goalChange(2, 'active'), turnEnd(3, { kind: 'error' })]
   const h = stubHost({
     records: [{ header: { id: 's1' }, events }],
     goalReadFault: new Error('目标读取失败'),

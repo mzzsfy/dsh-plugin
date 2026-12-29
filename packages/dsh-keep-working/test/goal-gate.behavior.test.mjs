@@ -40,7 +40,7 @@ function harness(maxGoalFailures) {
   }
   const engine = createEngine({
     ctx,
-    config: resolveConfig({ maxGoalFailures, graceMs: 0, cooldownMs: 0 }),
+    config: resolveConfig({ maxGoalFailures }),
     timers: {
       setTimeout(fn) { pending.add(fn); return fn },
       clearTimeout(fn) { pending.delete(fn) },

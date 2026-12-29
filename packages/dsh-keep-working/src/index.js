@@ -9,7 +9,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 import { DEFAULTS, resolveConfig } from './config.mjs'
-import { createEngine, ERROR_DELAYS_MS } from './engine.mjs'
+import { createEngine } from './engine.mjs'
 import { probeConnectivity } from './offline.mjs'
 import { recoveryJournal } from './recovery-journal.mjs'
 import { attachReminder } from './reminder.mjs'
@@ -421,7 +421,7 @@ export async function apply(ctx, config) {
           path: '/api/keep-working/config',
           handler: withRouteGate(ctx, async (req, res) => {
             if (req.method === 'GET') {
-              sendJson(res, 200, { ok: true, value: currentConfig(), defaults: panelDefaults(), retryDelaysMs: ERROR_DELAYS_MS })
+              sendJson(res, 200, { ok: true, value: currentConfig(), defaults: panelDefaults() })
               return
             }
             if (req.method !== 'POST') {

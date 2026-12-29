@@ -134,7 +134,7 @@ test('关闭目标只提交合并键，保存回包仍按两项投影表单和�
 test('只提交 defaults 允许的修改，不回写其他配置', async (t) => {
   const panel = await openPanel(t, { defaults: { paused: false } })
   panel.change('启用自动继续', false)
-  panel.change('恢复空回合', false)
+  panel.change('运行中注入提示词', true)
   await panel.save()
   assert.deepEqual(panel.posts, [{ paused: true }])
 })
@@ -145,7 +145,7 @@ test('恢复默认先填表，手动保存全量面板字段，此后恢复差�
   assert.equal(panel.input(GOAL_LABEL).checked, true)
   assert.deepEqual(panel.posts, [])
   await panel.save()
-  assert.equal(Object.keys(panel.posts[0]).length, 19)
+  assert.equal(Object.keys(panel.posts[0]).length, 10)
   assert.equal(Object.hasOwn(panel.posts[0], 'resumeGoals'), false)
   assert.deepEqual(panel.posts, [PANEL_DEFAULTS])
   await panel.save()
@@ -172,9 +172,9 @@ test('恢复默认后编辑并保存失败，保留全量提示和草稿，重�
   const reset = { ...PANEL_DEFAULTS, scanLimit: 12 }
   assert.deepEqual(panel.posts, [reset, reset])
   assert.doesNotMatch(text(), fullReset)
-  panel.change('恢复空回合', false)
+  panel.change('运行中注入提示词', true)
   await panel.save()
-  assert.deepEqual(panel.posts[2], { resumeSilentTurns: false })
+  assert.deepEqual(panel.posts[2], { closureReminder: true })
 })
 
 test('保存只提交修改字段并阻止重复请求', async (t) => {
@@ -201,8 +201,8 @@ test('保存只提交修改字段并阻止重复请求', async (t) => {
 })
 
 test('恢复默认时提交打开面板以来未变化的默认项', async (t) => {
-  const defaults = { paused: false, graceMs: 3000 }
-  const panel = await openPanel(t, { value: { ...CONFIG, graceMs: 9000 }, defaults })
+  const defaults = { paused: false, maxGoalFailures: 6 }
+  const panel = await openPanel(t, { value: { ...CONFIG, maxGoalFailures: 9 }, defaults })
   button(panel.render(), '恢复默认').onClick()
   await panel.save()
   assert.deepEqual(panel.posts, [defaults])
@@ -233,9 +233,9 @@ test('读取 HTTP 错误后显示重试而非一直加载', async (t) => {
   assert.equal(typeof button(panel.render(), '重试')?.onClick, 'function')
 })
 
-test('等待时间保留亚秒值并可清空重输零', () => {
-  const panel = createPanel({ ...CONFIG, graceMs: 500 })
-  const input = () => walk(panel.render()).inputs.find((props) => props['aria-label'] === '等待时间')
+test('发现时间窗保留小数分钟并可清空重输零', () => {
+  const panel = createPanel({ ...CONFIG, freshMs: 30_000 })
+  const input = () => walk(panel.render()).inputs.find((props) => props['aria-label'] === '发现时间窗')
   assert.equal(Number(input().value), 0.5)
   input().onChange({ target: { value: '' } })
   assert.equal(input().value, '')
@@ -243,44 +243,36 @@ test('等待时间保留亚秒值并可清空重输零', () => {
   assert.equal(Number(input().value), 0)
 })
 
-test('发现时间窗按分钟、其余时长按秒编辑，支持小数和零', async (t) => {
+test('发现时间窗按分钟编辑，支持小数和零', async (t) => {
   const panel = await openPanel(t, { value: { ...CONFIG, freshMs: 90_000 } })
   assert.equal(panel.input('发现时间窗')?.value, 1.5)
   panel.change('发现时间窗', '2.25')
-  panel.change('等待时间', '0')
-  panel.change('连续补发后的冷却', '0.1255')
   panel.change('扫描成功上限', '11')
   await panel.save()
-  assert.deepEqual(panel.posts, [{ freshMs: 135_000, graceMs: 0, cooldownMs: 125.5, scanLimit: 11 }])
+  assert.deepEqual(panel.posts, [{ freshMs: 135_000, scanLimit: 11 }])
 })
 
-test('秒与分钟不能整除时，未动或改回显示值不回写时长', async (t) => {
-  const value = { ...CONFIG, graceMs: 1001, cooldownMs: 1001.25, freshMs: 59_999.75 }
+test('分钟不能整除时，未动时间窗不回写时长', async (t) => {
+  const value = { ...CONFIG, freshMs: 59_999.75 }
   const panel = await openPanel(t, { value })
-  panel.change('等待时间', '1.001')
-  panel.change('快速补发次数', '7')
+  panel.change('扫描成功上限', '12')
   await panel.save()
-  assert.deepEqual(panel.posts, [{ maxConsecutive: 7 }])
+  assert.deepEqual(panel.posts, [{ scanLimit: 12 }])
 })
 
 test('时长上界和正安全整数上界可保存', async (t) => {
   const panel = await openPanel(t)
-  panel.change('等待时间', '300')
-  panel.change('连续补发后的冷却', '3600')
   panel.change('发现时间窗', '10080')
   panel.change('扫描成功上限', String(Number.MAX_SAFE_INTEGER))
   await panel.save()
   assert.deepEqual(panel.posts, [{
-    graceMs: 300_000, cooldownMs: 3_600_000, freshMs: 604_800_000, scanLimit: Number.MAX_SAFE_INTEGER,
+    freshMs: 604_800_000, scanLimit: Number.MAX_SAFE_INTEGER,
   }])
 })
 
 for (const [label, invalid, reason] of [
-  ['等待时间', ['', '300.001', '-0.1'], /300.*秒/],
-  ['连续补发后的冷却', [' ', '3600.01', 'Infinity'], /3600.*秒/],
   ['发现时间窗', ['-1', '10080.01', 'abc'], /10080.*分钟/],
   ['扫描成功上限', ['0', '1.5', '9007199254740992'], /请填写正整数/],
-  ['快速补发次数', ['-1', '1.5', '9007199254740992'], /请填写正整数/],
   ['最大自动恢复次数', ['0', '1.5', '9007199254740992'], /请填写正整数/],
 ]) {
   test(`${label}非法时指出字段和范围，阻止整个提交，改正后可保存`, async (t) => {
@@ -312,7 +304,7 @@ test('常用开关置顶，另三组默认折叠且原生标题下所有字段�
     return [...inputs, ...textareas].map((props) => props['aria-label'])
   }
   assert.deepEqual(controls(panel.children.slice(0, panel.children.indexOf(groups[0]))), [
-    '启用自动继续', GOAL_LABEL, '恢复空回合', '强制结案标记', '运行中注入提示词', '断网时暂停',
+    '启用自动继续', GOAL_LABEL, '运行中注入提示词', '断网时暂停',
   ])
   const labels = groups.map((group) => {
     assert.ok(!group.props.open)
@@ -321,29 +313,26 @@ test('常用开关置顶，另三组默认折叠且原生标题下所有字段�
     return [walk(summary).texts.join(''), controls(group)]
   })
   assert.deepEqual(labels, [
-    ['重试节奏', ['等待时间', '连续补发后的冷却', '快速补发次数', '最大自动恢复次数']],
+    ['重试节奏', ['最大自动恢复次数']],
     ['启动扫描', ['重启后接着跑', '扫描成功上限', '发现时间窗']],
-    ['补发文案', ['出错后', '中断后', 'dsh 重启后', '空回合', '输出截断', '未结案提醒']],
+    ['补发文案', ['继续消息', '未结案提醒']],
   ])
   assert.ok(walk(groups[1]).texts.includes('分钟'))
-  assert.ok(walk(groups[2]).texts.includes('有消息排队时不补发。两条队列都为空时，才按原因使用以下文案。'))
+  assert.ok(walk(groups[2]).texts.includes('有消息排队时不补发。两条队列都为空时，才补发以下继续消息。'))
 })
 
 test('布尔项为开关形态', () => {
   const Panel = loadPanel()
   const tree = walk(Panel())
-  assert.equal(tree.switches, 7)
+  assert.equal(tree.switches, 5)
   assert.equal(tree.inputs.filter((props) => props.type === 'checkbox').length, tree.switches)
 })
 
-test('结案强制开关可见', () => {
-  const Panel = loadPanel({ ...CONFIG, enforceClosure: undefined })
-  const tree = walk(Panel())
-  assert.ok(tree.texts.includes('强制结案标记'), '缺少结案强制开关')
-  const checkbox = tree.inputs.find((props) => props['aria-label'] === '强制结案标记')
-  assert.equal(checkbox?.checked, true, 'CONFIG 未显式关闭时默认展示为开启')
-  const off = walk(loadPanel({ ...CONFIG, enforceClosure: false })())
-  assert.equal(off.inputs.find((props) => props['aria-label'] === '强制结案标记')?.checked, false, '关闭后必须显示为关')
+test('异常分类开关已从面板移除', () => {
+  const tree = walk(loadPanel()())
+  for (const label of ['强制结案标记', '恢复空回合', '等待时间', '连续补发后的冷却', '快速补发次数']) {
+    assert.equal(tree.inputs.some((props) => props['aria-label'] === label), false, `${label} 不应出现在面板`)
+  }
 })
 
 test('运行中注入提示词开关默认关闭', () => {
@@ -355,47 +344,38 @@ test('运行中注入提示词开关默认关闭', () => {
   assert.equal(on.inputs.find((props) => props['aria-label'] === '运行中注入提示词')?.checked, true, '开启后必须显示为开')
 })
 
-test('重试节奏区分普通补发与报错等待，恢复次数不含首次请求且按原值保存', async (t) => {
+test('重试节奏只留最大恢复次数，说明文案统一', async (t) => {
   const panel = await openPanel(t, {
     value: { ...CONFIG, maxGoalFailures: 3 }, defaults: { ...PANEL_DEFAULTS, maxGoalFailures: 6 },
-    retryDelaysMs: [2000, 7000, 27500],
   })
   const text = walk(walk(panel.render()).groups[0]).texts.join(' ')
-  assert.match(text, /报错.*2、7、27\.5.*不受.*冷却.*不继续/)
+  assert.match(text, /未结案的回合统一补一条继续消息/)
+  assert.match(text, /等待逐次加长/)
   assert.match(text, /默认.*6 次/)
-  assert.doesNotMatch(text, /1、4、16、64|180 秒|默认.*4 次/)
-  assert.match(text, /未结案.*中断/)
-  assert.doesNotMatch(text, /首次报错后的等待时间/)
+  assert.doesNotMatch(text, /冷却|快速补发/)
   assert.match(text, /首次请求不计/)
   assert.equal(panel.input('最大自动恢复次数').value, 3)
-  panel.change('连续补发后的冷却', '7')
-  await panel.save()
-  assert.deepEqual(panel.posts, [{ cooldownMs: 7000 }])
   panel.change('最大自动恢复次数', '1')
   await panel.save()
   assert.deepEqual(panel.posts.at(-1), { maxGoalFailures: 1 })
   button(panel.render(), '恢复默认').onClick()
   assert.equal(panel.input('最大自动恢复次数').value, 6)
-  assert.equal(panel.input('等待时间').value, 3)
-  assert.equal(panel.input('连续补发后的冷却').value, 20)
 })
 
-test('数值项按秒换算展示', () => {
+test('数值项按各自单位换算展示', () => {
   const Panel = loadPanel()
   const tree = walk(Panel())
   const numbers = tree.inputs.filter((props) => props.type === 'number')
   const values = numbers.map((props) => props.value)
-  assert.ok(values.includes(CONFIG.graceMs / 1000), '等待时间应按秒显示')
-  assert.ok(values.includes(CONFIG.cooldownMs / 1000), '冷却时间应按秒显示')
-  assert.ok(values.includes(CONFIG.maxConsecutive), '最大次数应原样显示')
   assert.ok(values.includes(CONFIG.maxGoalFailures), '最大自动恢复次数应原样显示')
+  assert.ok(values.includes(CONFIG.freshMs / (60 * 1000)), '发现时间窗应按分钟显示')
 })
 
 test('文案项全部渲染', () => {
   const Panel = loadPanel()
   const tree = walk(Panel())
   const texts = tree.textareas
-  assert.equal(texts.length, 6)
+  assert.equal(texts.length, 2)
   assert.ok(texts.some((props) => props.value === CONFIG.closureText))
-  assert.ok(texts.some((props) => props.value === CONFIG.restartText), '重启恢复文案必须是独立一项')
+  assert.ok(texts.some((props) => props.value === CONFIG.continueText), '继续消息必须是独立一项')
 })

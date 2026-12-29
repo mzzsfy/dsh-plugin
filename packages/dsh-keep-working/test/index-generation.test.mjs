@@ -63,7 +63,7 @@ function createHarness(hooks = {}, shared = {}) {
   const sections = new Map()
   const routes = new Map()
   const agents = shared.agents ?? new Map()
-  let volatileGraceMs = 1_000
+  let volatileOfflineCheckMs = 15_000
   const followups = shared.followups ?? []
   const state = shared.state ?? { observeCalls: 0, resumeCalls: 0, listCalls: 0, statCalls: 0 }
 
@@ -167,10 +167,10 @@ function createHarness(hooks = {}, shared = {}) {
     async start(config = {}, startPlugin = apply) {
       ctx.fiber.state = FIBER_ACTIVE
       ctx.fiber.uid ??= FIBER_UID
-      await startPlugin(ctx, { scanOnBoot: true, freshMs: 120_000, graceMs: { get: () => volatileGraceMs }, ...config })
+      await startPlugin(ctx, { scanOnBoot: true, freshMs: 120_000, offlineCheckMs: { get: () => volatileOfflineCheckMs }, ...config })
     },
     changeGrace() {
-      volatileGraceMs += 1
+      volatileOfflineCheckMs += 1
       listeners.get('loader/volatile-update')()
     },
     restart() {
@@ -351,7 +351,7 @@ test('插件启动时向宿主注册完整的结案提示', async () => {
 })
 
 test('设置重建启动扫描时，已排实时恢复仍投递且后续回合使用新设置', async () => {
-  let value = { continueTextInterrupted: '旧设置', graceMs: 10, cooldownMs: 0 }
+  let value = { continueText: '旧设置' }
   const harness = createHarness({ settings: { describe: () => [{ ns: 'keep-working', value }] } })
   const session = { id: 's1', header: { id: 's1' } }
   const turnEnd = (turn) => ({ type: 'turn/end', data: { turn, reason: { kind: 'interrupted' } } })
@@ -361,11 +361,11 @@ test('设置重建启动扫描时，已排实时恢复仍投递且后续回合�
     await harness.listeners.get('session/event')(session, turnEnd(1))
     assert.equal(harness.clock.timers.size, 1, '第一轮已经安排实时恢复')
 
-    value = { ...value, continueTextInterrupted: '新设置' }
+    value = { ...value, continueText: '新设置' }
     harness.listeners.get('loader/volatile-update')()
     await Promise.resolve()
     assert.equal(harness.clock.timers.size, 1, '设置更新不得丢掉已排恢复')
-    assert.equal(await harness.clock.runNext(), 10)
+    assert.equal(await harness.clock.runNext(), 1_000, '首次恢复等待首个间隔')
 
     await harness.listeners.get('session/event')(session, turnEnd(2))
     await harness.clock.runNext()
@@ -377,7 +377,7 @@ test('未结案的实时补发在插件代码重新加载后仍发送一次', as
   const end = { seq: 3, type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: { code: 'CUSTOM_UNHANDLED', message: 'reload fixture' } } } }
   const harness = createHarness({ observe: () => ({ ...observation(), events: [...events, end] }) })
   const session = { id: 's1', header: { id: 's1' }, seq: 4 }
-  const config = { scanOnBoot: false, pauseWhenOffline: false, graceMs: 10, cooldownMs: 0, continueText: '[keepWork] 继续' }
+  const config = { scanOnBoot: false, pauseWhenOffline: false, continueText: '[keepWork] 继续' }
   await withGlobals(harness, async () => {
     harness.agents.set(session.id, { session, status: 'idle', inbox: { nextTurn: [], nextStep: [] }, followup: (message) => harness.followups.push(message) })
     await harness.start(config)
@@ -397,7 +397,7 @@ test('重叠热更先接管未确认回执，不发送第二条补发', async ()
   const hooks = { observe: () => ({ header: session.header, events: [...history] }) }
   const oldGen = createHarness(hooks)
   const newGen = createHarness(hooks, oldGen)
-  const config = { scanOnBoot: false, pauseWhenOffline: false, graceMs: 10, cooldownMs: 0 }
+  const config = { scanOnBoot: false, pauseWhenOffline: false }
   await withGlobals(oldGen, async () => {
     oldGen.agents.set(session.id, { session, status: 'idle', inbox: { nextTurn: [], nextStep: [] }, followup(message) {
       oldGen.followups.push(message)
@@ -517,7 +517,7 @@ test('普通设置更新不会重开已经收工的冷启动扫描', async () =>
     await harness.clock.runNext()
     assert.equal(harness.clock.timers.size, 0, '权威空目录已经扫完')
 
-    value = { graceMs: 15_000 }
+    value = { continueText: '普通更新' }
     harness.listeners.get('loader/volatile-update')()
     await Promise.resolve()
     assert.equal(harness.clock.timers.size, 0, '普通设置更新不得重开已经结束的扫描')
@@ -541,7 +541,7 @@ for (const initial of [{ scanOnBoot: false }, { paused: true }]) {
   })
 }
 
-test('冷启动扫描给已安排宽限期的实时恢复让路', async () => {
+test('冷启动扫描与已安排的实时恢复各按自己的等待到点', async () => {
   const session = { id: 's1', header: { id: 's1' } }
   const harness = createHarness()
   await withGlobals(harness, async () => {
@@ -550,13 +550,13 @@ test('冷启动扫描给已安排宽限期的实时恢复让路', async () => {
       inbox: { nextTurn: [], nextStep: [] },
       followup: (message) => harness.followups.push(message),
     })
-    await harness.start({ graceMs: 15_000, pauseWhenOffline: false, continueTextInterrupted: '依实时宽限期恢复' })
+    await harness.start({ pauseWhenOffline: false, continueText: '依实时等待恢复' })
     await harness.listeners.get('session/event')(session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'interrupted' } } })
 
-    assert.equal(await harness.clock.runNext(), 5_000, '冷扫描先于实时宽限期到点')
-    assert.equal(harness.followups.length, 0, '冷扫描不能提前投递')
-    assert.equal(await harness.clock.runNext(), 15_000)
-    assert.deepEqual(harness.followups.map((message) => message.content[0].text), ['依实时宽限期恢复'])
+    assert.equal(await harness.clock.runNext(), 5_000, '冷启动扫描先运行')
+    assert.equal(harness.followups.length, 0, '冷扫不能提前投递')
+    assert.equal(await harness.clock.runNext(), 1_000, '实时恢复按首档等待到点')
+    assert.deepEqual(harness.followups.map((message) => message.content[0].text), ['依实时等待恢复'])
   })
 })
 
@@ -1053,7 +1053,7 @@ test('已发现的冷扫补发越过 freshMs 仍按低频恢复，不重扫目�
     const delays = []
     // 上限防止旧实现的 0ms 自旋把测试挂死: 超过预期序列即由下面的断言报错
     while (harness.clock.timers.size > 0 && delays.length < 12) delays.push(await harness.clock.runNext())
-    assert.ok(delays.includes(300_000), '快重试耗尽后进入低频')
+    assert.ok(delays.includes(30_000), '观察重试耗尽后按末档等待')
     assert.ok(delays.reduce((total, ms) => total + ms, 0) > 120_000)
     assert.equal(harness.followups.length, 1, '不能受 freshMs 截断')
     assert.equal(harness.state.listCalls, 2, '只重查已知会话，不持续扫描全量')

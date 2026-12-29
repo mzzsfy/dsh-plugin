@@ -195,7 +195,7 @@ test('提醒生命周期：卸载逐个解绑，同会话新代理不复用旧�
     get: name => name === 'tokenMeter' ? { measure: () => ({ totalTokens }) } : undefined,
   }
   const stop = attachReminder({ ctx, createUserMessage: m => m, readConfig: () => ({
-    closureReminder: true, enforceClosure: true, closureReminderTokens: THRESHOLD,
+    closureReminder: true, closureReminderTokens: THRESHOLD,
     closureReminderFloorTokens: FLOOR, closureReminderToolCalls: 1,
   }) })
   assert.ok(old.local.has('agent/pre-step'), '重载后已存活的代理也要重挂')
@@ -251,7 +251,6 @@ function makeHarness({ config = {}, header = { id: 'session-1' }, tokens = [0] }
     closureReminderFloorTokens: FLOOR,
     closureReminderToolCalls: TOOL_CALLS,
     closureText: '[keepWork] 请按要求结案',
-    enforceClosure: true,
     paused: false,
     ...config,
   }
@@ -428,7 +427,7 @@ test('接线:合并后的决定保留其他字段且不修改原数组', async (
   assert.equal(got.messages.at(-1).source.kind, 'keep-working:reminder')
 })
 
-test('接线:阈值、开关与子会话三类拦截', async () => {
+test('接线:阈值、开关与子会话拦截', async () => {
   const sub = makeHarness({ header: { id: 's', origin: 'subagent' } })
   const keep = { role: 'user', id: 'keep', content: [{ type: 'text', text: '上下文' }], source: { kind: 'system-prompt' } }
   const tickKeep = (h) => h.tick(999_999, { messages: [keep], decided: { kind: 'enter', messages: [keep] } })
@@ -440,11 +439,6 @@ test('接线:阈值、开关与子会话三类拦截', async () => {
   await derived.tick(0)
   derived.callTools(TOOL_CALLS)
   assert.equal((await tickKeep(derived)).messages.length, 1, '旧记录按 parentSession + delegationDepth 判子会话')
-
-  const off = makeHarness({ config: { enforceClosure: false } })
-  await off.tick(0)
-  off.callTools(TOOL_CALLS)
-  assert.equal((await tickKeep(off)).messages.length, 1, '关闭结案强制不注入')
 
   const paused = makeHarness({ config: { paused: true } })
   await paused.tick(0)
@@ -465,7 +459,7 @@ test('接线:阈值、开关与子会话三类拦截', async () => {
 // 面板写入落到 cordis 配置行的 volatile 覆盖层,运行中的 agent 仍挂着上一次 apply
 // 注册的 pre-step;读数必须每步现取,不能由注册时刻的闭包固定。
 test('接线:开关在装配之后再关闭,同一批 agent 立即停止注入', async () => {
-  const STATIC = { enforceClosure: true, closureReminder: true, closureReminderTokens: THRESHOLD, closureText: '收紧' }
+  const STATIC = { closureReminder: true, closureReminderTokens: THRESHOLD, closureText: '收紧' }
   // 面板覆盖层:装配时开关是开的,之后同一批 agent 上把它关掉
   let overrides = { closureReminderFloorTokens: 0, closureReminderToolCalls: 0 }
   const created = []

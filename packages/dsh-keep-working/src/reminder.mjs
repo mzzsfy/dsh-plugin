@@ -105,7 +105,7 @@ export function attachReminder({ ctx, createUserMessage, readConfig, readOverrid
           // 真人优先，停轮通知所在步骤也不叠加提醒。
           if (decision.messages.some(({ source }) => source?.kind === 'user' || source?.kind === REMINDER_SOURCE)) return decision
           const config = currentConfig()
-          if (config.enforceClosure !== true || config.paused === true) return decision
+          if (config.paused === true) return decision
           // 运行中注入默认关闭:每个观测点先看这道闸门
           if (config.closureReminder !== true) return decision
           const threshold = config.closureReminderTokens

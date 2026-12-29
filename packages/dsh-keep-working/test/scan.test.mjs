@@ -509,7 +509,7 @@ test('没闭合即使已输出 TASK_DONE:仍恢复中断', async () => {
   })
   assert.equal(result.resumed, 1)
   assert.equal(h.sent.length, 1)
-  assert.equal(h.sent[0].message.content[0].text, DEFAULTS.restartText, '重启恢复用独立文案')
+  assert.equal(h.sent[0].message.content[0].text, DEFAULTS.continueText, '重启恢复用统一文案')
 })
 
 test('未闭合即使已有 present:仍恢复中断', async () => {
@@ -524,10 +524,10 @@ test('未闭合即使已有 present:仍恢复中断', async () => {
   })
   assert.equal(result.resumed, 1)
   assert.equal(h.sent.length, 1)
-  assert.equal(h.sent[0].message.content[0].text, DEFAULTS.restartText, '重启恢复用独立文案')
+  assert.equal(h.sent[0].message.content[0].text, DEFAULTS.continueText, '重启恢复用统一文案')
 })
 
-test('interrupted 即使已输出 TASK_DONE:仍恢复中断', async () => {
+test('interrupted 且末行已写 TASK_DONE:按结案处理不恢复', async () => {
   const tail = [
     turnStart(1, TURN),
     userMessage(2),
@@ -542,12 +542,11 @@ test('interrupted 即使已输出 TASK_DONE:仍恢复中断', async () => {
     now: () => NOW,
     scanDirectory: () => undefined,
   })
-  assert.equal(result.resumed, 1)
-  assert.equal(h.sent.length, 1)
-  assert.equal(h.sent[0].message.content[0].text, DEFAULTS.restartText, '重启恢复用独立文案')
+  assert.equal(result.resumed, 0)
+  assert.equal(h.sent.length, 0)
 })
 
-test('宿主重启取消即使已输出 TASK_DONE:仍恢复中断', async () => {
+test('宿主重启取消且末行已结案:不恢复', async () => {
   const tail = [
     turnStart(1, TURN),
     userMessage(2),
@@ -562,11 +561,11 @@ test('宿主重启取消即使已输出 TASK_DONE:仍恢复中断', async () => 
     now: () => NOW,
     scanDirectory: () => undefined,
   })
-  assert.equal(result.resumed, 1)
-  assert.equal(h.sent.length, 1)
+  assert.equal(result.resumed, 0)
+  assert.equal(h.sent.length, 0)
 })
 
-test('账号态失效取消即使已输出 TASK_DONE:仍恢复中断', async () => {
+test('账号态失效取消且末行已结案:不恢复', async () => {
   const tail = [
     turnStart(1, TURN),
     userMessage(2),
@@ -581,12 +580,11 @@ test('账号态失效取消即使已输出 TASK_DONE:仍恢复中断', async () 
     now: () => NOW,
     scanDirectory: () => undefined,
   })
-  assert.equal(result.resumed, 1)
-  assert.equal(h.sent.length, 1)
-  assert.equal(h.sent[0].message.content[0].text, DEFAULTS.restartText)
+  assert.equal(result.resumed, 0)
+  assert.equal(h.sent.length, 0)
 })
 
-test('重启恢复文案可单独配置,且不吞掉截断 / 空回合的专项文案', async () => {
+test('重启恢复与实时恢复共用同一文案', async () => {
   const interrupted = [
     turnStart(1, TURN),
     userMessage(2),
@@ -599,7 +597,7 @@ test('重启恢复文案可单独配置,且不吞掉截断 / 空回合的专项�
     assistant(3, TURN, '话说到一半'),
     turnEnd(4, TURN, { kind: 'max-tokens' }),
   ]
-  const custom = resolveConfig({}, { restartText: '[keepWork] 继续,dsh 刚重启' })
+  const custom = resolveConfig({}, { continueText: '[keepWork] 继续,自定义' })
 
   const interruptedRun = createHarness({ records: [record('s1', interrupted)] })
   await scanStoredSessions({
@@ -609,7 +607,7 @@ test('重启恢复文案可单独配置,且不吞掉截断 / 空回合的专项�
     now: () => NOW,
     scanDirectory: () => undefined,
   })
-  assert.equal(interruptedRun.sent[0].message.content[0].text, '[keepWork] 继续,dsh 刚重启')
+  assert.equal(interruptedRun.sent[0].message.content[0].text, '[keepWork] 继续,自定义')
 
   const truncatedRun = createHarness({ records: [record('s1', truncated)] })
   await scanStoredSessions({
@@ -619,7 +617,7 @@ test('重启恢复文案可单独配置,且不吞掉截断 / 空回合的专项�
     now: () => NOW,
     scanDirectory: () => undefined,
   })
-  assert.equal(truncatedRun.sent[0].message.content[0].text, DEFAULTS.continueTextMaxTokens)
+  assert.equal(truncatedRun.sent[0].message.content[0].text, '[keepWork] 继续,自定义')
 })
 
 test('冷启动错误回合:请求结构与上游错误都重试', async () => {
@@ -652,7 +650,7 @@ test('冷启动错误回合:请求结构与上游错误都重试', async () => {
   assert.equal(upstream.h.sent.length, 1)
 })
 
-test('正常结束且已 present 的会话不恢复', async () => {
+test('正常结束且已 present 但无结案标记的会话仍恢复', async () => {
   const tail = [
     turnStart(1, TURN),
     userMessage(2),
@@ -668,8 +666,8 @@ test('正常结束且已 present 的会话不恢复', async () => {
     now: () => NOW,
     scanDirectory: () => undefined,
   })
-  assert.equal(result.resumed, 0)
-  assert.equal(h.sent.length, 0)
+  assert.equal(result.resumed, 1)
+  assert.equal(h.sent.length, 1)
 })
 
 test('失败回合即使已 present:不结案,仍恢复', async () => {
@@ -786,10 +784,10 @@ test('写入且无可见回答的正常结束会话仍按空回合恢复', async
   })
   assert.equal(result.resumed, 1)
   assert.equal(h.sent.length, 1)
-  assert.match(h.sent[0].message.content[0].text, /没有可见输出/)
+  assert.equal(h.sent[0].message.content[0].text, DEFAULTS.continueText)
 })
 
-test('写入但有可见回答的会话重启不恢复', async () => {
+test('写入但有可见回答且无标记的会话重启仍恢复', async () => {
   const tail = [
     turnStart(1, TURN),
     userMessage(2),
@@ -811,8 +809,8 @@ test('写入但有可见回答的会话重启不恢复', async () => {
     now: () => NOW,
     scanDirectory: () => undefined,
   })
-  assert.equal(result.resumed, 0)
-  assert.equal(h.sent.length, 0)
+  assert.equal(result.resumed, 1)
+  assert.equal(h.sent.length, 1)
 })
 
 test('末步只剩思考的会话重启仍恢复:写入过也按空回合', async () => {
@@ -839,7 +837,7 @@ test('末步只剩思考的会话重启仍恢复:写入过也按空回合', asyn
     scanDirectory: () => undefined,
   })
   assert.equal(result.resumed, 1)
-  assert.match(textOf(h.sent[0]), /没有可见输出/)
+  assert.equal(textOf(h.sent[0]), DEFAULTS.continueText)
 })
 
 test('末步只剩思考的会话重启仍恢复:没写文件按空回合', async () => {
@@ -859,10 +857,10 @@ test('末步只剩思考的会话重启仍恢复:没写文件按空回合', asyn
     scanDirectory: () => undefined,
   })
   assert.equal(result.resumed, 1)
-  assert.match(textOf(h.sent[0]), /没有可见输出/)
+  assert.equal(textOf(h.sent[0]), DEFAULTS.continueText)
 })
 
-test('有可见回答的正常结束会话不恢复', async () => {
+test('有可见回答但无结案标记的正常结束会话仍恢复', async () => {
   const h = createHarness({ records: [record('s1', openTail)] })
   const result = await scanStoredSessions({
     ctx: h.ctx,
@@ -871,8 +869,8 @@ test('有可见回答的正常结束会话不恢复', async () => {
     now: () => NOW,
     scanDirectory: () => undefined,
   })
-  assert.equal(result.resumed, 0)
-  assert.equal(h.sent.length, 0)
+  assert.equal(result.resumed, 1)
+  assert.equal(h.sent.length, 1)
 })
 
 // 对齐宿主 runMaintenance：维护中只记唤醒，退出后才按原位领取整批步骤输入和一条回合输入。
@@ -1351,7 +1349,7 @@ for (const kind of ['keep-working:wake', 'keep-working:resume', 'subagent-settle
         turnEnd(9, TURN + 1, { kind: 'completed' })]),
     ] })
     const result = await scanStoredSessions({
-      ctx: h.ctx, config: resolveConfig({ continueTextSilent: '空回合补发' }),
+      ctx: h.ctx, config: resolveConfig({ continueText: '空回合补发' }),
       createUserMessage: (options) => ({ id: 'auto-1', ...options }), now: () => NOW, scanDirectory: () => undefined,
     })
     assert.equal(result.resumed, 1)
@@ -1365,7 +1363,7 @@ test('正常收尾待处理的回灌需要物化复核，普通增量提醒不�
   const stale = silentCompletion.map((item) => ({ ...item, time: NOW - DEFAULTS.freshMs - 1 }))
   const relay = stepInput(5, 'agent-message')
   const active = event(4, 'goal/change', { operation: 'create', goal: { id: 'g1', revision: 1, phase: 'active' } })
-  for (const resumeSilentTurns of [true, false]) {
+  {
     const h = createHarness({ records: [
       record('answered', [...openTail, relay]), record('marked', [...closedTail, relay]),
       record('fresh-relay', [...stale, relay]), record('active', [...silentCompletion, active, relay]),
@@ -1373,7 +1371,7 @@ test('正常收尾待处理的回灌需要物化复核，普通增量提醒不�
       record('relay', [...silentCompletion, relay]),
     ] })
     const result = await scanStoredSessions({
-      ctx: h.ctx, config: resolveConfig({ resumeSilentTurns }), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+      ctx: h.ctx, config: resolveConfig(), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
       now: () => NOW, scanDirectory: () => undefined,
     })
     assert.equal(result.complete, true)
@@ -1590,7 +1588,7 @@ test('宿主预检拒绝(blocked)按中断恢复', async () => {
   })
   assert.deepEqual(h.resumed, ['s1'])
   assert.equal(result.resumed, 1)
-  assert.match(h.sent[0].message.content[0].text, /dsh已重启/)
+  assert.equal(h.sent[0].message.content[0].text, DEFAULTS.continueText)
 })
 
 test('blocked 但末行已结案:不恢复', async () => {
@@ -1635,7 +1633,7 @@ test('blocked 目标与无目标同口径:按普通恢复补消息,扫描不重�
   assert.deepEqual(resumedGoals, [], '扫描不写目标')
   assert.equal(h.sent.length, 1, '与无目标同口径按普通恢复补消息')
   assert.equal(h.sent[0].via, 'followup')
-  assert.match(h.sent[0].message.content[0].text, /dsh已重启/)
+  assert.equal(h.sent[0].message.content[0].text, DEFAULTS.continueText)
 })
 
 test('blocked 目标末行已声明阻塞:与无目标同口径按结案跳过', async () => {
@@ -1663,7 +1661,7 @@ for (const [label, events, phase, via] of [
   ['active 正常收尾真人排队不发', queuedCompletion, 'active', undefined],
   ['active 正常收尾仅恢复输入不唤醒', [...closedTail, stepInput(5, 'keep-working:resume')], 'active', undefined],
   ['空队列暂停目标只补发消息', danglingTail, 'paused', 'followup'],
-  ['active 异常边界不因标记而跳过', markedError, 'active', 'followup'],
+  ['active 异常边界末行标记同样结案', markedError, 'active', undefined],
 ]) {
   test(`跨代接管重读尾态与目标:${label}`, async () => {
     const resumedGoals = []
@@ -1685,14 +1683,14 @@ for (const [label, events, phase, via] of [
     assert.equal(result.resumed, via === undefined ? 0 : 1)
     assert.deepEqual(h.sent.map((item) => item.via), via === undefined ? [] : [via])
     if (via !== undefined) {
-      assert.equal(textOf(h.sent[0]), DEFAULTS.restartText)
+      assert.equal(textOf(h.sent[0]), DEFAULTS.continueText)
       assert.equal(h.sent[0].message.source.kind, 'keep-working:resume')
     }
     assert.deepEqual(resumedGoals, [])
   })
 }
 
-test('物化前 active 使带标记的失败回合进入恢复,物化后 paused 按原始结案判定不发', async () => {
+test('带末行结案标记的失败回合在任何目标相位都不进入恢复', async () => {
   const events = [...markedError, event(5, 'goal/change', { operation: 'create', goal: { id: 'g1', revision: 3, phase: 'active' } })]
   const resumedGoals = []
   const goals = {
@@ -1704,7 +1702,7 @@ test('物化前 active 使带标记的失败回合进入恢复,物化后 paused 
     ctx: h.ctx, config: resolveConfig(), createUserMessage: (options) => ({ id: 'auto-1', ...options }),
     now: () => NOW, scanDirectory: () => undefined,
   })
-  assert.deepEqual(h.resumed, ['s1'], '必须先按 active 进入物化,而非见标记即跳过')
+  assert.deepEqual(h.resumed, [], '末行标记在任何相位都算结案')
   assert.equal(result.complete, true, '复判跳过不是失败重试')
   assert.equal(result.resumed, 0)
   assert.deepEqual(h.sent, [])
@@ -1849,7 +1847,7 @@ test('空队列冷扫只用 followup 发送重启文案', async () => {
   assert.equal(result.resumed, 1)
   assert.deepEqual(h.sent.map(({ via }) => via), ['followup'])
   assert.equal(h.sent[0].message.source.kind, 'keep-working:resume')
-  assert.equal(textOf(h.sent[0]), DEFAULTS.restartText)
+  assert.equal(textOf(h.sent[0]), DEFAULTS.continueText)
 })
 
 test('接管在提交点遇到新队列消息时零投递零目标写', async () => {
@@ -1932,7 +1930,7 @@ test('tailVerdict 有排队输入时跳过，无输入时才判尾态', () => {
   assert.equal(tailVerdict([...danglingTail, inboxSpliced(4, 'next-turn', [queuedMessage(4)])], NOW, config), 'skip:等待输入')
   assert.equal(tailVerdict([...openTail, inboxSpliced(5, 'next-turn', [queuedMessage(5)])], NOW, config), 'skip:等待输入')
   assert.equal(tailVerdict([...openTail, inboxSpliced(5, 'next-turn', [queuedMessage(5)]), inboxSpliced(6, 'next-turn', [], 0, 1)], NOW, config, false), 'skip:等待输入')
-  assert.equal(tailVerdict(danglingTail, NOW, config), 'resume:interrupted')
+  assert.equal(tailVerdict(danglingTail, NOW, config), 'resume')
 })
 
 test('下一轮跳过已裁决会话,继续处理剩余', async () => {
@@ -2101,55 +2099,42 @@ test('扫描关闭与全局暂停同样是终态', async () => {
   }
 })
 
-test('空回合恢复开关关闭时重启扫描不补发', async () => {
+test('空回合始终按未结案恢复,不再有开关', async () => {
   const silentTail = [
     turnStart(1, TURN),
     userMessage(2),
     turnEnd(4, TURN, { kind: 'completed' }),
   ]
-  for (const [resumeSilentTurns, expected] of [
-    [false, 0],
-    [true, 1],
-  ]) {
-    const h = createHarness({ records: [record('s-silent', silentTail)] })
-    const result = await scanStoredSessions({
-      ctx: h.ctx,
-      config: resolveConfig({ resumeSilentTurns }),
-      createUserMessage: (options) => ({ id: 'auto-1', ...options }),
-      now: () => NOW,
-      scanDirectory: () => undefined,
-    })
-    assert.equal(result.resumed, expected, `resumeSilentTurns=${resumeSilentTurns}`)
-    assert.equal(h.sent.length, expected)
-  }
+  const h = createHarness({ records: [record('s-silent', silentTail)] })
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig({ resumeSilentTurns: false }),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+  })
+  assert.equal(result.resumed, 1, '已删除的开关不再影响恢复')
+  assert.equal(h.sent.length, 1)
 })
 
-test('关闭结案强制后重启扫描不再补结案提醒', async () => {
+test('写文件但无结案标记的回合重启仍统一补发', async () => {
   const writeSilentTail = [
     turnStart(1, TURN),
     userMessage(2),
     event(3, 'tool/call', { turn: TURN, step: 1, callId: 'c-1', name: 'write', arguments: '{}' }),
     turnEnd(4, TURN, { kind: 'completed' }),
   ]
-  for (const [label, overrides, expected] of [
-    ['默认', {}, 1],
-    ['关闭强制且关闭空回合', { enforceClosure: false, resumeSilentTurns: false }, 0],
-    ['关闭强制但开空回合', { enforceClosure: false }, 1],
-  ]) {
-    const h = createHarness({ records: [record('s-write-silent', writeSilentTail)] })
-    const result = await scanStoredSessions({
-      ctx: h.ctx,
-      config: resolveConfig(overrides),
-      createUserMessage: (options) => ({ id: 'auto-1', ...options }),
-      now: () => NOW,
-      scanDirectory: () => undefined,
-    })
-    assert.equal(result.resumed, expected, label)
-    assert.equal(h.sent.length, expected, label)
-    if (expected === 1) {
-      assert.equal(textOf(h.sent[0]), DEFAULTS.continueTextSilent, '关闭强制后一律按空回合文案补发')
-    }
-  }
+  const h = createHarness({ records: [record('s-write-silent', writeSilentTail)] })
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig({ enforceClosure: false, resumeSilentTurns: false }),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+  })
+  assert.equal(result.resumed, 1, '已删除的开关不再影响恢复')
+  assert.equal(h.sent.length, 1)
+  assert.equal(textOf(h.sent[0]), DEFAULTS.continueText)
 })
 
 test('第零代与多代际产物都能被目录扫描识别', async () => {
@@ -2265,33 +2250,26 @@ test('待接管项先复核归档集合:已归档会话不得被补投', async (
   assert.equal(h.sent.length, 0)
 })
 
-test('待接管项按新代设置重放尾态:关闭结案强制后按空回合口径', async () => {
+test('待接管项按新代设置重放尾态:统一按继续文案补发', async () => {
   const silentTail = [turnStart(1, TURN), userMessage(2), turnEnd(4, TURN, { kind: 'completed' })]
-  for (const [resumeSilentTurns, expected] of [
-    [true, 1],
-    [false, 0],
-  ]) {
-    const h = createHarness({ records: [record('s1', silentTail)] })
-    const { agent } = await h.ctx.agents.resume({ resumeSessionId: 's1' })
-    const pendingTakeovers = new Map([
-      ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume:interrupted', at: NOW }],
-    ])
-    const result = await scanStoredSessions({
-      ctx: h.ctx,
-      config: resolveConfig({ enforceClosure: false, resumeSilentTurns, continueTextSilent: '空回合补发' }),
-      createUserMessage: (options) => ({ id: 'auto-1', ...options }),
-      now: () => NOW,
-      scanDirectory: () => undefined,
-      pendingTakeovers,
-    })
-    assert.equal(result.resumed, expected, `resumeSilentTurns=${resumeSilentTurns}`)
-    assert.equal(h.sent.length, expected)
-    assert.equal(pendingTakeovers.has('s1'), false)
-    if (expected === 1) {
-      assert.equal(h.sent[0].via, 'followup')
-      assert.equal(textOf(h.sent[0]), '空回合补发')
-    }
-  }
+  const h = createHarness({ records: [record('s1', silentTail)] })
+  const { agent } = await h.ctx.agents.resume({ resumeSessionId: 's1' })
+  const pendingTakeovers = new Map([
+    ['s1', { sessionId: 's1', agent, inbox: { count: 0 }, verdict: 'resume', at: NOW }],
+  ])
+  const result = await scanStoredSessions({
+    ctx: h.ctx,
+    config: resolveConfig({ enforceClosure: false, resumeSilentTurns: false, continueText: '统一补发' }),
+    createUserMessage: (options) => ({ id: 'auto-1', ...options }),
+    now: () => NOW,
+    scanDirectory: () => undefined,
+    pendingTakeovers,
+  })
+  assert.equal(result.resumed, 1)
+  assert.equal(h.sent.length, 1)
+  assert.equal(pendingTakeovers.has('s1'), false)
+  assert.equal(h.sent[0].via, 'followup')
+  assert.equal(textOf(h.sent[0]), '统一补发')
 })
 
 test('待接管项投递前复核:用户已中断的会话不得补消息', async () => {

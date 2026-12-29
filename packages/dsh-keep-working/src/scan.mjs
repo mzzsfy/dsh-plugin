@@ -6,9 +6,8 @@
  */
 
 import { closureVerdict, handledAtStop, matchMarker, tailAssistantText, turnSnapshot } from './closure.mjs'
-import { blocksRecovery, isHostCancel } from './cancel.mjs'
-import { fillTemplate } from './config.mjs'
-import { goalOwnsRecovery, isRecoveryBoundary } from './goal.mjs'
+import { blocksRecovery } from './cancel.mjs'
+import { goalOwnsRecovery } from './goal.mjs'
 import { bootBacklog, hasPendingInput, hasUnadmittedInput, RESUME_SOURCE, submitRecovery, wakeBacklog } from './inbox.mjs'
 import { listFreshSessions, listFreshByDirectory } from './discovery.mjs'
 import { isDerivedSessionHeader } from './session-kind.mjs'
@@ -66,40 +65,19 @@ export function tailVerdict(events, nowTime, config, freshWindow = true) {
   if (freshWindow && boundaryAt < nowTime - config.freshMs && declared === undefined) return 'skip:超出时间窗口'
   const reason = openTurn ? {} : (lastEnd.data?.reason ?? {})
   if (blocksRecovery(reason)) return reason.reason?.kind === 'user' ? 'skip:用户取消' : 'skip:取消原因不明'
-  if (openTurn || declared !== undefined || reason.kind === 'interrupted' || isHostCancel(reason)) return 'resume:interrupted'
+  if (openTurn || declared !== undefined) return 'resume'
   const snapshot = turnSnapshot(events, lastEnd.data.turn)
   if (handledAtStop(snapshot, reason.kind)) return 'skip:已在回合内续步'
-  const text = snapshot.tailText
-  if (matchMarker(text) !== null) return 'skip:已结案'
-
-  switch (reason.kind) {
-    case 'completed': {
-      if (text.trim() !== '') return 'skip:有可见回答'
-      if (!config.resumeSilentTurns) return 'skip:无可见输出'
-      return 'resume:silent'
-    }
-    case 'error':
-      return 'resume:error'
-    case 'max-tokens':
-      return 'resume:max-tokens'
-    // 宿主 pre-step 被拒(维护闸门、目标预约竞争)把回合记成 blocked:拒绝发生在步边界,
-    // 不是模型声明受阻;归档会话在物化前已被排除,归档闸门的拒绝不会走到这里
-    case 'blocked':
-      return 'resume:interrupted'
-    default:
-      return 'skip:无需恢复'
-  }
+  if (matchMarker(snapshot.tailText) !== null) return 'skip:已结案'
+  return 'resume'
 }
 
-/** 只有 active 改变普通尾态的判定:正常收尾不补发,异常边界不认结案标记。 */
+/** active 目标的正常收尾由目标驱动负责,其余恢复边界照常补发。 */
 export function coldResumeReason(events, verdict, view) {
-  const ordinary = verdict.startsWith('resume:') ? verdict : undefined
-  if (!goalOwnsRecovery(view)) return ordinary
+  if (verdict !== 'resume') return undefined
+  if (!goalOwnsRecovery(view)) return 'resume'
   const boundary = events.findLast((event) => event?.type === 'turn/start' || event?.type === 'turn/end')
-  if (!isRecoveryBoundary(boundary)) return undefined
-  if (verdict !== 'skip:已结案') return ordinary
-  const kind = boundary.data?.reason?.kind
-  return kind === 'error' || kind === 'max-tokens' ? `resume:${kind}` : 'resume:interrupted'
+  return boundary?.type === 'turn/end' && boundary.data?.reason?.kind === 'completed' ? undefined : 'resume'
 }
 
 /** 从事件流折叠目标视图:最后一次带 goal 的变更生效,clear 后无目标。 */
@@ -121,13 +99,6 @@ function currentResumeReason(ctx, agent, events, verdict) {
     try { view = ctx.get('goals')?.get(agent) } catch {}
   }
   return coldResumeReason(events, verdict, view ?? goalViewOf(events))
-}
-
-/** 冷扫的错误和中断用重启文案,截断和空回合各用专项文案。 */
-export function resumeText(config, verdict) {
-  if (verdict === 'resume:max-tokens') return fillTemplate(config.continueTextMaxTokens)
-  if (verdict === 'resume:silent') return fillTemplate(config.continueTextSilent)
-  return fillTemplate(config.restartText)
 }
 
 /** 跳过判定的现场事实:日志是唯一可观测面,靠它区分"结案""有回答"与"窗口外"。 */
@@ -342,9 +313,9 @@ export async function scanStoredSessions({
     result.incompleteReason = '已取消'
     return finish()
   }
-  function resumeMessage(verdict) {
+  function resumeMessage() {
     return createUserMessage({
-      content: [{ type: 'text', text: resumeText(config, verdict) }],
+      content: [{ type: 'text', text: config.continueText }],
       source: { kind: RESUME_SOURCE },
     })
   }
@@ -450,7 +421,7 @@ export async function scanStoredSessions({
     }
     let messageId
     try {
-      const message = resumeMessage(verdict)
+      const message = resumeMessage()
       messageId = message.id
       const outcome = submitText(sessionId, agent, observedCursor, observedEvents, message)
       if (outcome === 'retry') {
@@ -607,7 +578,7 @@ export async function scanStoredSessions({
       result.scanned += 1
       let originalVerdict = tailVerdict(events, progress.discoveredAt, config)
       // 旧回合是否应补发与现有输入是否需要唤醒是两件事，旧回执不能认领排队输入。
-      if (originalVerdict === 'skip:等待输入' || originalVerdict === 'resume:interrupted') {
+      if (originalVerdict === 'skip:等待输入' || originalVerdict === 'resume') {
         backlog = bootBacklog(events, backlogSince)
       }
       let verdict = backlog ? 'wake:backlog' : currentResumeReason(ctx, ctx.agents.get(sessionId), events, originalVerdict)
@@ -729,7 +700,7 @@ export async function scanStoredSessions({
         adjudicated = true
         continue
       }
-      const message = resumeMessage(verdict)
+      const message = resumeMessage()
       if (!active()) return stop()
       messageId = message.id
       // 已有输入保持原位;提交前记录消息 ID,异常时用同一条记录复核。

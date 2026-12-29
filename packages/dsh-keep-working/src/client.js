@@ -20,9 +20,6 @@ window.__ModuleLoader__.load({
     const seconds = { min: 0, step: 'any', scale: SECOND, unit: '秒' }
     const count = { min: 1, max: Number.MAX_SAFE_INTEGER, step: 1, scale: 1, unit: '次' }
     const NUMBERS = {
-      graceMs: { ...seconds, max: 5 * 60, label: '等待时间', hint: '未结案、中断等普通补发前的最短等待时间。同一回合内继续不等待。' },
-      cooldownMs: { ...seconds, max: 60 * 60, label: '连续补发后的冷却', hint: '普通补发的基础间隔，不影响报错重试。' },
-      maxConsecutive: { ...count, label: '快速补发次数', hint: '用完后，普通补发转为低频，仍受自动恢复次数限制。' },
       maxGoalFailures: { ...count, label: '最大自动恢复次数', hint: '首次请求不计。有产出或收到新用户消息后重新计数。' },
       scanLimit: { ...count, label: '扫描成功上限', hint: '每轮只计成功恢复的会话。', unit: '个' },
       freshMs: { ...seconds, scale: 60 * SECOND, unit: '分钟', max: 7 * 24 * 60, label: '发现时间窗',
@@ -61,8 +58,8 @@ window.__ModuleLoader__.load({
         throw new Error('配置响应格式无效')
       }
       // 读写回包都按实际生效状态建立表单和基线，避免修改其他项时覆盖两键差异。
-      const { value, defaults, retryDelaysMs } = payload
-      return { value: { ...value, resumePausedGoals: value.resumeGoals && value.resumePausedGoals }, defaults, retryDelaysMs }
+      const { value, defaults } = payload
+      return { value: { ...value, resumePausedGoals: value.resumeGoals && value.resumePausedGoals }, defaults }
     }
 
     async function readRetry(sessionId, signal) {
@@ -191,7 +188,7 @@ window.__ModuleLoader__.load({
           setFailure('')
           return next
         } catch {
-          if (!signal.aborted) setFailure('无法确认自动重试状态。')
+          if (!signal.aborted) setFailure('无法确认自动继续状态。')
         }
       }, [sessionId])
 
@@ -251,7 +248,7 @@ window.__ModuleLoader__.load({
           const stopped = await stopRetry(sessionId, retry.seq, signal)
           if (signal.aborted) return
           setRetry(null)
-          setFeedback(stopped ? '已停止本次自动重试。' : '上次等待已结束，未能停止。')
+          setFeedback(stopped ? '已停止本次自动继续。' : '上次等待已结束，未能停止。')
           post.current = null
           if (!stopped) void load()
         } catch {
@@ -269,10 +266,10 @@ window.__ModuleLoader__.load({
             h('path', { fill: 'currentColor', fillRule: 'evenodd', d: 'M6.7 2a1.5 1.5 0 0 1 2.6 0l6 10.4a1.5 1.5 0 0 1-1.3 2.2H2a1.5 1.5 0 0 1-1.3-2.2ZM7.2 5h1.6v5H7.2Zm0 6.2h1.6v1.6H7.2Z' })),
           failure ? h('span', { role: 'alert' }, failure)
             : h('span', { className: 'kw-retry__status', role: 'status' }, feedback,
-              retry && h('span', { className: 'kw-retry__reason' }, feedback ? '新回合出错' : '回合出错'),
-              retry && h('span', null, '等待重试 ', h('span', { className: 'kw-retry__count' }, `${retry.attempt}/${retry.limit}`)))),
+              retry && h('span', { className: 'kw-retry__reason' }, '自动继续'),
+              retry && h('span', null, '下一次恢复 ', h('span', { className: 'kw-retry__count' }, `${retry.attempt}/${retry.limit}`)))),
         retry ? h('div', { className: 'kw-retry__actions' },
-          secondsLeft > 0 && h('span', { className: 'kw-retry__time', role: 'timer', 'aria-label': `距离重试还有 ${secondsLeft} 秒` },
+          secondsLeft > 0 && h('span', { className: 'kw-retry__time', role: 'timer', 'aria-label': `距离自动继续还有 ${secondsLeft} 秒` },
             h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.4, 'aria-hidden': true },
               h('circle', { cx: 8, cy: 8, r: 6.5 }), h('path', { d: 'M8 4.5V8l2.5 1.5', strokeLinecap: 'round', strokeLinejoin: 'round' })),
             `${secondsLeft}s`),
@@ -294,8 +291,7 @@ window.__ModuleLoader__.load({
     function KeepWorkingPanel() {
       const [config, setConfig] = useState(null)
       const [defaults, setDefaults] = useState(null)
-      const [retryDelays, setRetryDelays] = useState('')
-      const [status, setStatus] = useState('')
+        const [status, setStatus] = useState('')
       const [failed, setFailed] = useState(false)
 
       const [saving, setSaving] = useState(false)
@@ -315,10 +311,6 @@ window.__ModuleLoader__.load({
           baseline.current = payload.value
           setConfig(payload.value)
           setDefaults(payload.defaults)
-          const delays = payload.retryDelaysMs
-          if (Array.isArray(delays) && delays.every(ms => Number.isSafeInteger(ms) && ms > 0)) {
-            setRetryDelays(delays.map(ms => ms / SECOND).join('、'))
-          }
           setStatus('')
         } catch (error) {
           if (controller.signal.aborted) return
@@ -448,24 +440,18 @@ window.__ModuleLoader__.load({
           h('div', { className: 'kw-card__title' }, '常用开关'),
           switchRow('paused', '启用自动继续', '手动停止或取消原因不明时不自动继续。关闭会撤销待补发任务，不改动宿主原有队列。', !config.paused),
           switchRow('resumePausedGoals', '开轮时恢复目标', '每个新回合的首步执行前，恢复待继续或已暂停的目标。手动发言和工具通知也会触发。关闭不影响消息补发。'),
-          switchRow('resumeSilentTurns', '恢复空回合', '模型没有可见回复时，优先在本回合继续。'),
-          switchRow('enforceClosure', '强制结案标记', '末行缺少 TASK_DONE 或 TASK_BLOCKED: 原因 时，优先在本回合提醒一次。', config.enforceClosure !== false),
-          switchRow('closureReminder', '运行中注入提示词', '强制结案时，将提醒并入长回合的当前步骤，不另开回合。'),
+          switchRow('closureReminder', '运行中注入提示词', '开启后，将提醒并入长回合的当前步骤，不另开回合。'),
           switchRow('pauseWhenOffline', '断网时暂停', '联网后自动继续重试。')),
         group('重试节奏',
           h('div', { className: 'kw-card__meta' },
-            retryDelays && `连续报错且没有新产出时，依次等待 ${retryDelays} 秒，之后重复最后一档。`,
-            '报错重试不受下方等待时间、冷却和快速补发次数影响。可点倒计时旁的「不继续」。'),
-          numberRow('graceMs'), numberRow('cooldownMs'), numberRow('maxConsecutive'),
+            '未结案的回合统一补一条继续消息，报错、截断、中断等不再区分，等待逐次加长。达到次数上限后停止，可点倒计时旁的「不继续」。'),
           numberRow('maxGoalFailures', defaults?.maxGoalFailures ? `默认 ${defaults.maxGoalFailures} 次。` : '')),
         group('启动扫描',
           switchRow('scanOnBoot', '重启后接着跑', '启动时检查可恢复的回合和原队列，跳过手动停止或取消原因不明的会话。关闭不影响接回已登记的补发。'),
           numberRow('scanLimit'), numberRow('freshMs')),
         group('补发文案',
-          h('div', { className: 'kw-card__meta' }, '有消息排队时不补发。两条队列都为空时，才按原因使用以下文案。'),
-          textField('continueText', '出错后'), textField('continueTextInterrupted', '中断后'),
-          textField('restartText', 'dsh 重启后'), textField('continueTextSilent', '空回合'),
-          textField('continueTextMaxTokens', '输出截断'), textField('closureText', '未结案提醒')),
+          h('div', { className: 'kw-card__meta' }, '有消息排队时不补发。两条队列都为空时，才补发以下继续消息。'),
+          textField('continueText', '继续消息'), textField('closureText', '未结案提醒')),
         h('div', { className: 'kw-actions' },
           h('button', { type: 'button', className: 'kw-btn kw-btn--primary', disabled: saving, onClick: () => void save() }, '保存'),
           h('button', { type: 'button', className: 'kw-btn', disabled: saving, onClick: reset }, '恢复默认'),

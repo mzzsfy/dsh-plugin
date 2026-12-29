@@ -86,7 +86,7 @@ function createHarness({ origin, header, config: overrides, archived = [], goals
     },
   }
   let creating = 0
-  const config = resolveConfig({ graceMs: 0, cooldownMs: 0, closureText: CLOSURE_TEXT, ...overrides })
+  const config = resolveConfig({ closureText: CLOSURE_TEXT, ...overrides })
   const engine = createEngine({
     ctx,
     config,
@@ -156,7 +156,7 @@ test('原生停轮：未结案普通真人可见文本只 steer 一次且附 not
   assert.equal(h.steered[0].source.form, 'notice')
   assert.equal(h.steered[0].source.stopTurn, TURN)
   assert.ok(h.steered[0].source.summary.trim().length > 0)
-  assert.equal(textOf(h.steered[0]), CLOSURE_TEXT)
+  assert.equal(textOf(h.steered[0]), h.config.continueText)
   await h.stopping(TURN)
   assert.equal(h.steered.length, 1)
 })
@@ -166,7 +166,7 @@ test('原生停轮：正常空回答只 steer 一次且不重复', async () => {
   openTurn(h, TURN, { text: '' })
   await h.stopping(TURN)
   assert.equal(h.steered.length, 1)
-  assert.match(textOf(h.steered[0]), /没有可见输出/)
+  assert.equal(textOf(h.steered[0]), h.config.continueText)
   await h.stopping(TURN)
   assert.equal(h.steered.length, 1)
 })
@@ -189,11 +189,12 @@ test('原生停轮：active 目标的正常完成由宿主处理', async () => {
   assert.equal(h.steered.length, 0)
 })
 
-test('原生停轮：非真人发起不追结案标记', async () => {
+test('原生停轮：非真人发起同样按未结案续步', async () => {
   const h = createHarness()
   openTurn(h, TURN, { source: { kind: 'keep-working:resume' } })
   await h.stopping(TURN)
-  assert.equal(h.steered.length, 0)
+  assert.equal(h.steered.length, 1)
+  assert.equal(textOf(h.steered[0]), h.config.continueText)
 })
 
 test('原生停轮：任一队列有内容不发', async () => {
@@ -257,7 +258,7 @@ test('原生停轮：通知被领取，第二步仍未结案，不追加第三�
 
 for (const [finish, expected] of [['stop', 0], ['max-tokens', 1]]) {
   test(`原生停轮：首步截断，续步 ${finish}，按真实末步而非粘性终态兜底`, async () => {
-    const h = createHarness({ config: { continueTextMaxTokens: '分段输出' } })
+    const h = createHarness({ config: { continueText: '分段输出' } })
     openTurn(h, TURN, { finish: 'max-tokens' })
     await h.stopping()
     assert.equal(h.steered.length, 1)
@@ -269,7 +270,7 @@ for (const [finish, expected] of [['stop', 0], ['max-tokens', 1]]) {
     assert.equal(h.steered.length, 1)
     assert.equal(h.sent.length, expected)
     const history = h.events.slice(0, h.events.findLastIndex(e => e.type === 'turn/end') + 1)
-    assert.equal(tailVerdict(history, BASE_TIME, h.config, false).startsWith('resume:'), expected === 1)
+    assert.equal(tailVerdict(history, BASE_TIME, h.config, false) === 'resume', expected === 1)
   })
 }
 
@@ -300,7 +301,7 @@ test('原生停轮：工具主动交还控制权，不再提醒，暂停中结�
 })
 
 async function afterTruncatedTool({ other = false, text = '正在读取' } = {}) {
-  const h = createHarness({ config: { continueTextMaxTokens: '接着处理结果', resumeSilentTurns: false } })
+  const h = createHarness({ config: { continueText: '接着处理结果' } })
   openTurn(h, TURN, { finish: 'max-tokens' })
   if (other) h.agent.inbox.splice('next-step', 0, 0, [{ id: 'other', source: { kind: 'other' } }])
   else await h.stopping()
@@ -327,7 +328,7 @@ for (const other of [false, true]) {
     assert.equal(h.steered.length, other ? 0 : 1, '不再追加同轮提醒')
     assert.deepEqual(h.sent.map(m => [m.source.kind, textOf(m)]), [['keep-working:resume', '接着处理结果']])
     const history = h.events.slice(0, h.events.findLastIndex(e => e.type === 'turn/end') + 1)
-    assert.equal(tailVerdict(history, BASE_TIME, h.config, false), 'resume:max-tokens')
+    assert.equal(tailVerdict(history, BASE_TIME, h.config, false), 'resume')
     assert.equal(tailVerdict(h.events, BASE_TIME, h.config, false), 'skip:等待输入', '入队后不再补投')
   })
 }
@@ -407,7 +408,7 @@ test('原生停轮：未入队就抛错不打断宿主，空队列的最终判�
   await h.stopping()
   await h.end()
   assert.equal(h.sent.length, 1)
-  assert.equal(textOf(h.sent[0]), CLOSURE_TEXT)
+  assert.equal(textOf(h.sent[0]), h.config.continueText)
 })
 
 test('原生停轮：自投递后被撤回，即使提交时曾抛错也不再追发', async () => {
@@ -435,7 +436,7 @@ for (const text of ['', '未结案的进展']) {
 }
 
 test('原生停轮：离线、关闭对应开关时不提前发送', async () => {
-  for (const options of [{ probe: async () => false }, { config: { resumeSilentTurns: false } }]) {
+  for (const options of [{ probe: async () => false }, { config: { paused: true } }]) {
     const h = createHarness(options)
     openTurn(h, TURN, { text: '' })
     await h.stopping()

@@ -27,7 +27,7 @@ const events = [
   { seq: 0, time: now(), type: 'turn/start', data: { turn: 1 } },
   { seq: 1, time: now(), type: 'goal/change', data: { operation: 'create', goal } },
   { seq: 2, time: now(), type: 'assistant/message', data: { turn: 1, step: 1, message: {
-    role: 'assistant', content: [{ type: 'text', text: '处理中\nTASK_DONE' }],
+    role: 'assistant', content: [{ type: 'text', text: '处理中' }],
   } } },
   { seq: 3, time: now(), type: 'turn/end', data: {
     turn: 1, reason: { kind: 'error', error: { code: 'PI_AI_ERROR', message: 'Invalid prompt' } },
@@ -87,7 +87,7 @@ test('active 目标错误后扫描接管重判只提交一次恢复且开启 tur
   })
   try {
     engine.attach()
-    // Given: 根会话 active goal 的 TASK_DONE 后 Invalid prompt 报错; When: 冷扫首次 followup 抛异常
+    // Given: 根会话 active goal 报错且未结案; When: 冷扫首次 followup 抛异常
     await scanStoredSessions({
       ctx, config, createUserMessage, now, scanDirectory: () => undefined,
       isRealtimeRecovering: engine.ownsRecovery, recoverFromScan: engine.recoverFromScan,
@@ -132,7 +132,7 @@ function recoveryHost(phase, maxGoalFailures, history = [], journal) {
   }
   const options = {
     ctx: scanHost(agent, goals, history),
-    config: resolveConfig({ maxGoalFailures, graceMs: 0, cooldownMs: 0, pauseWhenOffline: false }),
+    config: resolveConfig({ maxGoalFailures, pauseWhenOffline: false }),
     now: () => clock,
     createUserMessage: (input) => ({ id: `auto-${sent.length}`, ...input }),
   }

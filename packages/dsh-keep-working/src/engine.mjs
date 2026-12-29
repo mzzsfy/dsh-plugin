@@ -6,10 +6,9 @@
  */
 
 import { handledAtStop, matchMarker, turnSnapshot } from './closure.mjs'
-import { blocksRecovery, isHostCancel } from './cancel.mjs'
-import { cooldownFor, fillTemplate } from './config.mjs'
-import { parseFailureFacts } from './failure.mjs'
-import { attachGoalRecovery, goalOwnsRecovery, isRecoveryBoundary } from './goal.mjs'
+import { blocksRecovery } from './cancel.mjs'
+import { recoveryDelay } from './config.mjs'
+import { attachGoalRecovery, goalOwnsRecovery } from './goal.mjs'
 import {
   attemptsIn,
   createGoalGate,
@@ -24,7 +23,7 @@ import {
 } from './inbox.mjs'
 import { createNotice } from './reminder.mjs'
 import { isDerivedSessionHeader } from './session-kind.mjs'
-import { coldResumeReason, goalViewOf, resumeText, tailVerdict } from './scan.mjs'
+import { coldResumeReason, goalViewOf, tailVerdict } from './scan.mjs'
 import { randomUUID } from 'node:crypto'
 
 /** 自己发出的消息 id 只保留近期,避免长期驻留。 */
@@ -35,17 +34,6 @@ const OFFLINE_RELEASE_ATTEMPTS = 20
 
 /** 会话事件读取失败的退避;读不到事件时判定作废,重试才能补上。 */
 const OBSERVE_RETRY_MS = [2_000, 10_000, 30_000]
-
-const ERROR_BACKOFF_FACTOR = 4
-const ERROR_BACKOFF_MAX_MS = 3 * 60_000
-
-// 调度和设置页共用同一张间隔表，超过表长时重复末档。
-function errorDelays() {
-  const delays = []
-  for (let ms = 1_000; ms < ERROR_BACKOFF_MAX_MS; ms *= ERROR_BACKOFF_FACTOR) delays.push(ms)
-  return Object.freeze([...delays, ERROR_BACKOFF_MAX_MS])
-}
-export const ERROR_DELAYS_MS = errorDelays()
 
 /** 内存状态按会话驻留;只保留近期活跃的会话,闲置状态回收。 */
 export const MAX_SESSION_STATES = 256
@@ -79,7 +67,7 @@ export function createEngine({
   if (config.paused) markPause()
 
   const retryDelay = (attempt) => OBSERVE_RETRY_MS[attempt] ??
-    Math.max(OBSERVE_RETRY_MS.at(-1), config.backoffMaxMs)
+    OBSERVE_RETRY_MS.at(-1)
 
   function saveRecovery(state) {
     const entry = state.recovery
@@ -157,7 +145,6 @@ export function createEngine({
     let state = states.get(sessionId)
     if (state === undefined) {
       state = {
-        lastAttemptAt: 0,
         // 未有新产出时，等待和上限使用同一个恢复次数。
         goalGate: createGoalGate(),
         pendingTimer: undefined,
@@ -264,7 +251,7 @@ export function createEngine({
     if (!state || disposed || config.paused || goalGateBlock(state.goalGate, config)) return
     const receipt = state.recovery
     const wake = state.pending?.backlog ? state.pending : state.errorOwner
-    if (!wake && (receipt?.failedAt === undefined || receipt.cancelled || receipt.cold || receipt.open)) return
+    if (!wake && (!receipt || receipt.cancelled || receipt.cold || receipt.open)) return
     if (isSubagent(ctx.agents.get(id)?.session)) return
     try { if (isSessionArchived(id)) return } catch { return }
     if (!wake) return receipt
@@ -321,7 +308,6 @@ export function createEngine({
 
   function resetRecovery(state, seq) {
     if (seq !== undefined) state.progressSeq = Math.max(state.progressSeq ?? -1, seq)
-    state.lastAttemptAt = 0
     state.goalGate = createGoalGate()
   }
 
@@ -350,56 +336,17 @@ export function createEngine({
     resetRecovery(state, seq)
   }
 
-  /** 按 turn/end 的原因给出动作;undefined 表示不恢复,{ closed } 表示正常结案。 */
-  function decideByReason(reason, { tailText, initiator }, active) {
-    const declared = () => !active && matchMarker(tailText) !== null
-
-    switch (reason.kind) {
-      case 'completed': {
-        // 即使不强制结案，末条没有可见文本时仍按空回合开关处理。
-        if (tailText.trim() === '') {
-          return config.resumeSilentTurns ? { reason: 'silent', text: config.continueTextSilent } : undefined
-        }
-        if (!config.enforceClosure || matchMarker(tailText) !== null) return { closed: true }
-        // 系统发起的回合不追结案标记。
-        if (initiator !== 'user') return undefined
-        return { reason: 'closure', text: config.closureText }
-      }
-      case 'error': {
-        if (declared()) return { closed: true }
-        // 错误详情只用于填充文案，解析失败也不放弃恢复。
-        const failure = parseFailureFacts(reason.error)
-        if (failure === undefined) {
-          log(`错误载荷无法解析,按临时错误恢复: ${JSON.stringify(reason.error)?.slice(0, 200)}`)
-        }
-        const facts = failure ?? { code: 'UNKNOWN', message: '错误载荷无法解析' }
-        return {
-          reason: 'error',
-          text: fillTemplate(config.continueText, {
-            code: facts.code,
-            message: facts.message,
-            status: facts.status,
-          }),
-        }
-      }
-      case 'max-tokens':
-        if (declared()) return { closed: true }
-        return { reason: 'max-tokens', text: config.continueTextMaxTokens }
-      case 'interrupted':
-        return { reason: 'interrupted', text: config.continueTextInterrupted }
-      case 'aborted': {
-        if (!isHostCancel(reason)) return undefined
-        return { reason: 'interrupted', text: config.continueTextInterrupted }
-      }
-      // blocked 不是模型的结案声明,而是宿主 pre-step 被拒(维护闸门、目标预约竞争):
-      // 拒绝落在两个 step 之间,等价于中断;归档与子会话在投递前由各自闸门排除
-      case 'blocked': {
-        if (declared()) return { closed: true }
-        return { reason: 'interrupted', text: config.continueTextInterrupted }
-      }
-      default:
-        return undefined
-    }
+  /**
+   * 只分可恢复与不可恢复。
+   *
+   * 用户停止、末行已写结案标记是不可恢复;目标 active 的正常收尾由宿主目标驱动接管。
+   * 其余原因(报错、截断、空回合、中断、宿主取消等)一律按同一个动作补继续文案。
+   */
+  function decide(snapshot, reason, active) {
+    if (blocksRecovery(reason)) return undefined
+    if (matchMarker(snapshot.tailText) !== null) return { closed: true }
+    if (active && reason.kind === 'completed') return undefined
+    return { reason: 'continue', text: config.continueText }
   }
 
   function boundaryOf(events) {
@@ -428,15 +375,14 @@ export function createEngine({
       const wasActive = active()
       if (wasActive && !snapshot.truncated) return
       const kind = snapshot.truncated ? 'max-tokens' : 'completed'
-      const decision = decideByReason({ kind }, snapshot, wasActive)
+      const decision = decide(snapshot, { kind }, wasActive)
       if (!decision || decision.closed) return
       const state = stateOf(id)
       if (hasOutput(snapshot)) resetRecovery(state, seq - 1)
       if (goalGateBlock(state.goalGate, config)) return
       if (config.pauseWhenOffline && probe && !await probe()) return
       if (!current()) return
-      const summary = { silent: '继续未回答的步骤', 'max-tokens': '继续截断的输出' }[decision.reason]
-      const notice = createNotice(createUserMessage, decision.text, { summary, stopTurn: turn })
+      const notice = createNotice(createUserMessage, decision.text, { summary: '继续未回答的步骤', stopTurn: turn })
       if (active() !== wasActive || !current()) return
       submitCounted(state, notice.id, () => agent.steer(notice))
     } catch (error) {
@@ -501,8 +447,8 @@ export function createEngine({
     const resumed = coldResumeReason(events, verdict, goalView)
     if (resumed === undefined) return undefined
     return {
-      reason: resumed,
-      text: resumeText(config, resumed),
+      reason: 'continue',
+      text: config.continueText,
       wasActive: goalOwnsRecovery(goalView),
     }
   }
@@ -514,11 +460,10 @@ export function createEngine({
     if (agent && agent !== state.dying && goals) view = goals.get(agent)
     if (view === undefined) view = goalViewOf(events)
     const wasActive = goalOwnsRecovery(view)
-    if (wasActive && !isRecoveryBoundary(event)) return undefined
     if (state.recovery?.cold) return coldDecision(events, view)
     snapshot ??= turnSnapshot(events, event.data?.turn)
     if (handledAtStop(snapshot, event.data?.reason?.kind)) return undefined
-    const decision = decideByReason(event.data?.reason ?? {}, snapshot, wasActive)
+    const decision = decide(snapshot, event.data?.reason ?? {}, wasActive)
     return decision === undefined ? undefined : { ...decision, wasActive }
   }
 
@@ -533,9 +478,7 @@ export function createEngine({
       state.wakeDueAt = undefined
       finishRecovery(state)
     }
-    const eligible = () => !goalGateBlock(state.goalGate, config) &&
-      (decision.reason !== 'closure' || config.enforceClosure) &&
-      (!['silent', 'resume:silent'].includes(decision.reason) || config.resumeSilentTurns)
+    const eligible = () => !goalGateBlock(state.goalGate, config)
     const failed = (error) => {
       if (decision.backlog && attempt >= OBSERVE_RETRY_MS.length) {
         log(`${session.id}: 唤醒排队输入失败 ${String(error)}`)
@@ -624,7 +567,6 @@ export function createEngine({
       }
       // 宿主受理即结束本次恢复；不以开轮作为补投条件。
       finish()
-      state.lastAttemptAt = now()
       log(`${session.id}: 已发送恢复消息(${latest.reason},连续 ${state.goalGate.recoveries})`)
     }
 
@@ -723,21 +665,6 @@ export function createEngine({
     )
   }
 
-  function errorDelay(state) {
-    return ERROR_DELAYS_MS[state.goalGate.recoveries] ?? ERROR_DELAYS_MS.at(-1)
-  }
-
-  function recoveryDelay(state, session) {
-    const capped = state.goalGate.recoveries >= config.maxConsecutive
-    if (capped && session !== undefined) log(`${session.id}: 已超快重试额度 ${config.maxConsecutive},按低频继续`)
-    const cooldown = capped
-      ? Math.max(config.backoffMaxMs, config.cooldownMs)
-      : cooldownFor(config, state.goalGate.recoveries)
-    // 墙钟回拨会让 now() - lastAttemptAt 变负,按 0 处理,避免冷却被放大
-    const elapsed = Math.max(0, now() - state.lastAttemptAt)
-    return Math.max(config.graceMs, cooldown - elapsed)
-  }
-
   function schedule(session, state, decision, events, timing) {
     if (disposed || config.paused) return
     if (isSubagent(session)) return
@@ -745,9 +672,9 @@ export function createEngine({
       log(`${session.id}: 已有在途决定,丢弃本次(${decision.reason})`)
       return
     }
-    // 观察若发现漏收的产出，用清零后的次数复算，但仍从原失败时刻开始等。
-    const dueAt = timing?.failedAt === undefined ? timing?.dueAt : timing.failedAt + errorDelay(state)
-    const delay = dueAt === undefined ? recoveryDelay(state, session) : Math.max(0, dueAt - now())
+    // 同一决定重读时沿用原期限,不重新计时。
+    const dueAt = timing?.dueAt
+    const delay = dueAt === undefined ? recoveryDelay(state.goalGate.recoveries) : Math.max(0, dueAt - now())
     state.pending = decision
     state.cursor = events.at(-1)?.seq ?? -1
     if (decision.backlog) decision.dueAt = now() + delay
@@ -843,10 +770,7 @@ export function createEngine({
         }
         if (config.paused) return
         if (Number.isSafeInteger(event.seq) && Number.isSafeInteger(turn)) {
-          const at = now()
-          const error = reason?.kind === 'error'
-          state.recovery = { id: session.id, seq: event.seq, turn, dueAt: at + (error ? errorDelay(state) : recoveryDelay(state)) }
-          if (error) state.recovery.failedAt = at
+          state.recovery = { id: session.id, seq: event.seq, turn, dueAt: now() + recoveryDelay(state.goalGate.recoveries) }
         }
         return observeTurnEnd(session, state, event, state.version)
       }
@@ -893,7 +817,7 @@ export function createEngine({
         return
       }
       const timing = state.wakeDueAt !== undefined ? { dueAt: state.wakeDueAt }
-        : event === undefined || recovery?.failedAt !== undefined ? recovery : undefined
+        : event === undefined ? recovery : undefined
       if (settleObserved(state, events)) {
         if (!event || boundaryOf(events)?.seq !== event.seq) return
         const produced = hasOutput(turnSnapshot(events, event.data?.turn))
