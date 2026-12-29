@@ -6874,8 +6874,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       return `${vertical}-${horizontal}`
     }
     function badgePlacementOf(ball, text3) {
-      // 宽角标:三位以上(99+)或含非 ASCII 字符(「未知」两个汉字比数字宽)
-      const wide = text3.length > 2 || /[^\x00-\x7f]/.test(text3)
+      // 宽角标:超过两位(99+)
+      const wide = text3.length > 2
       const width = wide === true ? BADGE_WIDE_WIDTH : BADGE_WIDTH
       const corner = badgeSideOf(ball, width)
       const right = corner.endsWith('right')
@@ -7013,7 +7013,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const request = new AbortController()
         const show = runs => {
           badgeRuns.current = runs
-          setRunningCount(runs === null ? null : ballBadgeOf({ ok: true, runs }).count)
+          setRunningCount(ballBadgeOf({ ok: runs !== null, runs }))
         }
         show(badgeRuns.current)
         onCounts.current = snapshot => {
@@ -7246,9 +7246,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           onClick: onBallClick
         },
         h(BallMark, {}),
-        runningCount === null
-          ? badgeElementOf(ball, '未知')
-          : runningCount > 0 ? badgeElementOf(ball, badgeTextOf(runningCount)) : null
+        runningCount > 0 ? badgeElementOf(ball, badgeTextOf(runningCount)) : null
       )
     }
     function clampSize(rect) {

@@ -25,9 +25,10 @@ export function countsMatch(state, snapshot) {
   })
 }
 
-export const ballBadgeOf = data => data?.ok !== true || !Array.isArray(data.runs)
-  ? { unknown: true, count: 0 }
-  : { unknown: false, count: data.runs.filter(run => countsAsRunning(run.state)).length }
+// 悬浮球只数运行中;读不到运行状态时按零处理,不显示未知徽章。
+export const ballBadgeOf = data => data?.ok === true && Array.isArray(data.runs)
+  ? data.runs.filter(run => countsAsRunning(run.state)).length
+  : 0
 
 // 响应头到达后正文也可能停住。超时释放读闸，旧响应不得再覆盖下一拍。
 export async function readPanelSnapshot(fetchJson, path, workspaceId, request = new AbortController()) {

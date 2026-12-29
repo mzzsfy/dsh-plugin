@@ -14,16 +14,14 @@ test('徽章:只数运行中,超过两位数显示 99+', async () => {
   assert.equal(tests.badgeTextOf(100), '99+')
 })
 
-test('球徽章:数 running、损坏时未知,「未知」用宽角标', async () => {
+test('球徽章:只数运行中,读取失败按零', async () => {
   const { tests } = await loadClient()
-  assert.deepEqual(
+  assert.equal(
     tests.ballBadgeOf({ ok: true, runs: [{ state: 'running' }, { state: 'stopping' }, { state: 'running' }] }),
-    { unknown: false, count: 2 },
+    2,
   )
-  assert.deepEqual(tests.ballBadgeOf({ ok: false, code: 'store/corrupted', store: 'runs' }), { unknown: true, count: 0 })
-  assert.deepEqual(tests.ballBadgeOf({ ok: true }), { unknown: true, count: 0 })
-  const ball = { x: 100, y: 100 }
-  assert.equal(tests.badgePlacementOf(ball, '未知').wide, true, '两个汉字用宽角标')
+  assert.equal(tests.ballBadgeOf({ ok: false, code: 'store/corrupted', store: 'runs' }), 0)
+  assert.equal(tests.ballBadgeOf({ ok: true }), 0)
 })
 
 test('徽章:失败态仍是「已停止」,失败标记不是第五种徽章', async () => {

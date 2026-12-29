@@ -88,9 +88,9 @@ async function mount(t, getRuns) {
   }
 }
 
-test('悬浮球首读失败后由公共通知恢复，损坏不算零，归零不轮询，收起不订阅 SSE', async t => {
+test('悬浮球首读失败按零不显示徽章，由公共通知恢复，归零不轮询，收起不订阅 SSE', async t => {
   const { p, push, badge } = await mount(t, () => { throw new Error('offline') })
-  assert.equal(badge(), '未知')
+  assert.equal(badge(), null)
   assert.equal(p.busListenerCount(), 1)
   assert.equal(p.sources.length, 0)
   const before = p.calls.length
@@ -105,8 +105,9 @@ test('悬浮球首读失败后由公共通知恢复，损坏不算零，归零�
   await push({ ok: true, runs: [null] })
   assert.equal(badge(), '1')
   await push({ ok: false })
-  assert.equal(badge(), '未知')
+  assert.equal(badge(), null, '读取失败按零个运行中，不显示徽章')
   await push(snapshot(remote))
+  assert.equal(badge(), '1')
   await push(snapshot())
   await push(snapshot())
   assert.equal(badge(), null)

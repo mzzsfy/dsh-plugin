@@ -10917,7 +10917,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       return row?.runSeq === run.runSeq && row.state === run.state;
     });
   }
-  var ballBadgeOf = (data) => data?.ok !== true || !Array.isArray(data.runs) ? { unknown: true, count: 0 } : { unknown: false, count: data.runs.filter((run) => countsAsRunning(run.state)).length };
+  var ballBadgeOf = (data) => data?.ok === true && Array.isArray(data.runs) ? data.runs.filter((run) => countsAsRunning(run.state)).length : 0;
   async function readPanelSnapshot(fetchJson, path, workspaceId, request = new AbortController()) {
     const { signal } = request;
     const deadline = setTimeout(() => request.abort(), 2 * RUN_COUNTS_INTERVAL_MS);
@@ -17386,7 +17386,7 @@ ${state.loaded.path ?? ""}`;
         return `${vertical}-${horizontal}`;
       }
       function badgePlacementOf(ball, text3) {
-        const wide = text3.length > 2 || /[^\x00-\x7f]/.test(text3);
+        const wide = text3.length > 2;
         const width = wide === true ? BADGE_WIDE_WIDTH : BADGE_WIDTH;
         const corner = badgeSideOf(ball, width);
         const right = corner.endsWith("right");
@@ -17520,7 +17520,7 @@ ${state.loaded.path ?? ""}`;
           const request = new AbortController();
           const show = (runs) => {
             badgeRuns.current = runs;
-            setRunningCount(runs === null ? null : ballBadgeOf({ ok: true, runs }).count);
+            setRunningCount(ballBadgeOf({ ok: runs !== null, runs }));
           };
           show(badgeRuns.current);
           onCounts.current = (snapshot) => {
@@ -17755,7 +17755,7 @@ ${state.loaded.path ?? ""}`;
             onClick: onBallClick
           },
           h(BallMark, {}),
-          runningCount === null ? badgeElementOf(ball, "未知") : runningCount > 0 ? badgeElementOf(ball, badgeTextOf(runningCount)) : null
+          runningCount > 0 ? badgeElementOf(ball, badgeTextOf(runningCount)) : null
         );
       }
       function clampSize(rect) {

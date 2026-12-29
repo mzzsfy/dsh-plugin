@@ -20,13 +20,13 @@ const mount = async (getRuns, list = configs, groups = []) => {
   return { p, node, badge }
 }
 
-test('首读 runs 抛错：悬浮球、行与选中的日志均为未知，不允许以未运行状态启动；重试恢复', async () => {
+test('首读 runs 抛错：悬浮球按零隐藏，行与选中的日志均为未知，不允许以未运行状态启动；重试恢复', async () => {
   let offline = true
-  const { p, node, badge } = await mount(() => {
+  const { p, node } = await mount(() => {
     if (offline) throw new Error('offline')
     return { ok: true, runs: [run('web', 'running')] }
   })
-  assert.match(badge, /未知/)
+  assert.equal(node('.rd-ball-badge'), null, '运行状态读取失败时按零个运行中隐藏徽章')
   const row = node('[data-config-id="web"]')
   assert.equal(row.dataset.state, 'unknown')
   await p.click(row)

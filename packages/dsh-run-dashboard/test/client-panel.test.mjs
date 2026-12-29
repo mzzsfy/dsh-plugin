@@ -2469,7 +2469,7 @@ test('编辑器:命令与单行参数也能连续输入', async (t) => {
   assert.equal(plugin.document.querySelector('[data-field="args"]').value, 'one "two three"', '单行参数连续输入完整保留')
 })
 
-test('悬浮球徽章:数全部工作区里 running 的记录,超过两位数显示 99+,运行记录损坏显示未知', async (t) => {
+test('悬浮球徽章:数全部工作区里 running 的记录,超过两位数显示 99+,运行记录损坏按零隐藏', async (t) => {
   let runs = [
     { runId: 'r1', configId: 'c1', workspace: '/work/a', state: 'running' },
     { runId: 'r2', configId: 'c2', workspace: '/work/b', state: 'running' },
@@ -2494,7 +2494,7 @@ test('悬浮球徽章:数全部工作区里 running 的记录,超过两位数显
   corrupted = true
   await plugin.click(plugin.document.querySelector('.rd-ball'))
   await plugin.click(plugin.document.querySelector('.rd-float-close'))
-  assert.equal(badgeText(), '未知', '全局运行记录损坏时显示未知')
+  assert.equal(badgeText(), null, '全局运行记录损坏时按零个运行中，不显示徽章')
   corrupted = false
   await plugin.click(plugin.document.querySelector('.rd-ball'))
   await plugin.click(plugin.document.querySelector('.rd-float-close'))
