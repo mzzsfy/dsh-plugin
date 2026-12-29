@@ -2,7 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -86,16 +86,99 @@ test('planPrune:默认只挑宿主安装,保留 home 与测试证据', () => {
   }
 })
 
-test('默认回收不把同名嵌套工位作为可重建安装整删', t => {
+test('默认分别回收父子工位的安装，不把同名工位整删，也不进普通目录按前缀回收', t => {
   const root = makeRoot()
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const parent = join(root, 'manual')
   const nested = join(parent, 'host-042')
-  makeWorkstation(parent)
-  makeWorkstation(nested)
-  applyPrune(planPrune({ workRoot: root }))
-  assert.ok(existsSync(join(nested, 'home', 'profile.json')))
-  assert.equal(existsSync(join(parent, 'dsh-host')), false)
+  const version = join(parent, '0.4.0-rc.1')
+  const stations = [parent, nested, version]
+  for (const dir of stations) {
+    makeWorkstation(dir, { bytes: 10 })
+    writeFile(join(dir, 'host-run.log'))
+  }
+  writeFile(join(parent, 'notes', 'host-report', 'keep.txt'))
+  writeFile(join(parent, 'notes', 'nm-backup', 'keep.txt'))
+  assert.deepEqual(collectWorkstations(root).sort(), stations.slice().sort())
+  const plan = planPrune({ workRoot: root })
+  applyPrune(plan)
+  assert.equal(plan.totalBytes, 30)
+  for (const dir of stations) {
+    assert.ok(existsSync(join(dir, 'home', 'profile.json')))
+    assert.ok(existsSync(join(dir, 'host-run.log')))
+    assert.equal(existsSync(join(dir, 'dsh-host')), false)
+  }
+  assert.ok(existsSync(join(parent, 'notes', 'host-report', 'keep.txt')))
+  assert.ok(existsSync(join(parent, 'notes', 'nm-backup', 'keep.txt')))
+})
+
+test('默认跳过被保留或占用的父工位及其子工位，空闲父工位只跳过在用子工位', t => {
+  const root = makeRoot()
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  for (const name of ['kept', 'busy', 'free']) {
+    makeWorkstation(join(root, name), { bytes: 10 })
+    makeWorkstation(join(root, name, 'slot'))
+  }
+  const live = JSON.stringify({ pid: process.pid })
+  writeFile(join(root, 'busy', 'live.json'), live)
+  writeFile(join(root, 'free', 'slot', 'live.json'), live)
+  const plan = planPrune({ workRoot: root, keep: ['kept'] })
+  applyPrune(plan)
+  assert.equal(plan.totalBytes, 10)
+  assert.equal(existsSync(join(root, 'free', 'dsh-host')), false)
+  for (const name of ['kept', 'busy', 'free']) assert.ok(existsSync(join(root, name, 'slot', 'dsh-host')))
+})
+
+test('--keep 按相对路径匹配，兼容正斜杠与本机分隔符，只在 Windows 忽略大小写', t => {
+  const root = makeRoot()
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  for (const name of ['slash', 'native', 'mixed', 'trailing', 'other']) makeWorkstation(join(root, name, 'slot'))
+  const keep = ['slash/slot', join('native', 'slot'), 'MIXED/SLOT', './trailing/slot/']
+  const plan = planPrune({ workRoot: root, all: true, keep })
+  applyPrune(plan)
+  assert.ok(existsSync(join(root, 'slash', 'slot')))
+  assert.ok(existsSync(join(root, 'native', 'slot')))
+  assert.ok(existsSync(join(root, 'trailing', 'slot')))
+  assert.equal(existsSync(join(root, 'mixed', 'slot')), process.platform === 'win32')
+  assert.equal(existsSync(join(root, 'other', 'slot')), false)
+})
+
+for (const [name, marker, content] of [
+  ['存活宿主', 'live.json', JSON.stringify({ pid: process.pid })],
+  ['存活 keeper', 'boot-keep.lock', JSON.stringify({ pid: process.pid })],
+  ['损坏的锁', 'boot-keep.lock', '{'],
+  ['--keep'],
+]) {
+  test(`--all 发现子工位有${name}时不整删父工位`, t => {
+    const root = makeRoot()
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const parent = join(root, 'manual')
+    const child = join(parent, 'slot')
+    makeWorkstation(parent)
+    makeWorkstation(child)
+    if (marker) writeFile(join(child, marker), content)
+    const plan = planPrune({ workRoot: root, all: true, keep: marker ? [] : ['manual/slot'] })
+    assert.equal(plan.totalBytes, 0)
+    applyPrune(plan)
+    assert.ok(existsSync(join(parent, 'dsh-host')))
+    assert.ok(existsSync(join(child, 'home', 'profile.json')))
+  })
+}
+
+test('--all 父子均空闲时一次整删，既不重复统计，也不允许仅从父目录登记的新读者进入子工位', t => {
+  const root = makeRoot()
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const parent = join(root, 'manual')
+  const child = join(parent, 'slot')
+  for (const dir of [parent, child]) makeWorkstation(dir, { bytes: 10 })
+  const plan = planPrune({ workRoot: root, all: true })
+  assert.deepEqual(plan.rows.flatMap(row => row.targets), [parent])
+  assert.equal(plan.totalBytes, 24)
+  applyPrune(plan, target => {
+    assert.throws(() => acquireWorkstationUse(child, parent), /正在回收/)
+    rmSync(target, { recursive: true })
+  })
+  assert.equal(existsSync(parent), false)
 })
 
 test('planPrune:--all 删整个工位,--keep 跳过指定工位', () => {
@@ -172,6 +255,104 @@ test('回收执行前重新核实占用，不沿用过时计划或把跳过计�
   applyPrune(plan)
   assert.ok(existsSync(join(dir, 'dsh-host')))
   assert.ok(plan.rows[0].skipped)
+  assert.equal(plan.totalBytes, 0)
+})
+
+for (const change of ['新增工位', '空目录成为工位', '新增凭证', '子级占用']) {
+  test(`--all 执行时复核${change}，跳过整父且扣除相应字节`, t => {
+    const root = makeRoot()
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const parent = join(root, 'manual')
+    const child = join(parent, 'slot')
+    makeWorkstation(parent)
+    if (change === '空目录成为工位') mkdirSync(child)
+    else if (change !== '新增工位') makeWorkstation(child)
+    makeWorkstation(join(root, 'other'), { bytes: 10 })
+    const plan = planPrune({ workRoot: root, all: true })
+    if (change === '新增工位') makeWorkstation(child)
+    if (change === '空目录成为工位') {
+      const release = acquireWorkstationUse(child, parent)
+      try { makeWorkstation(child) } finally { release() }
+    }
+    if (change === '新增凭证') writeFile(join(child, 'live.json'), JSON.stringify({ keeperPid: process.pid }))
+    if (change === '子级占用') t.after(acquireWorkstationUse(child, parent))
+    applyPrune(plan)
+    assert.ok(existsSync(join(child, 'dsh-host')))
+    assert.ok(plan.rows.find(row => row.dir === parent).skipped)
+    assert.equal(plan.totalBytes, 12)
+    assert.equal(existsSync(join(root, 'other')), false)
+  })
+}
+
+for (const all of [true, false]) {
+  test(`${all ? '整删' : '默认回收'}保护先登记后初始化的子目录，预览和执行均生效`, t => {
+    const root = makeRoot()
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const parent = join(root, 'manual')
+    const child = join(parent, all ? 'slot' : 'host-slot')
+    makeWorkstation(parent, { host: false })
+    writeFile(join(child, 'pending'))
+    const old = planPrune({ workRoot: root, all })
+    const release = acquireWorkstationUse(child, parent)
+    try {
+      const preview = planPrune({ workRoot: root, all })
+      applyPrune(old)
+      assert.ok(existsSync(join(child, 'pending')))
+      assert.equal(preview.totalBytes, 0)
+      assert.equal(old.totalBytes, 0)
+    } finally { release() }
+    applyPrune(planPrune({ workRoot: root, all }))
+    assert.equal(existsSync(child), false)
+  })
+}
+
+test('计划后父目录被占用，即使它自己不是工位也不得回收子级安装', t => {
+  const root = makeRoot()
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const parent = join(root, 'manual')
+  const child = join(parent, 'slot')
+  makeWorkstation(child)
+  const plan = planPrune({ workRoot: root })
+  t.after(acquireWorkstationUse(parent, root))
+  applyPrune(plan)
+  assert.ok(existsSync(join(child, 'dsh-host')))
+  assert.equal(plan.totalBytes, 0)
+})
+
+for (const change of ['工位', '链接', '文件']) {
+  test(`默认回收执行时保留变成${change}的安装目标`, t => {
+    const root = makeRoot()
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const dir = join(root, 'manual')
+    const target = join(dir, 'host-test')
+    makeWorkstation(dir, { host: false })
+    writeFile(join(target, 'blob'))
+    const plan = planPrune({ workRoot: root })
+    assert.equal(plan.totalBytes, 1)
+    const moved = join(root, 'moved')
+    if (change === '工位') makeWorkstation(target)
+    else {
+      renameSync(target, moved)
+      if (change === '链接') symlinkSync(moved, target, process.platform === 'win32' ? 'junction' : 'dir')
+      else writeFile(target)
+    }
+    applyPrune(plan)
+    assert.ok(existsSync(target))
+    assert.equal(plan.totalBytes, 0)
+  })
+}
+
+test('二级工位的父目录变成链接时，不经链接回收安装', t => {
+  const root = makeRoot()
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const parent = join(root, 'manual')
+  const moved = join(root, 'moved')
+  makeWorkstation(join(parent, 'slot'))
+  const plan = planPrune({ workRoot: root })
+  renameSync(parent, moved)
+  symlinkSync(moved, parent, process.platform === 'win32' ? 'junction' : 'dir')
+  applyPrune(plan)
+  assert.ok(existsSync(join(moved, 'slot', 'dsh-host')))
   assert.equal(plan.totalBytes, 0)
 })
 

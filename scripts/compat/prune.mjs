@@ -3,8 +3,8 @@
 // --all 才删整个工位。存活工位(live.json / boot-keep.lock 的 pid)一律跳过,锁不可解析也不猜。
 // 用法:node scripts/compat/prune.mjs [--work-root DIR] [--all] [--dry-run] [--keep 名字,...]
 import { randomUUID } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { COMPAT_ROOT, isProcessAlive, log } from './lib.mjs'
 
@@ -41,14 +41,20 @@ export function isWorkstationDir(dir) {
   return WORKSTATION_MARKERS.some((name) => existsSync(join(dir, name)))
 }
 
+function isRealDir(dir) {
+  return lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()
+}
+
+function subdirs(root) {
+  return readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => join(root, entry.name))
+}
+
 export function collectWorkstations(workRoot, depth = 1) {
-  if (depth > MAX_SCAN_DEPTH || !existsSync(workRoot)) return []
+  if (depth > MAX_SCAN_DEPTH || !isRealDir(workRoot)) return []
   const found = []
-  for (const entry of readdirSync(workRoot, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue
-    const dir = join(workRoot, entry.name)
+  for (const dir of subdirs(workRoot)) {
     if (isWorkstationDir(dir)) found.push(dir)
-    else found.push(...collectWorkstations(dir, depth + 1))
+    found.push(...collectWorkstations(dir, depth + 1))
   }
   return found
 }
@@ -71,12 +77,17 @@ function claim(dir, kind, pid = process.pid) {
   return { name, release: () => rmSync(path, { force: true }) }
 }
 
+function pathKey(name) {
+  const path = normalize(name)
+  const key = path.endsWith(sep) ? path.slice(0, -1) : path
+  return process.platform === 'win32' ? key.toLowerCase() : key
+}
+
 function conflict(dir, self, onlyPrune, isAlive) {
-  const key = name => process.platform === 'win32' ? name.toLowerCase() : name
   for (const name of readdirSync(dirname(dir))) {
     if (name === self) continue
     const match = /^\.compat-(use|prune)-(\d+)-[a-f0-9-]{36}-(.+)$/.exec(name)
-    if (!match || key(match[3]) !== key(basename(dir)) || (onlyPrune && match[1] !== 'prune')) continue
+    if (!match || pathKey(match[3]) !== pathKey(basename(dir)) || (onlyPrune && match[1] !== 'prune')) continue
     if (isAlive(Number(match[2]))) return `${match[1]} pid=${match[2]} 存活`
   }
   return null
@@ -153,39 +164,59 @@ function rebuildableChildren(dir) {
 
 export function planPrune({ workRoot = COMPAT_ROOT, all = false, keep = [], isAlive = isProcessAlive } = {}) {
   const root = resolve(workRoot)
-  const keepSet = new Set(keep)
+  const keepSet = new Set(keep.map(pathKey))
+  const stations = new Set(collectWorkstations(root))
   const rows = []
-  for (const dir of collectWorkstations(root)) {
-    const relative = dir.slice(root.length + 1)
-    if (keepSet.has(basename(dir)) || keepSet.has(relative)) {
-      rows.push({ dir, targets: [], bytes: 0, skipped: 'keep' })
-      continue
-    }
-    const busy = workstationBusyReason(dir, isAlive)
-    if (busy !== null) {
-      rows.push({ dir, targets: [], bytes: 0, skipped: busy })
-      continue
-    }
+  for (const dir of stations) {
+    const parent = dirname(dir)
+    // 整删只列最外层工位，所有被覆盖的子工位都必须允许；默认回收只受祖先和自身约束。
+    if (all && stations.has(parent)) continue
     const targets = all ? [dir] : rebuildableChildren(dir)
-    if (targets.length === 0) continue
-    rows.push({ dir, targets, bytes: targets.reduce((sum, target) => sum + dirSizeBytes(target), 0), skipped: null })
+    const guards = parent === root ? [dir] : [parent, dir]
+    // 子目录可先登记再创建 home。对删除范围内的直接子目录也要查占用并持有回收标记。
+    const covered = all ? subdirs(dir) : targets
+    const nested = all ? covered.filter(isWorkstationDir) : []
+    guards.push(...covered)
+    let skipped = null
+    for (const guard of guards) {
+      const kept = keepSet.has(pathKey(basename(guard))) || keepSet.has(pathKey(relative(root, guard)))
+      skipped = kept ? 'keep' : workstationBusyReason(guard, isAlive)
+      if (skipped) break
+    }
+    if (skipped) targets.length = 0
+    if (!skipped && !targets.length) continue
+    rows.push({ dir, guards, nested, targets, bytes: targets.reduce((sum, target) => sum + dirSizeBytes(target), 0), skipped })
   }
-  return { workRoot: root, rows, totalBytes: rows.reduce((sum, row) => sum + row.bytes, 0) }
+  return { workRoot: root, all, rows, totalBytes: rows.reduce((sum, row) => sum + row.bytes, 0) }
+}
+
+function reclaim(dirs, action) {
+  const locks = new DisposableStack()
+  try {
+    for (const dir of dirs) {
+      if (!isRealDir(dir)) return '目录已变化'
+      const owner = claim(dir, 'prune')
+      locks.defer(owner.release)
+      const reason = workstationBusyReason(dir, isProcessAlive, owner.name)
+      if (reason) return reason
+    }
+    return action() ?? null
+  } finally { locks.dispose() }
 }
 
 export function withReclaim(dir, remove) {
-  const owner = claim(dir, 'prune')
-  try {
-    const reason = workstationBusyReason(dir, isProcessAlive, owner.name)
-    if (!reason) remove()
-    return reason
-  } finally { owner.release() }
+  return reclaim([dir], () => { remove() })
 }
 
 export function applyPrune(plan, remove = (path) => rmSync(path, { recursive: true, force: true })) {
   for (const row of plan.rows) {
     if (!row.targets.length) continue
-    const reason = withReclaim(row.dir, () => {
+    const reason = !isRealDir(plan.workRoot) ? '工作根目录已变化' : reclaim(row.guards, () => {
+      if (!isWorkstationDir(row.dir)) return '工位已变化'
+      if (plan.all && subdirs(row.dir).some(dir => !row.guards.includes(dir) || isWorkstationDir(dir) !== row.nested.includes(dir))) {
+        return '子工位已变化'
+      }
+      if (!plan.all && row.targets.some(path => !isRealDir(path) || isWorkstationDir(path))) return '安装目录已变化'
       for (const target of row.targets) remove(target)
     })
     if (reason) {
