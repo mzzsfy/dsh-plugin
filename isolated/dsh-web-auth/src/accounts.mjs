@@ -185,17 +185,17 @@ export function openAccounts({ directory, onRevoke = () => {}, onFault = () => {
   }
 
   // 计时器只负责主动收回空闲连接，准入时仍独立校验绝对截止时间。
-  function track(session) {
+  function track(session, checkedAt) {
     const { id, expiresAt } = session
-    const wake = () => {
-      const delay = expiresAt - now()
+    const wake = (at = now()) => {
+      const delay = expiresAt - at
       if (delay > 0) {
         active.set(id, setTimeout(wake, Math.min(delay, MAX_TIMEOUT)).unref())
       } else {
         try { revoke({ id }) } catch { /* 存储异常已关闭实例，不能从计时器抛出。 */ }
       }
     }
-    if (!active.has(id)) wake()
+    if (!active.has(id)) wake(checkedAt)
     return session
   }
 
@@ -279,8 +279,10 @@ export function openAccounts({ directory, onRevoke = () => {}, onFault = () => {
       const row = db.prepare('SELECT id, expires FROM sessions WHERE digest=? AND audience=?').get(digest(token), audience)
       if (!row) return
       if (!admin().initialized) throw unavailable()
-      if (row.expires <= now()) return revoke({ id: row.id })
-      return track({ id: row.id, expiresAt: row.expires })
+      // 首次调度与本次读取使用同一时点，避免已通知撤销又返回同一行。
+      const checkedAt = now()
+      if (row.expires <= checkedAt) return revoke({ id: row.id })
+      return track({ id: row.id, expiresAt: row.expires }, checkedAt)
     })
   }
 

@@ -272,6 +272,69 @@ test('AUTH-10 密封宿主表时只报告残留，不在移除失败前移动其
   assert.deepEqual(state.hosts, ['a.invalid'])
 })
 
+for (const [restriction, index, descriptor] of [
+  ['尾项不可删除', 4, { configurable: false }],
+  ['中间项只读', 3, { writable: false }],
+]) {
+  for (const action of ['关闭', '缩容', '淘汰']) {
+    test(`AUTH-10 可扩展入口表${restriction}，${action}不移动他人项且准确报告残留`, () => {
+      const { trust, connection, visit, listeners } = fixture()
+      const hosts = connection.trustedHosts
+      trust.configure({ autoTrust: true, maxHosts: 2 })
+      visit('a.invalid')
+      visit('b.invalid')
+      hosts.push('other.invalid', 'last.invalid')
+      Object.defineProperty(hosts, index, descriptor)
+
+      if (action === '关闭') trust.close()
+      else if (action === '缩容') trust.configure({ autoTrust: true, maxHosts: 1 })
+      else visit('c.invalid')
+
+      const state = trust.status()
+      assert.deepEqual(hosts, ['static.invalid', 'a.invalid', 'b.invalid', 'other.invalid', 'last.invalid'])
+      assert.equal(state.active, false)
+      assert.deepEqual(state.hosts, ['a.invalid', 'b.invalid'])
+      assert.match(state.reason, /未能撤回/)
+      assert.equal(listeners.size, 0)
+      assert.deepEqual(trust.status(), state)
+    })
+  }
+}
+
+test('AUTH-10 批量缩容第二次删除受限时整表不动，宿主追加后可重试并按原 LRU 缩容', () => {
+  const { trust, connection, visit } = fixture()
+  const hosts = connection.trustedHosts
+  trust.configure({ autoTrust: true, maxHosts: 3 })
+  for (const host of ['a.invalid', 'b.invalid', 'c.invalid', 'a.invalid']) visit(host)
+  hosts.push('other.invalid')
+  Object.defineProperty(hosts, 3, { configurable: false })
+
+  trust.configure({ autoTrust: true, maxHosts: 1 })
+  assert.deepEqual(hosts, ['static.invalid', 'a.invalid', 'b.invalid', 'c.invalid', 'other.invalid'])
+  assert.deepEqual(trust.status().hosts, ['b.invalid', 'c.invalid', 'a.invalid'])
+  assert.match(trust.status().reason, /未能撤回/)
+
+  hosts.push('last.invalid')
+  trust.configure({ autoTrust: true, maxHosts: 1 })
+  assert.deepEqual(hosts, ['static.invalid', 'a.invalid', 'other.invalid', 'last.invalid'])
+  assert.deepEqual(trust.status(), { active: true, reason: '', hosts: ['a.invalid'] })
+})
+
+test('AUTH-12 前缀只读、移位目标不可删除、尾项仅可删除时仍可安全淘汰', () => {
+  const { trust, connection, visit } = fixture()
+  const hosts = connection.trustedHosts
+  Object.defineProperty(hosts, 0, { writable: false, configurable: false })
+  trust.configure({ autoTrust: true, maxHosts: 1 })
+  visit('a.invalid')
+  hosts.push('other.invalid')
+  Object.defineProperty(hosts, 1, { configurable: false })
+  Object.defineProperty(hosts, 2, { writable: false })
+
+  visit('b.invalid')
+  assert.deepEqual(hosts, ['static.invalid', 'other.invalid', 'b.invalid'])
+  assert.deepEqual(trust.status(), { active: true, reason: '', hosts: ['b.invalid'] })
+})
+
 test('AUTH-10 未读状态直接换表时，不改动长度只读的旧表，也不认领新表同名入口', () => {
   const { trust, connection, visit } = fixture()
   const old = connection.trustedHosts

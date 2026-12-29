@@ -249,6 +249,24 @@ test('AUTH-03 过期边界由时钟决定，即使定时器尚未调度也不放
   assert.equal(open().lookup({ token, audience: client.audience }), undefined)
 })
 
+test('AUTH-03 重开后首次读取和定时调度共用一次采时，不能同时返回又撤销', async t => {
+  const { accounts, open, clock, revoked } = fixture(t)
+  const { id, expiresAt, token } = await accounts.setup(client)
+  accounts.close()
+  revoked.length = 0
+  const restored = open()
+  let time = expiresAt - 1
+  Object.defineProperty(clock, 'time', { get: () => time++ })
+  const read = () => restored.lookup({ token, audience: client.audience })
+
+  assert.deepEqual(read(), { id, expiresAt })
+  assert.deepEqual(revoked, [])
+  assert.equal(read(), undefined)
+  assert.deepEqual(revoked, [id])
+  assert.equal(read(), undefined)
+  assert.deepEqual(revoked, [id])
+})
+
 test('AUTH-06 长有效期超过单次计时范围，空闲连接到期仍收到撤销通知', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { accounts, clock, revoked } = fixture(t)

@@ -35,7 +35,29 @@ export function createTrust(ctx) {
     for (const host of owned) if (!present.has(host)) owned.delete(host)
   }
 
+  function canTrim(limit) {
+    if (!hasWritableLength(hosts)) return false
+    let remaining = owned.size
+    let first = hosts.length
+    let end = hosts.length
+    for (const host of owned) {
+      if (remaining-- <= limit) break
+      const index = hosts.indexOf(host)
+      if (index === -1) continue
+      const tail = Object.getOwnPropertyDescriptor(hosts, --end)
+      if (!tail?.configurable || !Object.hasOwn(tail, 'value')) return false
+      // 逐次左移只覆盖已检查的后缀；未移动的前缀仍用原下标定位。
+      for (let i = index; i < first && i < end; ++i) {
+        if (!Object.getOwnPropertyDescriptor(hosts, i)?.writable) return false
+      }
+      first = Math.min(first, index)
+    }
+    return true
+  }
+
   function trim(limit) {
+    // splice 失败不会回滚，须在首次写入前确认整批移位和删尾均可完成。
+    if (owned.size > limit && !canTrim(limit)) throw new Error(UNAVAILABLE)
     while (owned.size > limit) {
       const host = owned.values().next().value
       const index = hosts.indexOf(host)
@@ -46,8 +68,6 @@ export function createTrust(ctx) {
 
   function releaseHosts() {
     try {
-      // splice 可能先移动元素再因长度只读或末项不可删除而失败。
-      if (owned.size && (!hasWritableLength(hosts) || Object.isSealed(hosts))) return
       trim(0)
       hosts = undefined
     } catch {
