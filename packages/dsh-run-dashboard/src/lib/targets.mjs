@@ -15,6 +15,7 @@ import { statSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 
 import { TARGET_REQUIRED, validDockerDistro } from './settings.mjs'
+import { validImage } from '../model/container-image.js'
 import { sdkProfileOf, syncTargetError } from '../model/sdk-profile.js'
 import { localEngineArgv, localEngineEnv, wslDockerRun } from './local-engine.mjs'
 import { serverIdOf, validHost } from './docker-servers.mjs'
@@ -74,7 +75,7 @@ export function resolveTarget(settings, targetId, instanceId = null) {
   const missing = TARGET_REQUIRED[target.type] ?? []
   for (const key of missing) {
     const value = target[key]
-    if (typeof value !== 'string' || value.trim() === '') {
+    if (key === 'image' ? !validImage(value) : typeof value !== 'string' || value.trim() === '') {
       return { ok: false, reason: TARGET_UNAVAILABLE_REASON.PLACEHOLDER, target, field: key }
     }
   }

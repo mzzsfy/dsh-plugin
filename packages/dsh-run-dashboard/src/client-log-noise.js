@@ -10,5 +10,5 @@ export function isLogNoiseText(text) {
 }
 
 export function visibleLogLinesOf(lines) {
-  return (lines ?? []).filter((line) => isLogNoiseText(line?.text) === false)
+  return (lines ?? []).filter(line => line.text !== '' && !isLogNoiseText(line.text))
 }

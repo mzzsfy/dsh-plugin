@@ -1,4 +1,5 @@
 import { applyRunFrame } from './readout.js'
+import { normalizeName } from '../editor-util.js'
 
 // 一次性任务只有当前工作区的配置持有记录，不进入全局运行列表。
 export const isOnceRunId = id => typeof id === 'string' && id.startsWith('ai-once:')
@@ -33,9 +34,10 @@ function replaceOnce(state, snapshot) {
   const configs = state.configs.filter(item => !item.ephemeral)
   const groups = state.groups.filter(group => !group.ephemeral)
   const tasks = snapshot.configs.filter(item => onceRecord(item, state.loaded.path))
-  const names = new Set(groups.map(group => group.name))
-  const extra = snapshot.groups.filter(group => group.ephemeral && !names.has(group.name)
-    && tasks.some(item => item.group === group.name))
+  const names = new Set(groups.map(group => normalizeName(group.name)))
+  const taskGroups = new Set(tasks.map(item => normalizeName(item.group)))
+  const extra = snapshot.groups.filter(group => group.ephemeral && !names.has(normalizeName(group.name))
+    && taskGroups.has(normalizeName(group.name)))
   return { ...state, configs: configs.concat(tasks), groups: groups.concat(extra) }
 }
 

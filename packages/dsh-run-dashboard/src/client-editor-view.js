@@ -15,7 +15,7 @@ import {
   fieldErrorOf,
   rowOf,
 } from './editor-page.js'
-import { BANNER_ACTION_LABELS, bannerOf, placeholderOf, targetSuggestionsOf } from './client-editor.js'
+import { BANNER_ACTION_LABELS, TEMPLATE_OVERRIDE_TEXT, bannerOf, placeholderOf, targetSuggestionsOf } from './client-editor.js'
 import { formatArguments, parseArguments } from './model/argument-line.js'
 import { createSdkFields } from './client-sdk-fields.js'
 import { createProjectPlan, formatMappingBytes } from './client-project-plan.js'
@@ -937,7 +937,7 @@ export function createEditorView(h, hooks = {}) {
         invalid?.focus()
         root?.querySelector('.rd-editor__field-error[role="alert"]')?.scrollIntoView?.({ block: 'nearest' })
       }
-      if (state.saveError?.kind !== 'duplicate') return
+      if (!['duplicate', 'inconsistent'].includes(state.saveError?.kind)) return
       const pane = dialog?.current?.querySelector('.rd-editor__right')
       if (pane) pane.scrollTop = 0
     }, [state.saveError])
@@ -1061,10 +1061,11 @@ export function createEditorView(h, hooks = {}) {
     }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, leave, changeType, selectedId, configFilter, scanOpen, scanBusy, onScanClose, onScanFilter])
     const draft = selectedId === null ? undefined : state.drafts.get(selectedId)
     const disabled = busy === true || state.readOnly === true
-    // 复制结果未知时不再写盘，但要能用键盘选取草稿。
-    const recovering = state.readOnly && state.saveError?.kind === 'duplicate'
+    // 写入结果未知时不再写盘，但要能用键盘选取草稿。
+    const recovering = state.readOnly && ['duplicate', 'inconsistent'].includes(state.saveError?.kind)
     const textProps = recovering ? { readOnly: true } : { disabled }
-    const readOnlyHint = recovering ? '请重新打开编辑器核对复制结果' : '.vscode 目录不可写'
+    const readOnlyHint = state.saveError?.kind === 'inconsistent' ? '请核对任务与配置并重新加载'
+      : recovering ? '请重新打开编辑器核对复制结果' : '.vscode 目录不可写'
     const rows = [...state.drafts.entries()].map(([id, value]) => {
       const row = rowOf(value)
       return { id, row: { ...row, label: row.label?.trim() || value.command?.trim() || (value.configId == null ? '新建配置' : '未命名配置') } }
@@ -1432,7 +1433,7 @@ export function createEditorView(h, hooks = {}) {
       rightChildren.push(bannerNodeOf(h, {
         banner,
         busy,
-        disabled,
+        disabled: disabled && banner.kind !== 'inconsistent',
         selectedId,
         onSave,
         onReload,
@@ -1485,6 +1486,9 @@ export function createEditorView(h, hooks = {}) {
           ...(persisted ? [listActions[2]] : []),
         ]),
       ]))
+      if (draft.sdkProfileId && state.configs.find(item => item.configId === selectedId)?.templateOverride) {
+        rightChildren.push(h('div', { key: 'template-override', className: 'rd-editor__banner', role: 'status' }, TEMPLATE_OVERRIDE_TEXT))
+      }
       if (fieldError) {
         const parameter = fieldError.parameter
         const visible = ['sdkId', 'targetId', 'sdkProfileId', 'hooks', 'label', 'options.cwd', 'options.env', 'group', 'order']

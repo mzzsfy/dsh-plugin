@@ -26,6 +26,7 @@
 import { isUtf8 } from 'node:buffer'
 import { createHash, randomUUID } from 'node:crypto'
 import { alignToCodePoint } from './frame-buffer.mjs'
+import { decodeLine } from './log-reader.mjs'
 
 import {
   SUMMARY_CHARS,
@@ -70,11 +71,9 @@ export const DEFAULT_PANEL = ''
 
 const LF = 0x0a
 const CR = 0x0d
-const REPLACEMENT = '\ufffd'
 // UTF-8 里一个码点最多占几个字节
 const MAX_CODE_POINT_BYTES = 4
 const MIN_POSITIVE = 1
-const REPLACEMENT_BYTES = Buffer.byteLength(REPLACEMENT)
 
 // 读文件失败的对外原因(第 12 节 log/unreadable 的三种取值)
 const UNREADABLE_REASONS = Object.freeze({ ENOENT: 'file-missing', EACCES: 'permission-denied', EPERM: 'permission-denied' })
@@ -131,57 +130,6 @@ export function alignByteToChar(text, byte) {
 }
 
 export { alignToCodePoint }
-
-// ---- 解码:逐非法字节一个替换字符,原字节数与解码后的预算分开计 ----
-
-// 首字节按 RFC 3629 要求的完整序列长度;不是合法首字节时给 0
-const expectedLengthOf = (lead) => {
-  if (lead < 0x80) return 1
-  if (lead >= 0xc2 && lead <= 0xdf) return 2
-  if (lead >= 0xe0 && lead <= 0xef) return 3
-  if (lead >= 0xf0 && lead <= 0xf4) return 4
-  return 0
-}
-
-// 不完整的合法前缀:替换符个数取它按 RFC 3629 能开始的最短序列长度减一
-const REPLACEMENTS_BY_VALID_LEAD = Object.freeze({ 0xe0: 2, 0xed: 2, 0xf0: 3, 0xf4: 3 })
-
-// 上下文只解码能显示的前缀;合法 UTF-8 的原字节数就是显示字节数,无需逐字符映射。
-function decodeLine(buffer, budget = Infinity) {
-  if (isUtf8(buffer)) {
-    const shownBytes = alignToCodePoint(buffer, budget)
-    return { text: buffer.toString('utf8', 0, shownBytes), shownBytes }
-  }
-  const chunks = []
-  const chars = []
-  let used = 0
-  let at = 0
-  while (at < buffer.length) {
-    if (chars.length >= SCAN_CHUNK) {
-      chunks.push(chars.join(''))
-      chars.length = 0
-    }
-    const lead = buffer[at]
-    const size = expectedLengthOf(lead)
-    if (size === 1 || (size > 0 && at + size <= buffer.length && isUtf8(buffer.subarray(at, at + size)))) {
-      if (used + size > budget) break
-      chars.push(size === 1 ? String.fromCharCode(lead) : buffer.toString('utf8', at, at + size))
-      at += size
-      used += size
-      continue
-    }
-    // 沿用末尾不完整前缀的替换规则,每个保留的替换字符消耗一个源字节。
-    const rest = buffer.length - at
-    const run = rest < size ? Math.min(REPLACEMENTS_BY_VALID_LEAD[lead] ?? 1, rest) : 1
-    const kept = Math.min(run, Math.floor((budget - used) / REPLACEMENT_BYTES))
-    chars.push(REPLACEMENT.repeat(kept))
-    at += kept
-    used += kept * REPLACEMENT_BYTES
-    if (kept < run) break
-  }
-  chunks.push(chars.join(''))
-  return { text: chunks.join(''), shownBytes: at }
-}
 
 /**
  * 深搜服务。依赖:

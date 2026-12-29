@@ -1,13 +1,4 @@
-// ACC-RAW-06:docker-remote 的原始日志入口只复制不打开。
-//
-// 规格(需求 r24 第 10 节《原始日志入口》L735 第 6 项、L673 宿主打开表、L919):
-// docker-remote 的日志文件在远程持有机上,宿主侧不可直达,原始日志入口
-// 「不可达,只复制」——直接复制，不走本地打开的二次点击确认。
-//
-// 前提由夹具表达:配置引用远程目标(configs 每项带 targetId,磁盘账本 A 面字段),
-// 记录的 logPath 是远程持有机上的绝对路径。
-//
-// 持有机归属来自 GET /runs，不取当前可能已经换了目标的配置。
+// 仅在 /runs 明确提供远端文件归属时只复制，不因配置指向远端容器就猜测文件位置。
 //
 // 跑的是构建产物 lib/client.js,挂载走 helpers/panel-harness.mjs;运行前先
 // node scripts/build-client.mjs 重建产物。
@@ -114,7 +105,7 @@ test('ACC-RAW-06:实时新增和换代按本代持有机决定复制或打开，
   assert.deepEqual(opened, [])
 })
 
-test('ACC-RAW-06:docker-remote 记录的原始日志入口悬停写完整路径,两次点击后不发起打开', async (t) => {
+test('ACC-RAW-06:明确为远端文件的原始日志入口悬停写完整路径,两次点击后不发起打开', async (t) => {
   const plugin = await mount()
   t.after(() => plugin.dispose())
   const opened = spyOpen(plugin)
@@ -130,7 +121,7 @@ test('ACC-RAW-06:docker-remote 记录的原始日志入口悬停写完整路径,
   if (!menuOf(plugin)) await openMenu(plugin, 'run-1')
   await plugin.click(logButtonOf(plugin))
   assert.deepEqual(written, [REMOTE_LOG_PATH, REMOTE_LOG_PATH])
-  assert.deepEqual(opened, [], 'docker-remote 不可达,第二次点击也不发起打开,只走完整路径复制')
+  assert.deepEqual(opened, [], '远端文件不可达，第二次点击也不发起打开，只走完整路径复制')
 })
 
 test('ACC-RAW-06:远程记录右键只有一个日志路径入口，不显示本地打开和所在目录', async (t) => {

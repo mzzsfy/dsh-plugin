@@ -139,10 +139,10 @@ export function groupByName(groups, name) {
   return groups.find(item => normalizeName(item.name) === key)
 }
 
-// 持久分组与读取采用同一判重口径；临时分组只在内存中按展示名叠加。
+// 临时组与持久组沿用同一名称判定，已有组保留持久元数据。
 export function withGroupMetadata(groups, name, { ephemeral = false } = {}) {
   const items = Array.isArray(groups) ? groups : []
-  if (ephemeral ? items.some(item => item.name === name) : groupByName(items, name)) return items
+  if (groupByName(items, name)) return items
   const maxSeq = items.reduce((max, item) => (
     Number.isInteger(item?.createdSeq) ? Math.max(max, item.createdSeq) : max
   ), 0)

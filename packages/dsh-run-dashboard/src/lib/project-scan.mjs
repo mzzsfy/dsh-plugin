@@ -1740,12 +1740,13 @@ export async function scanProject(workspace, options = {}) {
             source: joinRel(item.rel, cargoName),
           })
         }
-        if (!state.halt && (await entryKind(join(item.abs, 'src', 'bin'))) === 'dir') {
+        if (!state.halt) {
+          const binDir = join(item.abs, 'src', 'bin')
           let binEntries
           try {
-            binEntries = await readdir(join(item.abs, 'src', 'bin'), { withFileTypes: true })
+            binEntries = await entryKind(binDir) === 'dir' ? await readdir(binDir, { withFileTypes: true }) : []
           } catch {
-            markUnreadableDir(join(item.abs, 'src', 'bin'))
+            markUnreadableDir(binDir)
             binEntries = []
           }
           const binNames = new Set()
@@ -2252,6 +2253,7 @@ export function annotateSuggestions({ suggestions, configs, tasks } = {}) {
     for (const name of [label, taskLabelOf(config), config?.task?.taskLabel]) {
       if (typeof name === 'string' && name.trim() !== '') configLabels.push(name)
     }
+    if (config.unresolvedTemplate) continue
     const semantic = semanticKeyOfConfig(config)
     if (!existingBySemantic.has(semantic)) {
       existingBySemantic.set(semantic, { configId: config?.configId ?? null, label })

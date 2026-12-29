@@ -70,6 +70,12 @@ const inlineArray = (items) => `[${items.map((item) => quote(item)).join(', ')}]
  * 返回新文本;解析不了就返回 null,由调用方按损坏处理。
  */
 export function appendTask(text, taskText) {
+  return appendTasks(text, [taskText])
+}
+
+// 同一次追加只解析一次，所有新任务沿用同一个插入点和缩进。
+export function appendTasks(text, taskTexts) {
+  if (taskTexts.length === 0) return text
   const parsed = parseTasksText(text)
   if (parsed.ok === false) return null
   const spans = taskSpans(parsed.ast)
@@ -88,7 +94,7 @@ export function appendTask(text, taskText) {
   const insert = ownLine ? lineStart : close
   const closeIndent = lineIndentBefore(source, close)
   const indent = last ? parsed.format.indent : closeIndent + (closeIndent || parsed.format.indent)
-  const block = taskText.split(/\r?\n/).map(line => indent + line).join(eol)
+  const block = taskTexts.map(taskText => taskText.split(/\r?\n/).map(line => indent + line).join(eol)).join(',' + eol)
   // 保留尾逗号风格及最后一个任务旁的注释，只在原值后补缺少的分隔符。
   const before = last && !trailing ? source.slice(0, last.end) + ',' + source.slice(last.end, insert) : source.slice(0, insert)
   const body = (ownLine ? '' : eol) + block + (trailing ? ',' : '') + eol + (ownLine ? '' : closeIndent)

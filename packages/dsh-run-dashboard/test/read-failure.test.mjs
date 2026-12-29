@@ -11,12 +11,12 @@ import {
 } from '../src/client-list/read-failure.js'
 
 test('读取失败提示:文件级损坏给标题、细分原因与三个固定动作', () => {
-  const failure = readFailureOf({ anomaly: 'config-corrupted', loadFailure: 'syntax-error', detail: 'Unexpected token } in JSON at position 12' })
+  const failure = readFailureOf({ anomaly: 'config-corrupted', loadFailure: 'syntax-error', paths: { tasks: '/a/tasks.json' }, detail: 'Unexpected token } in JSON at position 12' })
   assert.equal(failure.kind, 'config-corrupted')
   assert.equal(failure.title, READ_FAILURE_TITLE)
   assert.equal(failure.reasonText, '文件语法错误')
   assert.equal(failure.hint, null)
-  assert.deepEqual(failure.actions.map((action) => action.label), ['重新解析并重试', '打开两个文件供手动修复', '列出出错的位置和原因'])
+  assert.deepEqual(failure.actions.map((action) => action.label), ['重新解析并重试', '复制文件路径', '列出出错的位置和原因'])
   assert.equal(failure.detail, 'Unexpected token } in JSON at position 12')
 })
 
@@ -35,12 +35,12 @@ test('读取失败提示:细分原因按 reason 取那一句;未知 reason 不�
   assert.equal(readFailureOf({ anomaly: 'config-corrupted', loadFailure: 'unknown-reason' }).reasonText, null)
 })
 
-test('读取失败提示:任务文件缺失时第二个动作是重建任务文件,第三个是打开所在目录', () => {
-  const failure = readFailureOf({ anomaly: 'config-corrupted', loadFailure: 'tasks-file-missing' })
+test('读取失败提示:任务文件缺失时第二个动作是重建任务文件,第三个是复制工作区路径', () => {
+  const failure = readFailureOf({ anomaly: 'config-corrupted', loadFailure: 'tasks-file-missing', paths: { workspace: '/a' } })
   assert.deepEqual(failure.actions.map((action) => [action.id, action.label]), [
     ['retry', '重新解析并重试'],
     ['rebuild-tasks', '重建任务文件'],
-    ['open-dir', '打开所在目录'],
+    ['copy-dir', '复制工作区路径'],
   ])
 })
 

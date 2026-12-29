@@ -241,6 +241,16 @@ export function createProjectPlans(dataDir) {
     if (prepared.plan.strategy === 'shared') return (await preview(workspace, context, saved.inputs)).plan.revision === saved.plan.revision
     return !invalidRemoteBuild(context, prepared.plan.strategy)
   }
+  // 只在串行出队时分配强制请求，不让多个引用或排队快照反复执行同一个请求。
+  async function forLaunch(workspace, configId, prepared, assigned) {
+    if (!prepared?.request) return prepared?.plan
+    const { request, plan } = prepared
+    const path = file(workspace, configId)
+    const force = !assigned.has(request) && await serial(path, async () => (await read(path))?.request === request)
+    if (force) assigned.add(request)
+    // 普通策略仍需保留：例如 SSH 的新副本要从缓存还原依赖。
+    return { ...plan, force }
+  }
   function consume(workspace, configId, request) {
     const path = file(workspace, configId)
     return serial(path, async () => {
@@ -248,5 +258,5 @@ export function createProjectPlans(dataDir) {
       if (saved?.request && saved.request === request) { delete saved.request; await save(path, saved) }
     })
   }
-  return { edit, prepare, current, consume, remove: (workspace, id) => serial(file(workspace, id), () => rm(file(workspace, id), { force: true })) }
+  return { edit, prepare, current, forLaunch, consume, remove: (workspace, id) => serial(file(workspace, id), () => rm(file(workspace, id), { force: true })) }
 }

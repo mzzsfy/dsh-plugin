@@ -35,11 +35,11 @@ async function reader(path, expected) {
 }
 
 // 固定读取开始时的长度；源可能仍在追加，既不追尾也不整份读入内存。
-async function copyLog(source, target) {
+async function copyLog(source, target, logEndByte) {
   const input = await reader(source).catch(error => { if (error.code !== 'ENOENT') throw error })
   if (!input) return null
   try {
-    const { size } = await input.stat()
+    const size = Math.min((await input.stat()).size, logEndByte ?? Infinity)
     const output = await open(target, 'wx', 0o600)
     try {
       if (size) {
@@ -159,7 +159,7 @@ export function createPreviousRuns(dataDir) {
       if (old?.cleared) retired.push({ runId: old.runId, fileId: old.fileId })
       let row
       try {
-        const fileId = parsed.record.cleared && parsed.record.startedAt ? await copyLog(sourceLogPath, logPath) : null
+        const fileId = parsed.record.cleared && parsed.record.startedAt ? await copyLog(sourceLogPath, logPath, record.logEndByte) : null
         const raw = { ...recordToDisk(parsed.record), runId, originalRunId: record.runId, cleared: !!fileId, fileId, pending: retired }
         const text = JSON.stringify(raw)
         if (Buffer.byteLength(text) > MAX_INDEX_BYTES) invalid()

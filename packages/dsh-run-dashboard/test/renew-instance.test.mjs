@@ -143,7 +143,7 @@ test('R-ID 旧日志请求排队期间发生重跑，不能读取新内容或重
   children[0].close()
   await until(() => service.recordOf(first.runId).state === 'exited')
   const release = Promise.withResolvers()
-  const pending = service.logWindows.serialize(() => release.promise)
+  const pending = service.logWindows.serialize(() => release.promise, service.logPathOf(service.recordOf(first.runId)))
   const read = service.readLog({runId:first.runId,runSeq:1,afterByte:0})
   const removed = once(service.events,'record-removed')
   const next = start()

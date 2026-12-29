@@ -175,7 +175,10 @@ const RUN_QUERY_FIELDS = Object.freeze({
   'run.recover': Object.freeze({
     configId: FIELD('configId', 'string', '忘记 runId 时，按当前工作区的持久配置 ID 精确找回当前记录；与 id 二选一。'),
   }),
-  'run.clear': Object.freeze({ confirm: CONFIRM_FIELD }),
+  'run.clear': Object.freeze({
+    confirm: CONFIRM_FIELD,
+    configId: FIELD('configId', 'string', '仅在配置已删除、清理失败且缺少 runId 时，重试清理当前工作区该配置的上次运行；不能同时传 id。'),
+  }),
   'run.abandon': Object.freeze({ confirm: CONFIRM_FIELD }),
   scan: SCAN_QUERY_FIELDS,
   sdks: SDKS_QUERY_FIELDS,
@@ -342,6 +345,7 @@ function argumentHint(tool, action, args, invalid) {
   if (action === 'log.search') return 'id 填原 runId，首次传 query="q=error"，续页直接用返回的 nextQuery。用 help 的 target=log.search 查示例。'
   if (action === 'log' && ['q', 'pattern'].includes(parameter)) return '按内容查找请改用 log.search，id 填 runId，query="q=error"。'
   if (action === 'run.recover') return '传 id=runId；忘记编号时改传 query="configId=<configId>"，两者不能并用。'
+  if (action === 'run.clear') return '传 id=runId 和 query="confirm=true"。仅重试已删配置的历史清理时改传 query="configId=<configId>&confirm=true"，不能同时传 id。'
   if (action === 'help' && parameter === 'target') {
     const targets = new URLSearchParams(args.query?.trim()).getAll('target')
     if (targets.length > 1) return '每次只传一个 target。'
@@ -405,7 +409,8 @@ function normalizeActionCall(tool, action, args) {
   if (args.data !== undefined && !dataActions.has(action)) {
     return { invalid: internalError(DATA_PARAM, `动作 ${action} 不接受 data`) }
   }
-  if (idActions.has(action) && !args.id?.trim() && (action !== 'run.recover' || args.id !== undefined)) {
+  const byConfig = action === 'run.recover' || action === 'run.clear'
+  if (idActions.has(action) && !args.id?.trim() && (!byConfig || args.id !== undefined)) {
     return { invalid: domainError(queryCode(tool, action), 'id', '请提供非空 id') }
   }
   if ((action === 'exec' || action === 'config.save') && args.data === undefined) {
@@ -416,11 +421,11 @@ function normalizeActionCall(tool, action, args) {
   if (parsed.error !== undefined) return { invalid: parsed.error }
   const values = parsed.values
   if (action === 'help') return { helpTarget: values.get('target') ?? 'all' }
-  if (action === 'run.recover') {
+  if (byConfig) {
     if ((args.id !== undefined) === values.has('configId')) {
-      return { invalid: domainError('run/invalid', 'id', '需要且只接受一个恢复目标') }
+      return { invalid: domainError('run/invalid', 'id', '需要且只接受一个目标：id 或 query 中的 configId') }
     }
-    return { call: args.id !== undefined ? { runId: args.id } : { configId: values.get('configId') } }
+    return { call: { ...(args.id !== undefined && { runId: args.id }), ...Object.fromEntries(values) } }
   }
 
   if (action === 'list') {
@@ -514,7 +519,7 @@ const RUN_TOOL_DESCRIPTION = [
 ].join('\n')
 
 const GROUP_FILTER_RULE = 'scan 精确筛选时用返回的 config.group。'
-const DELETE_CLEANUP_RULE = '删除配置会清理已确认结束的记录和日志，不停止活动进程。ok:true 表示配置已删除；若有 cleanupFailures，复核原因和 runId，确认后用 runner_run 的 run.clear（id=runId，query=confirm=true）重试清理，勿重删配置。'
+const DELETE_CLEANUP_RULE = '删除配置会清理已确认结束的记录和日志，不停止活动进程。ok:true 表示配置已删除；若有 cleanupFailures，复核原因和 runId，确认后用 runner_run 的 run.clear（id=runId，query=confirm=true）重试清理，勿重删配置。只返回 configId 时，修复存储后省略 id，传 query="configId=…&confirm=true" 仅清理上次运行。'
 
 const CONFIG_TOOL_DESCRIPTION = [
   '运行看板｜查配置、SDK 和环境，管理当前会话工作区的配置。保存不启动。',
@@ -534,7 +539,7 @@ function runParameterSpec() {
       enum: [...RUN_TOOL_ACTIONS],
       description: '先 scan 查已有配置；list 查记录，run.recover 找回状态，run.inspect 查失败原因，wait 等待。',
     },
-    id: { type: 'string', description: 'start 填 configId；其他运行操作填 runId。run.recover 可改传 query="configId=…"。' },
+    id: { type: 'string', description: 'start 填 configId；其他运行操作填 runId。run.recover 可改传 query="configId=…"。run.clear 仅在已删配置没有运行号时可改传 query="configId=…&confirm=true"。' },
     [QUERY_PARAM]: { type: 'string', description: QUERY_DESCRIPTION_RUN },
     [DATA_PARAM]: {
       type: 'object',
@@ -708,9 +713,9 @@ const ACTION_DOCS = Object.freeze({
     },
     'run.clear': {
       errors: ['run/not-found', 'run/clear-rejected'],
-      id: { required: true, description: '运行记录 id 或 exec 返回的临时 runId（非空字符串）。' },
-      description: '仅在运行结束后且 query=confirm=true 时清理。删除当前持久记录会同时删除上次运行及两份日志；只清上次使用 previous.runId。exec 只删除对应的临时任务和日志文件。',
-      examples: [{ action: 'run.clear', id: '<runId>', query: 'confirm=true' }],
+      id: { required: false, description: '运行记录或临时任务的 runId。仅重试已删配置的历史清理时可改传 query 中的 configId。' },
+      description: '仅在运行结束后且 query=confirm=true 时清理。删除当前持久记录会同时删除上次运行及两份日志；只清上次使用 previous.runId。exec 只删除对应的临时任务和日志文件。配置已删且回执没有运行号时按 configId 重试，只清该配置的归档。',
+      examples: [{ action: 'run.clear', id: '<runId>', query: 'confirm=true' }, { action: 'run.clear', query: 'configId=<configId>&confirm=true' }],
     },
     'run.abandon': {
       errors: ['run/not-found', 'run/abandon-rejected'],

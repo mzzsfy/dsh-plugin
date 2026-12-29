@@ -72,11 +72,13 @@ export function renumberAll(units) {
   const groupOrder = new Map()
   let index = 0
   for (const unit of units) {
-    const key = index * ORDER_STEP
-    if (unit.kind === 'config') configOrder.set(unit.config.configId, key)
-    else if (unit.members.length === 0) groupOrder.set(unit.name, key)
-    // 有成员的分组不写 lastOrder:它的位置由成员决定
-    index += 1
+    if (unit.kind === 'config') configOrder.set(unit.config.configId, index++ * ORDER_STEP)
+    else if (unit.members.length === 0) groupOrder.set(unit.name, index++ * ORDER_STEP)
+    else {
+      // 非空组的位置由成员决定；按落点后的顺序给每个成员分配键。
+      const members = [...unit.members].sort((a, b) => a.order - b.order || a.configId.localeCompare(b.configId, 'zh-Hans-CN'))
+      for (const member of members) configOrder.set(member.configId, index++ * ORDER_STEP)
+    }
   }
   return { configOrder, groupOrder }
 }

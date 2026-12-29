@@ -50,6 +50,8 @@ const REASON_BY_CODE = Object.freeze({
   EBADF: 'directory-unwritable',
 })
 
+export const LOG_WRITE_FAILED_REASONS = Object.freeze([...new Set(Object.values(REASON_BY_CODE)), 'write-error', 'read-only', 'file-gone', 'target-unreachable'])
+
 export function reasonOfError(error) {
   const code = error?.code
   if (typeof code === 'string' && code in REASON_BY_CODE) return REASON_BY_CODE[code]
@@ -65,7 +67,7 @@ export function reasonOfError(error) {
  *   failedCount  写失败发生的次数
  *   holeStart    写失败开始时写入位置快照,null 表示没有空洞
  */
-export function createLogWriter({ file, onFailure, onRecovery, onReplace, writeImpl }) {
+export function createLogWriter({ file, onFailure, onDropped, onRecovery, onReplace, onTruncate, writeImpl }) {
   let handle = null
   let writtenPos = 0
   let droppedBytes = 0
@@ -169,7 +171,7 @@ export function createLogWriter({ file, onFailure, onRecovery, onReplace, writeI
     failedDetail = null
   }
 
-  // 写一段输出。成功返回 {ok:true, byteStart, byteEnd};失败返回 {ok:false, dropped}。
+  // 只报告真正写入的区间。即使后续写失败，已写的前缀仍属于这一代。
   // 失败时不抛出:日志写不进去不该让进程停下来(第 13 节)。
   // 调用方不等上一次写完就发下一段,所以这里串行化:写入位置由前一次的结果决定。
   let writeChain = Promise.resolve()
@@ -183,6 +185,7 @@ export function createLogWriter({ file, onFailure, onRecovery, onReplace, writeI
     if (closed) return { ok: false, dropped: 0 }
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8')
     if (buffer.length === 0) return { ok: true, byteStart: writtenPos, byteEnd: writtenPos }
+    let byteStart, accepted = 0, recovery
     try {
       const target = await ensureHandle()
       // 写端先发现:核对**路径现在指向的文件**还是不是句柄当初打开的那一个。
@@ -199,26 +202,40 @@ export function createLogWriter({ file, onFailure, onRecovery, onReplace, writeI
           if (nowIdentity !== null && nowIdentity !== openedIdentity) {
             replacedNotified = true
             onReplace?.({ oldIdentity: openedIdentity, newIdentity: nowIdentity, writtenPos })
+          } else if (onPath && onPath.size < writtenPos) {
+            // 读取之前也可能先来输出，按写队列当下看到的文件尾对齐。
+            resetPosition(Number(onPath.size))
+            await onTruncate?.(writtenPos, target)
           }
         }
       }
-      const byteStart = writtenPos + (failed ? droppedNow : 0)
-      await doWrite(target, buffer, byteStart)
-      writtenPos = byteStart + buffer.length
-      if (failed) {
-        // 恢复:记录空洞区间,通知调用方发恢复帧。
-        // droppedBytesNow 是本次失败期间丢的字节,不是这一代的累计值。
-        const hole = { holeStartByte: holeStart, holeEndByte: byteStart, droppedBytesNow: droppedNow }
-        failed = false
-        failedReason = null
-        failedDetail = null
-        holeStart = null
-        droppedNow = 0
-        onRecovery?.(hole, state())
+      byteStart = writtenPos + droppedNow
+      while (accepted < buffer.length) {
+        const remaining = accepted ? buffer.subarray(accepted) : buffer
+        const { bytesWritten } = await doWrite(target, remaining, byteStart + accepted)
+        if (!Number.isSafeInteger(bytesWritten) || bytesWritten <= 0 || bytesWritten > remaining.length) {
+          throw new Error('日志写入未返回有效字节数')
+        }
+        accepted += bytesWritten
+        writtenPos = byteStart + accepted
+        // 首个成功字节结束上次失败期。剩余部分如再失败，必须另记新洞。
+        if (failed) {
+          const hole = { holeStartByte: holeStart, holeEndByte: byteStart, droppedBytesNow: droppedNow }
+          failed = false
+          failedReason = null
+          failedDetail = null
+          holeStart = null
+          droppedNow = 0
+          recovery = { hole, status: state() }
+          onRecovery?.(hole, recovery.status)
+        }
       }
-      return { ok: true, byteStart, byteEnd: writtenPos }
+      return { ok: true, byteStart, byteEnd: writtenPos, ...(recovery && { recovery }) }
     } catch (error) {
       const reason = reasonOfError(error)
+      const dropped = buffer.length - accepted
+      droppedBytes += dropped
+      droppedNow += dropped
       if (!failed) {
         // 第一次失败:记下空洞起点,计数加一
         failed = true
@@ -226,20 +243,13 @@ export function createLogWriter({ file, onFailure, onRecovery, onReplace, writeI
         failedDetail = String(error?.message ?? error)
         holeStart = writtenPos
         failedCount += 1
-        droppedBytes += buffer.length
-        droppedNow = buffer.length
         onFailure?.({ reason, detail: failedDetail }, state())
-      } else {
-        droppedBytes += buffer.length
-        droppedNow += buffer.length
-        // 失败期间原因变了也通知一次(只改原因字段,丢弃字节数继续累加)
-        if (reason !== failedReason) {
-          failedReason = reason
-          failedDetail = String(error?.message ?? error)
-          onFailure?.({ reason, detail: failedDetail }, state())
-        }
-      }
-      return { ok: false, dropped: buffer.length }
+      } else if (reason !== failedReason) {
+        failedReason = reason
+        failedDetail = String(error?.message ?? error)
+        onFailure?.({ reason, detail: failedDetail }, state())
+      } else onDropped?.(state())
+      return { ok: false, dropped, ...(accepted && { byteStart, byteEnd: writtenPos }), ...(recovery && { recovery }) }
     }
   }
 
@@ -296,6 +306,17 @@ export function createLogWriter({ file, onFailure, onRecovery, onReplace, writeI
     return writtenPos
   }
 
+  // 读取时看到的截短不能覆盖其后成功的写入，串到写队列里复核实际长度。
+  function syncPosition({ identity, fileSize }) {
+    if (!handle || closed || replacedNotified || openedIdentity !== identity || fileSize >= writtenPos) return
+    writeChain = writeChain.then(async () => {
+      if (!handle || closed || replacedNotified || openedIdentity !== identity) return
+      const current = await handle.stat().catch(() => null)
+      if (current && current.size < writtenPos) resetPosition(current.size)
+    })
+    return writeChain
+  }
+
   return {
     file,
     openAtEnd,
@@ -305,6 +326,7 @@ export function createLogWriter({ file, onFailure, onRecovery, onReplace, writeI
     truncate,
     finishStartup,
     write,
+    syncPosition,
     resetPosition,
     freeze,
     close,

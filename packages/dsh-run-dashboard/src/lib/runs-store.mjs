@@ -78,9 +78,12 @@ export async function readRuns(dataDir) {
       return {ok:false, reason:'store/corrupted', detail:'runId-duplicate'}
     }
     seenRunIds.add(parsed.record.runId)
+    // 主命令已过最后一道落盘闸门，宿主退出时不能再按纯准备记录删除。
+    if (item.mainLaunchPending === true && ['starting', 'restarting'].includes(item.state)) parsed.record.mainLaunchPending = true
     // 准备日志截断失败时主命令从中间开始；未切换时整份文件都不能用于主命令等待。
     if (item.environmentPending === true) parsed.record.environmentPending = true
     if (Number.isSafeInteger(item.mainStartByte) && item.mainStartByte > 0) parsed.record.mainStartByte = item.mainStartByte
+    if (Number.isSafeInteger(item.logEndByte) && item.logEndByte >= 0) parsed.record.logEndByte = item.logEndByte
     const container = containers.get(parsed.record.runId)
     if (container?.runSeq === parsed.record.runSeq && container.startedAt === parsed.record.startedAt && isContainerTargetType(container.type)) {
       parsed.record.containerLogType = container.type
@@ -119,8 +122,10 @@ export async function writeRuns(dataDir, records, signal) {
   await mkdir(dirname(file), { recursive: true })
   const runs = records.map(record => ({
     ...recordToDisk(record),
+    ...(record.mainLaunchPending && ['starting', 'restarting'].includes(record.state) && { mainLaunchPending: true }),
     ...(record.environmentPending && { environmentPending: true }),
     ...(record.mainStartByte > 0 && { mainStartByte: record.mainStartByte }),
+    ...(record.logEndByte != null && { logEndByte: record.logEndByte }),
   }))
   const payload = { version: RUNS_VERSION, runs }
   const containerLogs = records.filter(record => record.containerLogType)

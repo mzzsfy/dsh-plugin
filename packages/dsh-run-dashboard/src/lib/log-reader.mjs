@@ -33,8 +33,7 @@ const MAX_CODE_POINT_BYTES = 4
 const SCAN_CHUNK = 64 * 1024
 
 const REPLACEMENT = '�'
-// 挨个码点校验用的严格解码器:只用来判「这段字节合不合法」,不产出文本
-const strictDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+const REPLACEMENT_BYTES = Buffer.byteLength(REPLACEMENT)
 
 /** 一个首字节按 RFC 3629 要求的完整序列长度;不是合法首字节时给 0。 */
 export function expectedLengthOf(lead) {
@@ -45,23 +44,11 @@ export function expectedLengthOf(lead) {
   return 0
 }
 
-// 一个完整序列合不合法:用严格解码器判,不产出文本
-function isCompleteSequence(bytes, at, size) {
-  try {
-    strictDecoder.decode(bytes.subarray(at, at + size))
-    return true
-  } catch {
-    return false
-  }
-}
-
-/** 从 bytes[at] 起 1 到 4 个字节里,有没有一个「还没收全的合法前缀」;有就给它的字节数。 */
-function incompletePrefixLength(bytes, at) {
-  const available = Math.min(MAX_CODE_POINT_BYTES, bytes.length - at)
-  for (let size = 1; size < expectedLengthOf(bytes[at]) && size <= available; size += 1) {
-    if (isCompleteSequence(bytes, at, size)) return size
-  }
-  return 0
+// 非法前缀只消耗自身，后面的字节独立重新判断。
+function validWidth(bytes, at) {
+  const size = expectedLengthOf(bytes[at])
+  if (size <= 1) return size
+  return at + size <= bytes.length && isUtf8(bytes.subarray(at, at + size)) ? size : 0
 }
 
 /**
@@ -82,34 +69,12 @@ export function decodeWithUnits(input) {
   const buffer = Buffer.isBuffer(input) ? input : Buffer.from(input)
   const pieces = []
   const offsets = [0]
-  const push = (text, byteLength) => {
-    pieces.push(text)
-    offsets.push(offsets[offsets.length - 1] + byteLength)
-  }
   let at = 0
   while (at < buffer.length) {
-    const lead = buffer[at]
-    if (lead < 0x80) {
-      push(String.fromCharCode(lead), 1)
-      at += 1
-      continue
-    }
-    const expected = expectedLengthOf(lead)
-    if (expected > 0 && at + expected <= buffer.length && isCompleteSequence(buffer, at, expected)) {
-      push(buffer.toString('utf8', at, at + expected), expected)
-      at += expected
-      continue
-    }
-    // 剩下的字节本身可能是一个还没收全的合法前缀:有几个还没收全的字节就出几个替换字符
-    const pending = incompletePrefixLength(buffer, at)
-    if (pending > 0) {
-      push(REPLACEMENT.repeat(pending), pending)
-      at += pending
-      continue
-    }
-    // 真非法:只坏它自己,后面的字节从下一个重新开始解
-    push(REPLACEMENT, 1)
-    at += 1
+    const size = validWidth(buffer, at)
+    pieces.push(size ? buffer.toString('utf8', at, at + size) : REPLACEMENT)
+    at += size || 1
+    offsets.push(at)
   }
   return { text: pieces.join(''), bytes: Uint32Array.from(offsets) }
 }
@@ -117,7 +82,48 @@ export function decodeWithUnits(input) {
 /** 按字节解码,坏了就换成替换字符:口径与 decodeWithUnits 完全一致。 */
 export function decodeBytes(input) {
   const bytes = Buffer.isBuffer(input) ? input : Buffer.from(input)
-  return isUtf8(bytes) ? bytes.toString('utf8') : decodeWithUnits(bytes).text
+  return isUtf8(bytes) ? bytes.toString('utf8') : decodeInvalid(bytes, Infinity).text
+}
+
+// 坏字节各占一个源字节；只有和真正的 U+FFFD 混在一帧时才需要另标原字符的字符串下标。
+export function frameText(bytes) {
+  const text = decodeBytes(bytes)
+  if (!text.includes(REPLACEMENT) || Buffer.byteLength(text) === bytes.length) return { text }
+  const literalReplacements = []
+  let offset = 0
+  for (let i = 0; i < text.length;) {
+    const width = validWidth(bytes, offset)
+    if (width && text[i] === REPLACEMENT) literalReplacements.push(i)
+    offset += width || 1
+    i += width === 4 ? 2 : 1
+  }
+  return literalReplacements.length ? { text, literalReplacements } : { text }
+}
+
+// 深搜只需要文本及实际消耗的源字节，长行不建立逐字符偏移表。
+export function decodeLine(bytes, budget = Infinity) {
+  if (!isUtf8(bytes)) return decodeInvalid(bytes, budget)
+  const shownBytes = alignToCodePoint(bytes, budget)
+  return { text: bytes.toString('utf8', 0, shownBytes), shownBytes }
+}
+
+function decodeInvalid(bytes, budget) {
+  const chunks = [], chars = []
+  let at = 0
+  while (at < bytes.length) {
+    const size = validWidth(bytes, at)
+    const cost = size || REPLACEMENT_BYTES
+    if (cost > budget) break
+    budget -= cost
+    chars.push(size === 1 ? String.fromCharCode(bytes[at]) : size ? bytes.toString('utf8', at, at + size) : REPLACEMENT)
+    at += size || 1
+    if (chars.length >= SCAN_CHUNK) {
+      chunks.push(chars.join(''))
+      chars.length = 0
+    }
+  }
+  chunks.push(chars.join(''))
+  return { text: chunks.join(''), shownBytes: at }
 }
 
 /** 把位置回退到码点起点:落在多字节字符中间时退到它的第一个字节。 */
@@ -146,12 +152,11 @@ function fitLine(bytes, budget) {
   let textSize = 0
   let shownBytes = 0
   while (shownBytes < bytes.length) {
-    const size = expectedLengthOf(bytes[shownBytes])
-    const valid = size === 1 || (size > 1 && shownBytes + size <= bytes.length && isCompleteSequence(bytes, shownBytes, size))
-    const cost = valid ? size : Buffer.byteLength(REPLACEMENT)
+    const size = validWidth(bytes, shownBytes)
+    const cost = size || REPLACEMENT_BYTES
     if (textSize + cost > budget) break
     textSize += cost
-    shownBytes += valid ? size : 1
+    shownBytes += size || 1
   }
   return { shownBytes, textSize }
 }
@@ -394,7 +399,10 @@ async function tailPageFrom(handle, at, { limitLines, limitBytes, lastLine, floo
       truncated.push({ byteOffset: byteStart, shownBytes, totalBytes })
       nextByte = byteStart + shownBytes
     } else if (used + textSize > limitBytes) break
-    lines.push({ line, byteStart, text: decodeBytes(content.subarray(0, shownBytes)) })
+    const row = { line, byteStart, text: decodeBytes(content.subarray(0, shownBytes)) }
+    // 坏字节解码后变长，面板无法从文本长度反推这段是否带换行。
+    if (textSize !== shownBytes) row.ended = shownBytes === totalBytes && contentEnd < end
+    lines.push(row)
     if (truncated.length) break
     used += textSize
     end = head
@@ -419,7 +427,9 @@ async function headPageFrom(handle, fromAbs, at, { limitLines, limitBytes, fragm
     const { shownBytes, textSize } = fitLine(content, limitBytes - used)
     if (shownBytes < content.length && lines.length > 0) break
     const byteStart = fromAbs + cursor
-    lines.push({ line: firstLine + lines.length, byteStart, text: decodeBytes(content.subarray(0, shownBytes)) })
+    const row = { line: firstLine + lines.length, byteStart, text: decodeBytes(content.subarray(0, shownBytes)) }
+    if (textSize !== shownBytes) row.ended = shownBytes === content.length && newline >= 0
+    lines.push(row)
     if (shownBytes < content.length) {
       // 行尾在缓冲区之外时只查位置,不装入其余字节。
       const lineEnd = newline >= 0 ? fromAbs + newline : fragmentEnd ?? await lineEndOf(handle, end, at)

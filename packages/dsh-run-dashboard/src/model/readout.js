@@ -17,7 +17,7 @@ export function storeCorruptedOf(body) {
   const store = text(body.store) ?? 'runs'
   if (store !== 'runs') return null
   // 不带 path 也仍然是损坏:调用方据此保留上一次的区间,不能用空数组覆盖
-  return text(body.path) ?? text(body.detail) ?? ''
+  return text(body.path) ?? ''
 }
 
 /**
@@ -37,13 +37,15 @@ export function readRunsResponse(body, hint = {}) {
   const rows = body.runs ?? body.records
   if (Array.isArray(rows) === false) return { ok: false, corrupted: false, reason: 'shape', storePath: null, runs: null }
   const remote = new Set(Array.isArray(body.remoteLogRunIds) ? body.remoteLogRunIds : [])
+  const runs = rows.filter(row => isObject(row) && text(row.runId) !== null)
+  const dropped = Number.isSafeInteger(body.droppedCount) && body.droppedCount > 0 ? body.droppedCount : 0
   return {
     ok: true,
     corrupted: false,
     storePath: null,
     workspaceId: text(hint.workspaceId),
-    runs: rows.filter((row) => isObject(row) && text(row.runId) !== null)
-      .map(row => remote.has(row.runId) ? { ...row, remoteLog: true } : row),
+    runs: runs.map(row => remote.has(row.runId) ? { ...row, remoteLog: true } : row),
+    droppedCount: dropped + (rows.length - runs.length),
     preparing: preparingOf(body.preparing),
   }
 }
@@ -105,7 +107,7 @@ export function readScanResponse(body, hint = {}) {
       reason: text(body.reason) ?? code ?? 'unknown',
       detail: text(body.detail) ?? null,
       settingsCorrupted: body.settingsCorrupted === true,
-      // 恢复入口要打开两个文件/所在目录:路径由后端按工作区算好一起带出
+      // 复制入口只用后端带出的路径，不根据已加载的旧工作区猜测。
       paths: corrupted
         ? {
             workspace: text(body.workspace) ?? null,

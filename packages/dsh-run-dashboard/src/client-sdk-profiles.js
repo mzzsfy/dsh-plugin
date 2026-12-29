@@ -143,13 +143,8 @@ const fieldOfDraft = (field) => {
   if (next.requiredFor.length === 0 && source.requiredFor === undefined) delete next.requiredFor
   if (field?.optional === true) next.optional = true
   else delete next.optional
-  if (next.type === 'enum') {
-    const options = parseOptions(field)
-    if (options.length > 0 || source.options === undefined) next.options = options
-  }
-  if (next.type === 'switch') {
-    if (typeof field?.args === 'string' && (field.args !== '' || source.args === undefined)) next.args = fragmentArgsOf(field.args)
-  }
+  if (next.type === 'enum') next.options = parseOptions(field)
+  if (next.type === 'switch' && typeof field?.args === 'string') next.args = fragmentArgsOf(field.args)
   if (field?.placeholder !== undefined) next.placeholder = field.placeholder
   return next
 }
@@ -210,12 +205,14 @@ export function createSdkProfiles({ h, hooks, request, toolIcon }) {
     const [fieldErrorKey, setFieldErrorKey] = useState(null)
     const [enumEditKey, setEnumEditKey] = useState(null)
 
-    const load = useCallback(async () => {
+    const load = useCallback(async (catalogOnly = false) => {
       try {
         const reply = await request('/sdk-profiles')
         if (reply?.ok !== true) { setLoadError(failureText(reply)); return }
         if (Array.isArray(reply.sdkProfiles) === false) { setLoadError('读取 SDK 类型失败'); return }
         setProfiles(reply.sdkProfiles)
+        setLoadError(null)
+        if (catalogOnly) return
         // 重读时同 ID 的定义若没改就保留当前草稿,改过才用服务端新值替换
         setDraft((previous) => {
           if (previous === null || previous.id.trim() === '') return previous
@@ -225,7 +222,6 @@ export function createSdkProfiles({ h, hooks, request, toolIcon }) {
           return same(profileOfDraft(previous), profileOfDraft(saved)) ? saved : previous
         })
         setSelectedId((previous) => (previous !== null && reply.sdkProfiles.some((item) => item.id === previous) ? previous : null))
-        setLoadError(null)
         setLoaded(true)
       } catch (caught) {
         setLoadError(String(caught?.message ?? caught))
@@ -282,7 +278,10 @@ export function createSdkProfiles({ h, hooks, request, toolIcon }) {
     const save = async () => {
       if (draft === null || busy) return
       const profile = profileOfDraft(draft)
-      const validation = validateSdkProfile(profile)
+      const base = selectedId === null ? null : draft.base
+      const validation = base === null && profiles.some(item => item.id === profile.id)
+        ? { ok: false, field: 'id', reason: '类型标识已存在，请更换 ID 或编辑已有类型' }
+        : validateSdkProfile(profile)
       if (validation.ok === false) {
         setError(validation.reason)
         setFieldErrorKey(validation.field)
@@ -291,11 +290,13 @@ export function createSdkProfiles({ h, hooks, request, toolIcon }) {
       }
       setBusy(true)
       try {
-        const reply = await request('/sdk-profiles', { method: 'POST', body: JSON.stringify({ profile }) })
+        const reply = await request('/sdk-profiles', { method: 'POST', body: JSON.stringify({ profile, base }) })
         if (reply?.ok !== true) {
           setError(failureText(reply))
           setFieldErrorKey(reply?.field ?? null)
           setStatus(null)
+          // 只刷新可重选目录，旧草稿和它的基准必须一起保留。
+          if (reply?.field === 'id') await load(true)
           return
         }
         const list = Array.isArray(reply.sdkProfiles) ? reply.sdkProfiles : profiles
@@ -338,9 +339,9 @@ export function createSdkProfiles({ h, hooks, request, toolIcon }) {
       }
     }
 
-    const textField = (value, onChange, label, key, dataSettings, placeholder = '') => h('label', { key, className: 'rd-field' }, [
+    const textField = (value, onChange, label, key, dataSettings, placeholder = '', readOnly = false) => h('label', { key, className: 'rd-field' }, [
       h('span', { key: 'label', className: 'rd-field-label' }, label),
-      h('input', { key: 'input', className: 'rd-input', value, placeholder, 'data-settings': dataSettings, onChange: (event) => onChange(event.target.value) }),
+      h('input', { key: 'input', className: 'rd-input', value, placeholder, readOnly, 'data-settings': dataSettings, onChange: (event) => onChange(event.target.value) }),
     ])
     const selectField = (value, onChange, label, key, options, dataSettings) => h('label', { key, className: 'rd-field' }, [
       h('span', { key: 'label', className: 'rd-field-label' }, label),
@@ -438,7 +439,7 @@ export function createSdkProfiles({ h, hooks, request, toolIcon }) {
         builtin ? h('div', { key: 'readonly', className: 'rd-settings-hint' }, '内置模板只读，点击「复制」可自定义。') : null,
         h('div', { key: 'head', className: 'rd-field-row' }, [
           textField(draft.name, (value) => editDraft({ name: value }), '名称', 'name', 'sdk-profile-name', '如 Go'),
-          textField(draft.id, (value) => editDraft({ id: value }), '稳定 ID', 'id', 'sdk-profile-id', '如 go'),
+          textField(draft.id, (value) => editDraft({ id: value }), '稳定 ID', 'id', 'sdk-profile-id', '如 go', selectedId !== null),
         ]),
         commandRow('version'),
         commandRow('run'),

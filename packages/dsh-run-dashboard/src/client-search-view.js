@@ -13,7 +13,7 @@
 import { compilePattern, findHits, stripAnsiWithMap } from './search-match.mjs'
 
 // 一行里的转义序列(与 search-match 的剥离口径同一组):只用来确定命中末尾该停在哪
-const ANSI_SEQUENCE = /\u001b\][\s\S]*?(?:\u0007|\u001b\\)|\u001b[()*+][0-9A-Za-z]|\u001b\[[0-?]*[ -/]*[@-~]|\u009b[0-?]*[ -/]*[@-~]|\u001b[@-Z\\-_]/g
+const ANSI_SEQUENCE = /\u001b\][\s\S]*?(?:\u0007|\u001b\\)|\u001b[()*+][0-9A-Za-z]|\u001b\[[0-?]*[ -/]*[@-~]|\u009b[0-?]*[ -/]*[@-~]|\u001b[@-Z\\-_]/y
 
 const MIN_POSITIVE = 1
 
@@ -32,7 +32,7 @@ function endOfRawHit(raw, unit) {
   const width = codePointWidthAt(raw, unit) || MIN_POSITIVE
   ANSI_SEQUENCE.lastIndex = unit + width
   const next = ANSI_SEQUENCE.exec(raw)
-  return next !== null && next.index === unit + width ? unit + width + next[0].length : unit + width
+  return unit + width + (next?.[0].length ?? 0)
 }
 
 // 剥离后的码点下标 → 原文的 UTF-16 下标。末项=原文末尾
@@ -188,11 +188,12 @@ export function createSearchState(initial = {}) {
 
   // 最近一次重算用的输入:改动之后要按同一份内容重算
   let view = { lines: [], clearedView: false }
+  let suspended = false
   // 第 7 项的锚点(内容坐标):重算时按它把当前命中找回来。null 表示「第 0 / N 处」
   let anchor = null
 
   const settle = () => {
-    const computed = computeHits({ lines: view.lines, pattern, options, clearedView: view.clearedView, anchor })
+    const computed = computeHits({ lines: view.lines, pattern, options, clearedView: suspended || view.clearedView, anchor })
     // 记下这一处的新坐标:下一轮拿新坐标去认它,旧坐标在行号整体后移之后就认不出来了
     anchor = computed.hit === null ? null : { line: computed.hit.line, offset: computed.hit.offset }
     state.hits = computed.hits
@@ -240,12 +241,16 @@ export function createSearchState(initial = {}) {
 
     openBar() {
       state.open = true
-      state.version += 1
+      if (suspended) {
+        suspended = false
+        settle()
+      } else state.version += 1
     },
 
     // 关条只清第 7 项:关键词与选项留着,再唤起时搜索条上还是同一份
     closeBar() {
       state.open = false
+      suspended = true
       return state.resetHits()
     },
 
@@ -278,8 +283,10 @@ export function createSearchState(initial = {}) {
      * 重算本身不滚动视口。
      */
     recount({ lines = [], clearedView = false } = {}) {
+      // 关键词或选项变更已按当前不可变视图计算过，紧跟的同视图重算无需再次扫描。
+      if (lines === view.lines && (clearedView === true) === view.clearedView) return state.hit
       view = { lines, clearedView: clearedView === true }
-      return settle()
+      return suspended ? state.hit : settle()
     },
 
     // 深搜列是剥离 ANSI 后的码点序号；浅搜高亮是原文 UTF-16 下标。
@@ -289,6 +296,7 @@ export function createSearchState(initial = {}) {
       const offset = stripAnsiWithMap(text).toRawAt[item.column - 1]
       const next = computeHits({ lines, pattern: query.pattern, options: query.options, anchor: { line: item.line, offset } })
       if (!next.hit || next.hit.line !== item.line || next.hit.offset !== offset) return false
+      suspended = false
       view = { lines, clearedView: false }
       pattern = query.pattern
       options = optionsOf(query.options)

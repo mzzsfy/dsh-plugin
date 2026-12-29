@@ -346,9 +346,9 @@ test('帧:输出文本按行并入区间,末尾不足一行的片段留在最后
   assert.deepEqual(afterEnded.map((item) => item.text), ['hello from rd', 'second'])
   assert.deepEqual(afterEnded.map((item) => item.line), [1, 2])
   assert.equal(afterEnded[1].byteStart, 14)
-  // 文本以换行开头时,换行只表示上一行收尾,不产生空行
+  // 前一行已结束，新增空行不展示，但要保留原始行号和字节偏移。
   const leadNewline = tests.appendLogText([{ line: 1, text: 'a', byteStart: 0, ended: true }], '\nb\n', 2)
-  assert.deepEqual(leadNewline.map((item) => item.text), ['a', 'b'])
+  assert.deepEqual(tests.visibleLogLinesOf(leadNewline).map(item => [item.line, item.text, item.byteStart]), [[1, 'a', 0], [3, 'b', 3]])
 })
 
 // 与 client-pure.test.mjs 同构的装载:桩 window/document/require,拿 __testing

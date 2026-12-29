@@ -1,6 +1,6 @@
 // 读取失败提示与恢复入口(需求第 2 节 L68/L74/L80,第 3 节 L240-L250,第 5 节 L269)。
 //
-// 三个固定的恢复动作按细分原因取显示名;目标不可访问不带三个动作,只有那一句指引。
+// 恢复动作按细分原因与路径可用性给出；目标不可访问只给指引。
 // 这里只算文案与按钮表,不碰 DOM、不发请求。
 
 import { ANOMALY } from './visibility.js'
@@ -24,13 +24,13 @@ const REASON_TEXT = Object.freeze({
 
 const FILE_ACTIONS = Object.freeze([
   Object.freeze({ id: 'retry', label: '重新解析并重试' }),
-  Object.freeze({ id: 'open-files', label: '打开两个文件供手动修复' }),
+  Object.freeze({ id: 'copy-files', label: '复制文件路径' }),
   Object.freeze({ id: 'list-detail', label: '列出出错的位置和原因' }),
 ])
 const TASKS_MISSING_ACTIONS = Object.freeze([
   Object.freeze({ id: 'retry', label: '重新解析并重试' }),
   Object.freeze({ id: 'rebuild-tasks', label: '重建任务文件' }),
-  Object.freeze({ id: 'open-dir', label: '打开所在目录' }),
+  Object.freeze({ id: 'copy-dir', label: '复制工作区路径' }),
 ])
 
 /**
@@ -41,7 +41,7 @@ const TASKS_MISSING_ACTIONS = Object.freeze([
  * 返回 { kind, title, reasonText, hint, actions, detail } | null
  * 目标不可访问态只有提示与指引,不带三个动作(L74)。
  */
-export function readFailureOf({ anomaly = ANOMALY.NONE, loadFailure = null, detail = null } = {}) {
+export function readFailureOf({ anomaly = ANOMALY.NONE, loadFailure = null, detail = null, paths = null } = {}) {
   if (anomaly === ANOMALY.TARGET_UNREACHABLE) {
     return {
       kind: 'target-unreachable',
@@ -62,7 +62,11 @@ export function readFailureOf({ anomaly = ANOMALY.NONE, loadFailure = null, deta
     title: READ_FAILURE_TITLE,
     reasonText,
     hint: null,
-    actions,
+    actions: actions.filter(({ id }) => {
+      if (id === 'copy-files') return paths?.tasks || paths?.supplement
+      if (id === 'copy-dir') return paths?.workspace
+      return true
+    }),
     detail: text,
   }
 }

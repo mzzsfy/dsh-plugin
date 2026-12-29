@@ -14,6 +14,7 @@
     PACKAGE_NAME: () => PACKAGE_NAME,
     STYLE_ID: () => STYLE_ID,
     TARGET_PLACEHOLDER: () => TARGET_PLACEHOLDER,
+    TEMPLATE_OVERRIDE_TEXT: () => TEMPLATE_OVERRIDE_TEXT,
     applyOverwriteConflict: () => applyOverwriteConflict,
     applySaveFailure: () => applySaveFailure,
     bannerOf: () => bannerOf,
@@ -314,6 +315,10 @@
     return parts.join("\n");
   }
   function saveFailureOf(result) {
+    if (result?.inconsistent || result?.keptExternal || result?.restoreFailed) {
+      const reason = result.keptExternal ? "已保留外部修改" : "未能恢复原任务文件";
+      return { kind: "inconsistent", locked: true, text: `${reason}，任务和配置可能不一致。请先复制草稿内容，再核对两份文件并重新加载。` };
+    }
     if (result?.code === "config/invalid") {
       return { kind: "field", parameter: result.parameter ?? null, reason: result.reason ?? null, locked: false };
     }
@@ -324,7 +329,8 @@
       return { kind: "not-found", locked: false, actions: ["save-as"], text: "保存失败：配置已被删除" };
     }
     if (result?.code === "config/corrupted") {
-      return { kind: "corrupted", reason: result.reason ?? null, locked: false, text: "保存失败：补充文件里的 taskLabel 与任务文件对不上，请重新加载工作区后重试" };
+      const cause = result.reason === "taskLabel-mismatch" ? "补充文件里的 taskLabel 与任务文件对不上" : result.reason === "syntax-error" ? `文件语法错误${result.detail ? `：${result.detail}` : ""}` : "配置或任务文件损坏";
+      return { kind: "corrupted", reason: result.reason ?? null, locked: false, text: `保存失败：${cause}，请核对文件并重新加载工作区后重试` };
     }
     return { kind: "internal", locked: false, text: "保存失败" };
   }
@@ -989,10 +995,12 @@
     const groupOrder = /* @__PURE__ */ new Map();
     let index = 0;
     for (const unit of units) {
-      const key = index * ORDER_STEP;
-      if (unit.kind === "config") configOrder.set(unit.config.configId, key);
-      else if (unit.members.length === 0) groupOrder.set(unit.name, key);
-      index += 1;
+      if (unit.kind === "config") configOrder.set(unit.config.configId, index++ * ORDER_STEP);
+      else if (unit.members.length === 0) groupOrder.set(unit.name, index++ * ORDER_STEP);
+      else {
+        const members = [...unit.members].sort((a, b) => a.order - b.order || a.configId.localeCompare(b.configId, "zh-Hans-CN"));
+        for (const member of members) configOrder.set(member.configId, index++ * ORDER_STEP);
+      }
     }
     return { configOrder, groupOrder };
   }
@@ -1566,7 +1574,7 @@
           { key: "cwd", label: "工作目录", kind: "text", value: config.options?.cwd ?? "", placeholder: placeholderOf("options.cwd") }
         ],
         // 命令在 VS Code 里被改过:提示保存会按这里的值写回
-        notice: config.reviewNotice?.reason === "command-changed" ? { field: "command", text: "命令在 VS Code 里被改过，保存会按这里的值写回" } : null
+        notice: config.templateOverride ? { field: "command", text: TEMPLATE_OVERRIDE_TEXT } : config.reviewNotice?.reason === "command-changed" ? { field: "command", text: "命令在 VS Code 里被改过，保存会按这里的值写回" } : null
       },
       {
         kind: "env",
@@ -1671,6 +1679,7 @@
     list2.splice(toIndex, 0, moved);
     return list2.map((item, index) => ({ ...item, order: index }));
   }
+  var TEMPLATE_OVERRIDE_TEXT = "模板生成的命令或参数与 VS Code 任务不同。看板按模板运行，保存时会把模板结果写回任务。";
   function canOverwrite(state) {
     const review = state.banner?.review;
     return isEditorBase(review?.base) && review.selectedId === state.selectedId && !reloadOnly(state.conflict);
@@ -1678,6 +1687,7 @@
   function bannerOf(state) {
     const saveError = state?.saveError;
     if (saveError === null || saveError === void 0) return null;
+    if (saveError.kind === "inconsistent") return { kind: "inconsistent", text: saveError.text, actions: ["reload"] };
     if (saveError.kind === "conflict") {
       const allowed = canOverwrite(state);
       const diff = state.banner?.diff ?? saveError.diff;
@@ -1708,7 +1718,7 @@
   }
   function applySaveFailure(state, failure) {
     const gone = failure?.kind === "field" && failure.parameter === "label";
-    return { ...state, saveError: failure ?? null, conflict: gone ? resetConflicts() : state.conflict, banner: null };
+    return { ...state, ...failure?.locked && { readOnly: true }, saveError: failure ?? null, conflict: gone ? resetConflicts() : state.conflict, banner: null };
   }
   function applyOverwriteConflict(state, failure) {
     const previous = state.banner?.diff;
@@ -5242,7 +5252,7 @@
           invalid2?.focus();
           root?.querySelector('.rd-editor__field-error[role="alert"]')?.scrollIntoView?.({ block: "nearest" });
         }
-        if (state.saveError?.kind !== "duplicate") return;
+        if (!["duplicate", "inconsistent"].includes(state.saveError?.kind)) return;
         const pane = dialog?.current?.querySelector(".rd-editor__right");
         if (pane) pane.scrollTop = 0;
       }, [state.saveError]);
@@ -5381,9 +5391,9 @@
       }, [state.dirty, onClose, menuOpen, closeConfirm, reloadConfirm, busy, deletion, leave, changeType, selectedId, configFilter, scanOpen, scanBusy, onScanClose, onScanFilter]);
       const draft = selectedId === null ? void 0 : state.drafts.get(selectedId);
       const disabled = busy === true || state.readOnly === true;
-      const recovering = state.readOnly && state.saveError?.kind === "duplicate";
+      const recovering = state.readOnly && ["duplicate", "inconsistent"].includes(state.saveError?.kind);
       const textProps = recovering ? { readOnly: true } : { disabled };
-      const readOnlyHint = recovering ? "请重新打开编辑器核对复制结果" : ".vscode 目录不可写";
+      const readOnlyHint = state.saveError?.kind === "inconsistent" ? "请核对任务与配置并重新加载" : recovering ? "请重新打开编辑器核对复制结果" : ".vscode 目录不可写";
       const rows = [...state.drafts.entries()].map(([id, value]) => {
         const row = rowOf(value);
         return { id, row: { ...row, label: row.label?.trim() || value.command?.trim() || (value.configId == null ? "新建配置" : "未命名配置") } };
@@ -5834,7 +5844,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         rightChildren.push(bannerNodeOf(h, {
           banner,
           busy,
-          disabled,
+          disabled: disabled && banner.kind !== "inconsistent",
           selectedId,
           onSave,
           onReload,
@@ -5887,6 +5897,9 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             ...persisted ? [listActions[2]] : []
           ])
         ]));
+        if (draft.sdkProfileId && state.configs.find((item) => item.configId === selectedId)?.templateOverride) {
+          rightChildren.push(h("div", { key: "template-override", className: "rd-editor__banner", role: "status" }, TEMPLATE_OVERRIDE_TEXT));
+        }
         if (fieldError) {
           const parameter = fieldError.parameter;
           const visible = ["sdkId", "targetId", "sdkProfileId", "hooks", "label", "options.cwd", "options.env", "group", "order"];
@@ -6052,7 +6065,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     return NODE_DEP0190_WARNING.test(line) === true || NODE_TRACE_HINT.test(line) === true;
   }
   function visibleLogLinesOf(lines2) {
-    return (lines2 ?? []).filter((line) => isLogNoiseText(line?.text) === false);
+    return (lines2 ?? []).filter((line) => line.text !== "" && !isLogNoiseText(line.text));
   }
 
   // src/search-match.mjs
@@ -6151,7 +6164,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   }
 
   // src/client-search-view.js
-  var ANSI_SEQUENCE = /\u001b\][\s\S]*?(?:\u0007|\u001b\\)|\u001b[()*+][0-9A-Za-z]|\u001b\[[0-?]*[ -/]*[@-~]|\u009b[0-?]*[ -/]*[@-~]|\u001b[@-Z\\-_]/g;
+  var ANSI_SEQUENCE = /\u001b\][\s\S]*?(?:\u0007|\u001b\\)|\u001b[()*+][0-9A-Za-z]|\u001b\[[0-?]*[ -/]*[@-~]|\u009b[0-?]*[ -/]*[@-~]|\u001b[@-Z\\-_]/y;
   var MIN_POSITIVE2 = 1;
   function codePointWidthAt2(text3, index) {
     if (index >= text3.length) return 0;
@@ -6164,7 +6177,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     const width = codePointWidthAt2(raw, unit) || MIN_POSITIVE2;
     ANSI_SEQUENCE.lastIndex = unit + width;
     const next = ANSI_SEQUENCE.exec(raw);
-    return next !== null && next.index === unit + width ? unit + width + next[0].length : unit + width;
+    return unit + width + (next?.[0].length ?? 0);
   }
   function rawTailMap(raw, text3, toRaw) {
     const table = [];
@@ -6261,9 +6274,10 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     let options = { ...DEFAULT_OPTIONS, ...optionsOf(initial.options ?? {}) };
     let seq = 0;
     let view = { lines: [], clearedView: false };
+    let suspended = false;
     let anchor = null;
     const settle = () => {
-      const computed = computeHits({ lines: view.lines, pattern, options, clearedView: view.clearedView, anchor });
+      const computed = computeHits({ lines: view.lines, pattern, options, clearedView: suspended || view.clearedView, anchor });
       anchor = computed.hit === null ? null : { line: computed.hit.line, offset: computed.hit.offset };
       state.hits = computed.hits;
       state.byLine = computed.byLine;
@@ -6306,11 +6320,15 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       },
       openBar() {
         state.open = true;
-        state.version += 1;
+        if (suspended) {
+          suspended = false;
+          settle();
+        } else state.version += 1;
       },
       // 关条只清第 7 项:关键词与选项留着,再唤起时搜索条上还是同一份
       closeBar() {
         state.open = false;
+        suspended = true;
         return state.resetHits();
       },
       resetHits() {
@@ -6339,8 +6357,9 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
        * 重算本身不滚动视口。
        */
       recount({ lines: lines2 = [], clearedView = false } = {}) {
+        if (lines2 === view.lines && clearedView === true === view.clearedView) return state.hit;
         view = { lines: lines2, clearedView: clearedView === true };
-        return settle();
+        return suspended ? state.hit : settle();
       },
       // 深搜列是剥离 ANSI 后的码点序号；浅搜高亮是原文 UTF-16 下标。
       locate({ lines: lines2, item, query }) {
@@ -6349,6 +6368,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         const offset = stripAnsiWithMap(text3).toRawAt[item.column - 1];
         const next = computeHits({ lines: lines2, pattern: query.pattern, options: query.options, anchor: { line: item.line, offset } });
         if (!next.hit || next.hit.line !== item.line || next.hit.offset !== offset) return false;
+        suspended = false;
         view = { lines: lines2, clearedView: false };
         pattern = query.pattern;
         options = optionsOf(query.options);
@@ -7004,13 +7024,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     if (next.requiredFor.length === 0 && source.requiredFor === void 0) delete next.requiredFor;
     if (field?.optional === true) next.optional = true;
     else delete next.optional;
-    if (next.type === "enum") {
-      const options = parseOptions(field);
-      if (options.length > 0 || source.options === void 0) next.options = options;
-    }
-    if (next.type === "switch") {
-      if (typeof field?.args === "string" && (field.args !== "" || source.args === void 0)) next.args = fragmentArgsOf(field.args);
-    }
+    if (next.type === "enum") next.options = parseOptions(field);
+    if (next.type === "switch" && typeof field?.args === "string") next.args = fragmentArgsOf(field.args);
     if (field?.placeholder !== void 0) next.placeholder = field.placeholder;
     return next;
   };
@@ -7065,7 +7080,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const [pendingDelete, setPendingDelete] = useState(null);
       const [fieldErrorKey, setFieldErrorKey] = useState(null);
       const [enumEditKey, setEnumEditKey] = useState(null);
-      const load = useCallback(async () => {
+      const load = useCallback(async (catalogOnly = false) => {
         try {
           const reply = await request("/sdk-profiles");
           if (reply?.ok !== true) {
@@ -7077,6 +7092,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             return;
           }
           setProfiles(reply.sdkProfiles);
+          setLoadError(null);
+          if (catalogOnly) return;
           setDraft((previous) => {
             if (previous === null || previous.id.trim() === "") return previous;
             const found = reply.sdkProfiles.find((item) => item.id === previous.id.trim());
@@ -7085,7 +7102,6 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             return same(profileOfDraft(previous), profileOfDraft(saved)) ? saved : previous;
           });
           setSelectedId((previous) => previous !== null && reply.sdkProfiles.some((item) => item.id === previous) ? previous : null);
-          setLoadError(null);
           setLoaded(true);
         } catch (caught) {
           setLoadError(String(caught?.message ?? caught));
@@ -7141,7 +7157,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const save = async () => {
         if (draft === null || busy) return;
         const profile = profileOfDraft(draft);
-        const validation = validateSdkProfile(profile);
+        const base = selectedId === null ? null : draft.base;
+        const validation = base === null && profiles.some((item) => item.id === profile.id) ? { ok: false, field: "id", reason: "类型标识已存在，请更换 ID 或编辑已有类型" } : validateSdkProfile(profile);
         if (validation.ok === false) {
           setError(validation.reason);
           setFieldErrorKey(validation.field);
@@ -7150,11 +7167,12 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         }
         setBusy(true);
         try {
-          const reply = await request("/sdk-profiles", { method: "POST", body: JSON.stringify({ profile }) });
+          const reply = await request("/sdk-profiles", { method: "POST", body: JSON.stringify({ profile, base }) });
           if (reply?.ok !== true) {
             setError(failureText(reply));
             setFieldErrorKey(reply?.field ?? null);
             setStatus(null);
+            if (reply?.field === "id") await load(true);
             return;
           }
           const list2 = Array.isArray(reply.sdkProfiles) ? reply.sdkProfiles : profiles;
@@ -7199,9 +7217,9 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           setBusy(false);
         }
       };
-      const textField = (value, onChange, label, key, dataSettings, placeholder = "") => h("label", { key, className: "rd-field" }, [
+      const textField = (value, onChange, label, key, dataSettings, placeholder = "", readOnly = false) => h("label", { key, className: "rd-field" }, [
         h("span", { key: "label", className: "rd-field-label" }, label),
-        h("input", { key: "input", className: "rd-input", value, placeholder, "data-settings": dataSettings, onChange: (event) => onChange(event.target.value) })
+        h("input", { key: "input", className: "rd-input", value, placeholder, readOnly, "data-settings": dataSettings, onChange: (event) => onChange(event.target.value) })
       ]);
       const selectField = (value, onChange, label, key, options, dataSettings) => h("label", { key, className: "rd-field" }, [
         h("span", { key: "label", className: "rd-field-label" }, label),
@@ -7309,7 +7327,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           builtin ? h("div", { key: "readonly", className: "rd-settings-hint" }, "内置模板只读，点击「复制」可自定义。") : null,
           h("div", { key: "head", className: "rd-field-row" }, [
             textField(draft.name, (value) => editDraft2({ name: value }), "名称", "name", "sdk-profile-name", "如 Go"),
-            textField(draft.id, (value) => editDraft2({ id: value }), "稳定 ID", "id", "sdk-profile-id", "如 go")
+            textField(draft.id, (value) => editDraft2({ id: value }), "稳定 ID", "id", "sdk-profile-id", "如 go", selectedId !== null)
           ]),
           commandRow("version"),
           commandRow("run"),
@@ -7372,6 +7390,29 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     while (profiles.some((item) => item.id === `${base}-${index}`)) index += 1;
     return `${base}-${index}`;
   };
+
+  // src/model/container-image.js
+  var digestLength = /* @__PURE__ */ new Map([["sha256", 64], ["sha384", 96], ["sha512", 128]]);
+  function validImage(image) {
+    if (typeof image !== "string" || !image || /^-|[\s\p{Cc}]/u.test(image)) return false;
+    const [reference, digest, extra] = image.split("@");
+    if (extra !== void 0) return false;
+    if (digest !== void 0) {
+      const [algorithm, value, rest] = digest.split(":");
+      if (rest !== void 0 || !value || value.length !== digestLength.get(algorithm) || !/^[a-f0-9]+$/.test(value)) return false;
+    }
+    const parts = reference.split("/");
+    if (parts.length > 1 && (/[.:]/.test(parts[0]) || parts[0] === "localhost")) {
+      const host = parts.shift();
+      if (!/^(?:\[[a-fA-F0-9:]+\]|[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*)(?::\d+)?$/.test(host)) return false;
+    }
+    const [name, tag, repeated] = parts.pop().split(":");
+    if (repeated !== void 0 || tag !== void 0 && !/^[\w][\w.-]{0,127}$/.test(tag)) return false;
+    parts.push(name);
+    if (reference.length - (tag === void 0 ? 0 : tag.length + 1) > 255) return false;
+    return parts.every((part) => /^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*$/.test(part));
+  }
+  var validImageInput = (image) => typeof image === "string" && !new RegExp("\\p{Cc}", "u").test(image) && validImage(image.trim());
 
   // src/client-settings-view.js
   var LOG_MEMORY_KEY = "logMemoryLimitMiB";
@@ -7557,6 +7598,9 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       if (typeof value !== "string" || value.trim() === "") {
         return { ok: false, field: key, text: requiredMissingText(TARGET_FIELD_LABELS[key] ?? key) };
       }
+      if (key === "image" && !validImageInput(value)) {
+        return { ok: false, field: key, text: "镜像名称不能以短横线开头，也不能包含空白或控制字符" };
+      }
     }
     return { ok: true };
   }
@@ -7582,10 +7626,23 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       targetId: typeof item.targetId === "string" && item.targetId.trim() !== "" ? item.targetId.trim() : ""
     };
   }
+  function sdkBaseOf(item) {
+    return {
+      sdkId: item.id,
+      type: item.type,
+      name: item.label,
+      binDir: item.bin,
+      targetId: item.targetId ?? null,
+      env: item.env ?? {},
+      isDefault: item.isDefault === true,
+      source: item.source ?? "manual"
+    };
+  }
   function sdkTypeOptions(sdks, current, profiles = []) {
     return selectionOptions2([...profiles.map((item) => item.id), ...sdks.map((item) => item.type).filter((type) => typeof type === "string"), GENERIC_SDK_TYPE], current);
   }
   var ACTION_FAILURE_TEXT = Object.freeze({
+    "reason/sdk-conflict": "此 SDK 已变更或已删除，未保存。请核对列表后重新编辑",
     "reason/sdk-not-found": "此 SDK 已不存在，请重新加载列表",
     "reason/sdk-id-invalid": "SDK 标识不合法，请重新加载列表后重试",
     "reason/sdk-bin-missing": "请先填写 SDK 的 bin 目录",
@@ -7620,7 +7677,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     const hasPath = typeof path === "string" && path !== "";
     return h("div", { className: "rd-read-failure__actions" }, [
       h("button", { key: "retry", type: "button", className: "rd-button", disabled: busy, "data-settings": "settings-reload", onClick: retry }, "重新加载"),
-      hasPath && h("button", {
+      hasPath && typeof openInHost === "function" && h("button", {
         key: "settings-open-dir",
         type: "button",
         className: "rd-button",
@@ -7712,7 +7769,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const [pendingTargetDelete, setPendingTargetDelete] = useState(null);
       const [targetFocusTick, setTargetFocusTick] = useState(0);
       const [highlightedTargetId, setHighlightedTargetId] = useState(null);
-      const [sdkDraft, setSdkDraft] = useState({ id: "", type: "generic", label: "", bin: "", targetId: "" });
+      const [sdkDraft, setSdkDraft] = useState({ base: null, id: "", type: "generic", label: "", bin: "", targetId: "" });
       const [sdkEditorOpen, setSdkEditorOpen] = useState(false);
       const [sdkFocusTick, setSdkFocusTick] = useState(0);
       const sdkEditorRef = useRef(null);
@@ -7720,6 +7777,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const targetEditorRef = useRef(null);
       const targetOpenerRef = useRef(null);
       const targetRead = useRef(0);
+      const settingsRead = useRef(0);
       const manualBins = useRef(/* @__PURE__ */ new Map());
       const [targetFormError, setTargetFormError] = useState(null);
       const [sdkFormError, setSdkFormError] = useState(null);
@@ -7867,17 +7925,23 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         const data = await request("/targets");
         if (ticket === targetRead.current && Array.isArray(data?.targets)) takeTargets(data);
       }, [request]);
-      const reload = useCallback(async () => {
+      const reload = useCallback(async (message = null) => {
+        const ticket = ++settingsRead.current;
         try {
           const [, sdkData, settingsData] = await Promise.all([
             readTargets(),
             request("/sdks"),
             request("/settings")
           ]);
-          setSdks(sdkData?.items ?? []);
+          if (ticket !== settingsRead.current) return;
+          const validSettings = takeSettings(settingsData);
+          if (settingsData?.code === "store/corrupted") return;
+          if (!sdkData?.ok || !Array.isArray(sdkData.items)) throw new Error("读取 SDK 列表失败，请重新加载");
+          setSdks(sdkData.items);
           setSdkTest(null);
-          if (takeSettings(settingsData)) setError(null);
+          if (validSettings) setError(message);
         } catch (caught) {
+          if (ticket !== settingsRead.current) return;
           setLoadFailed(true);
           setError(String(caught?.message ?? caught));
         }
@@ -8030,25 +8094,26 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         }
         const id = sdkDraft.id.trim() || `sdk-${globalThis.crypto?.randomUUID?.() ?? globalThis.crypto.getRandomValues(new Uint32Array(4)).join("-")}`;
         const label = sdkDraft.label.trim() || sdkDraft.id.trim() || sdkTypeLabelOf(sdkDraft.type, sdkProfiles);
-        const original = sdks.find((item) => item.id === id);
+        const { base } = sdkDraft;
         const sdk = {
-          ...original ? { env: original.env, source: original.source, isDefault: original.isDefault } : {},
+          ...base,
           sdkId: id,
           type: sdkDraft.type.trim() === "" ? "generic" : sdkDraft.type.trim(),
           name: label,
           binDir: sdkDraft.bin.trim(),
           targetId: targetId === "" ? null : targetId
         };
-        const saved = await request("/sdks", { method: "POST", body: JSON.stringify({ sdk }) });
-        if (saved?.ok === false) {
+        const saved = await request("/sdks", { method: "POST", body: JSON.stringify({ sdk, base }) });
+        if (saved?.ok !== true) {
           setSdkFormError(actionFailureText(saved));
+          if (saved?.reason === "sdk-conflict") await reload();
           return;
         }
         setSdkFormError(null);
-        setSdkDraft({ ...sdkDraft, id: "", label: "", bin: "" });
+        setSdkDraft({ ...sdkDraft, base: null, id: "", label: "", bin: "" });
         manualBins.current.clear();
         await reload();
-      }), [submit, request, sdkDraft, sdkProfiles, sdks, targets, reload, corrupted]);
+      }), [submit, request, sdkDraft, sdkProfiles, targets, reload, corrupted]);
       const removeSdk = useCallback((item) => submit(async () => {
         if (corrupted !== null) return;
         const first = await request(`/sdks?sdkId=${encodeURIComponent(item.id)}`, { method: "DELETE" });
@@ -8067,6 +8132,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             setPendingSdkDelete({ ...pendingSdkDelete, error: actionFailureText(result) });
             return;
           }
+          setSdks((rows) => rows.filter((row) => row.id !== sdkId));
           setPendingSdkDelete(null);
           setSdkFormError(null);
           if (sdkDraft.id === sdkId) {
@@ -8095,9 +8161,10 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       }), [submit, request, corrupted, logMemory, logMemoryText]);
       const makeDefaultSdk = useCallback((item) => submit(async () => {
         if (corrupted !== null) return;
-        const sdk = { sdkId: item.id, type: item.type, name: item.label, binDir: item.bin, targetId: item.targetId ?? null, env: item.env, isDefault: true, source: item.source };
-        await request("/sdks", { method: "POST", body: JSON.stringify({ sdk }) });
-        await reload();
+        const base = sdkBaseOf(item);
+        const sdk = { ...base, isDefault: true };
+        const saved = await request("/sdks", { method: "POST", body: JSON.stringify({ sdk, base }) });
+        await reload(saved?.ok ? null : actionFailureText(saved));
       }), [submit, request, reload, corrupted]);
       useEffect(() => {
         const distros = environments?.wsl?.distros ?? [];
@@ -8407,7 +8474,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const openNewSdk = (opener = globalThis.document?.activeElement ?? null) => {
         sdkOpenerRef.current = opener;
         manualBins.current.clear();
-        setSdkDraft((previous) => ({ ...previous, id: "", label: "", bin: "" }));
+        setSdkDraft((previous) => ({ ...previous, base: null, id: "", label: "", bin: "" }));
         setSdkFormError(null);
         setSdkFocusTick((previous) => previous + 1);
         setSdkEditorOpen(true);
@@ -8415,7 +8482,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const openEditSdk = (item, opener = globalThis.document?.activeElement ?? null) => {
         sdkOpenerRef.current = opener;
         manualBins.current.clear();
-        setSdkDraft(sdkDraftOf(item));
+        setSdkDraft({ ...sdkDraftOf(item), base: sdkBaseOf(item) });
         setSdkFormError(null);
         setSdkFocusTick((previous) => previous + 1);
         setSdkEditorOpen(true);
@@ -8426,6 +8493,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         setPendingSdkDelete(null);
         setHighlightedTargetId(null);
       };
+      const sdkDisabled = busy || loadFailed || corrupted !== null;
       const sdkRows = sdks.length === 0 ? h("div", { key: "sdks", className: "rd-empty" }, "还没有 SDK 条目") : h(
         "ul",
         { key: "sdks", className: "rd-settings-list" },
@@ -8447,7 +8515,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
               key: "version",
               type: "button",
               className: "rd-button",
-              disabled: busy || corrupted !== null,
+              disabled: sdkDisabled,
               "aria-label": `检测 ${item.label} 版本`,
               onClick: () => void testSdk(item)
             }, "检测版本") : null,
@@ -8455,7 +8523,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
               key: "edit",
               type: "button",
               className: "rd-button",
-              disabled: busy || corrupted !== null,
+              disabled: sdkDisabled,
               "aria-label": `编辑 SDK ${item.label}`,
               "aria-expanded": sdkEditorOpen && sdkDraft.id === item.id ? "true" : "false",
               "aria-controls": "rd-sdk-editor",
@@ -8467,7 +8535,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
               className: "rd-button rd-icon-button",
               title: `将 ${item.label} 设为默认`,
               "aria-label": `将 ${item.label} 设为默认`,
-              disabled: busy,
+              disabled: sdkDisabled,
               onClick: () => void makeDefaultSdk(item)
             }, toolIcon("star")),
             h("button", {
@@ -8476,7 +8544,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
               className: "rd-button rd-icon-button rd-delete",
               title: `删除 SDK ${item.label}`,
               "aria-label": `删除 SDK ${item.label}`,
-              disabled: busy || corrupted !== null,
+              disabled: sdkDisabled,
               onClick: () => void removeSdk(item)
             }, toolIcon("trash"))
           ])
@@ -8538,7 +8606,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             key: "save",
             type: "button",
             className: "rd-button rd-button-primary",
-            disabled: busy,
+            disabled: sdkDisabled,
             onClick: () => void saveSdk()
           }, toolIcon("save"), "保存 SDK")
         ])
@@ -8571,7 +8639,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             key: "delete",
             type: "button",
             className: "rd-button rd-button--danger",
-            disabled: busy,
+            disabled: sdkDisabled,
             "data-settings": "sdk-delete-force",
             onClick: () => void forceRemoveSdk()
           }, "确认删除"),
@@ -8705,7 +8773,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             actionLabel: "新建 SDK",
             actionSettings: "sdk-new",
             onAction: openNewSdk,
-            editorTitle: sdks.some((item) => item.id === sdkDraft.id) ? "编辑 SDK" : "新建 SDK",
+            editorTitle: sdkDraft.base ? "编辑 SDK" : "新建 SDK",
+            editing: !!sdkDraft.base,
             editorSettings: "sdk-editor",
             editorId: "rd-sdk-editor",
             editor: newSdkForm,
@@ -9007,7 +9076,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     if (body.code !== "store/corrupted") return null;
     const store = text(body.store) ?? "runs";
     if (store !== "runs") return null;
-    return text(body.path) ?? text(body.detail) ?? "";
+    return text(body.path) ?? "";
   }
   function readRunsResponse(body, hint = {}) {
     const storePath = storeCorruptedOf(body);
@@ -9019,12 +9088,15 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     const rows = body.runs ?? body.records;
     if (Array.isArray(rows) === false) return { ok: false, corrupted: false, reason: "shape", storePath: null, runs: null };
     const remote = new Set(Array.isArray(body.remoteLogRunIds) ? body.remoteLogRunIds : []);
+    const runs = rows.filter((row) => isObject3(row) && text(row.runId) !== null);
+    const dropped = Number.isSafeInteger(body.droppedCount) && body.droppedCount > 0 ? body.droppedCount : 0;
     return {
       ok: true,
       corrupted: false,
       storePath: null,
       workspaceId: text(hint.workspaceId),
-      runs: rows.filter((row) => isObject3(row) && text(row.runId) !== null).map((row) => remote.has(row.runId) ? { ...row, remoteLog: true } : row),
+      runs: runs.map((row) => remote.has(row.runId) ? { ...row, remoteLog: true } : row),
+      droppedCount: dropped + (rows.length - runs.length),
       preparing: preparingOf(body.preparing)
     };
   }
@@ -9066,7 +9138,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         reason: text(body.reason) ?? code ?? "unknown",
         detail: text(body.detail) ?? null,
         settingsCorrupted: body.settingsCorrupted === true,
-        // 恢复入口要打开两个文件/所在目录:路径由后端按工作区算好一起带出
+        // 复制入口只用后端带出的路径，不根据已加载的旧工作区猜测。
         paths: corrupted ? {
           workspace: text(body.workspace) ?? null,
           tasks: text(body.tasksPath) ?? null,
@@ -9173,8 +9245,9 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     const configs = state.configs.filter((item) => !item.ephemeral);
     const groups = state.groups.filter((group) => !group.ephemeral);
     const tasks = snapshot.configs.filter((item) => onceRecord(item, state.loaded.path));
-    const names = new Set(groups.map((group) => group.name));
-    const extra = snapshot.groups.filter((group) => group.ephemeral && !names.has(group.name) && tasks.some((item) => item.group === group.name));
+    const names = new Set(groups.map((group) => normalizeName(group.name)));
+    const taskGroups = new Set(tasks.map((item) => normalizeName(item.group)));
+    const extra = snapshot.groups.filter((group) => group.ephemeral && !names.has(normalizeName(group.name)) && taskGroups.has(normalizeName(group.name)));
     return { ...state, configs: configs.concat(tasks), groups: groups.concat(extra) };
   }
   function createOnceReads() {
@@ -9925,7 +9998,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     renamed: (note) => `任务 ${note.from ?? ""} 已改名为 ${note.to ?? ""}`,
     rebuilt: (note) => `任务 ${note.label ?? ""} 缺失，保存该配置可重建`,
     "type-fixed": (note) => `任务 ${note.label ?? ""} 的类型被改，DSH 需要它为 process，已改回`,
-    "command-changed": (note) => note.cleared === true ? "命令已在 VS Code 中被清空" : "命令已在 VS Code 中被修改"
+    "command-changed": (note) => note.templateOverride ? "VS Code 中的命令或参数已变化，看板仍按模板生成命令和参数" : note.cleared === true ? "命令已在 VS Code 中被清空" : "命令已在 VS Code 中被修改",
+    "template-override": () => "当前模板生成的命令或参数与 VS Code 任务不同，看板按模板运行"
   });
   var PREPARE_STEP_TEXT = Object.freeze({
     building: "正在执行准备步骤",
@@ -10159,15 +10233,15 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   });
   var FILE_ACTIONS = Object.freeze([
     Object.freeze({ id: "retry", label: "重新解析并重试" }),
-    Object.freeze({ id: "open-files", label: "打开两个文件供手动修复" }),
+    Object.freeze({ id: "copy-files", label: "复制文件路径" }),
     Object.freeze({ id: "list-detail", label: "列出出错的位置和原因" })
   ]);
   var TASKS_MISSING_ACTIONS = Object.freeze([
     Object.freeze({ id: "retry", label: "重新解析并重试" }),
     Object.freeze({ id: "rebuild-tasks", label: "重建任务文件" }),
-    Object.freeze({ id: "open-dir", label: "打开所在目录" })
+    Object.freeze({ id: "copy-dir", label: "复制工作区路径" })
   ]);
-  function readFailureOf({ anomaly = ANOMALY.NONE, loadFailure = null, detail = null } = {}) {
+  function readFailureOf({ anomaly = ANOMALY.NONE, loadFailure = null, detail = null, paths = null } = {}) {
     if (anomaly === ANOMALY.TARGET_UNREACHABLE) {
       return {
         kind: "target-unreachable",
@@ -10188,7 +10262,11 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       title: READ_FAILURE_TITLE,
       reasonText,
       hint: null,
-      actions,
+      actions: actions.filter(({ id }) => {
+        if (id === "copy-files") return paths?.tasks || paths?.supplement;
+        if (id === "copy-dir") return paths?.workspace;
+        return true;
+      }),
       detail: text3
     };
   }
@@ -10244,8 +10322,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       }
       const single = fromGroup === group.name ? null : insertionOrder(units, unit, members, position);
       const placed = single === null ? placeInsideGroup({ units, groupName: group.name, dragged, position }) : { orderIds: [dragged.configId], orders: [single] };
-      if (placed === null) return { ok: false, reason: "range-too-tight" };
-      const orders = placed.orderIds.map((configId, index) => ({ configId, order: placed.orders[index] }));
+      const orders = placed.orders ? placed.orderIds.map((configId, index) => ({ configId, order: placed.orders[index] })) : [];
       const moved = fromGroup === group.name ? [] : [{ configId: dragged.configId, group: group.name }];
       let nextConfigs = applyOrders(configs, orders);
       nextConfigs = applyGroups(nextConfigs, moved);
@@ -10254,6 +10331,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         orders,
         configs: moved,
         groups: groupPatches,
+        intended: placed.intended,
         beforeUnits,
         nextConfigs,
         groupRecords: groups
@@ -10338,24 +10416,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     if (spread.ok === true && spacedAfter({ lo, orders: spread.orders, hi }) === true) {
       return { orderIds, orders: spread.orders };
     }
-    const orders = widenRange({ lo, hi, count });
-    if (orders === null) return null;
-    return { orderIds, orders };
-  }
-  function widenRange({ lo, hi, count }) {
-    let nextHi = hi;
-    for (let round = 0; round < 8; round += 1) {
-      const step = Math.floor((nextHi - lo) / (count + 1));
-      if (step >= 2) {
-        const orders = [];
-        for (let i = 1; i <= count; i += 1) orders.push(lo + step * i);
-        return spacedAfter({ lo, orders, hi: nextHi }) === true ? orders : null;
-      }
-      if (nextHi >= SAFE_MAX) break;
-      nextHi = Math.min(SAFE_MAX, nextHi + ORDER_STEP * (count + 1));
-      if (nextHi === hi) break;
-    }
-    return null;
+    const members = orderIds.map((configId, order) => ({ configId, order }));
+    return { intended: units.map((item) => item === unit ? { ...unit, members } : item) };
   }
   var spacedAfter = ({ lo, orders, hi }) => {
     let prev = lo;
@@ -10451,14 +10513,14 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     const byName = new Map(patches.map((item) => [item.name, item.lastOrder]));
     return groups.map((item) => byName.has(item.name) ? { ...item, lastOrder: byName.get(item.name) } : item);
   };
-  function finishPlan({ orders, configs, groups, beforeUnits, nextConfigs, groupRecords }) {
+  function finishPlan({ orders, configs, groups, beforeUnits, nextConfigs, groupRecords, intended }) {
     let finalOrders = orders;
     let finalGroups = groups;
     let afterConfigs = nextConfigs;
     let afterGroups = patchGroupRecords(groupRecords, groups);
-    let after = buildUnits({ configs: afterConfigs, groups: afterGroups });
+    let after = intended ?? buildUnits({ configs: afterConfigs, groups: afterGroups });
     let renumbered = false;
-    if (unitsAreSpaced(after.filter((unit) => unit.key !== null)) === false) {
+    if (intended || unitsAreSpaced(after.filter((unit) => unit.key !== null)) === false) {
       const all = renumberAll(after);
       const allOrders = [...all.configOrder.entries()].map(([configId, order]) => ({ configId, order }));
       const allGroups = afterGroups.filter((item) => all.groupOrder.has(item.name)).map((item) => ({ name: item.name, lastOrder: all.groupOrder.get(item.name) }));
@@ -10650,10 +10712,10 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   function isIssue(record) {
     return record && (isUnconfirmed(record.state) || hasFailureMark(record.state) || record.logWriteFailed === true || readinessOf(record) === "timeout");
   }
-  function issueRowsOf(plan, runs, loadedPath) {
+  function issueRowsOf(plan, runs, loadedPath, orphanName = orphanLabelOf) {
     const rows = plan.configRows.filter((row) => isIssue(row.record));
     for (const { record } of plan.orphans) {
-      if (isIssue(record)) rows.push({ kind: "orphan", record, label: orphanLabelOf(record) });
+      if (isIssue(record)) rows.push({ kind: "orphan", record, label: orphanName(record) });
     }
     const seen = new Set(rows.map((row) => row.record.runId));
     for (const record of runs) {
@@ -10776,7 +10838,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       runs: runs.runs,
       preparing: runs.preparing ?? null,
       runsLoaded: true,
-      runsFailed: false
+      runsFailed: false,
+      droppedCount: runs.droppedCount ?? 0
     };
   }
   function applyReadResult(state, { target, scan, runs }) {
@@ -10864,6 +10927,22 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           return false;
         }
       };
+      function CorruptedStore({ path }) {
+        const [feedback, setFeedback] = useState(null);
+        return h(
+          "div",
+          { className: "rd-empty rd-empty--error", "data-role": "store-corrupted" },
+          "运行记录文件损坏",
+          path && h("div", { className: "rd-read-failure__detail", "data-role": "store-path" }, path),
+          path && h("button", {
+            type: "button",
+            className: "rd-button",
+            "data-role": "store-copy-path",
+            onClick: async () => setFeedback(await writeClipboard(path) ? "已复制运行记录文件路径" : "复制失败，请手动复制上方路径")
+          }, "复制路径"),
+          feedback && h("div", { role: "status" }, feedback)
+        );
+      }
       const toolPaths = {
         console: "M2 2.5h12v11H2zM4.5 6 7 8l-2.5 2M8.5 10h3",
         more: "M3 8h.5M7.75 8h.5M12.5 8h.5",
@@ -11453,12 +11532,11 @@ ${SCAN_KIND_TONE_RULES}
   white-space: nowrap;
 }
 /* 运行状态使用通行交通色：绿=活动，灰=正常停止，红=异常或未确认，不跟随主题的通用状态槽位。 */
-.rd-dot { display: block; width: 8px; height: 8px; flex: none; border-radius: 50%; background: #d74444; }
-.rd-badge--preparing .rd-dot, .rd-row[data-state="stopping"] .rd-dot { background: #228b55; border-radius: 0; }
-.rd-badge--running .rd-dot { background: #228b55; }
+.rd-dot { display: block; width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--rd-err); }
+.rd-badge--preparing .rd-dot, .rd-row[data-state="stopping"] .rd-dot { background: var(--rd-ok); border-radius: 0; }
+.rd-badge--running .rd-dot { background: var(--rd-ok); }
 .rd-row[data-state="stop-unconfirmed-live"] .rd-dot { background: var(--rd-warn); border-radius: 0; }
-.rd-badge--stopped .rd-dot { background: #d74444; }
-.rd-badge--normal-stop .rd-dot { background: #8a8f98; }
+.rd-badge--normal-stop .rd-dot { background: var(--rd-text-3); }
 .rd-badge--idle .rd-dot { width: 10px; height: 10px; background: transparent; border: 1.5px solid var(--rd-text-3); }
 .rd-muted { color: var(--rd-text-2); font-size: 12px; }
 .rd-warn { color: var(--rd-warn); font-size: 12px; }
@@ -12690,7 +12768,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             ...truncated && { truncated },
             byteStart: line.byteStart,
             byteEnd,
-            ended: index + 1 < source.length || String(line.text).endsWith("\n") || byteEnd > line.byteStart + utf8BytesOf(line.text),
+            ended: line.ended ?? (index + 1 < source.length || String(line.text).endsWith("\n") || byteEnd > line.byteStart + utf8BytesOf(line.text)),
             stream: line.stream === "stderr" ? "stderr" : line.stream === "stdout" ? "stdout" : null
           };
         });
@@ -12839,7 +12917,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           let afterLine = null;
           let beforeLine = null;
           for (const row of rows) {
-            const end = row.byteStart + utf8BytesOf(row.text) + (row.ended === false ? 0 : 1);
+            const end = row.byteEnd ?? row.byteStart + utf8BytesOf(row.text) + (row.ended === false ? 0 : 1);
             if (row.byteStart < hole.startByte && hole.startByte <= end) afterLine = row.line;
             if (beforeLine === null && row.byteStart >= hole.endByte) beforeLine = row.line;
           }
@@ -12927,7 +13005,21 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const end = last.byteStart + utf8BytesOf(last.text);
         return last.ended === false ? end : end + 1;
       }
-      function appendLogText(lines2, text3, startByte = null) {
+      function cutInvalidFrame(frame, cut) {
+        const literals = new Set(frame.literalReplacements);
+        const ends = [];
+        let offset = 0, index = 0, start = 0;
+        for (const char of frame.text) {
+          const cp = char.codePointAt(0);
+          offset += char === "�" && !literals.has(index) ? 1 : cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+          index += char.length;
+          if (offset <= cut) start = index;
+          else if (char === "\n") ends.push(frame.startByte + offset);
+        }
+        ends.push(frame.endByte);
+        return { text: frame.text.slice(start), ends };
+      }
+      function appendLogText(lines2, text3, startByte = null, ends = null) {
         const merged = [...lines2 ?? []];
         const parts = String(text3 ?? "").split("\n");
         const previousEnd = tailPositionOf(merged);
@@ -12938,9 +13030,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const ended = index < parts.length - 1;
           if (!ended && !part) break;
           const tail = index === 0 && position === previousEnd && merged.at(-1)?.ended === false ? merged.pop() : { line: ++line, text: "", byteStart: position };
-          position += utf8BytesOf(part) + Number(ended);
+          position = ends?.[index] ?? position + utf8BytesOf(part) + Number(ended);
           const value = tail.text + part;
-          if (value !== "") merged.push({ ...tail, text: ended ? stripTrailingCr(value) : value, byteEnd: position, ended });
+          merged.push({ ...tail, text: ended ? stripTrailingCr(value) : value, byteEnd: position, ended });
         }
         return merged.length > LOG_MAX_LINES ? merged.slice(-LOG_MAX_LINES) : merged;
       }
@@ -13227,12 +13319,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const floor = readFloorSeq.current === seqRef.current ? readFloor.current : null;
           if (floor !== null && (floor === before || typeof frame.endByte === "number" && frame.endByte <= floor)) return;
           if (typeof frame.endByte === "number" && frame.endByte <= before) return;
-          const text3 = codeUnitSafeCut(frame.text, Math.max(0, (floor ?? before) - frame.startByte));
+          const cut = Math.max(0, (floor ?? before) - frame.startByte);
+          const invalid2 = frame.text?.includes("�") && Number.isInteger(frame.endByte) && frame.endByte - frame.startByte !== utf8BytesOf(frame.text) ? cutInvalidFrame(frame, cut) : null;
+          const text3 = invalid2?.text ?? codeUnitSafeCut(frame.text, cut);
           if (text3 === "") return;
           const fromCursor = frame.startByte <= before;
           const end = typeof frame.endByte === "number" ? frame.endByte : before + utf8BytesOf(text3);
           cursor.current = floor !== null && end > floor ? floor : end;
-          setLines((previous) => appendLogText(previous, text3, fromCursor ? before : frame.startByte));
+          setLines((previous) => appendLogText(previous, text3, fromCursor ? before : frame.startByte, invalid2?.ends));
         }, []);
         const cancelOpening = useCallback(() => {
           if (!openingRef.current) return;
@@ -14185,6 +14279,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }, [ownerId, pendingArchive, state.loaded?.id, bump]);
         useEffect(() => () => pageSession.rowDrag?.cancel(), []);
         const pendingRunReads = useMemo(() => /* @__PURE__ */ new Map(), []);
+        const runReads = useRef({ issued: 0, applied: 0, replay: 0 });
+        const scanReads = useRef({ issued: 0, applied: 0 });
         const replayRequest = useRef(null);
         const queuedCounts = useRef(false);
         const beforeTerminal = useMemo(() => /* @__PURE__ */ new Map(), []);
@@ -14201,7 +14297,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           reconcile(pageSession.replayResidue);
           for (const [frames, readingSnapshot] of pendingRunReads) if (readingSnapshot) reconcile(frames);
         }
-        function checkedRuns(body, hint, frames) {
+        function checkedRuns(body, hint, frames, sequence2) {
+          if (sequence2 < runReads.current.applied) return null;
+          runReads.current.applied = sequence2;
+          if (pageSession.replayPending && sequence2 > runReads.current.replay) pageSession.replayResidue.length = 0;
           const read = readRunsResponse(body, hint);
           if (!queuedCounts.current || !read.ok) return read;
           const latest = badgeRuns.current;
@@ -14362,10 +14461,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (boundWorkspace === null) pageSession.hostWorkspace = target === null ? null : { ...target, workspaceId: target.id, staleRefresh: pageSession.hostWorkspace?.staleRefresh === true };
             const plan2 = planTargetRead({ target, loaded: pageSession.state.loaded });
             if (plan2.action !== "read") {
+              const sequence3 = ++runReads.current.issued;
               const body = pageSession.state.loaded === null ? await panelRead("/runs") : null;
               if (current()) {
                 if (channelUnavailable(body)) return;
-                const globalRuns = body === null && pageSession.state.loaded ? null : checkedRuns(body, probed.hint, readFrames);
+                const globalRuns = body === null && pageSession.state.loaded ? null : checkedRuns(body, probed.hint, readFrames, sequence3);
                 pageSession.state = applyReadResult(pageSession.state, { target: probed.target, scan: null, runs: globalRuns });
                 if (globalRuns?.ok) {
                   pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) };
@@ -14380,8 +14480,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             const readId = probed.hint.workspaceId ?? target?.id ?? null;
             onceRead = onceReads.begin(readId);
             onceRefresh.loading = onceRead;
+            const scanSequence = ++scanReads.current.issued;
+            onceRead.incremental = /* @__PURE__ */ new Set();
             const scanBody = await panelRead(probe === true ? "/scan?probe=1" : "/scan", readId);
             if (current() === false || channelUnavailable(scanBody)) return;
+            const sequence2 = ++runReads.current.issued;
             const [runsBody, settingsBody] = await Promise.all([
               panelRead("/runs", readId),
               panelRead("/settings")
@@ -14390,8 +14493,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             const settingsCorrupted = settingsBody?.code === "store/corrupted" && settingsBody.store === "settings";
             const settingsPath = settingsCorrupted && typeof settingsBody.path === "string" && settingsBody.path !== "" ? settingsBody.path : null;
             const readSettings = settingsBody?.ok === true || settingsCorrupted;
-            const runs = checkedRuns(runsBody, { workspaceId: readId, title: target?.title ?? null }, readFrames);
-            const next = applyReadResult(pageSession.state, {
+            const runs = checkedRuns(runsBody, { workspaceId: readId, title: target?.title ?? null }, readFrames, sequence2);
+            const keepScan = scanSequence < scanReads.current.applied && sameLoaded(target);
+            if (!keepScan) scanReads.current.applied = scanSequence;
+            const next = keepScan ? applyRunsResult(pageSession.state, runs) : applyReadResult(pageSession.state, {
               target,
               scan: { ...readScanResponse(scanBody, { workspaceId: readId, title: target?.title ?? null }), ...readSettings ? { settingsCorrupted, settingsPath } : {} },
               runs
@@ -14399,8 +14504,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (pageSession.state.loaded?.id !== next.loaded?.id || pageSession.state.loaded?.path !== next.loaded?.path) cancelOnceRefresh();
             if (onceRead.reconcile && next.loaded?.id === readId) onceRefresh.reconcile = true;
             mergeOnce(onceRead, next, runsBody, scanBody);
-            if (pageSession.state.loadFailure === null && pageSession.state.targetUnreachable === false) pageSession.displayRows = /* @__PURE__ */ new Map();
-            pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) };
+            if (!keepScan && runs && pageSession.state.loadFailure === null && pageSession.state.targetUnreachable === false) {
+              pageSession.displayRows = /* @__PURE__ */ new Map();
+              displayReads.clear();
+            }
+            if (runs) pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) };
+            if (runs) {
+              for (const frame of readFrames) onceRead.incremental.add(frame.runId);
+              readMissingDisplay(pageSession.state.runs, onceRead.incremental);
+            }
             confirmBadge(readFrames, runs);
             if (isOnceRunId(pageSession.selectedRunId) || pageSession.state.loadState === "ok" && !pageSession.state.targetUnreachable) correctSelection();
             pageSession.endNotices = pruneEndNotices(pageSession.endNotices, {
@@ -14420,6 +14532,26 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (current()) setBusy(false);
           }
         }, []);
+        const displayReads = useMemo(() => /* @__PURE__ */ new Map(), []);
+        function readMissingDisplay(records, ids) {
+          const { loaded, configs } = pageSession.state;
+          if (!loaded || !ids.size) return;
+          const known = new Set(configs.map((config) => config.configId));
+          const cache = pageSession.displayRows ??= /* @__PURE__ */ new Map();
+          for (const { workspace, runId, configId } of records) {
+            if (!ids.has(runId) || workspace !== loaded.path || !configId || known.has(configId) || isOnceRunId(runId) || cache.has(runId) || displayReads.get(runId)) continue;
+            const request = /* @__PURE__ */ Symbol();
+            displayReads.set(runId, request);
+            void fetchJson(`/runs/${encodeURIComponent(runId)}/display`, {}, loaded.id).catch(() => null).then((result) => {
+              if (displayReads.get(runId) !== request) return;
+              displayReads.delete(runId);
+              if (!onceRefresh.active || cache !== pageSession.displayRows || !sameLoaded(loaded) || !pageSession.state.runs.some((run) => run.runId === runId && run.configId === configId && run.workspace === workspace)) return;
+              if (result?.ok && (result.config === null || result.config?.configId === configId)) cache.set(runId, result.config);
+              else displayReads.set(runId, null);
+              bump();
+            });
+          }
+        }
         useEffect(() => {
           let disconnected = false;
           let retryAfter = 0;
@@ -14486,23 +14618,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               }
               const before = pageSession.state.runs;
               const next = applyRunFrame(before, frame);
-              const { loaded, configs } = pageSession.state;
-              const record = next.find((run) => run.runId === frame.runId);
-              if (record?.configId && loaded && record.workspace === loaded.path && !configs.some((c) => c.configId === record.configId)) {
-                const cache = pageSession.displayRows ??= /* @__PURE__ */ new Map();
-                const { runId, configId } = record;
-                if (!cache.has(runId)) {
-                  cache.set(runId, null);
-                  void fetchJson(`/runs/${encodeURIComponent(runId)}/display`, {}, loaded.id).then((result) => {
-                    if (!result?.ok) return cache.delete(runId);
-                    if (result.config?.configId === configId) {
-                      cache.set(runId, result.config);
-                      bump();
-                    }
-                  }).catch(() => cache.delete(runId));
-                }
-              }
               pageSession.state = { ...pageSession.state, runs: next };
+              if (frame.kind === "state") readMissingDisplay(next, /* @__PURE__ */ new Set([frame.runId]));
               noteEndNotice(frame, before, next);
               if (next !== before) correctSelection();
               bump();
@@ -14559,6 +14676,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           replayRequest.current?.abort();
           const request = replayRequest.current = new AbortController();
           badgeRead.current = request;
+          const sequence2 = ++runReads.current.issued;
+          if (!calibrating) runReads.current.replay = sequence2;
           const body = await panelRead("/runs", loaded?.id, request);
           if (replayRequest.current === request) replayRequest.current = null;
           if (calibrating && current() && !body?.ok && badgeRuns.current) queuedCounts.current = false;
@@ -14569,11 +14688,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             pageSession.replayGate = {};
           }
           const residue = readFrames ?? pageSession.replayResidue.splice(0);
-          const read = checkedRuns(body, { workspaceId: loaded?.id, title: loaded?.title }, residue);
-          if (onceRead) mergeOnce(onceRead, pageSession.state, body);
-          if (read.ok === true) {
+          const read = checkedRuns(body, { workspaceId: loaded?.id, title: loaded?.title }, residue, sequence2);
+          const older = new Map(pageSession.state.runs.map((run) => [run.runId, run]));
+          if (!read) onceReads.cancel(onceRead);
+          else if (onceRead) mergeOnce(onceRead, pageSession.state, body);
+          if (read?.ok === true) {
             pageSession.runsReady = true;
-            const older = new Map(pageSession.state.runs.map((run) => [run.runId, run]));
             const pendingEnds = new Map(beforeTerminal);
             beforeTerminal.clear();
             pageSession.state = applyRunsResult(pageSession.state, { ...read, runs: read.runs.map((record) => {
@@ -14592,10 +14712,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           for (const frame of residue) {
             pageSession.state = { ...pageSession.state, runs: applyRunFrame(pageSession.state.runs, frame) };
           }
+          const missing = new Set(pageSession.state.runs.filter((run) => !older.has(run.runId) || displayReads.has(run.runId)).map((run) => run.runId));
+          for (const id of missing) onceRefresh.loading?.incremental?.add(id);
+          readMissingDisplay(pageSession.state.runs, missing);
           confirmBadge(request, read);
-          if (read.ok || residue.length) correctSelection();
+          if (read?.ok || residue.length) correctSelection();
           bump();
-          if (!read.superseded) return read;
+          if (read && !read.superseded) return read;
         }, []);
         replayRef.current = replayRuns;
         useEffect(() => {
@@ -14703,6 +14826,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const pending = pageSession.groupWriteBusy;
           pending.add(`${workspace}:${name}`);
           applyLocal(collapsed);
+          const optimistic = pageSession.state.groups.find((group) => group.name === name);
           let body;
           try {
             body = await fetchJson("/groups", {
@@ -14715,6 +14839,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             pending.delete(`${workspace}:${name}`);
           }
           if (pending !== pageSession.groupWriteBusy || !sameLoaded(state.loaded)) return;
+          if (!optimistic || !pageSession.state.groups.includes(optimistic)) return bump();
           if (body?.ok === true) {
             pageSession.state = {
               ...pageSession.state,
@@ -14730,6 +14855,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             groups: pageSession.state.groups.map((group) => group.name === name ? { ...group, collapsed: before } : group),
             staleError: body?.reason ?? body?.code ?? "config/invalid"
           };
+          pushNotice(listText.undo(undoTextOf(body)));
           bump();
         };
         const openEditorScanRef = useRef(null);
@@ -15112,6 +15238,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               result = await fetchJson(`/configs?${params}`, { method: "DELETE", body: JSON.stringify({ base: current.base }) }, bound.id);
               if (generation !== pageGeneration) return null;
               if (result?.ok !== true) {
+                const failure = saveFailureOf(result);
+                if (failure.kind === "inconsistent") {
+                  const latest2 = pageSession.editorState;
+                  if (pageSession.editorHost === host && latest2?.boundWorkspace === bound && latest2.selectedId === id) {
+                    pageSession.editorState = applySaveFailure({ ...latest2, readOnly: true }, failure);
+                  }
+                  return null;
+                }
                 if (["config/conflict", "config/externally-modified"].includes(result?.code)) return "配置已在其他地方修改，未删除。请重新打开编辑器后再试。";
                 return `删除失败：${result?.detail || result?.reason || result?.code || "请重试"}`;
               }
@@ -15126,8 +15260,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             const orders = latest.orders?.filter((item) => item.configId !== id);
             let cleanupNotice = latest.cleanupNotice;
             if (result?.cleanupFailures?.length) {
-              const failures = result.cleanupFailures.map((item) => `${item.runId}（${cleanupFailureReason(item)}）`).join("、");
-              cleanupNotice = `配置已删除，以下运行记录未清理：${failures}。关闭编辑器后，可在看板「更多」中选择「清理已删除配置」重试。`;
+              const failures = result.cleanupFailures.map((item) => {
+                if (item.runId) return `${item.runId}（${cleanupFailureReason(item)}）。可在看板「更多」中选择「清理已删除配置」，或用 runner_run 的 run.clear 指定该运行编号并确认清理。`;
+                const query = new URLSearchParams({ configId: item.configId ?? draft.configId, confirm: "true" });
+                return `上次运行（归档不可读）。修复归档存储后，在原工作区调用 runner_run，action="run.clear"，query="${query}"，不传 id。`;
+              });
+              cleanupNotice = `配置已删除，以下运行记录未清理：${failures.join(" ")}`;
               pushNotice(cleanupNotice, { kind: "clearDeleted" });
             }
             pageSession.editorState = {
@@ -15258,9 +15396,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           );
         };
         const sameLoaded = (before) => before === null ? pageSession.state.loaded === null : pageSession.state.loaded?.id === before.id && pageSession.state.loaded?.path === before.path;
-        const deleteRun = (runId, workspaceId) => fetchJson(`/runs/${encodeURIComponent(runId)}`, {
+        const archiveOf = (record) => record.archiveRunId ?? record.previous?.runId ?? null;
+        const deleteRun = (runId, workspaceId, expectedArchiveRunId) => fetchJson(`/runs/${encodeURIComponent(runId)}`, {
           method: "DELETE",
-          body: JSON.stringify({ confirm: true })
+          body: JSON.stringify({ confirm: true, expectedArchiveRunId })
         }, workspaceId);
         const clearOnce = async ({ runId, workspace }) => {
           const record = findOnce(pageSession.state, runId);
@@ -15283,36 +15422,34 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           panelRead("/runs", before?.id),
           before && panelRead("/scan", before.id)
         ]);
+        const rowRead = useRef(0);
         const settleRows = async (before, { reread = false, rejectToken = pageSession.rejectToken } = {}) => {
           const generation = pageGeneration;
+          const readToken = pageSession.readToken;
+          const token = ++rowRead.current;
+          const scanSequence = ++scanReads.current.issued;
           const onceRead = before && onceReads.begin(before.id);
           const readFrames = beginRunRead();
+          const sequence2 = ++runReads.current.issued;
           const [runsBody, scanBody] = await fetchBoth(before);
           finishRunRead(readFrames);
-          if (generation !== pageGeneration || !sameLoaded(before)) return onceReads.cancel(onceRead);
+          if (generation !== pageGeneration || !sameLoaded(before) || readToken !== pageSession.readToken || token !== rowRead.current) {
+            return onceReads.cancel(onceRead);
+          }
           const hint = { workspaceId: before?.id, title: before?.title };
-          const runs = checkedRuns(runsBody, hint, readFrames);
+          const runs = checkedRuns(runsBody, hint, readFrames, sequence2);
           const scan = before && readScanResponse(scanBody, hint);
-          const next = applyRunsResult(pageSession.state, runs);
-          if (runs.ok === true) {
+          const current = pageSession.state;
+          const applyScan = scan && scanSequence >= scanReads.current.applied && sameLoaded(current.target) && (!scan.workspace || sameLoaded(scan.workspace));
+          if (applyScan) scanReads.current.applied = scanSequence;
+          const next = applyScan ? applyReadResult(current, { target: current.target, scan, runs }) : applyRunsResult(current, runs);
+          if (runs?.ok === true) {
+            const byId = new Map(current.runs.map((run) => [run.runId, run]));
             const snapshot = runs.runs.map((record) => {
-              const live = pageSession.state.runs.find((run) => run.runId === record.runId);
+              const live = byId.get(record.runId);
               return Number.isInteger(live?.runSeq) && live.runSeq > (record.runSeq ?? 0) ? live : record;
             });
             next.runs = readFrames.reduce(applyRunFrame, snapshot);
-          }
-          if (scan?.ok === true && scan.workspace !== null) {
-            next.configs = scan.configs;
-            next.groups = scan.groups;
-            next.revision = scan.revision ?? null;
-            next.notes = scan.notes ?? [];
-            next.unownedTasks = scan.unownedTasks ?? [];
-            next.targetUnreachable = false;
-            next.notWritable = scan.writable === false;
-          } else if (scan?.corrupted === true) {
-            next.targetUnreachable = false;
-          } else if (scan?.ok === false && scan.workspace === null) {
-            next.targetUnreachable = true;
           }
           if (onceRead) mergeOnce(onceRead, next, runsBody, scanBody);
           else pageSession.state = next;
@@ -15356,7 +15493,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             } else if (action === "abandon") {
               result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}/abandon`, { method: "POST", body: JSON.stringify({ confirm: true }) }, before?.id);
             } else if (action === "clear") {
-              result = await deleteRun(args.runId, args.workspaceId ?? before?.id);
+              result = await deleteRun(args.runId, args.workspaceId ?? before?.id, args.expectedArchiveRunId);
             } else if (action === "setMeta") {
               result = await fetchJson("/configs/meta", {
                 method: "PATCH",
@@ -15473,8 +15610,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             list: pageSession.list,
             selected: null
           }).orphans;
-          return { kind: "ok", clearableRunIds: new Set(orphanCleanupOf(orphans).clearableRunIds) };
+          return { kind: "ok", archives: clearableArchives(orphans) };
         };
+        function clearableArchives(orphans) {
+          const archives = /* @__PURE__ */ new Map();
+          for (const { record } of orphans) {
+            if (CONFIRMED_TERMINAL.has(record.state)) archives.set(record.runId, archiveOf(record));
+          }
+          return archives;
+        }
         const clearDeletedConfigs = async (confirm) => {
           const generation = pageGeneration;
           const before = pageSession.state.loaded;
@@ -15483,7 +15627,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             bump();
             return;
           }
-          const runIds = Array.isArray(confirm.runIds) ? confirm.runIds : [];
+          const runIds = [...confirm.archives.keys()];
           if (runIds.length === 0) return;
           setBusy(true);
           try {
@@ -15503,7 +15647,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               bump();
               return;
             }
-            if (runIds.some((runId) => preflight.clearableRunIds.has(runId) === false)) {
+            if (runIds.some((runId) => preflight.archives.get(runId) !== confirm.archives.get(runId))) {
               await settleRows(before);
               if (generation !== pageGeneration || !sameLoaded(before)) return;
               replaceNotice(listText.clearDeletedStateChanged);
@@ -15515,14 +15659,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               if (index > 0) {
                 const check = await readClearableOrphans(before, generation);
                 if (check.kind === "stale-workspace") return;
-                if (check.kind === "unreadable" || check.clearableRunIds.has(runId) === false) {
+                if (check.kind === "unreadable" || check.archives.get(runId) !== confirm.archives.get(runId)) {
                   failed = runIds.length - cleared;
                   failure = failure ?? (check.kind === "unreadable" ? check.result : { reason: "not-clearable" });
                   break;
                 }
               }
               try {
-                const result = await deleteRun(runId, before.id);
+                const result = await deleteRun(runId, before.id, confirm.archives.get(runId));
                 if (generation !== pageGeneration) return;
                 if (result?.ok === true || result?.code === "run/not-found") {
                   cleared += 1;
@@ -15597,6 +15741,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             return;
           }
           const configId = row.config?.configId ?? row.record?.configId ?? null;
+          if (displayReads.has(row.record?.runId)) readMissingDisplay([row.record], /* @__PURE__ */ new Set([row.record.runId]));
           const same2 = pageSession.selectedWorkspacePath === loaded.path && (row.record !== null ? pageSession.selectedRunId !== null && pageSession.selectedRunId === row.record.runId : pageSession.selectedRunId === null && pageSession.selectedConfigId === configId);
           if (same2) return;
           pageSession.selectedWorkspacePath = loaded.path;
@@ -15612,9 +15757,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           pageSession.rejected = null;
           bump();
         };
-        const onceMenuId = pageSession.menu?.target?.config?.onceRun?.runId;
-        if (pageSession.logOpenKey !== null && pageSession.selectedRunId !== null && logId !== pageSession.logOpenKey && onceMenuId !== pageSession.logOpenKey) {
-          keepLogOpen(pageSession, pageSession.selectedRunId);
+        const lastSelection = useRef(openLogGeneration);
+        const selectedChanged = lastSelection.current !== openLogGeneration;
+        lastSelection.current = openLogGeneration;
+        if (pageSession.logOpenKey !== null && (selectedChanged || !state.runs.some((run) => run.runId === pageSession.logOpenKey && run.runSeq === pageSession.logOpenSeq) && !findOnce(state, pageSession.logOpenKey) && pageSession.logOpenKey !== previous?.runId)) {
+          keepLogOpen(pageSession, null);
         }
         let logOpenDue = null;
         if (typeof pageSession.logOpen?.armedAt === "number" && pageSession.logOpen?.pending !== true) {
@@ -15667,7 +15814,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           return !!run && run.runSeq === record.runSeq && run.state === record.state && run.restartTransaction === record.restartTransaction;
         }
         const menu = pageSession.menu;
-        if (menu && !currentTarget(menu.target, menu.workspace)) {
+        const currentMenu = (menu2) => currentTarget(menu2.target, menu2.workspace) && (menu2.anomaly === void 0 || menu2.anomaly === anomalyOf(pageSession.state));
+        if (menu && !currentMenu(menu)) {
           pageSession.menu = null;
           keepLogOpen(pageSession, null);
         } else if (isOnceRunId(menu?.target.record?.runId)) {
@@ -15683,7 +15831,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (confirm.kind === "abandon") return currentTarget(confirm.row, confirm.workspace);
           if (confirm.kind === "clearOnce") return !!findOnce(current, confirm.runId);
           if (confirm.kind === "clear" && confirm.archived) return archived && previous.runId === confirm.runId && logWorkspaceId === confirm.workspaceId;
-          if (confirm.kind === "clear") return current.runs.some((run) => run.runId === confirm.runId && CONFIRMED_TERMINAL.has(run.state));
+          if (confirm.kind === "clear") return current.runs.some((run) => run.runId === confirm.runId && CONFIRMED_TERMINAL.has(run.state) && archiveOf(run) === confirm.expectedArchiveRunId);
           return true;
         }
         if (pageSession.confirm && !currentConfirm(pageSession.confirm)) pageSession.confirm = null;
@@ -15697,6 +15845,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (record?.logOriginUnknown || runId === null || typeof record?.logPath !== "string" || record.logPath === "") return;
           if (record.remoteLog) return copyText(record.logPath, "已复制远程日志路径");
           keepLogOpen(pageSession, runId);
+          pageSession.logOpenSeq = record.runSeq;
           const now = openLogNow();
           const state2 = pageSession.logOpen;
           if (state2?.armedAt !== null && state2?.armedAt !== void 0 && openLogExpired(state2, now)) {
@@ -15768,29 +15917,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           pushNotice(copied ? done : "复制失败，请允许访问剪贴板后重试");
           bump();
         };
-        const openInHost = (path) => {
-          if (typeof path !== "string" || path === "") return;
-          const opener = typeof window.open === "function" ? window.open : null;
-          if (opener === null) {
-            pushNotice("宿主没有打开文件的能力，请复制完整路径", { kind: "event" });
-            bump();
-            return;
-          }
-          try {
-            opener.call(window, path, "_blank");
-          } catch {
-            pushNotice("宿主没有打开文件的能力，请复制完整路径", { kind: "event" });
-            bump();
-          }
-        };
-        const directoryOf = (filePath) => {
-          if (typeof filePath !== "string" || filePath === "") return null;
-          const cut = Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\"));
-          if (cut <= 0) return null;
-          return filePath.slice(0, cut);
-        };
         const rows = loadedRows(state);
-        const extra = rows.runs.map((run) => pageSession.displayRows?.get(run.runId)).filter((config) => config && !rows.configs.some((c) => c.configId === config.configId));
+        const knownConfigs = new Set(rows.configs.map((config) => config.configId));
+        const extra = rows.runs.map((run) => pageSession.displayRows?.get(run.runId)).filter((config) => config && !knownConfigs.has(config.configId));
         const displayConfigs = rows.configs.concat(extra);
         if (hostSwitched && pageSession.list.showHidden === true) {
           pageSession.list = { ...pageSession.list, showHidden: false };
@@ -15821,7 +15950,7 @@ ${state.loaded.path ?? ""}`;
           targetUnreachable: state.targetUnreachable,
           notWritable: state.notWritable
         });
-        const readFailure = readFailureOf({ anomaly, loadFailure: state.loadFailure, detail: state.loadDetail });
+        const readFailure = readFailureOf({ anomaly, loadFailure: state.loadFailure, detail: state.loadDetail, paths: state.loadPaths });
         const plan = listPlanOf({
           loaded: state.loaded,
           configs: displayConfigs,
@@ -15830,14 +15959,15 @@ ${state.loaded.path ?? ""}`;
           list: pageSession.list,
           selected: selectionOf(pageSession)
         });
-        const issueRows = issueRowsOf(plan, state.runs, state.loaded?.path);
+        const orphanName = (record) => displayReads.has(record.runId) ? `${record.configLabel ?? record.configId}（配置状态未知）` : orphanLabelOf(record);
+        const issueRows = issueRowsOf(plan, state.runs, state.loaded?.path, orphanName);
         const onlyIssues = pageSession.onlyIssues === true && !state.storeCorrupted;
         const showListSearch = !onlyIssues && state.loaded !== null && state.storeCorrupted === false && (displayConfigs.length > 0 || plan.orphans.length > 0);
         const listSearch = createListSearch(showListSearch ? listQuery : "");
         const noticeAreas = noticeAreasOf({
           state,
           switchNotice: null,
-          missingCount: plan.missingCount,
+          missingCount: plan.missingCount + (state.droppedCount ?? 0),
           feedback: pageSession.notices ?? [],
           readFailure
         });
@@ -15874,30 +16004,9 @@ ${state.loaded.path ?? ""}`;
             bump();
             return;
           }
-          const paths = pageSession.state.loadPaths ?? null;
-          const open = (path) => {
-            if (typeof path !== "string" || path === "") return;
-            const opener = typeof window.open === "function" ? window.open : null;
-            if (opener === null) {
-              pushNotice("宿主没有打开文件的能力，请复制完整路径", { kind: "event" });
-              bump();
-              return;
-            }
-            try {
-              opener.call(window, path, "_blank");
-            } catch {
-              pushNotice("宿主没有打开文件的能力，请复制完整路径", { kind: "event" });
-              bump();
-            }
-          };
-          if (id === "open-files") {
-            open(paths?.tasks);
-            open(paths?.supplement);
-            return;
-          }
-          if (id === "open-dir") {
-            open(paths?.workspace);
-          }
+          const paths = pageSession.state.loadPaths;
+          if (id === "copy-files") void copyText([paths.tasks, paths.supplement].filter(Boolean).join("\n"), "已复制文件路径");
+          if (id === "copy-dir") void copyText(paths.workspace, "已复制工作区路径");
         };
         const endPacked = packEndNotices(pageSession.endNotices, { expanded: pageSession.endExpanded === true });
         const endToggle = pageSession.endNotices.length > 0 && (endPacked.expanded === true || endPacked.hiddenCount > 0);
@@ -15979,7 +16088,7 @@ ${state.loaded.path ?? ""}`;
           label: openLogLabel,
           notes: archived || foreignLog ? [] : state.notes,
           rejected: archived || foreignLog ? null : pageSession.rejected,
-          configDeleted: openLogRun !== null && !foreignLog && openLogConfig === null,
+          configDeleted: openLogRun !== null && !foreignLog && openLogConfig === null && !displayReads.has(activeRun?.runId),
           preparing: state.preparing ?? null,
           settingsPath: foreignLog ? null : state.settingsPath
         }).lines.filter((line) => !["name", "badge", "vscode-diff", "log-path"].includes(line.key));
@@ -16032,6 +16141,7 @@ ${state.loaded.path ?? ""}`;
                 ephemeral: row.config?.ephemeral === true
               }).map(guardAction),
               groups: sequence.filter((unit) => unit.kind === "group" && unit.meta?.ephemeral !== true).map((unit) => unit.meta),
+              anomaly,
               workspace: state.loaded,
               target: row
             };
@@ -16045,7 +16155,6 @@ ${state.loaded.path ?? ""}`;
           const configId = row.config?.configId ?? record?.configId ?? null;
           const label = row.label;
           if (button.id === "run") {
-            if (record !== null) selectRecord(record);
             void commitConfig("start", { configId, runId: record?.runId, label });
             return;
           }
@@ -16069,7 +16178,7 @@ ${state.loaded.path ?? ""}`;
         const onMenuPick = (item) => {
           const menu2 = pageSession.menu;
           pageSession.menu = null;
-          if (menu2 === null || item.enabled !== true || !currentTarget(menu2.target, menu2.workspace) || state.runsFailed && isRecordLevel(item.id)) {
+          if (menu2 === null || item.enabled !== true || !currentMenu(menu2) || pageSession.state.runsFailed && isRecordLevel(item.id)) {
             bump();
             return;
           }
@@ -16143,10 +16252,11 @@ ${state.loaded.path ?? ""}`;
               kind: "clear",
               workspace: menu2.workspace,
               runId: record?.runId,
+              expectedArchiveRunId: archiveOf(record),
               text: listText.clearConfirm(label ?? configId),
               notes: [
                 listText.clearConfirmLogFile,
-                record.previous ? "上次运行记录及其日志文件也将一并清理。" : null,
+                archiveOf(record) ? "上次运行记录及其日志文件也将一并清理。" : null,
                 record?.cleared === true ? null : listText.clearConfirmPrevious
               ].filter((note) => note !== null),
               okText: listText.menu.clear
@@ -16196,7 +16306,7 @@ ${state.loaded.path ?? ""}`;
             const { record, label } = confirm.row;
             return void commitConfig("abandon", { runId: record.runId, configId: record.configId, label });
           }
-          if (confirm.kind === "clear") return void commitConfig("clear", { runId: confirm.runId, workspaceId: confirm.workspaceId });
+          if (confirm.kind === "clear") return void commitConfig("clear", confirm);
           if (confirm.kind === "clearOnce") return void clearOnce(confirm);
           if (confirm.kind === "clearDeleted") return void clearDeletedConfigs(confirm);
           if (confirm.kind === "moveToNewGroup") {
@@ -16241,7 +16351,7 @@ ${state.loaded.path ?? ""}`;
                 if (!current()) return;
                 if (result?.ok === true) await reload(boundWorkspace);
                 else {
-                  pushNotice(result?.ok === false ? result.detail ?? `重建任务文件失败：${result.reason ?? result.code ?? "未知原因"}` : "重建请求已发送，但未取得明确结果。请重新读取确认是否恢复。", { kind: "event" });
+                  pushNotice(result?.inconsistent || result?.restoreFailed || result?.keptExternal ? `重建未完成，任务和配置可能不一致。${result.keptExternal ? "已保留外部修改。" : ""}请核对两份文件并重新加载工作区。` : result?.ok === false ? result.detail ?? `重建任务文件失败：${result.reason ?? result.code ?? "未知原因"}` : "重建请求已发送，但未取得明确结果。请重新读取确认是否恢复。", { kind: "event" });
                   bump();
                 }
               } catch (error) {
@@ -16373,7 +16483,7 @@ ${state.loaded.path ?? ""}`;
           key: `orphan-${orphan.record.runId}`,
           record: orphan.record,
           config: null,
-          label: orphanLabelOf(orphan.record),
+          label: orphanName(orphan.record),
           hidden: false,
           temp: false,
           inGroup: groupNames.has(orphan.record.group) ? orphan.record.group : null,
@@ -16381,7 +16491,12 @@ ${state.loaded.path ?? ""}`;
         })).filter((row) => listSearch.active === false || listSearch.matches(listSearchTextOf(row)));
         const searchTotalCount = visibleConfigRows.length + plan.orphans.length;
         const searchMatchCount = matchedConfigRows.size + orphanRows.length;
-        const orphansOfGroup = (name) => orphanRows.filter((row) => row.inGroup === name);
+        const orphansByGroup = /* @__PURE__ */ new Map();
+        for (const row of orphanRows) {
+          if (!orphansByGroup.has(row.inGroup)) orphansByGroup.set(row.inGroup, []);
+          orphansByGroup.get(row.inGroup).push(row);
+        }
+        const orphansOfGroup = (name) => orphansByGroup.get(name) ?? [];
         const flatOrphans = orphansOfGroup(null).map((row) => ({
           kind: "orphan",
           key: row.record.order ?? Number.POSITIVE_INFINITY,
@@ -16633,14 +16748,15 @@ ${state.loaded.path ?? ""}`;
                   onClick: () => {
                     if (moreRef.current !== null) moreRef.current.open = false;
                     if (orphanCleanupEnabled === false) return;
+                    const archives = clearableArchives(plan.orphans);
                     pageSession.confirm = {
                       kind: "clearDeleted",
                       workspace: state.loaded,
-                      runIds: [...orphanCleanup.clearableRunIds],
-                      text: listText.clearDeletedConfirm(orphanCleanup.clearableRunIds.length),
+                      archives,
+                      text: listText.clearDeletedConfirm(archives.size),
                       notes: [
                         listText.clearConfirmLogFile,
-                        plan.orphans.some(({ record }) => record.previous && orphanCleanup.clearableRunIds.includes(record.runId)) ? "这些配置的上次运行记录及其日志文件也将一并清理。" : null,
+                        [...archives.values()].some(Boolean) ? "这些配置的上次运行记录及其日志文件也将一并清理。" : null,
                         orphanCleanup.blocked > 0 ? listText.clearDeletedRemaining(orphanCleanup.blocked) : null
                       ].filter((note) => note !== null),
                       okText: listText.menu.clearDeleted
@@ -16762,26 +16878,7 @@ ${state.loaded.path ?? ""}`;
               h(
                 "div",
                 { className: "rd-list", role: "listbox" },
-                storeCorrupted ? h("div", { className: "rd-empty rd-empty--error", "data-role": "store-corrupted" }, [
-                  "运行记录文件损坏",
-                  typeof state.storePath === "string" && state.storePath !== "" ? h("div", { className: "rd-read-failure__detail", "data-role": "store-path" }, state.storePath) : null,
-                  h("div", { className: "rd-read-failure__actions" }, [
-                    h("button", {
-                      key: "store-open-dir",
-                      type: "button",
-                      className: "rd-button",
-                      "data-role": "store-open-dir",
-                      onClick: () => openInHost(directoryOf(state.storePath))
-                    }, "打开所在目录"),
-                    h("button", {
-                      key: "store-copy-path",
-                      type: "button",
-                      className: "rd-button",
-                      "data-role": "store-copy-path",
-                      onClick: () => copyText(String(state.storePath ?? ""), "已复制运行记录文件路径")
-                    }, "复制路径")
-                  ])
-                ]) : null,
+                storeCorrupted ? h(CorruptedStore, { key: state.storePath, path: state.storePath }) : null,
                 onlyIssues && issueRows.length === 0 ? h("div", { className: "rd-empty" }, state.runsFailed ? "运行状态未知" : "没有异常任务") : null,
                 !onlyIssues && state.loaded === null && state.staleError !== "subprocess-unavailable" ? h("div", { className: "rd-empty", "data-role": "no-workspace" }, "打开一个工作区后点重新加载") : null,
                 listSearchEmpty ? h("div", { className: "rd-empty rd-list-search-empty", "data-role": "list-search-empty" }, [
@@ -17383,7 +17480,6 @@ ${state.loaded.path ?? ""}`;
         toolIcon,
         hooks: { useState, useEffect, useCallback, useRef },
         request: (path, init) => fetchJson(path, init),
-        openInHost: window.open?.bind(window),
         copyText: writeClipboard
       });
       const mountRoot = (bus) => {

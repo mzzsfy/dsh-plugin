@@ -278,6 +278,80 @@ test('UI-04:修改已有高级定义保留未知字段、命令引用与原型',
   await disposeAll(view)
 })
 
+test('闭环 03：新增已有标识会提示冲突，不能覆盖已有命令', async t => {
+  const s = store([goProfile()])
+  const view = createHarness({ sectionFactory: createSdkProfiles, replyOf: s.replyOf })
+  t.after(() => disposeAll(view))
+  await view.mount()
+  await view.click(view.field('sdk-profile-add'))
+  await view.type(view.field('sdk-profile-name'), '其他命令')
+  await view.type(view.field('sdk-profile-id'), ' go ')
+  await view.type(view.field('sdk-run-executable'), 'other')
+  await view.click(view.field('sdk-profile-save'))
+  assert.equal(view.calls.some(call => call.method === 'POST'), false)
+  assert.match(view.field('sdk-profile-error').textContent, /已存在/)
+  assert.equal(view.field('sdk-run-executable').value, 'other')
+  assert.deepEqual(s.list(), [goProfile()])
+})
+
+test('闭环 03：冲突仅更新目录，保留草稿和编辑基准，取消重选可获取最新定义', async t => {
+  let original = goProfile()
+  const view = createHarness({ sectionFactory: createSdkProfiles, replyOf: (_, init) => init.method === 'POST'
+    ? { ok: false, field: 'id', reason: '类型已变更' } : { ok: true, sdkProfiles: [original] } })
+  t.after(() => disposeAll(view))
+  await view.mount()
+  await view.click(view.field('sdk-profile-go'))
+  await view.type(view.field('sdk-profile-name'), '草稿')
+  original = { ...original, name: '外部' }
+  await view.click(view.field('sdk-profile-save'))
+  assert.equal(view.field('sdk-profile-name').value, '草稿')
+  await view.click(view.field('sdk-profile-save'))
+  assert.deepEqual(view.calls.filter(call => call.method === 'POST').map(call => JSON.parse(call.body).base), [goProfile(), goProfile()])
+  await view.click(view.field('sdk-profile-cancel'))
+  await view.click(view.field('sdk-profile-go'))
+  assert.equal(view.field('sdk-profile-name').value, '外部')
+})
+
+test('闭环 03：编辑原 ID 只读，连续编辑分别基于打开时和上次成功保存的定义', async t => {
+  const s = store([goProfile()])
+  const view = createHarness({ sectionFactory: createSdkProfiles, replyOf: s.replyOf })
+  t.after(() => disposeAll(view))
+  await view.mount()
+  await view.click(view.field('sdk-profile-go'))
+  assert.equal(view.field('sdk-profile-id').readOnly, true)
+  for (const name of ['Go 甲', 'Go 乙']) {
+    await view.type(view.field('sdk-profile-name'), name)
+    await view.click(view.field('sdk-profile-save'))
+  }
+  const writes = view.calls.filter(call => call.method === 'POST').map(call => JSON.parse(call.body))
+  assert.deepEqual(writes.map(item => item.base), [goProfile(), { ...goProfile(), name: 'Go 甲' }])
+  assert.equal(s.list()[0].name, 'Go 乙')
+})
+
+test('闭环 23：清空已存开关参数后重开仍为空，清空枚举选项不能提交旧值', async t => {
+  const s = store([{
+    id: 'demo', schemaVersion: 1, name: '演示', run: { executable: 'tool', args: [{ field: 'watch' }, { field: 'mode' }] },
+    fields: [{ id: 'watch', type: 'switch', name: '观察', args: ['--watch'] },
+      { id: 'mode', type: 'enum', name: '模式', options: [{ name: '快速', value: 'fast', args: ['--fast'] }] }],
+  }])
+  const view = createHarness({ sectionFactory: createSdkProfiles, replyOf: s.replyOf })
+  t.after(() => disposeAll(view))
+  await view.mount()
+  await view.click(view.field('sdk-profile-demo'))
+  await view.type(view.field('sdk-field-0-args'), '')
+  await view.click(view.field('sdk-profile-save'))
+  assert.deepEqual(s.list()[0].fields[0].args, [])
+  await view.click(view.field('sdk-profile-cancel'))
+  await view.click(view.field('sdk-profile-demo'))
+  assert.equal(view.field('sdk-field-0-args').value, '')
+  await view.click(view.field('sdk-field-1-options-edit'))
+  await view.type(view.field('sdk-field-1-options-editor').querySelector('textarea'), '')
+  await view.click(view.field('sdk-field-1-options-done'))
+  await view.click(view.field('sdk-profile-save'))
+  assert.match(view.field('sdk-profile-error').textContent, /枚举字段必须提供选项/)
+  assert.equal(view.calls.filter(call => call.method === 'POST').length, 1)
+})
+
 test('UI-04:删除类型带 profileId 查询串与确认框,取消不发请求', async () => {
   const s = store([goProfile()])
   const view = createHarness({ sectionFactory: createSdkProfiles, replyOf: s.replyOf })

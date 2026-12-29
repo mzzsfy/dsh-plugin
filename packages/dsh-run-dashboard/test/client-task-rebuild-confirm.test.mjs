@@ -68,7 +68,7 @@ const openMissing = async (t) => {
   assert.ok(failure !== null, '缺任务读取失败提示可见')
   assert.equal(failure.getAttribute('data-kind'), 'config-corrupted')
   const actions = [...failure.querySelectorAll('[data-role="read-failure-action"]')].map((node) => node.getAttribute('data-action'))
-  assert.deepEqual(actions, ['retry', 'rebuild-tasks', 'open-dir'], '缺任务保留镜像配置并给出三动作')
+  assert.deepEqual(actions, ['retry', 'rebuild-tasks', 'copy-dir'], '缺任务保留镜像配置并给出三动作')
   const button = failure.querySelector('[data-action="rebuild-tasks"]')
   assert.ok(button !== null, '任务缺失的恢复入口必须可见')
   assert.equal(button.disabled, false)

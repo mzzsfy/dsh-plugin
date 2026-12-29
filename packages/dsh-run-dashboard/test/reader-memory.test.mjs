@@ -103,7 +103,7 @@ test('向后跟随:跨页查行尾遇到意外 EOF 时不虚报行长', async ()
 test('末行半片段:坏字节逐个替换,预算按文本算、续读按源字节算', async () => {
   const file = measuredFile(Buffer.from([0x61, 0x0a, 0x62, 0xe2, 0x82, 0x63, 0x0a]), 2)
   const page = await readAfterByte(null, { ...file, afterByte: 3, limitBytes: 6 })
-  assert.deepEqual(page.lines, [{ line: 2, byteStart: 3, text: '\ufffd\ufffd' }])
+  assert.deepEqual(page.lines, [{ line: 2, byteStart: 3, text: '\ufffd\ufffd', ended: false }])
   assert.deepEqual(page.truncated, [{ byteOffset: 3, shownBytes: 2, totalBytes: 3 }])
   assert.equal(page.nextByte, 5)
 })

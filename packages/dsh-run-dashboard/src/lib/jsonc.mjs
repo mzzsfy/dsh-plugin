@@ -31,7 +31,7 @@ function skipTrivia(text, index) {
     }
     if (text[i] === '/' && text[i + 1] === '*') {
       const end = text.indexOf('*/', i + 2)
-      if (end < 0) throw new SyntaxError('块注释未闭合')
+      if (end < 0) throw Object.assign(new SyntaxError(`位置 ${i} 块注释未闭合`), { position: i })
       i = end + 2
       continue
     }
@@ -103,12 +103,16 @@ function parseNumber(text, start) {
 
 function parseObject(text, start) {
   const members = []
+  const keys = new Set()
   let i = skipTrivia(text, start + 1)
   if (text[i] === '}') return { type: 'object', start, end: i + 1, members }
   for (;;) {
     i = skipTrivia(text, i)
     const keyStart = i
     const { value: key, end: keyEnd } = parseStringLiteral(text, i)
+    // 同一对象的值和写入区间必须能唯一对应。
+    if (keys.has(key)) throw Object.assign(new SyntaxError(`位置 ${keyStart} 重复键 ${JSON.stringify(key)}`), { position: keyStart })
+    keys.add(key)
     i = skipTrivia(text, keyEnd)
     if (text[i] !== ':') throw new SyntaxError(`位置 ${i} 缺少冒号`)
     const value = parseValue(text, i + 1)
@@ -174,8 +178,10 @@ export function parseTasksText(text) {
   const hasBom = text.startsWith(BOM)
   const body = hasBom ? text.slice(1) : text
   let ast
+  let trailing
   try {
     ast = parseValue(body, 0)
+    trailing = skipTrivia(body, ast.end)
   } catch (error) {
     return {
       ok: false,
@@ -188,7 +194,6 @@ export function parseTasksText(text) {
   if (ast.type !== 'object') {
     return { ok: false, reason: 'shape-invalid', message: 'tasks.json 顶层必须是一个对象' }
   }
-  const trailing = skipTrivia(body, ast.end)
   if (trailing < body.length) {
     return { ok: false, reason: 'syntax-error', message: '顶层对象之后还有多余内容', position: trailing }
   }

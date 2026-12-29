@@ -7,8 +7,7 @@
 //     新读取与帧通道只认活窗口。死窗口最多留 WINDOW_DEAD_SLOTS 个,超出丢最早的。
 //   - 记录还没过清空点时没有窗口:整份文件都不属于这条记录,读取按空文件返回。
 //   - 读取只用「发起那一刻文件里的字节」:解析时记下文件长度,按它完成本次读取。
-//   - 文件短于记录的写入位置时,只有进程存活期间写失败进行中的那一种才把写入位置重置到新文件末尾;
-//     其余情形(已确认终态、已放弃确认)只把读取上界收到文件长度,写入位置不动。
+//   - 同一文件变短时重建读窗口，仍存活的写入器在自己的写队列中对齐新末尾。
 //   - 文件身份(dev+ino)变化与同身份的截短是两条不同的路(L859):
 //       身份变 → 换代:旧窗口转死,新窗口按当前文件从第 1 行重建,写入位置回到文件长度;
 //       同身份截短 → 不换代:活窗口清空并按当前整个文件从第 1 行重建(写入位置收到新长度),
@@ -40,11 +39,12 @@ const isSettled = (record) => isConfirmedTerminal(record.state) === true
  *   onReplace  (runId, { oldSeq, newSeq, fileSize, identity, reason }) => void
  *              文件换代(身份变化 / 同身份截短后重建)的内部通知,供诊断与深搜失效使用
  */
-export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, currentRecord, onShrink = () => {}, onReplace = () => {}, onSettledRead } = {}) {
+export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, currentRecord, syncWriter, onShrink = () => {}, onReplace = () => {}, onSettledRead } = {}) {
   /** @type {Map<string, object>} runId → 活窗口 */
   const live = new Map()
   /** @type {Map<string, object[]>} runId → 死窗口,顺序旧 → 新 */
   const dead = new Map()
+  const chains = new Map()
 
   const capacity = () => {
     const value = capacityOf()
@@ -86,6 +86,19 @@ export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, curr
 
     peek: (runId) => live.get(runId) ?? null,
 
+    // 写队列已串行，不再进入读取锁；读取侧可能正在等待该写队列核准截短位置。
+    rebuildPrefix(runId, fileSize, handle) {
+      const window = live.get(runId)
+      if (window && window.writtenPosition() > fileSize) return rebaseTo(window, fileSize, handle)
+    },
+
+    // 终态封存时，明确的空日志与尚未从磁盘恢复的窗口不同。
+    endOf(record) {
+      const window = live.get(record.runId)
+      if (window?.runSeq() !== record.runSeq) return record.logEndByte
+      return window.originFresh || window.writtenPosition() > 0 ? window.writtenPosition() : record.logEndByte
+    },
+
     deadOf(runId) {
       const list = dead.get(runId)
       return list === undefined || list.length === 0 ? null : list[list.length - 1]
@@ -117,31 +130,30 @@ export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, curr
      * 串行是必须的:解析里有换代这种读-改-写,两个并发调用各看到一次「身份变了」就会连加两代。
      */
     resolve(record, consume, { countLines = true } = {}) {
+      const file = pathOf(record)
       return windows.serialize(() => {
-        // 排队期间可能已重跑。先查身份，再取同配置共享的路径，不能为旧编号重建窗口。
+        // 排队期间可能已重跑或换路径，不能在旧路径的锁内读另一个文件。
         const current = currentRecord ? currentRecord(record.runId) : record
         if (!current) return { clean: false, reason: 'run/not-found', detail: 'file-missing' }
-        return resolveOnce(current, consume, countLines)
-      })
+        if (pathOf(current) !== file) return { clean: false, reason: 'log/unreadable', detail: 'file-missing' }
+        return resolveOnce(current, consume, countLines, file)
+      }, file)
     },
 
-    // 主命令接管时的截断与换代不可插入一次日志读取之间。
-    serialize(operation) {
-      const task = resolveChain.then(operation)
-      resolveChain = task.then(
-        () => undefined,
-        () => undefined,
-      )
+    // 换号仍可能共用同一文件，仅该文件的读取与截断互斥。
+    serialize(operation, file) {
+      const task = (chains.get(file) ?? Promise.resolve()).then(operation)
+      const release = () => { if (chains.get(file) === tail) chains.delete(file) }
+      const tail = task.then(release, release)
+      chains.set(file, tail)
       return task
     },
 
     size: () => live.size,
   }
-  let resolveChain = Promise.resolve()
 
-  async function resolveOnce(record, consume, countLines) {
+  async function resolveOnce(record, consume, countLines, file) {
     {
-      const file = pathOf(record)
       // 临时窗口只在命令拉起时创建；排队期间可能已经手动清理。
       const window = record.ephemeral ? windows.peek(record.runId) : windows.of(record)
       const runSeq = window?.runSeq() ?? record.runSeq
@@ -203,14 +215,15 @@ export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, curr
         if (identityChanged === false && identity !== null && knownIdentity !== null && knownIdentity !== identity) window.setIdentity(identity)
         // 写入位置未知有两种来源,必须分开处理:
         //   - 刚过清空点(窗口 originFresh):文件长度就是 0,之后外部追加的字节不属于 DSH
-        //   - 宿主重启回灌(窗口来源为水线):这一代已经写过的内容全在文件里,按文件现状重建窗口
+        //   - 宿主重启回灌时优先按封存边界，缺少边界才按物理长度重建。
         // 这一步必须在容量重算之前:否则新代刚清空时会把外部追加的字节当成已落盘内容
         if (window.writtenPosition() === 0) {
           if (window.originFresh === true) {
             window.setWritten(0)
           } else {
-            window.setWritten(stat.size)
-            await window.restore({ fileSize: stat.size, handle: opened.handle })
+            const bound = Math.min(record.logEndByte ?? stat.size, stat.size)
+            window.setWritten(bound)
+            await window.restore({ fileSize: bound, handle: opened.handle })
           }
         }
         // 容量可能被设置页改过:每次解析都按当前上限重算窗口。
@@ -225,6 +238,7 @@ export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, curr
         let written = window.writtenPosition()
         let shrink = null
         if (stat.size < written) {
+          if (!isSettled(record)) await syncWriter?.(record.runId, { identity, fileSize: stat.size })
           const failing = record.logWriteFailed === true
           if (failing && isConfirmedTerminal(record.state) === false) {
             // 写失败进行中被外部截短:写入位置重置到新文件末尾,之前的空洞一并作废

@@ -43,7 +43,7 @@ const LONG_RUN = 'process.stdout.write("hi\\n");setInterval(()=>{},1000)'
 const QUICK_EXIT = 'process.stdout.write("bye\\n")'
 
 // 与 agent-interface-fixes 同一套夹具:两个工作区 + 临时数据目录 + 真 service + 真工具定义
-async function makeFixture({ settings = undefined, hang = false } = {}) {
+async function makeFixture({ settings = undefined, hang = false, resolveExecutable } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-acc-agent-'))
   const workspace = join(dir, 'ws')
   const otherWorkspace = join(dir, 'ws2')
@@ -73,6 +73,7 @@ async function makeFixture({ settings = undefined, hang = false } = {}) {
   const service = createService({
     dataDir,
     inspectEnvironment: async () => ({ stdout: '' }),
+    resolveExecutable,
     spawnProcess: (spec) => (hang === true ? stuckSpawn() : fake.spawn(spec)),
     loadWorkspace: (ws) => store.read(ws),
     scanWorkspace: (ws) => store.scan(ws),
@@ -420,21 +421,34 @@ test('ACC-AGENT-18 stop 返回 state 取返回那一刻记录的真实内部状�
   }
 })
 
-test('ACC-AGENT-18 取消重启时 reason=restart-cancelled:取消重启准备段的 cancelled', async () => {
-  const fx = await makeFixture({ hang: true })
+test('ACC-AGENT-18 取消重启时 reason=restart-cancelled:取消重启准备段的 cancelled', { timeout: 20000 }, async () => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers()
+  let holding = false
+  const fx = await makeFixture({ resolveExecutable(file, env, signal) {
+    if (!holding) return
+    entered.resolve(signal)
+    return release.promise
+  } })
   try {
     await save(fx.inv, 's18b', '重启准备段', LONG_RUN)
     const started = await fx.inv({ action: 'start', id: 's18b' })
     assert.ok(started.ok !== false, JSON.stringify(started))
-    const runId = started.runId
-    assert.ok(await waitFor(() => fx.service.recordOf(runId)?.state === 'running'), 'running')
-    // 构造重启准备段:state=restarting + restartTransaction=preparing
-    fx.service.store.update(runId, { state: 'restarting', restartTransaction: 'preparing', queued: true })
+    assert.ok(await waitFor(() => fx.service.recordOf(started.runId)?.state === 'running'), 'running')
+    // 让旧实例真实退出，卡住后继的查找；不可终止的存活主进程不能伪装成排队记录。
+    holding = true
+    const restarted = await fx.inv({ action: 'restart', id: started.runId })
+    assert.ok(restarted.ok !== false, JSON.stringify(restarted))
+    const { runId } = restarted
+    const signal = await entered.promise
+    assert.equal(fx.service.recordOf(runId)?.restartTransaction, 'preparing')
     const stopped = await fx.inv({ action: 'stop', id: runId })
     assert.ok(stopped.ok !== false, JSON.stringify(stopped))
     assert.equal(stopped.outcome, 'cancelled', JSON.stringify(stopped))
     assert.equal(stopped.reason, 'restart-cancelled', '取消重启准备段的 cancelled 带 restart-cancelled')
+    assert.equal(signal.aborted, true)
+    assert.equal(fx.service.recordOf(runId), null)
   } finally {
+    release.resolve()
     await fx.teardown()
   }
 })

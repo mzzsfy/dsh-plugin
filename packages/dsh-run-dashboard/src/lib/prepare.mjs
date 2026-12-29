@@ -8,6 +8,7 @@
 import { monotonicNow } from './clock.mjs'
 import { forwardOutput, rangeCleared } from './process-output.mjs'
 import { imageInvocation, isContainerTargetType } from './targets.mjs'
+import { validImage } from '../model/container-image.js'
 
 // 准备步骤省略 timeoutMs 时的默认超时。
 export const DEFAULT_STEP_TIMEOUT_MS = 60 * 1000
@@ -131,7 +132,7 @@ async function runStep({ invocation, spawnProcess, timeoutMs, onOutput, killTree
 export class ImagePreparationError extends Error {}
 
 // 查询不是子进程。即使宿主没有响应取消信号，停止也必须能释放准备名额。
-async function checkEngine({ argv, env }, resolveExecutable, onStarted, timeoutMs) {
+export async function checkExecutable({ argv, env }, resolveExecutable, onStarted, timeoutMs) {
   if (!argv || !resolveExecutable) return
   const [file] = argv
   const controller = new AbortController()
@@ -172,10 +173,10 @@ export async function prepareImage({ target, container, resolveExecutable, spawn
     if (step?.treeAlive) error.treeAlive = true
     throw error
   }
-  if (!target.image || /^-|[\x00-\x20\x7f]/.test(target.image)) return fail('镜像名称无效，请检查运行环境。')
+  if (!validImage(target.image)) return fail('镜像名称无效，请检查运行环境。')
   const inspect = imageInvocation(target, container, 'inspect')
   const checkDeadline = Math.min(deadline ?? Infinity, monotonicNow() + DEFAULT_STEP_TIMEOUT_MS)
-  const problem = await checkEngine(inspect, resolveExecutable, onStarted, remaining(checkDeadline))
+  const problem = await checkExecutable(inspect, resolveExecutable, onStarted, remaining(checkDeadline))
   if (problem) return fail(problem)
   const options = { spawnProcess, onStarted, killTree: child => child.terminate() }
   let diagnostic = Buffer.alloc(0)
@@ -208,6 +209,8 @@ export async function runPrepare({ steps, makeInvocation, spawnProcess, killTree
     let invocation
     try {
       await onStep?.(phase, step, index)
+      // 空白脚本占用原计划的步骤编号，但不交给各执行通道解析。
+      if (step.kind === 'script' && !step.fileScript && !step.initializing && typeof step.command === 'string' && !step.command.trim()) continue
       const line = step.kind === 'script' ? step.command : compose(step.command, step.args, step)
       invocation = await makeInvocation(line, step.cwd, phase, step, deadline)
     } catch (error) {

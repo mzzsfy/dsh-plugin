@@ -7,7 +7,7 @@
 
 import { DSH_TASK_TYPE } from './config-task.mjs'
 import { detectFormat, nodeToValue, parseTasksText, taskSpans } from './jsonc.mjs'
-import { appendTask, taskRemovalEdits, taskTextOf } from './tasks-writer.mjs'
+import { appendTasks, taskRemovalEdits, taskTextOf } from './tasks-writer.mjs'
 
 const BOM_CHAR = '\uFEFF'
 // tasks.json 顶层 version 的当前 VS Code 主版本(r24 L130)。schema 只认这个字符串形态
@@ -96,11 +96,8 @@ export function rewriteTasks(text, plan) {
     next = next.slice(0, start) + text + next.slice(end)
   }
   const appended = (plan.pending ?? []).filter((item) => present.has(item.label) === false)
-  for (const item of appended) {
-    const after = appendTask(next, taskTextOf(item.task, indent))
-    if (after === null) return { ok: false, reason: 'shape-invalid' }
-    next = after
-  }
+  next = appendTasks(next, appended.map(item => taskTextOf(item.task, indent)))
+  if (next === null) return { ok: false, reason: 'shape-invalid' }
   return {
     ok: true,
     text: `${parsed.bom === true ? BOM_CHAR : ''}${next}`,

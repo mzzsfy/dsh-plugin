@@ -26,7 +26,9 @@ export const RECONCILE_NOTE_TEXT = Object.freeze({
   renamed: (note) => `任务 ${note.from ?? ''} 已改名为 ${note.to ?? ''}`,
   rebuilt: (note) => `任务 ${note.label ?? ''} 缺失，保存该配置可重建`,
   'type-fixed': (note) => `任务 ${note.label ?? ''} 的类型被改，DSH 需要它为 process，已改回`,
-  'command-changed': (note) => (note.cleared === true ? '命令已在 VS Code 中被清空' : '命令已在 VS Code 中被修改'),
+  'command-changed': (note) => note.templateOverride ? 'VS Code 中的命令或参数已变化，看板仍按模板生成命令和参数'
+    : note.cleared === true ? '命令已在 VS Code 中被清空' : '命令已在 VS Code 中被修改',
+  'template-override': () => '当前模板生成的命令或参数与 VS Code 任务不同，看板按模板运行',
 })
 
 // 准备中的记录只区分启动前步骤与主命令拉起。

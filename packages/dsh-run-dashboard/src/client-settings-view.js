@@ -4,6 +4,7 @@
 // 与面板共用同一套 rd-* 样式,不自带样式表。
 
 import { createSdkProfiles } from './client-sdk-profiles.js'
+import { validImageInput } from './model/container-image.js'
 import {
   DOCKER_TARGET_TYPE,
   WINDOWS_ENGINES,
@@ -260,6 +261,9 @@ export function targetValidationOf(draft) {
     if (typeof value !== 'string' || value.trim() === '') {
       return { ok: false, field: key, text: requiredMissingText(TARGET_FIELD_LABELS[key] ?? key) }
     }
+    if (key === 'image' && !validImageInput(value)) {
+      return { ok: false, field: key, text: '镜像名称不能以短横线开头，也不能包含空白或控制字符' }
+    }
   }
   return { ok: true }
 }
@@ -291,6 +295,14 @@ export function sdkDraftOf(item) {
   }
 }
 
+// 基准只包含持久化字段；打开编辑器后重读列表不能替换草稿基准。
+function sdkBaseOf(item) {
+  return {
+    sdkId: item.id, type: item.type, name: item.label, binDir: item.bin, targetId: item.targetId ?? null,
+    env: item.env ?? {}, isDefault: item.isDefault === true, source: item.source ?? 'manual',
+  }
+}
+
 export function sdkTypeOptions(sdks, current, profiles = []) {
   return selectionOptions([...profiles.map(item => item.id), ...sdks.map((item) => item.type).filter((type) => typeof type === 'string'), GENERIC_SDK_TYPE], current)
 }
@@ -299,6 +311,7 @@ export function sdkTypeOptions(sdks, current, profiles = []) {
 // 键分两级:reason 级指明具体哪条记录出问题,先于笼统的 code 级命中。
 // 保存类动作失败文案带重试出口;删除类失败带重新加载出口
 const ACTION_FAILURE_TEXT = Object.freeze({
+  'reason/sdk-conflict': '此 SDK 已变更或已删除，未保存。请核对列表后重新编辑',
   'reason/sdk-not-found': '此 SDK 已不存在，请重新加载列表',
   'reason/sdk-id-invalid': 'SDK 标识不合法，请重新加载列表后重试',
   'reason/sdk-bin-missing': '请先填写 SDK 的 bin 目录',
@@ -342,7 +355,7 @@ function storedSettingsActions(path, { h, openInHost, copyText, busy, retry, cop
   const hasPath = typeof path === 'string' && path !== ''
   return h('div', { className: 'rd-read-failure__actions' }, [
     h('button', { key: 'retry', type: 'button', className: 'rd-button', disabled: busy, 'data-settings': 'settings-reload', onClick: retry }, '重新加载'),
-    hasPath && h('button', {
+    hasPath && typeof openInHost === 'function' && h('button', {
       key: 'settings-open-dir', type: 'button', className: 'rd-button', 'data-settings': 'settings-open-dir',
       onClick: () => {
         const cut = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
@@ -434,7 +447,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const [targetFocusTick, setTargetFocusTick] = useState(0)
     const [highlightedTargetId, setHighlightedTargetId] = useState(null)
     // SDK 草稿的所属运行环境:空串即本机,落盘为 null
-    const [sdkDraft, setSdkDraft] = useState({ id: '', type: 'generic', label: '', bin: '', targetId: '' })
+    const [sdkDraft, setSdkDraft] = useState({ base: null, id: '', type: 'generic', label: '', bin: '', targetId: '' })
     const [sdkEditorOpen, setSdkEditorOpen] = useState(false)
     const [sdkFocusTick, setSdkFocusTick] = useState(0)
     const sdkEditorRef = useRef(null)
@@ -442,6 +455,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const targetEditorRef = useRef(null)
     const targetOpenerRef = useRef(null)
     const targetRead = useRef(0)
+    const settingsRead = useRef(0)
     // 手填目录只在同一草稿、同一环境的同一类型中复用。
     const manualBins = useRef(new Map())
     // 每个表单自己的就地错误行:目标表单与 SDK 表单分开,失败信息不再挤进全局一条
@@ -605,18 +619,23 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       if (ticket === targetRead.current && Array.isArray(data?.targets)) takeTargets(data)
     }, [request])
 
-    const reload = useCallback(async () => {
+    const reload = useCallback(async (message = null) => {
+      const ticket = ++settingsRead.current
       try {
         const [, sdkData, settingsData] = await Promise.all([
           readTargets(),
           request('/sdks'),
           request('/settings'),
         ])
-        setSdks(sdkData?.items ?? [])
+        if (ticket !== settingsRead.current) return
+        const validSettings = takeSettings(settingsData)
+        if (settingsData?.code === 'store/corrupted') return
+        if (!sdkData?.ok || !Array.isArray(sdkData.items)) throw new Error('读取 SDK 列表失败，请重新加载')
+        setSdks(sdkData.items)
         setSdkTest(null)
-        // 读不到时只挂错误行:已读到的三块照常显示,不整屏回退
-        if (takeSettings(settingsData)) setError(null)
+        if (validSettings) setError(message)
       } catch (caught) {
+        if (ticket !== settingsRead.current) return
         setLoadFailed(true)
         setError(String(caught?.message ?? caught))
       }
@@ -774,26 +793,27 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       }
       const id = sdkDraft.id.trim() || `sdk-${globalThis.crypto?.randomUUID?.() ?? globalThis.crypto.getRandomValues(new Uint32Array(4)).join('-')}`
       const label = sdkDraft.label.trim() || sdkDraft.id.trim() || sdkTypeLabelOf(sdkDraft.type, sdkProfiles)
-      const original = sdks.find(item => item.id === id)
+      const { base } = sdkDraft
       const sdk = {
-        ...(original ? { env: original.env, source: original.source, isDefault: original.isDefault } : {}),
+        ...base,
         sdkId: id,
         type: sdkDraft.type.trim() === '' ? 'generic' : sdkDraft.type.trim(),
         name: label,
         binDir: sdkDraft.bin.trim(),
         targetId: targetId === '' ? null : targetId,
       }
-      const saved = await request('/sdks', { method: 'POST', body: JSON.stringify({ sdk }) })
-      if (saved?.ok === false) {
+      const saved = await request('/sdks', { method: 'POST', body: JSON.stringify({ sdk, base }) })
+      if (saved?.ok !== true) {
         setSdkFormError(actionFailureText(saved))
+        if (saved?.reason === 'sdk-conflict') await reload()
         return
       }
       setSdkFormError(null)
       // 环境选择保留:连续录入同一环境的下一条
-      setSdkDraft({ ...sdkDraft, id: '', label: '', bin: '' })
+      setSdkDraft({ ...sdkDraft, base: null, id: '', label: '', bin: '' })
       manualBins.current.clear()
       await reload()
-    }), [submit, request, sdkDraft, sdkProfiles, sdks, targets, reload, corrupted])
+    }), [submit, request, sdkDraft, sdkProfiles, targets, reload, corrupted])
 
     // 宿主只能列出已知引用；空列表也不能代替用户确认。
     const removeSdk = useCallback((item) => submit(async () => {
@@ -812,6 +832,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
       return submit(async () => {
         const result = await request(`/sdks?sdkId=${encodeURIComponent(sdkId)}&force=true`, { method: 'DELETE' })
         if (result?.ok !== true) { setPendingSdkDelete({ ...pendingSdkDelete, error: actionFailureText(result) }); return }
+        setSdks(rows => rows.filter(row => row.id !== sdkId))
         setPendingSdkDelete(null)
         setSdkFormError(null)
         if (sdkDraft.id === sdkId) {
@@ -843,9 +864,10 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
 
     const makeDefaultSdk = useCallback((item) => submit(async () => {
       if (corrupted !== null) return
-    const sdk = { sdkId: item.id, type: item.type, name: item.label, binDir: item.bin, targetId: item.targetId ?? null, env: item.env, isDefault: true, source: item.source }
-      await request('/sdks', { method: 'POST', body: JSON.stringify({ sdk }) })
-      await reload()
+      const base = sdkBaseOf(item)
+      const sdk = { ...base, isDefault: true }
+      const saved = await request('/sdks', { method: 'POST', body: JSON.stringify({ sdk, base }) })
+      await reload(saved?.ok ? null : actionFailureText(saved))
     }), [submit, request, reload, corrupted])
 
     // 仅 WSL 直连沿用默认项；WSL Docker 必须明确指定引擎所在的发行版。
@@ -1131,7 +1153,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const openNewSdk = (opener = globalThis.document?.activeElement ?? null) => {
       sdkOpenerRef.current = opener
       manualBins.current.clear()
-      setSdkDraft((previous) => ({ ...previous, id: '', label: '', bin: '' }))
+      setSdkDraft((previous) => ({ ...previous, base: null, id: '', label: '', bin: '' }))
       setSdkFormError(null)
       setSdkFocusTick((previous) => previous + 1)
       setSdkEditorOpen(true)
@@ -1139,7 +1161,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     const openEditSdk = (item, opener = globalThis.document?.activeElement ?? null) => {
       sdkOpenerRef.current = opener
       manualBins.current.clear()
-      setSdkDraft(sdkDraftOf(item))
+      setSdkDraft({ ...sdkDraftOf(item), base: sdkBaseOf(item) })
       setSdkFormError(null)
       setSdkFocusTick((previous) => previous + 1)
       setSdkEditorOpen(true)
@@ -1152,6 +1174,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
     }
 
     // SDK 行的环境显示:名称 + 类型/参数,已删除环境明确标出原 ID(不是把裸哈希当环境名)
+    const sdkDisabled = busy || loadFailed || corrupted !== null
     const sdkRows = sdks.length === 0 ? h('div', { key: 'sdks', className: 'rd-empty' }, '还没有 SDK 条目') : h('ul', { key: 'sdks', className: 'rd-settings-list' },
       sdks.map((item) => h('li', {
         key: item.id, className: 'rd-settings-item',
@@ -1169,11 +1192,11 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
           : !item.available ? h('span', { key: 'state', className: 'rd-warn' }, '请检查安装目录或运行环境') : null,
         h('div', { key: 'actions', className: 'rd-row__actions' }, [
           sdkProfiles?.some(profile => profile.id === item.type && profile.version) ? h('button', {
-            key: 'version', type: 'button', className: 'rd-button', disabled: busy || corrupted !== null,
+            key: 'version', type: 'button', className: 'rd-button', disabled: sdkDisabled,
             'aria-label': `检测 ${item.label} 版本`, onClick: () => void testSdk(item),
           }, '检测版本') : null,
           h('button', {
-            key: 'edit', type: 'button', className: 'rd-button', disabled: busy || corrupted !== null,
+            key: 'edit', type: 'button', className: 'rd-button', disabled: sdkDisabled,
             'aria-label': `编辑 SDK ${item.label}`, 'aria-expanded': sdkEditorOpen && sdkDraft.id === item.id ? 'true' : 'false',
             'aria-controls': 'rd-sdk-editor',
             onClick: (event) => openEditSdk(item, event.currentTarget),
@@ -1183,7 +1206,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
             type: 'button',
             className: 'rd-button rd-icon-button',
             title: `将 ${item.label} 设为默认`, 'aria-label': `将 ${item.label} 设为默认`,
-            disabled: busy,
+            disabled: sdkDisabled,
             onClick: () => void makeDefaultSdk(item),
           }, toolIcon('star')),
           h('button', {
@@ -1191,7 +1214,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
             type: 'button',
             className: 'rd-button rd-icon-button rd-delete',
             title: `删除 SDK ${item.label}`, 'aria-label': `删除 SDK ${item.label}`,
-            disabled: busy || corrupted !== null,
+            disabled: sdkDisabled,
             onClick: () => void removeSdk(item),
           }, toolIcon('trash')),
         ]),
@@ -1256,7 +1279,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
           key: 'save',
           type: 'button',
           className: 'rd-button rd-button-primary',
-          disabled: busy,
+          disabled: sdkDisabled,
           onClick: () => void saveSdk(),
         }, toolIcon('save'), '保存 SDK'),
       ]),
@@ -1281,7 +1304,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
             key: 'delete',
             type: 'button',
             className: 'rd-button rd-button--danger',
-            disabled: busy,
+            disabled: sdkDisabled,
             'data-settings': 'sdk-delete-force',
             onClick: () => void forceRemoveSdk(),
           }, '确认删除'),
@@ -1372,7 +1395,7 @@ export function createSettingsSection({ h, hooks, request, toolIcon, types = TAR
           ? management({
             listTitle: '已配置的 SDK', listSettings: 'sdk-list', rows: [sdkRows, sdkDeletePrompt], count: sdks.length,
             actionLabel: '新建 SDK', actionSettings: 'sdk-new', onAction: openNewSdk,
-            editorTitle: sdks.some(item => item.id === sdkDraft.id) ? '编辑 SDK' : '新建 SDK',
+            editorTitle: sdkDraft.base ? '编辑 SDK' : '新建 SDK', editing: !!sdkDraft.base,
             editorSettings: 'sdk-editor', editorId: 'rd-sdk-editor',
             editor: newSdkForm, editorRef: sdkEditorRef, editorOpen: sdkEditorOpen, onCloseEditor: closeSdkEditor,
           })

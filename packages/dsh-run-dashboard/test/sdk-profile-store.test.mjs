@@ -1,5 +1,5 @@
 // SDK 类型定义的全局设置存取:settings store 的 upsertSdkProfile / removeSdkProfile。
-// 守的行为:读回一致、同 ID 覆盖不重复、插入顺序保留、删除幂等不落盘、并发串行无丢失、
+// 守的行为:读回一致、仅基准匹配的编辑可更新、插入顺序保留、删除幂等不落盘、并发串行无丢失、
 // 旧格式文件无 sdkProfiles 键时保持旧快照形状、结构损坏如实报告、非法定义按模型校验拒绝。
 // 契约:.work/run-dashboard-reference/idea-targets/sdk-profiles.md(存储与表单共用同一份定义)。
 
@@ -85,13 +85,12 @@ test('SDK 定义:upsert 按插入顺序追加,不重排已有条目', async () =
   })
 })
 
-test('SDK 定义:同 ID 再次 upsert 覆盖原条目,不产生重复且位置不变', async () => {
-  // Given 两条定义 When 用同名 ID 提交改名版本 Then 仍两条,首条原位换内容,次条不动
+test('SDK 定义:同 ID 按打开时的基准编辑,不产生重复且位置不变', async () => {
   await withDir(async (dir) => {
     const store = createSettingsStore({ dataDir: dir })
     await store.upsertSdkProfile(goProfile())
     await store.upsertSdkProfile(nodeProfile())
-    const result = await store.upsertSdkProfile({ ...goProfile(), name: 'Go 改名' })
+    const result = await store.upsertSdkProfile({ ...goProfile(), name: 'Go 改名' }, goProfile())
     assert.equal(result.ok, true)
     assert.equal(result.sdkProfiles.length, 2, '同 ID 不该变成三条')
     assert.deepEqual(result.sdkProfiles.map((item) => item.id), ['go-single', 'node-basic'])
@@ -169,7 +168,7 @@ test('SDK 定义:并发 upsert 不同定义与删除互相串行,结果无丢失
     const results = await Promise.all([
       store.upsertSdkProfile(goProfile()),
       store.upsertSdkProfile(nodeProfile()),
-      store.upsertSdkProfile({ ...goProfile(), name: 'Go 并发改名' }),
+      store.upsertSdkProfile({ ...goProfile(), name: 'Go 并发改名' }, goProfile()),
       store.removeSdkProfile('nope'),
     ])
     for (const result of results) assert.equal(result.ok, true)
@@ -190,7 +189,7 @@ test('SDK 定义:并发改一条删一条,两种交错后内容都完整', async
     await store.upsertSdkProfile(goProfile())
     await store.upsertSdkProfile(nodeProfile())
     const results = await Promise.all([
-      store.upsertSdkProfile({ ...goProfile(), name: 'Go 并发改名' }),
+      store.upsertSdkProfile({ ...goProfile(), name: 'Go 并发改名' }, goProfile()),
       store.removeSdkProfile('node-basic'),
     ])
     for (const result of results) assert.equal(result.ok, true)

@@ -563,7 +563,8 @@ export function fieldSectionsOf(config) {
         { key: 'cwd', label: '工作目录', kind: 'text', value: config.options?.cwd ?? '', placeholder: placeholderOf('options.cwd') },
       ],
       // 命令在 VS Code 里被改过:提示保存会按这里的值写回
-      notice: config.reviewNotice?.reason === 'command-changed' ? { field: 'command', text: '命令在 VS Code 里被改过，保存会按这里的值写回' } : null,
+      notice: config.templateOverride ? { field: 'command', text: TEMPLATE_OVERRIDE_TEXT }
+        : config.reviewNotice?.reason === 'command-changed' ? { field: 'command', text: '命令在 VS Code 里被改过，保存会按这里的值写回' } : null,
     },
     {
       kind: 'env',
@@ -673,6 +674,8 @@ export function reorderDraft(configs, configId, toIndex) {
 
 // ---------- 横幅(保存结果与外部修改) ----------
 
+export const TEMPLATE_OVERRIDE_TEXT = '模板生成的命令或参数与 VS Code 任务不同。看板按模板运行，保存时会把模板结果写回任务。'
+
 function canOverwrite(state) {
   const review = state.banner?.review
   return isEditorBase(review?.base) && review.selectedId === state.selectedId && !reloadOnly(state.conflict)
@@ -692,6 +695,7 @@ function canOverwrite(state) {
 export function bannerOf(state) {
   const saveError = state?.saveError
   if (saveError === null || saveError === undefined) return null
+  if (saveError.kind === 'inconsistent') return { kind: 'inconsistent', text: saveError.text, actions: ['reload'] }
   if (saveError.kind === 'conflict') {
     const allowed = canOverwrite(state)
     const diff = state.banner?.diff ?? saveError.diff
@@ -735,7 +739,7 @@ export function reselectDraft(state) {
  */
 export function applySaveFailure(state, failure) {
   const gone = failure?.kind === 'field' && failure.parameter === 'label'
-  return { ...state, saveError: failure ?? null, conflict: gone ? resetConflicts() : state.conflict, banner: null }
+  return { ...state, ...(failure?.locked && { readOnly: true }), saveError: failure ?? null, conflict: gone ? resetConflicts() : state.conflict, banner: null }
 }
 
 // 覆盖再次冲突时撤销原确认，不自动采信下一次外部修改。

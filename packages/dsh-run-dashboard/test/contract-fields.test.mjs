@@ -70,6 +70,7 @@ const withService = async (fn, { settings } = {}) => {
   const service = createService({
     dataDir,
     inspectEnvironment: async () => ({ stdout: '' }),
+    probeServer: async () => ({ ok: false, reason: 'ssh-unreachable' }),
     spawnProcess: (spec) => fake.spawn(spec),
     loadWorkspace: (ws) => store.read(ws),
     scanWorkspace: (ws) => store.scan(ws),

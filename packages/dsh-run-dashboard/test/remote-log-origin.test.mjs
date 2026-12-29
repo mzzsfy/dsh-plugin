@@ -1,12 +1,8 @@
-// 远端日志运行归属(docker-remote):
-// 场景 1 Given 配置引用 docker-remote 目标 When 启动并跑到 running Then GET /runs 带出该 runId,本地/其他容器目标不带出
-// 场景 2 Given 远端任务正在运行 When 宿主重启回灌 Then 仍带出该 runId
-// 场景 3 Given 远端任务已清理或运行被宿主中断消失 When 读取 GET /runs Then 归属消失
-// 场景 4 Given 记录被复用到另一目标 When 重新运行 Then 不再带出
+// 容器在远端执行，客户端的输出仍由宿主写入日志。
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -93,6 +89,7 @@ const buildFixture = async (dir) => {
   const deps = {
     dataDir,
     spawnProcess,
+    probeServer: async server => ({ ok: server.sshHost === 'dev17' }),
     // 停止前的身份复核也走独立探针，不能只替换进程状态查询。
     async inspectCarrier(file, args) {
       const name = file === 'ssh' ? /^docker inspect '([^']+)'$/.exec(args.at(-1))?.[1] : localDockerInspectName(file, args)
@@ -108,7 +105,7 @@ const buildFixture = async (dir) => {
   return { workspace, localId, configs, makeService }
 }
 
-test('远端日志归属:docker-remote 运行中带出 runId,其他容器目标不带出,清理后消失', async () => {
+test('远端容器日志归属：和本机容器一样，快照提供有实际内容的宿主文件，清理后消失', async () => {
   await withDir(async (dir) => {
     const fx = await buildFixture(dir)
     const service = fx.makeService()
@@ -123,16 +120,21 @@ test('远端日志归属:docker-remote 运行中带出 runId,其他容器目标�
 
       const payload = await callRuns(service)
       assert.equal(payload.ok, true)
-      assert.deepEqual(payload.remoteLogRunIds, [remote.runId], '只带出 docker-remote 的 runId')
+      assert.deepEqual(payload.remoteLogRunIds, [])
       assert.equal(Array.isArray(payload.runs), true)
+      const row = payload.runs.find(item => item.runId === remote.runId)
+      await service.processes.appendOutput(remote.runId, 'from-remote-engine')
+      assert.ok(row.logPath.startsWith(join(dir, 'remote-host-log')))
+      assert.match(await readFile(row.logPath, 'utf8'), /from-remote-engine/)
 
       const stopped = await service.stop({ runId: remote.runId })
       assert.equal(stopped.ok, true, JSON.stringify(stopped))
       assert.notEqual(await waitState(service, remote.runId, ['stopped', 'failed-exit', 'exited']), null)
-      assert.equal((await callRuns(service)).remoteLogRunIds.includes(remote.runId), true, '已结束未清理的记录仍归远端日志')
+      assert.equal((await callRuns(service)).remoteLogRunIds.includes(remote.runId), false)
 
       const cleared = await service.clear(remote.runId)
       assert.equal(cleared.ok, true, JSON.stringify(cleared))
+      await assert.rejects(readFile(row.logPath), { code: 'ENOENT' })
       assert.deepEqual((await callRuns(service)).remoteLogRunIds, [], '清理后归属消失')
     } finally {
       await service.shutdown()
@@ -161,9 +163,8 @@ test('远端日志归属:宿主重启回灌仍保留 docker-remote 记录', asyn
       const payload = await callRuns(second)
       assert.equal(payload.ok, true)
       assert.ok(payload.runs.some((run) => run.runId === runId), '记录仍在')
-      assert.equal(payload.remoteLogRunIds.includes(runId), true, '回灌保留 docker-remote 归属')
-      // 恢复后的记录仍归远端日志:复用并重新运行时按新目标重判
-      assert.equal(payload.remoteLogRunIds.length, 1)
+      assert.ok(payload.runs.find(row => row.runId === runId).logPath.startsWith(join(dir, 'remote-host-log')))
+      assert.deepEqual(payload.remoteLogRunIds, [])
     } finally {
       await second.shutdown()
     }
@@ -182,7 +183,7 @@ test('远端日志归属:记录复用到另一目标后不再带出', async () =
       const stopped = await service.stop({ runId: first.runId })
       assert.equal(stopped.ok, true, JSON.stringify(stopped))
       assert.notEqual(await waitState(service, first.runId, ['stopped', 'failed-exit', 'exited']), null)
-      assert.equal((await callRuns(service)).remoteLogRunIds.includes(first.runId), true)
+      assert.equal((await callRuns(service)).remoteLogRunIds.includes(first.runId), false)
 
       fx.configs[0].targetId = fx.localId
       const second = await service.start({ configId: 'c-remote', workspace: fx.workspace })
@@ -205,7 +206,7 @@ test('远端日志归属:运行中记录被宿主中断删除后归属消失', a
       const started = await service.start({ configId: 'c-remote', workspace: fx.workspace })
       assert.equal(started.ok, true, JSON.stringify(started))
       assert.notEqual(await waitState(service, started.runId, ['running']), null)
-      assert.equal((await callRuns(service)).remoteLogRunIds.includes(started.runId), true)
+      assert.equal((await callRuns(service)).remoteLogRunIds.includes(started.runId), false)
       service.store.remove(started.runId, 'host-interrupted')
       assert.equal((await callRuns(service)).remoteLogRunIds.includes(started.runId), false, '记录不在后不再带出,不等清理')
     } finally {

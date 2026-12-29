@@ -3,6 +3,7 @@
 // `badge` 与 `failureMark` 由 state 派生,不单独落盘。
 
 import { validateConfigId } from './ledger.mjs'
+import { LOG_WRITE_FAILED_REASONS } from './log-writer.mjs'
 import {
   badgeOf,
   displayRunState,
@@ -67,13 +68,7 @@ export function restartTransactionOf(state, restartTransaction) {
 }
 
 // 写失败的原因清单封闭
-export const LOG_WRITE_FAILED_REASONS = Object.freeze([
-  'disk-full',
-  'read-only',
-  'file-gone',
-  'target-unreachable',
-  'write-error',
-])
+export { LOG_WRITE_FAILED_REASONS }
 
 const LOG_WRITE_FAILED_REASON_SET = new Set(LOG_WRITE_FAILED_REASONS)
 export const isKnownWriteFailureReason = (reason) => LOG_WRITE_FAILED_REASON_SET.has(reason)
@@ -284,8 +279,9 @@ export function applyTerminal(record, { state, failureMark = null, exitCode = un
 // 清空点:把写失败那五个字段与代次一起归零落盘(第 5 节清空点第三次落盘)
 export function applyClearPoint(record, { now }) {
   const nextRunSeq = record.cleared ? record.runSeq + 1 : record.runSeq
+  const { logEndByte, ...current } = record
   return {
-    ...record,
+    ...current,
     runSeq: nextRunSeq,
     cleared: true,
     startedAt: now,
@@ -298,7 +294,7 @@ export function applyClearPoint(record, { now }) {
 // 不动 runSeq/cleared/日志(清空点才换)。interruptedFrom 不被受理清空——它只由
 // 宿主中断写入、由推进到已确认终态或放弃确认清空(第 6 节)
 export function prepareReuse(record, { queuePosition = null, readyAt = null } = {}) {
-  const { readiness, mainStartByte, environmentPending, ...reusable } = record
+  const { readiness, mainStartByte, environmentPending, mainLaunchPending, ...reusable } = record
   return {
     ...reusable,
     state: 'queued',
@@ -320,7 +316,7 @@ export function prepareReuse(record, { queuePosition = null, readyAt = null } = 
 }
 
 // 宿主中断(卸载、宿主重启或崩溃):running / stopping 落 live 并把中断前状态写进
-// interruptedFrom;准备中(queued/building/starting/restarting)的记录删除,不落终态
+// interruptedFrom;尚未经过拉起闸门的准备记录删除,不落终态
 export const HOST_INTERRUPTED_REMOVED = Object.freeze(['queued', 'building', 'starting', 'restarting'])
 const HOST_INTERRUPTED_REMOVED_SET = new Set(HOST_INTERRUPTED_REMOVED)
 export const isRemovedByHostInterrupt = (state) => HOST_INTERRUPTED_REMOVED_SET.has(state)
@@ -330,8 +326,9 @@ const INTERRUPTIBLE_SET = new Set(INTERRUPTIBLE_STATES)
 export const isInterruptible = (state) => INTERRUPTIBLE_SET.has(state)
 
 export function applyHostInterrupt(record) {
+  const { mainLaunchPending, ...interrupted } = record
   return {
-    ...record,
+    ...interrupted,
     state: 'stop-unconfirmed-live',
     interruptedFrom: interruptedFromOf(record.state),
     restartTransaction: RESTART_TRANSACTION.NONE,

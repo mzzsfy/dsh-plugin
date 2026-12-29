@@ -93,7 +93,7 @@ for (const [exitCode, status] of [[1, 'live'], [125, 'unknown'], [1, 'missing']]
     if (status !== 'missing') {
       engine.inspect = missing
       const recovered = await service.runAction('run.recover', { runId }, { workspace: request.workspace, workspaceScoped: true })
-      assert.deepEqual([recovered.outcome, recovered.state], ['settled', 'failed-exit'])
+      assert.deepEqual([recovered.outcome, recovered.state], ['settled', 'failed-beforeRun'])
       assert.deepEqual(engine.probes.at(-1), [...prefix, 'inspect', engine.launches[0].name])
     }
   })

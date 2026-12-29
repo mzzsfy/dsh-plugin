@@ -18,10 +18,10 @@ function isIssue(record) {
 }
 
 // 从分组和显示过滤前的记录取异常；普通外区视图不包含已失败的终态。
-export function issueRowsOf(plan, runs, loadedPath) {
+export function issueRowsOf(plan, runs, loadedPath, orphanName = orphanLabelOf) {
   const rows = plan.configRows.filter(row => isIssue(row.record))
   for (const { record } of plan.orphans) {
-    if (isIssue(record)) rows.push({ kind: 'orphan', record, label: orphanLabelOf(record) })
+    if (isIssue(record)) rows.push({ kind: 'orphan', record, label: orphanName(record) })
   }
   const seen = new Set(rows.map(row => row.record.runId))
   for (const record of runs) {

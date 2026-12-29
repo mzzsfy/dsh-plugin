@@ -24,7 +24,7 @@ import {
   createSettingsSection,
   targetPayloadOf,
 } from './client-settings-view.js'
-import { afterDuplicate, closedEditorPlan, NEW_DRAFT_KEY, newDraft, REBUILD_CONFIRM_TEXT } from './editor-page.js'
+import { afterDuplicate, closedEditorPlan, NEW_DRAFT_KEY, newDraft, REBUILD_CONFIRM_TEXT, saveFailureOf } from './editor-page.js'
 import {
   defaultSelectedKeys,
   scanFailureText,
@@ -92,6 +92,17 @@ window.__ModuleLoader__.load({
       } catch {
         return false
       }
+    }
+    function CorruptedStore({ path }) {
+      const [feedback, setFeedback] = useState(null)
+      return h('div', { className: 'rd-empty rd-empty--error', 'data-role': 'store-corrupted' },
+        '运行记录文件损坏',
+        path && h('div', { className: 'rd-read-failure__detail', 'data-role': 'store-path' }, path),
+        path && h('button', {
+          type: 'button', className: 'rd-button', 'data-role': 'store-copy-path',
+          onClick: async () => setFeedback(await writeClipboard(path) ? '已复制运行记录文件路径' : '复制失败，请手动复制上方路径'),
+        }, '复制路径'),
+        feedback && h('div', { role: 'status' }, feedback))
     }
     const toolPaths = {
       console: 'M2 2.5h12v11H2zM4.5 6 7 8l-2.5 2M8.5 10h3',
@@ -714,12 +725,11 @@ ${SCAN_KIND_TONE_RULES}
   white-space: nowrap;
 }
 /* 运行状态使用通行交通色：绿=活动，灰=正常停止，红=异常或未确认，不跟随主题的通用状态槽位。 */
-.rd-dot { display: block; width: 8px; height: 8px; flex: none; border-radius: 50%; background: #d74444; }
-.rd-badge--preparing .rd-dot, .rd-row[data-state="stopping"] .rd-dot { background: #228b55; border-radius: 0; }
-.rd-badge--running .rd-dot { background: #228b55; }
+.rd-dot { display: block; width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--rd-err); }
+.rd-badge--preparing .rd-dot, .rd-row[data-state="stopping"] .rd-dot { background: var(--rd-ok); border-radius: 0; }
+.rd-badge--running .rd-dot { background: var(--rd-ok); }
 .rd-row[data-state="stop-unconfirmed-live"] .rd-dot { background: var(--rd-warn); border-radius: 0; }
-.rd-badge--stopped .rd-dot { background: #d74444; }
-.rd-badge--normal-stop .rd-dot { background: #8a8f98; }
+.rd-badge--normal-stop .rd-dot { background: var(--rd-text-3); }
 .rd-badge--idle .rd-dot { width: 10px; height: 10px; background: transparent; border: 1.5px solid var(--rd-text-3); }
 .rd-muted { color: var(--rd-text-2); font-size: 12px; }
 .rd-warn { color: var(--rd-warn); font-size: 12px; }
@@ -1991,7 +2001,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           ...(truncated && { truncated }),
           byteStart: line.byteStart,
           byteEnd,
-          ended: index + 1 < source.length || String(line.text).endsWith('\n') || byteEnd > line.byteStart + utf8BytesOf(line.text),
+          ended: line.ended ?? (index + 1 < source.length || String(line.text).endsWith('\n') || byteEnd > line.byteStart + utf8BytesOf(line.text)),
           stream: line.stream === 'stderr' ? 'stderr' : (line.stream === 'stdout' ? 'stdout' : null),
         }
       })
@@ -2202,7 +2212,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         let afterLine = null
         let beforeLine = null
         for (const row of rows) {
-          const end = row.byteStart + utf8BytesOf(row.text) + (row.ended === false ? 0 : 1)
+          const end = row.byteEnd ?? (row.byteStart + utf8BytesOf(row.text) + (row.ended === false ? 0 : 1))
           if (row.byteStart < hole.startByte && hole.startByte <= end) afterLine = row.line
           if (beforeLine === null && row.byteStart >= hole.endByte) beforeLine = row.line
         }
@@ -2320,8 +2330,24 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       return last.ended === false ? end : end + 1
     }
 
+    // 只在坏字节帧上逐码点计算：按源字节去重，并把每一行的实际终点交给追加逻辑。
+    function cutInvalidFrame(frame, cut) {
+      const literals = new Set(frame.literalReplacements)
+      const ends = []
+      let offset = 0, index = 0, start = 0
+      for (const char of frame.text) {
+        const cp = char.codePointAt(0)
+        offset += char === '\ufffd' && !literals.has(index) ? 1 : cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4
+        index += char.length
+        if (offset <= cut) start = index
+        else if (char === '\n') ends.push(frame.startByte + offset)
+      }
+      ends.push(frame.endByte)
+      return { text: frame.text.slice(start), ends }
+    }
+
     // 帧边界不等于行边界。连续帧续写半行，换行或空洞后才另起一行。
-    function appendLogText(lines, text, startByte = null) {
+    function appendLogText(lines, text, startByte = null, ends = null) {
       const merged = [...(lines ?? [])]
       const parts = String(text ?? '').split('\n')
       const previousEnd = tailPositionOf(merged)
@@ -2333,9 +2359,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (!ended && !part) break
         const tail = index === 0 && position === previousEnd && merged.at(-1)?.ended === false
           ? merged.pop() : { line: ++line, text: '', byteStart: position }
-        position += utf8BytesOf(part) + Number(ended)
+        position = ends?.[index] ?? position + utf8BytesOf(part) + Number(ended)
         const value = tail.text + part
-        if (value !== '') merged.push({ ...tail, text: ended ? stripTrailingCr(value) : value, byteEnd: position, ended })
+        // 空行也占用行号和源字节；只在展示层过滤，不能丢弃下一帧与断线恢复的锚点。
+        merged.push({ ...tail, text: ended ? stripTrailingCr(value) : value, byteEnd: position, ended })
       }
       return merged.length > LOG_MAX_LINES ? merged.slice(-LOG_MAX_LINES) : merged
     }
@@ -2732,12 +2759,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (floor !== null && (floor === before || (typeof frame.endByte === 'number' && frame.endByte <= floor))) return
         if (typeof frame.endByte === 'number' && frame.endByte <= before) return
         // 帧与已显示内容重叠时只在游标处切一刀,切点按码点退
-        const text = codeUnitSafeCut(frame.text, Math.max(0, (floor ?? before) - frame.startByte))
+        const cut = Math.max(0, (floor ?? before) - frame.startByte)
+        const invalid = frame.text?.includes('\ufffd') && Number.isInteger(frame.endByte) && frame.endByte - frame.startByte !== utf8BytesOf(frame.text)
+          ? cutInvalidFrame(frame, cut) : null
+        const text = invalid?.text ?? codeUnitSafeCut(frame.text, cut)
         if (text === '') return
         const fromCursor = frame.startByte <= before
         const end = typeof frame.endByte === 'number' ? frame.endByte : before + utf8BytesOf(text)
         cursor.current = floor !== null && end > floor ? floor : end
-        setLines((previous) => appendLogText(previous, text, fromCursor ? before : frame.startByte))
+        setLines((previous) => appendLogText(previous, text, fromCursor ? before : frame.startByte, invalid?.ends))
       }, [])
 
       const cancelOpening = useCallback(() => {
@@ -3342,7 +3372,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             stageOrDeliver(frame)
             return
           }
-        const known = matchHole(pendingHoles.current, frame.startByte)
+          const known = matchHole(pendingHoles.current, frame.startByte)
           if (known.hit) {
             pendingHoles.current = known.holes
             takeOutput(frame)
@@ -3811,6 +3841,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       useEffect(() => () => pageSession.rowDrag?.cancel(), [])
       // 重载、行回读和受理请求可重叠，各自只重放在途的状态与终结帧。
       const pendingRunReads = useMemo(() => new Map(), [])
+      // 工作区扫描和全局运行列表分别结算。重连只更新运行列表，不能使在途配置读取失效。
+      const runReads = useRef({ issued: 0, applied: 0, replay: 0 })
+      const scanReads = useRef({ issued: 0, applied: 0 })
       const replayRequest = useRef(null)
       const queuedCounts = useRef(false)
       const beforeTerminal = useMemo(() => new Map(), [])
@@ -3828,7 +3861,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         reconcile(pageSession.replayResidue)
         for (const [frames, readingSnapshot] of pendingRunReads) if (readingSnapshot) reconcile(frames)
       }
-      function checkedRuns(body, hint, frames) {
+      function checkedRuns(body, hint, frames, sequence) {
+        if (sequence < runReads.current.applied) return null
+        runReads.current.applied = sequence
+        // 较新的整份快照会重放自己的在途帧；旧重放只需保留此后新到的增量。
+        if (pageSession.replayPending && sequence > runReads.current.replay) pageSession.replayResidue.length = 0
         const read = readRunsResponse(body, hint)
         if (!queuedCounts.current || !read.ok) return read
         // 在途读与更新的计数冲突时，只拒收运行列表。配置、一次性任务和日志恢复仍正常结算。
@@ -3996,10 +4033,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (boundWorkspace === null) pageSession.hostWorkspace = target === null ? null : { ...target, workspaceId: target.id, staleRefresh: pageSession.hostWorkspace?.staleRefresh === true }
           const plan = planTargetRead({ target, loaded: pageSession.state.loaded })
           if (plan.action !== 'read') {
+            const sequence = ++runReads.current.issued
             const body = pageSession.state.loaded === null ? await panelRead('/runs') : null
             if (current()) {
               if (channelUnavailable(body)) return
-              const globalRuns = body === null && pageSession.state.loaded ? null : checkedRuns(body, probed.hint, readFrames)
+              const globalRuns = body === null && pageSession.state.loaded ? null : checkedRuns(body, probed.hint, readFrames, sequence)
               pageSession.state = applyReadResult(pageSession.state, { target: probed.target, scan: null, runs: globalRuns })
               if (globalRuns?.ok) {
                 pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) }
@@ -4015,8 +4053,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           onceRead = onceReads.begin(readId)
           onceRefresh.loading = onceRead
           // 仅展开与手动重载要求探测；先等当前工作区的探测结束，再读取运行快照。
+          const scanSequence = ++scanReads.current.issued
+          onceRead.incremental = new Set()
           const scanBody = await panelRead(probe === true ? '/scan?probe=1' : '/scan', readId)
           if (current() === false || channelUnavailable(scanBody)) return
+          const sequence = ++runReads.current.issued
           const [runsBody, settingsBody] = await Promise.all([
             panelRead('/runs', readId),
             panelRead('/settings'),
@@ -4027,8 +4068,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             ? settingsBody.path
             : null
           const readSettings = settingsBody?.ok === true || settingsCorrupted
-          const runs = checkedRuns(runsBody, { workspaceId: readId, title: target?.title ?? null }, readFrames)
-          const next = applyReadResult(pageSession.state, {
+          const runs = checkedRuns(runsBody, { workspaceId: readId, title: target?.title ?? null }, readFrames, sequence)
+          const keepScan = scanSequence < scanReads.current.applied && sameLoaded(target)
+          if (!keepScan) scanReads.current.applied = scanSequence
+          const next = keepScan ? applyRunsResult(pageSession.state, runs) : applyReadResult(pageSession.state, {
             target,
             scan: { ...readScanResponse(scanBody, { workspaceId: readId, title: target?.title ?? null }), ...(readSettings ? { settingsCorrupted, settingsPath } : {}) },
             runs,
@@ -4036,8 +4079,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (pageSession.state.loaded?.id !== next.loaded?.id || pageSession.state.loaded?.path !== next.loaded?.path) cancelOnceRefresh()
           if (onceRead.reconcile && next.loaded?.id === readId) onceRefresh.reconcile = true
           mergeOnce(onceRead, next, runsBody, scanBody)
-          if (pageSession.state.loadFailure === null && pageSession.state.targetUnreachable === false) pageSession.displayRows = new Map()
-          pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) }
+          if (!keepScan && runs && pageSession.state.loadFailure === null && pageSession.state.targetUnreachable === false) {
+            pageSession.displayRows = new Map()
+            displayReads.clear()
+          }
+          if (runs) pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) }
+          if (runs) {
+            for (const frame of readFrames) onceRead.incremental.add(frame.runId)
+            readMissingDisplay(pageSession.state.runs, onceRead.incremental)
+          }
           confirmBadge(readFrames, runs)
           if (isOnceRunId(pageSession.selectedRunId) || (pageSession.state.loadState === 'ok' && !pageSession.state.targetUnreachable)) correctSelection()
           // 重新读取只丢弃已经不成立的结束提示,不补发(需求第 2 节)
@@ -4059,6 +4109,29 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (current()) setBusy(false)
         }
       }, [])
+      // 完整扫描是配置列表的基准。增量中新见的记录先补取显示摘要；失败和在途都不是删除证据。
+      const displayReads = useMemo(() => new Map(), [])
+      function readMissingDisplay(records, ids) {
+        const { loaded, configs } = pageSession.state
+        if (!loaded || !ids.size) return
+        const known = new Set(configs.map(config => config.configId))
+        const cache = pageSession.displayRows ??= new Map()
+        for (const { workspace, runId, configId } of records) {
+          if (!ids.has(runId) || workspace !== loaded.path || !configId || known.has(configId)
+            || isOnceRunId(runId) || cache.has(runId) || displayReads.get(runId)) continue
+          const request = Symbol()
+          displayReads.set(runId, request)
+          void fetchJson(`/runs/${encodeURIComponent(runId)}/display`, {}, loaded.id).catch(() => null).then(result => {
+            if (displayReads.get(runId) !== request) return
+            displayReads.delete(runId)
+            if (!onceRefresh.active || cache !== pageSession.displayRows || !sameLoaded(loaded)
+              || !pageSession.state.runs.some(run => run.runId === runId && run.configId === configId && run.workspace === workspace)) return
+            if (result?.ok && (result.config === null || result.config?.configId === configId)) cache.set(runId, result.config)
+            else displayReads.set(runId, null)
+            bump()
+          })
+        }
+      }
       useEffect(() => {
         let disconnected = false
         let retryAfter = 0
@@ -4129,23 +4202,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             }
             const before = pageSession.state.runs
             const next = applyRunFrame(before, frame)
-            const { loaded, configs } = pageSession.state
-            const record = next.find(run => run.runId === frame.runId)
-            if (record?.configId && loaded && record.workspace === loaded.path && !configs.some(c => c.configId === record.configId)) {
-              const cache = pageSession.displayRows ??= new Map()
-              const { runId, configId } = record
-              if (!cache.has(runId)) {
-                cache.set(runId, null)
-                void fetchJson(`/runs/${encodeURIComponent(runId)}/display`, {}, loaded.id).then(result => {
-                  if (!result?.ok) return cache.delete(runId)
-                  if (result.config?.configId === configId) {
-                    cache.set(runId, result.config)
-                    bump()
-                  }
-                }).catch(() => cache.delete(runId))
-              }
-            }
             pageSession.state = { ...pageSession.state, runs: next }
+            if (frame.kind === 'state') readMissingDisplay(next, new Set([frame.runId]))
             noteEndNotice(frame, before, next)
             if (next !== before) correctSelection()
             bump()
@@ -4203,6 +4261,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         replayRequest.current?.abort()
         const request = replayRequest.current = new AbortController()
         badgeRead.current = request
+        const sequence = ++runReads.current.issued
+        if (!calibrating) runReads.current.replay = sequence
         const body = await panelRead('/runs', loaded?.id, request)
         if (replayRequest.current === request) replayRequest.current = null
         // 本轮校准失败时继续遵守补读退避，不用在途重复通知立刻重试。
@@ -4214,11 +4274,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           pageSession.replayGate = {}
         }
         const residue = readFrames ?? pageSession.replayResidue.splice(0)
-        const read = checkedRuns(body, { workspaceId: loaded?.id, title: loaded?.title }, residue)
-        if (onceRead) mergeOnce(onceRead, pageSession.state, body)
-        if (read.ok === true) {
+        const read = checkedRuns(body, { workspaceId: loaded?.id, title: loaded?.title }, residue, sequence)
+        const older = new Map(pageSession.state.runs.map(run => [run.runId, run]))
+        if (!read) onceReads.cancel(onceRead)
+        else if (onceRead) mergeOnce(onceRead, pageSession.state, body)
+        if (read?.ok === true) {
           pageSession.runsReady = true
-          const older = new Map(pageSession.state.runs.map(run => [run.runId, run]))
           const pendingEnds = new Map(beforeTerminal)
           beforeTerminal.clear()
           pageSession.state = applyRunsResult(pageSession.state, { ...read, runs: read.runs.map(record => {
@@ -4240,10 +4301,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         for (const frame of residue) {
           pageSession.state = { ...pageSession.state, runs: applyRunFrame(pageSession.state.runs, frame) }
         }
+        const missing = new Set(pageSession.state.runs.filter(run => !older.has(run.runId) || displayReads.has(run.runId)).map(run => run.runId))
+        for (const id of missing) onceRefresh.loading?.incremental?.add(id)
+        readMissingDisplay(pageSession.state.runs, missing)
         confirmBadge(request, read)
-        if (read.ok || residue.length) correctSelection()
+        if (read?.ok || residue.length) correctSelection()
         bump()
-        if (!read.superseded) return read
+        if (read && !read.superseded) return read
       }, [])
       replayRef.current = replayRuns
       useEffect(() => {
@@ -4351,6 +4415,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const pending = pageSession.groupWriteBusy
         pending.add(`${workspace}:${name}`)
         applyLocal(collapsed)
+        const optimistic = pageSession.state.groups.find(group => group.name === name)
         let body
         try {
           body = await fetchJson('/groups', {
@@ -4363,6 +4428,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           pending.delete(`${workspace}:${name}`)
         }
         if (pending !== pageSession.groupWriteBusy || !sameLoaded(state.loaded)) return
+        if (!optimistic || !pageSession.state.groups.includes(optimistic)) return bump()
         if (body?.ok === true) {
           pageSession.state = {
             ...pageSession.state,
@@ -4378,6 +4444,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           groups: pageSession.state.groups.map((group) => group.name === name ? { ...group, collapsed: before } : group),
           staleError: body?.reason ?? body?.code ?? 'config/invalid',
         }
+        pushNotice(listText.undo(undoTextOf(body)))
         bump()
       }
       const openEditorScanRef = useRef(null)
@@ -4767,9 +4834,17 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             const params = new URLSearchParams({ configId: draft.configId, editor: 'true' })
             if (Number.isInteger(current.revision)) params.set('expectedRevision', String(current.revision))
             result = await fetchJson(`/configs?${params}`, { method: 'DELETE', body: JSON.stringify({ base: current.base }) }, bound.id)
-            if (generation !== pageGeneration) return null
-            if (result?.ok !== true) {
-              if (['config/conflict', 'config/externally-modified'].includes(result?.code)) return '配置已在其他地方修改，未删除。请重新打开编辑器后再试。'
+              if (generation !== pageGeneration) return null
+              if (result?.ok !== true) {
+                const failure = saveFailureOf(result)
+                if (failure.kind === 'inconsistent') {
+                  const latest = pageSession.editorState
+                  if (pageSession.editorHost === host && latest?.boundWorkspace === bound && latest.selectedId === id) {
+                    pageSession.editorState = editorHalf.applySaveFailure({ ...latest, readOnly: true }, failure)
+                  }
+                  return null
+                }
+                if (['config/conflict', 'config/externally-modified'].includes(result?.code)) return '配置已在其他地方修改，未删除。请重新打开编辑器后再试。'
               return `删除失败：${result?.detail || result?.reason || result?.code || '请重试'}`
             }
           }
@@ -4784,8 +4859,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const orders = latest.orders?.filter(item => item.configId !== id)
           let cleanupNotice = latest.cleanupNotice
           if (result?.cleanupFailures?.length) {
-            const failures = result.cleanupFailures.map(item => `${item.runId}（${cleanupFailureReason(item)}）`).join('、')
-            cleanupNotice = `配置已删除，以下运行记录未清理：${failures}。关闭编辑器后，可在看板「更多」中选择「清理已删除配置」重试。`
+            const failures = result.cleanupFailures.map(item => {
+              if (item.runId) return `${item.runId}（${cleanupFailureReason(item)}）。可在看板「更多」中选择「清理已删除配置」，或用 runner_run 的 run.clear 指定该运行编号并确认清理。`
+              const query = new URLSearchParams({ configId: item.configId ?? draft.configId, confirm: 'true' })
+              return `上次运行（归档不可读）。修复归档存储后，在原工作区调用 runner_run，action="run.clear"，query="${query}"，不传 id。`
+            })
+            cleanupNotice = `配置已删除，以下运行记录未清理：${failures.join(' ')}`
             pushNotice(cleanupNotice, { kind: 'clearDeleted' })
           }
           pageSession.editorState = {
@@ -4916,8 +4995,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       }
       const sameLoaded = (before) => before === null ? pageSession.state.loaded === null :
         pageSession.state.loaded?.id === before.id && pageSession.state.loaded?.path === before.path
-      const deleteRun = (runId, workspaceId) => fetchJson(`/runs/${encodeURIComponent(runId)}`, {
-        method: 'DELETE', body: JSON.stringify({ confirm: true }),
+      // 当前记录按用户确认的清理范围提交，null 指没有上次运行；单独清历史或临时任务不带此字段。
+      const archiveOf = record => record.archiveRunId ?? record.previous?.runId ?? null
+      const deleteRun = (runId, workspaceId, expectedArchiveRunId) => fetchJson(`/runs/${encodeURIComponent(runId)}`, {
+        method: 'DELETE', body: JSON.stringify({ confirm: true, expectedArchiveRunId }),
       }, workspaceId)
       const clearOnce = async ({ runId, workspace }) => {
         const record = findOnce(pageSession.state, runId)
@@ -4942,37 +5023,37 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         before && panelRead('/scan', before.id),
       ])
       // 记录操作后的全局快照也要合入在途帧。无工作区时不读取配置。
+      const rowRead = useRef(0)
       const settleRows = async (before, { reread = false, rejectToken = pageSession.rejectToken } = {}) => {
         const generation = pageGeneration
+        const readToken = pageSession.readToken
+        const token = ++rowRead.current
+        const scanSequence = ++scanReads.current.issued
         const onceRead = before && onceReads.begin(before.id)
         const readFrames = beginRunRead()
+        const sequence = ++runReads.current.issued
         const [runsBody, scanBody] = await fetchBoth(before)
         finishRunRead(readFrames)
-        if (generation !== pageGeneration || !sameLoaded(before)) return onceReads.cancel(onceRead)
+        if (generation !== pageGeneration || !sameLoaded(before) || readToken !== pageSession.readToken || token !== rowRead.current) {
+          return onceReads.cancel(onceRead)
+        }
         const hint = { workspaceId: before?.id, title: before?.title }
-        const runs = checkedRuns(runsBody, hint, readFrames)
+        const runs = checkedRuns(runsBody, hint, readFrames, sequence)
         const scan = before && readScanResponse(scanBody, hint)
-        const next = applyRunsResult(pageSession.state, runs)
-        if (runs.ok === true) {
+        const current = pageSession.state
+        // 旧区仍可停止任务；其回读不能清掉切换目标的损坏提示，也不能把列表切换到其他工作区。
+        const applyScan = scan && scanSequence >= scanReads.current.applied && sameLoaded(current.target) && (!scan.workspace || sameLoaded(scan.workspace))
+        if (applyScan) scanReads.current.applied = scanSequence
+        const next = applyScan
+          ? applyReadResult(current, { target: current.target, scan, runs })
+          : applyRunsResult(current, runs)
+        if (runs?.ok === true) {
+          const byId = new Map(current.runs.map(run => [run.runId, run]))
           const snapshot = runs.runs.map(record => {
-            const live = pageSession.state.runs.find(run => run.runId === record.runId)
+            const live = byId.get(record.runId)
             return Number.isInteger(live?.runSeq) && live.runSeq > (record.runSeq ?? 0) ? live : record
           })
           next.runs = readFrames.reduce(applyRunFrame, snapshot)
-        }
-        if (scan?.ok === true && scan.workspace !== null) {
-          next.configs = scan.configs
-          next.groups = scan.groups
-          next.revision = scan.revision ?? null
-          next.notes = scan.notes ?? []
-          next.unownedTasks = scan.unownedTasks ?? []
-          // 成功读取清掉目标不可访问标记,`.vscode` 可写性按这次结果维护(与 applyReadResult 一致)
-          next.targetUnreachable = false
-          next.notWritable = scan.writable === false
-        } else if (scan?.corrupted === true) {
-          next.targetUnreachable = false
-        } else if (scan?.ok === false && scan.workspace === null) {
-          next.targetUnreachable = true
         }
         if (onceRead) mergeOnce(onceRead, next, runsBody, scanBody)
         else pageSession.state = next
@@ -5018,7 +5099,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           } else if (action === 'abandon') {
             result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}/abandon`, { method: 'POST', body: JSON.stringify({ confirm: true }) }, before?.id)
           } else if (action === 'clear') {
-            result = await deleteRun(args.runId, args.workspaceId ?? before?.id)
+            result = await deleteRun(args.runId, args.workspaceId ?? before?.id, args.expectedArchiveRunId)
           } else if (action === 'setMeta') {
             result = await fetchJson('/configs/meta', {
               method: 'PATCH',
@@ -5135,7 +5216,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           list: pageSession.list,
           selected: null,
         }).orphans
-        return { kind: 'ok', clearableRunIds: new Set(orphanCleanupOf(orphans).clearableRunIds) }
+        return { kind: 'ok', archives: clearableArchives(orphans) }
+      }
+      function clearableArchives(orphans) {
+        const archives = new Map()
+        for (const { record } of orphans) {
+          if (CONFIRMED_TERMINAL.has(record.state)) archives.set(record.runId, archiveOf(record))
+        }
+        return archives
       }
       // 已删除配置的批量清理:逐条复用单条记录清理接口,结束后统一对账
       const clearDeletedConfigs = async (confirm) => {
@@ -5146,7 +5234,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           bump()
           return
         }
-        const runIds = Array.isArray(confirm.runIds) ? confirm.runIds : []
+        const runIds = [...confirm.archives.keys()]
         if (runIds.length === 0) return
         setBusy(true)
         try {
@@ -5166,7 +5254,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             bump()
             return
           }
-          if (runIds.some((runId) => preflight.clearableRunIds.has(runId) === false)) {
+          if (runIds.some(runId => preflight.archives.get(runId) !== confirm.archives.get(runId))) {
             await settleRows(before)
             if (generation !== pageGeneration || !sameLoaded(before)) return
             replaceNotice(listText.clearDeletedStateChanged)
@@ -5178,14 +5266,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (index > 0) {
               const check = await readClearableOrphans(before, generation)
               if (check.kind === 'stale-workspace') return
-              if (check.kind === 'unreadable' || check.clearableRunIds.has(runId) === false) {
+              if (check.kind === 'unreadable' || check.archives.get(runId) !== confirm.archives.get(runId)) {
                 failed = runIds.length - cleared
                 failure = failure ?? (check.kind === 'unreadable' ? check.result : { reason: 'not-clearable' })
                 break
               }
             }
             try {
-              const result = await deleteRun(runId, before.id)
+              const result = await deleteRun(runId, before.id, confirm.archives.get(runId))
               if (generation !== pageGeneration) return
               if (result?.ok === true || result?.code === 'run/not-found') {
                 cleared += 1
@@ -5264,6 +5352,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }
         // 孤儿行:配置已删,configId 从记录上取
         const configId = row.config?.configId ?? row.record?.configId ?? null
+        if (displayReads.has(row.record?.runId)) readMissingDisplay([row.record], new Set([row.record.runId]))
         const same = pageSession.selectedWorkspacePath === loaded.path
           && (row.record !== null
             ? pageSession.selectedRunId !== null && pageSession.selectedRunId === row.record.runId
@@ -5282,12 +5371,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         pageSession.rejected = null
         bump()
       }
-      // 原始日志入口状态:单击日志图标不改选择,所以只由选择变化来清;
-      // 选中实例变了(切换实例、记录没了)就把倒计时与失败原因一起作废
-      const onceMenuId = pageSession.menu?.target?.config?.onceRun?.runId
-      if (pageSession.logOpenKey !== null && pageSession.selectedRunId !== null
-        && logId !== pageSession.logOpenKey && onceMenuId !== pageSession.logOpenKey) {
-        keepLogOpen(pageSession, pageSession.selectedRunId)
+      // 菜单可以属于未选中的行。仅切换选择、实例消失或换代才使该行的打开反馈失效。
+      const lastSelection = useRef(openLogGeneration)
+      const selectedChanged = lastSelection.current !== openLogGeneration
+      lastSelection.current = openLogGeneration
+      if (pageSession.logOpenKey !== null && (selectedChanged || (!state.runs.some(run => run.runId === pageSession.logOpenKey && run.runSeq === pageSession.logOpenSeq)
+        && !findOnce(state, pageSession.logOpenKey) && pageSession.logOpenKey !== previous?.runId))) {
+        keepLogOpen(pageSession, null)
       }
       // 倒计时:armed 状态 3 秒内没有第二次点击就自动复位
       let logOpenDue = null
@@ -5344,7 +5434,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         return !!run && run.runSeq === record.runSeq && run.state === record.state && run.restartTransaction === record.restartTransaction
       }
       const menu = pageSession.menu
-      if (menu && !currentTarget(menu.target, menu.workspace)) {
+      const currentMenu = menu => currentTarget(menu.target, menu.workspace)
+        && (menu.anomaly === undefined || menu.anomaly === anomalyOf(pageSession.state))
+      if (menu && !currentMenu(menu)) {
         pageSession.menu = null
         keepLogOpen(pageSession, null)
       } else if (isOnceRunId(menu?.target.record?.runId)) {
@@ -5360,7 +5452,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (confirm.kind === 'abandon') return currentTarget(confirm.row, confirm.workspace)
         if (confirm.kind === 'clearOnce') return !!findOnce(current, confirm.runId)
         if (confirm.kind === 'clear' && confirm.archived) return archived && previous.runId === confirm.runId && logWorkspaceId === confirm.workspaceId
-        if (confirm.kind === 'clear') return current.runs.some(run => run.runId === confirm.runId && CONFIRMED_TERMINAL.has(run.state))
+        if (confirm.kind === 'clear') return current.runs.some(run => run.runId === confirm.runId
+          && CONFIRMED_TERMINAL.has(run.state) && archiveOf(run) === confirm.expectedArchiveRunId)
         return true
       }
       if (pageSession.confirm && !currentConfirm(pageSession.confirm)) pageSession.confirm = null
@@ -5374,6 +5467,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (record?.logOriginUnknown || runId === null || typeof record?.logPath !== 'string' || record.logPath === '') return
         if (record.remoteLog) return copyText(record.logPath, '已复制远程日志路径')
         keepLogOpen(pageSession, runId)
+        pageSession.logOpenSeq = record.runSeq
         const now = openLogNow()
         const state = pageSession.logOpen
         if (state?.armedAt !== null && state?.armedAt !== undefined && openLogExpired(state, now)) {
@@ -5449,33 +5543,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         pushNotice(copied ? done : '复制失败，请允许访问剪贴板后重试')
         bump()
       }
-      // 宿主打开一个路径(打开所在目录用);没有宿主能力就提示复制完整路径
-      const openInHost = (path) => {
-        if (typeof path !== 'string' || path === '') return
-        const opener = typeof window.open === 'function' ? window.open : null
-        if (opener === null) {
-          pushNotice('宿主没有打开文件的能力，请复制完整路径', { kind: 'event' })
-          bump()
-          return
-        }
-        try {
-          opener.call(window, path, '_blank')
-        } catch {
-          pushNotice('宿主没有打开文件的能力，请复制完整路径', { kind: 'event' })
-          bump()
-        }
-      }
-      const directoryOf = (filePath) => {
-        if (typeof filePath !== 'string' || filePath === '') return null
-        const cut = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'))
-        if (cut <= 0) return null
-        return filePath.slice(0, cut)
-      }
-
       // ---------- 列表模型 ----------
       const rows = loadedRows(state)
+      const knownConfigs = new Set(rows.configs.map(config => config.configId))
       const extra = rows.runs.map(run => pageSession.displayRows?.get(run.runId))
-        .filter(config => config && !rows.configs.some(c => c.configId === config.configId))
+        .filter(config => config && !knownConfigs.has(config.configId))
       const displayConfigs = rows.configs.concat(extra)
       if (hostSwitched && pageSession.list.showHidden === true) {
         pageSession.list = { ...pageSession.list, showHidden: false }
@@ -5506,7 +5578,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         notWritable: state.notWritable,
       })
       // 读取失败提示:标题 + 具体原因 + 恢复入口(第 2/3/5 节)
-      const readFailure = readFailureOf({ anomaly, loadFailure: state.loadFailure, detail: state.loadDetail })
+      const readFailure = readFailureOf({ anomaly, loadFailure: state.loadFailure, detail: state.loadDetail, paths: state.loadPaths })
       // 记录传全局的那一份:listPlanOf 自己按已加载工作区路径分成主列表与「其他工作区」
       const plan = listPlanOf({
         loaded: state.loaded,
@@ -5516,7 +5588,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         list: pageSession.list,
         selected: selectionOf(pageSession),
       })
-      const issueRows = issueRowsOf(plan, state.runs, state.loaded?.path)
+      const orphanName = record => displayReads.has(record.runId)
+        ? `${record.configLabel ?? record.configId}（配置状态未知）` : orphanLabelOf(record)
+      const issueRows = issueRowsOf(plan, state.runs, state.loaded?.path, orphanName)
       const onlyIssues = pageSession.onlyIssues === true && !state.storeCorrupted
       // 搜索条不可用时不能暗中用旧查询过滤列表
       const showListSearch = !onlyIssues && state.loaded !== null
@@ -5527,7 +5601,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const noticeAreas = noticeAreasOf({
         state,
         switchNotice: null,
-        missingCount: plan.missingCount,
+        missingCount: plan.missingCount + (state.droppedCount ?? 0),
         feedback: pageSession.notices ?? [],
         readFailure,
       })
@@ -5540,7 +5614,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         pageSession.noticeExpanded = next
         bump()
       }
-      // 读取失败提示上的恢复入口:重新解析/重试 → 重新读取;打开文件与目录 → 宿主打开
+      // 文件路径来自宿主文件系统，浏览器只能复制，不能作为网页地址打开。
       const readFailureDetailOpen = pageSession.readFailureDetailOpen === true
       const onReadFailureAction = (id) => {
         if (id === 'retry') {
@@ -5565,30 +5639,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           bump()
           return
         }
-        const paths = pageSession.state.loadPaths ?? null
-        const open = (path) => {
-          if (typeof path !== 'string' || path === '') return
-          const opener = typeof window.open === 'function' ? window.open : null
-          if (opener === null) {
-            pushNotice('宿主没有打开文件的能力，请复制完整路径', { kind: 'event' })
-            bump()
-            return
-          }
-          try {
-            opener.call(window, path, '_blank')
-          } catch {
-            pushNotice('宿主没有打开文件的能力，请复制完整路径', { kind: 'event' })
-            bump()
-          }
-        }
-        if (id === 'open-files') {
-          open(paths?.tasks)
-          open(paths?.supplement)
-          return
-        }
-        if (id === 'open-dir') {
-          open(paths?.workspace)
-        }
+        const paths = pageSession.state.loadPaths
+        if (id === 'copy-files') void copyText([paths.tasks, paths.supplement].filter(Boolean).join('\n'), '已复制文件路径')
+        if (id === 'copy-dir') void copyText(paths.workspace, '已复制工作区路径')
       }
       // 结束提示:位置在列表区顶部那四类提示的最下面,自己的收纳规则单独一套
       const endPacked = packEndNotices(pageSession.endNotices, { expanded: pageSession.endExpanded === true })
@@ -5691,7 +5744,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         label: openLogLabel,
         notes: archived || foreignLog ? [] : state.notes,
         rejected: archived || foreignLog ? null : pageSession.rejected,
-        configDeleted: openLogRun !== null && !foreignLog && openLogConfig === null,
+        configDeleted: openLogRun !== null && !foreignLog && openLogConfig === null && !displayReads.has(activeRun?.runId),
         preparing: state.preparing ?? null,
         settingsPath: foreignLog ? null : state.settingsPath,
       }).lines.filter(line => !['name', 'badge', 'vscode-diff', 'log-path'].includes(line.key))
@@ -5743,6 +5796,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               ephemeral: row.config?.ephemeral === true,
             }).map(guardAction),
             groups: sequence.filter(unit => unit.kind === 'group' && unit.meta?.ephemeral !== true).map(unit => unit.meta),
+            anomaly,
             workspace: state.loaded,
             target: row,
           }
@@ -5757,7 +5811,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const configId = row.config?.configId ?? record?.configId ?? null
         const label = row.label
         if (button.id === 'run') {
-          if (record !== null) selectRecord(record)
           void commitConfig('start', { configId, runId: record?.runId, label })
           return
         }
@@ -5781,7 +5834,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const onMenuPick = (item) => {
         const menu = pageSession.menu
         pageSession.menu = null
-        if (menu === null || item.enabled !== true || !currentTarget(menu.target, menu.workspace) || (state.runsFailed && isRecordLevel(item.id))) {
+        if (menu === null || item.enabled !== true || !currentMenu(menu) || (pageSession.state.runsFailed && isRecordLevel(item.id))) {
           bump()
           return
         }
@@ -5845,10 +5898,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             kind: 'clear',
             workspace: menu.workspace,
             runId: record?.runId,
+            expectedArchiveRunId: archiveOf(record),
             text: listText.clearConfirm(label ?? configId),
             notes: [
               listText.clearConfirmLogFile,
-              record.previous ? '上次运行记录及其日志文件也将一并清理。' : null,
+              archiveOf(record) ? '上次运行记录及其日志文件也将一并清理。' : null,
               record?.cleared === true ? null : listText.clearConfirmPrevious,
             ].filter((note) => note !== null),
             okText: listText.menu.clear,
@@ -5898,7 +5952,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const { record, label } = confirm.row
           return void commitConfig('abandon', { runId: record.runId, configId: record.configId, label })
         }
-        if (confirm.kind === 'clear') return void commitConfig('clear', { runId: confirm.runId, workspaceId: confirm.workspaceId })
+        if (confirm.kind === 'clear') return void commitConfig('clear', confirm)
         if (confirm.kind === 'clearOnce') return void clearOnce(confirm)
         if (confirm.kind === 'clearDeleted') return void clearDeletedConfigs(confirm)
         if (confirm.kind === 'moveToNewGroup') {
@@ -5944,7 +5998,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               if (!current()) return
               if (result?.ok === true) await reload(boundWorkspace)
               else {
-                pushNotice(result?.ok === false ? result.detail ?? `重建任务文件失败：${result.reason ?? result.code ?? '未知原因'}`
+                pushNotice(result?.inconsistent || result?.restoreFailed || result?.keptExternal
+                  ? `重建未完成，任务和配置可能不一致。${result.keptExternal ? '已保留外部修改。' : ''}请核对两份文件并重新加载工作区。`
+                  : result?.ok === false ? result.detail ?? `重建任务文件失败：${result.reason ?? result.code ?? '未知原因'}`
                   : '重建请求已发送，但未取得明确结果。请重新读取确认是否恢复。', { kind: 'event' })
                 bump()
               }
@@ -6084,7 +6140,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           key: `orphan-${orphan.record.runId}`,
           record: orphan.record,
           config: null,
-          label: orphanLabelOf(orphan.record),
+          label: orphanName(orphan.record),
           hidden: false,
           temp: false,
           inGroup: groupNames.has(orphan.record.group) ? orphan.record.group : null,
@@ -6093,7 +6149,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         .filter((row) => listSearch.active === false || listSearch.matches(listSearchTextOf(row)))
       const searchTotalCount = visibleConfigRows.length + plan.orphans.length
       const searchMatchCount = matchedConfigRows.size + orphanRows.length
-      const orphansOfGroup = (name) => orphanRows.filter((row) => row.inGroup === name)
+      const orphansByGroup = new Map()
+      for (const row of orphanRows) {
+        if (!orphansByGroup.has(row.inGroup)) orphansByGroup.set(row.inGroup, [])
+        orphansByGroup.get(row.inGroup).push(row)
+      }
+      const orphansOfGroup = name => orphansByGroup.get(name) ?? []
       // 孤儿只参与展示顺序，不参与分组键、拖动或新配置的序号计算。
       const flatOrphans = orphansOfGroup(null).map(row => ({
         kind: 'orphan', key: row.record.order ?? Number.POSITIVE_INFINITY, row,
@@ -6334,14 +6395,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 onClick: () => {
                   if (moreRef.current !== null) moreRef.current.open = false
                   if (orphanCleanupEnabled === false) return
+                  const archives = clearableArchives(plan.orphans)
                   pageSession.confirm = {
                     kind: 'clearDeleted',
                     workspace: state.loaded,
-                    runIds: [...orphanCleanup.clearableRunIds],
-                    text: listText.clearDeletedConfirm(orphanCleanup.clearableRunIds.length),
+                    archives,
+                    text: listText.clearDeletedConfirm(archives.size),
                     notes: [
                       listText.clearConfirmLogFile,
-                      plan.orphans.some(({ record }) => record.previous && orphanCleanup.clearableRunIds.includes(record.runId))
+                      [...archives.values()].some(Boolean)
                         ? '这些配置的上次运行记录及其日志文件也将一并清理。' : null,
                       orphanCleanup.blocked > 0 ? listText.clearDeletedRemaining(orphanCleanup.blocked) : null,
                     ].filter((note) => note !== null),
@@ -6448,30 +6510,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             h(
               'div',
               { className: 'rd-list', role: 'listbox' },
-            storeCorrupted
-              ? h('div', { className: 'rd-empty rd-empty--error', 'data-role': 'store-corrupted' }, [
-                '运行记录文件损坏',
-                typeof state.storePath === 'string' && state.storePath !== ''
-                  ? h('div', { className: 'rd-read-failure__detail', 'data-role': 'store-path' }, state.storePath)
-                  : null,
-                h('div', { className: 'rd-read-failure__actions' }, [
-                  h('button', {
-                    key: 'store-open-dir',
-                    type: 'button',
-                    className: 'rd-button',
-                    'data-role': 'store-open-dir',
-                    onClick: () => openInHost(directoryOf(state.storePath)),
-                  }, '打开所在目录'),
-                  h('button', {
-                    key: 'store-copy-path',
-                    type: 'button',
-                    className: 'rd-button',
-                    'data-role': 'store-copy-path',
-                    onClick: () => copyText(String(state.storePath ?? ''), '已复制运行记录文件路径'),
-                  }, '复制路径'),
-                ]),
-              ])
-              : null,
+            storeCorrupted ? h(CorruptedStore, { key: state.storePath, path: state.storePath }) : null,
             onlyIssues && issueRows.length === 0 ? h('div', { className: 'rd-empty' }, state.runsFailed ? '运行状态未知' : '没有异常任务') : null,
             !onlyIssues && state.loaded === null && state.staleError !== 'subprocess-unavailable'
               ? h('div', { className: 'rd-empty', 'data-role': 'no-workspace' }, '打开一个工作区后点重新加载')
@@ -7096,7 +7135,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       toolIcon,
       hooks: { useState, useEffect, useCallback, useRef },
       request: (path, init) => fetchJson(path, init),
-      openInHost: window.open?.bind(window),
       copyText: writeClipboard,
     })
     const mountRoot = (bus) => {

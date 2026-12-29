@@ -3,7 +3,7 @@
 // 分组归属、配置排序和零成员分组键随 /configs/order 在同一次事务里提交。
 //
 // 既有的 src/lib/order.mjs 缺两件事,在本文件补齐:
-//   1. spreadInsideGroup 在空间太挤时直接失败 —— 这里按需求 L46 把区间向右扩后重分配;
+//   1. spreadInsideGroup 在空间太挤时直接失败 —— 这里按预期落点重排整个序列;
 //   2. 组内位置为「自己原位」时 spreadInsideGroup 不判 no-change —— 由本层判定。
 
 import { normalizeName, textsEqual } from '../editor-util.js'
@@ -85,8 +85,7 @@ function planSingleConfig({ configs, groups, beforeUnits, dragId, target }) {
     const single = fromGroup === group.name ? null : insertionOrder(units, unit, members, position)
     const placed = single === null ? placeInsideGroup({ units, groupName: group.name, dragged, position })
       : { orderIds: [dragged.configId], orders: [single] }
-    if (placed === null) return { ok: false, reason: 'range-too-tight' }
-    const orders = placed.orderIds.map((configId, index) => ({ configId, order: placed.orders[index] }))
+    const orders = placed.orders ? placed.orderIds.map((configId, index) => ({ configId, order: placed.orders[index] })) : []
     const moved = fromGroup === group.name ? [] : [{ configId: dragged.configId, group: group.name }]
 
     let nextConfigs = applyOrders(configs, orders)
@@ -96,6 +95,7 @@ function planSingleConfig({ configs, groups, beforeUnits, dragId, target }) {
       orders,
       configs: moved,
       groups: groupPatches,
+      intended: placed.intended,
       beforeUnits,
       nextConfigs,
       groupRecords: groups,
@@ -197,27 +197,9 @@ function placeInsideGroup({ units, groupName, dragged, position }) {
   if (spread.ok === true && spacedAfter({ lo, orders: spread.orders, hi }) === true) {
     return { orderIds, orders: spread.orders }
   }
-  // 区间太紧:向右扩到能放下为止(需求 L46 向两侧各扩大一个相邻单元再试),再按原次序分配。
-  const orders = widenRange({ lo, hi, count })
-  if (orders === null) return null
-  return { orderIds, orders }
-}
-
-// 区间内等距分配,至少留 1 个未用整数在每两个成员之间;放不下就向右扩。
-function widenRange({ lo, hi, count }) {
-  let nextHi = hi
-  for (let round = 0; round < 8; round += 1) {
-    const step = Math.floor((nextHi - lo) / (count + 1))
-    if (step >= 2) {
-      const orders = []
-      for (let i = 1; i <= count; i += 1) orders.push(lo + step * i)
-      return spacedAfter({ lo, orders, hi: nextHi }) === true ? orders : null
-    }
-    if (nextHi >= SAFE_MAX) break
-    nextHi = Math.min(SAFE_MAX, nextHi + ORDER_STEP * (count + 1))
-    if (nextHi === hi) break
-  }
-  return null
+  // 键空间不够时，先固定单元顺序；用越过邻组的临时键重建顺序会让整组移位。
+  const members = orderIds.map((configId, order) => ({ configId, order }))
+  return { intended: units.map(item => item === unit ? { ...unit, members } : item) }
 }
 
 const spacedAfter = ({ lo, orders, hi }) => {
@@ -333,15 +315,15 @@ const patchGroupRecords = (groups, patches) => {
 }
 
 // 收尾:用落盘后的配置与分组重建序列校验不变量;不满足时整份重编号(需求 L37/L46)。
-function finishPlan({ orders, configs, groups, beforeUnits, nextConfigs, groupRecords }) {
+function finishPlan({ orders, configs, groups, beforeUnits, nextConfigs, groupRecords, intended }) {
   // 先把落点的配置与分组补丁合并成写盘后的状态,再按不变量校验。
   let finalOrders = orders
   let finalGroups = groups
   let afterConfigs = nextConfigs
   let afterGroups = patchGroupRecords(groupRecords, groups)
-  let after = buildUnits({ configs: afterConfigs, groups: afterGroups })
+  let after = intended ?? buildUnits({ configs: afterConfigs, groups: afterGroups })
   let renumbered = false
-  if (unitsAreSpaced(after.filter(unit => unit.key !== null)) === false) {
+  if (intended || unitsAreSpaced(after.filter(unit => unit.key !== null)) === false) {
     const all = renumberAll(after)
     const allOrders = [...all.configOrder.entries()].map(([configId, order]) => ({ configId, order }))
     const allGroups = afterGroups

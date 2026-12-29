@@ -25,7 +25,7 @@ import { randomUUID } from 'node:crypto'
 import { recordForFrame } from './record.mjs'
 import { FRAME_MAX_BYTES, alignToCodePoint, readWindowBytes, splitFrameRanges } from './frame-buffer.mjs'
 import { createLogWindows } from './log-windows.mjs'
-import { decodeBytes } from './log-reader.mjs'
+import { frameText } from './log-reader.mjs'
 import { isConfirmedTerminal } from './state.mjs'
 
 export const HEARTBEAT_INTERVAL_MS = 15 * 1000
@@ -55,10 +55,6 @@ const positionOf = (raw) => {
   const value = Number(text)
   return Number.isInteger(value) && value >= 0 ? value : null
 }
-
-// 按字节解码走 log-reader 那一份:逐非法字节各一个替换字符、不吞开头的 BOM,
-// 帧里的文本与 `log` 读到的行、深搜的匹配口径完全一致
-const decodeText = (bytes) => decodeBytes(bytes)
 
 export function createFrameHub({ logger = console, heartbeatMs = HEARTBEAT_INTERVAL_MS, recordOf, onConnectionClosed } = {}) {
   let frames = null
@@ -107,7 +103,7 @@ export function createFrameHub({ logger = console, heartbeatMs = HEARTBEAT_INTER
     }
     range.endByte = frame.endByte
     const last = range.tail.at(-1)
-    if (last && frame.endByte - last.startByte <= FRAME_MAX_BYTES) {
+    if (last && frame.endByte - last.startByte <= FRAME_MAX_BYTES && !last.text.includes('\ufffd') && !frame.text.includes('\ufffd')) {
       last.text += frame.text
       last.endByte = frame.endByte
       connection.tailBytes += frame.text.length * 2
@@ -251,8 +247,7 @@ export function createFrameHub({ logger = console, heartbeatMs = HEARTBEAT_INTER
   function sendBytes(connection, runSeq, startByte, bytes) {
     const size = alignToCodePoint(bytes, FRAME_MAX_BYTES)
     const endByte = startByte + size
-    const text = decodeText(bytes.subarray(0, size))
-    send(connection, JSON.stringify({ kind: FRAME_KINDS.OUTPUT, runId: connection.runId, runSeq, startByte, endByte, text }))
+    send(connection, JSON.stringify({ kind: FRAME_KINDS.OUTPUT, runId: connection.runId, runSeq, startByte, endByte, ...frameText(bytes.subarray(0, size)) }))
     return endByte
   }
 
@@ -462,8 +457,8 @@ export function createFrameSource({ records, archiveOf, capacityOf = () => undef
   function publishBytes(runId, runSeq, startByte, bytes) {
     if (!bytes?.length || ![...subscribers].some(subscriber => subscriber.wantsOutput?.(runId) !== false)) return
     for (const range of splitFrameRanges(startByte, startByte + bytes.length, bytes)) {
-      const text = decodeText(bytes.subarray(range.startByte - startByte, range.endByte - startByte))
-      broadcast({ kind: FRAME_KINDS.OUTPUT, runId, runSeq, ...range, text })
+      const content = frameText(bytes.subarray(range.startByte - startByte, range.endByte - startByte))
+      broadcast({ kind: FRAME_KINDS.OUTPUT, runId, runSeq, ...range, ...content })
     }
   }
 

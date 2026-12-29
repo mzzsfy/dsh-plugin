@@ -44,6 +44,8 @@ test('读取失败提示:文件级损坏显示原因与三个恢复动作,动作
   // 先成功读一次,再让它损坏
   mode = 'corrupt'
   const opened = []
+  const copied = []
+  plugin.dom.window.navigator.clipboard = { writeText: async value => copied.push(value) }
   plugin.dom.window.open = (...args) => {
     opened.push(args)
     return null
@@ -54,20 +56,22 @@ test('读取失败提示:文件级损坏显示原因与三个恢复动作,动作
   assert.equal(block.getAttribute('data-kind'), 'config-corrupted')
   assert.match(textOf(plugin.document), /读取工作区失败：文件语法错误/, '提示带具体原因')
   assert.equal(textOf(plugin.document).includes('暂无运行配置'), false, '不静默显示成零配置空态')
-  assert.deepEqual(actionButtons(plugin.document).map((node) => (node.textContent ?? '').trim()), ['重新解析并重试', '打开两个文件供手动修复', '列出出错的位置和原因'])
+  assert.deepEqual(actionButtons(plugin.document).map((node) => (node.textContent ?? '').trim()), ['重新解析并重试', '复制文件路径', '列出出错的位置和原因'])
   // 列出出错的位置和原因
   await plugin.click(actionButtons(plugin.document)[2])
   assert.match(plugin.document.querySelector('[data-role="read-failure-detail"]')?.textContent ?? '', /Unexpected token/)
-  // 打开两个文件供手动修复
+  // 39 普通浏览器只能复制宿主路径。
   await plugin.click(actionButtons(plugin.document)[1])
-  assert.deepEqual(opened, [['/work/a/.vscode/tasks.json', '_blank'], ['/work/a/.vscode/dsh-tasks.json', '_blank']], '按工作区算好的两个路径打开')
+  assert.deepEqual(opened, [])
+  assert.deepEqual(copied, ['/work/a/.vscode/tasks.json\n/work/a/.vscode/dsh-tasks.json'])
+  assert.match(textOf(plugin.document), /已复制文件路径/)
   // 重新解析并重试:重新发一次 /scan
   const before = plugin.calls.filter((call) => call.path === '/scan').length
   await plugin.click(actionButtons(plugin.document)[0])
   assert.ok(plugin.calls.filter((call) => call.path === '/scan').length > before, '重试会重新读取')
 })
 
-test('读取失败提示:任务文件缺失时第二、第三个动作换成重建任务文件与打开所在目录', async (t) => {
+test('39 任务文件缺失时提供重建与复制工作区路径，复制失败有反馈', async (t) => {
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
     workspaces: workspacesState(WS_A, WS_B),
@@ -81,7 +85,12 @@ test('读取失败提示:任务文件缺失时第二、第三个动作换成重�
   await plugin.refresh()
   await plugin.click(plugin.document.querySelector('.rd-ball'))
   assert.match(textOf(plugin.document), /读取工作区失败：任务文件缺失/)
-  assert.deepEqual(actionButtons(plugin.document).map((node) => (node.textContent ?? '').trim()), ['重新解析并重试', '重建任务文件', '打开所在目录'])
+  assert.deepEqual(actionButtons(plugin.document).map((node) => (node.textContent ?? '').trim()), ['重新解析并重试', '重建任务文件', '复制工作区路径'])
+  let path = null
+  plugin.dom.window.navigator.clipboard = { writeText: async value => { path = value; throw Error('denied') } }
+  await plugin.click(actionButtons(plugin.document)[2])
+  assert.equal(path, '/work/a')
+  assert.match(textOf(plugin.document), /复制失败/)
 })
 
 test('读取失败提示:目标不可访问只有提示与重载指引,不带三个恢复动作', async (t) => {

@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
 import { validateSdkProfile, sdkProfileOf } from '../model/sdk-profile.js'
+import { validImageInput } from '../model/container-image.js'
 import {
   DOCKER_SERVER_BUILTIN_ID,
   builtinDockerServer,
@@ -74,11 +75,9 @@ export const normalizeParam = (value) => String(value).trim().replace(/\\/g, '/'
 export const validDockerDistro = distro =>
   typeof distro === 'string' && /^ *[\p{L}\p{N}_][\p{L}\p{N}\p{M}_. &-]*$/u.test(distro)
 
-const validImage = image => typeof image === 'string' && image.trim() !== '' && !/^-|\s/u.test(image.trim()) && !/\p{Cc}/u.test(image)
-
 function dockerWslInvalidField({ distro, image }) {
   if (!validDockerDistro(distro)) return 'distro'
-  if (!validImage(image)) return 'image'
+  if (!validImageInput(image)) return 'image'
   return null
 }
 
@@ -92,7 +91,7 @@ function validateTargetEdit(current, candidate) {
   }
   if (candidate.name !== undefined && (typeof candidate.name !== 'string' || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(candidate.name))) return invalid('name')
   if (fields.includes('distro') && !validDockerDistro(candidate.distro)) return invalid('distro')
-  if (fields.includes('image') && !validImage(candidate.image)) return invalid('image')
+  if (fields.includes('image') && !validImageInput(candidate.image)) return invalid('image')
   if (candidate.serverId === 'wslc') return invalid('serverId')
   return { ok: true }
 }
@@ -393,10 +392,9 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
             if (resolved.ok === false) return resolved
             effective = resolved
           }
+          if (effective?.type === 'docker-wsl' && !validDockerDistro(effective.distro)) return invalid('distro')
+          if (TARGET_REQUIRED[effective?.type]?.includes?.('image') && !validImageInput(effective.image)) return invalid('image')
           const entry = resolve(effective)
-          if (entry === null && effective?.type === 'docker-wsl') {
-            return { ok: false, reason: 'invalid', field: dockerWslInvalidField(effective) }
-          }
           if (entry === null) continue
           if (!entry.existing) targets.push(entry.target)
           ids.push(entry.target.targetId)
@@ -458,8 +456,10 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
         const serverId = serverIdOf(normalized)
         const index = rows.findIndex(row => serverIdOf(row) === serverId)
         const existing = rows[index]
-        if (asEnvironment === true) normalized.asEnvironment = true
-        else if (asEnvironment === false) delete normalized.asEnvironment
+        // 容器管理器不编辑直连授权，不能用表单中缺失的布尔值撤销原选择。
+        const enabled = asEnvironment ?? (existing ?? normalized).asEnvironment
+        if (enabled === true) normalized.asEnvironment = true
+        else delete normalized.asEnvironment
         if (index < 0) rows.push(normalized)
         else rows[index] = normalized
         const next = { ...loaded.settings, dockerServers: rows }
@@ -510,7 +510,7 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
         return { ok: true, servers: await listOf(next) }
       }),
 
-    upsertSdks: (candidates) =>
+    upsertSdks: (candidates, base) =>
       withLock(async () => {
         const loaded = await readSettings(dataDir)
         if (loaded.ok === false) return { ok: false, reason: loaded.reason }
@@ -518,8 +518,16 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
         for (const raw of candidates) {
           const sdk = normalizeSdk(raw)
           if (sdk === null) continue
-          // 同 ID 覆盖、不同 ID 追加:编辑也要真的生效
           const index = sdks.findIndex((item) => item.sdkId === sdk.sdkId)
+          // 表单传 null 表示新建，编辑和设默认必须仍是原行；内部批量更新不传基准。
+          if (base !== undefined && !isDeepStrictEqual(sdks[index] ?? null, base)) {
+            return { ok: false, reason: 'sdk-conflict', field: 'base' }
+          }
+          if (sdk.isDefault) {
+            for (const item of sdks) {
+              if (item.type === sdk.type && item.targetId === sdk.targetId) item.isDefault = false
+            }
+          }
           if (index < 0) sdks.push(sdk)
           else sdks[index] = sdk
         }
@@ -551,8 +559,8 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
         return { ok: true }
       }),
 
-    // SDK 类型定义:同一把锁内先按模型校验再写,同 ID 覆盖、不同 ID 按提交顺序追加
-    upsertSdkProfile: (profile) =>
+    // 新建与复制不得接管已有 ID；编辑必须与打开时的原定义一致。
+    upsertSdkProfile: (profile, base = null) =>
       withLock(async () => {
         const validation = validateSdkProfile(profile)
         if (validation.ok === false) return validation
@@ -562,6 +570,9 @@ export function createSettingsStore({ dataDir, credentials = () => null }) {
         const index = sdkProfiles.findIndex((item) => item.id === profile.id)
         if (profile.builtin || (index < 0 && sdkProfileOf({}, profile.id))) {
           return { ok: false, field: 'id', reason: '内置类型为只读，请复制后使用其他 ID' }
+        }
+        if (!isDeepStrictEqual(sdkProfiles[index] ?? null, base)) {
+          return { ok: false, field: 'id', reason: base === null ? '类型标识已存在，请更换 ID 或编辑已有类型' : '类型已变更或已删除，请重新加载后核对' }
         }
         if (index < 0) sdkProfiles.push(profile)
         else sdkProfiles[index] = profile

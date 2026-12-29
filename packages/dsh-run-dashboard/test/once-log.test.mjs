@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { access, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, readdir, rename, rm, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { PassThrough, Readable, Writable } from 'node:stream'
@@ -154,6 +154,29 @@ test('一次性命令：输出在运行时可读；结束后确认清理，临�
   assert.equal(frames.at(-1).reason, 'cleared')
   assert.ok(!JSON.stringify(frames).includes('never-expose-this'))
   await assert.rejects(access(row.onceRun.logPath), { code: 'ENOENT' })
+})
+
+test('15 临时命令的文件截短后先写，保留的前缀仍可续读', { timeout: 15000 }, async t => {
+  const stdout = new PassThrough()
+  const { promise: done, resolve: exit } = Promise.withResolvers()
+  const { service, exec, request } = await fixture(t, () => ({ stdout, done }))
+  const first = Promise.withResolvers(), second = Promise.withResolvers(), ready = Promise.withResolvers()
+  service.frames.subscribe({ deliver(frame) {
+    if (frame.state === 'running') ready.resolve(frame.runId)
+    if (frame.kind === 'output') (frame.text === 'C\n' ? second : first).resolve(frame)
+  } })
+  const pending = exec('0')
+  try {
+    const runId = await ready.promise
+    stdout.write('A\nB\n')
+    const frame = await first.promise
+    await truncate(service.recordOf(runId).logPath, 2)
+    stdout.write('C\n')
+    await second.promise
+    const page = await request(`/runs/${encodeURIComponent(runId)}/log?afterByte=0&runSeq=${frame.runSeq}`)
+    assert.deepEqual(page.lines.map(line => line.text), ['A', 'C'])
+    assert.notEqual(page.lossy, true)
+  } finally { stdout.end(); exit({ exitCode: 0 }); await pending }
 })
 
 test('慢连接跨终态不漏积压前缀，结束后重连从磁盘续读', { timeout: 15_000 }, async t => {

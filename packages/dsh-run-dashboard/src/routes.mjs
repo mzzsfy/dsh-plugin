@@ -219,7 +219,7 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
         // 运行记录损坏时给结构化错误,不能把损坏包成成功响应里的空列表;
         // reason 原样带出(config-duplicate 与 store/corrupted 对用户是两句不同的话)
         if (snapshot.ok === false) {
-          sendJson(res, 200, { ok: false, code: 'store/corrupted', store: 'runs', reason: snapshot.reason ?? 'store/corrupted' })
+          sendJson(res, 200, { ok: false, code: 'store/corrupted', store: 'runs', reason: snapshot.reason ?? 'store/corrupted', path: snapshot.path })
           return
         }
         // 名额此刻被谁占着(详情区第 7 项):没人在准备时给 null
@@ -348,7 +348,7 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
       path: ROUTES.sdkProfiles,
       handle: async (req, res) => {
         const body = await readBody(req)
-        sendJson(res, 200, await (await getService()).saveSdkProfile(body?.profile))
+        sendJson(res, 200, await (await getService()).saveSdkProfile(body?.profile, body?.base))
       },
     },
     {
@@ -394,7 +394,7 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
           return
         }
         const service = await getService()
-        sendJson(res, 200, await service.runAction('sdk.save', { sdk: body.sdk }, {}))
+        sendJson(res, 200, await service.runAction('sdk.save', { sdk: body.sdk, base: body.base ?? null }, {}))
       },
     },
     {
@@ -1053,10 +1053,20 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
           if (!current || current.runSeq !== record.runSeq) return sendJson(res, 409, { ok: false, code: 'log/invalid-cursor' })
           res.writeHead(200, {
             'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff',
+            'content-length': size,
             'cache-control': 'no-store', 'content-security-policy': "default-src 'none'; sandbox",
           })
           if (size === 0) return res.end()
-          await pipeline(opened.handle.createReadStream({ end: size - 1 }), res)
+          // 句柄可能指向被下一轮原位复用的文件，读完每块后再确认其代次。
+          await pipeline(opened.handle.createReadStream({ end: size - 1 }), async function* (chunks) {
+            let remaining = size
+            for await (const chunk of chunks) {
+              if (service.recordOf(runId)?.runSeq !== record.runSeq) throw new Error('下载期间日志已换代')
+              remaining -= chunk.length
+              yield chunk
+            }
+            if (remaining) throw new Error('下载期间日志被截断')
+          }, res)
         } finally {
           await opened.handle.close()
         }
@@ -1217,7 +1227,7 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
         }
         const service = await getService()
         if (!await checkOnceAccess(service, runId, req, res)) return
-        const result = await service.clear(runId)
+        const result = await service.clear(runId, { expectedArchiveRunId: body.expectedArchiveRunId })
         sendJson(res, 200, { ...result, runId })
       },
     },

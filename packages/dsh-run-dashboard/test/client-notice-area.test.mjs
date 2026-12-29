@@ -134,7 +134,7 @@ test('被拒原因型按配置去重:同一条配置连续被拒两次只显示�
   assert.match(feedback[0].textContent ?? '', /target\/unavailable/)
 })
 
-test('全局运行记录损坏时列表区只有那一条错误(标题、路径、打开所在目录、复制路径),其余提示一律不显示', async (t) => {
+test('全局运行记录损坏时列表区只显示标题、路径和可执行的复制操作', async (t) => {
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
     workspaces: workspacesState(WS_A, WS_B),
@@ -155,7 +155,7 @@ test('全局运行记录损坏时列表区只有那一条错误(标题、路径�
   const path = plugin.document.querySelector('[data-role="store-path"]')
   assert.equal(path?.textContent, '/data/runs.json', '路径')
   const openDir = block.querySelector('[data-role="store-open-dir"]')
-  assert.equal(openDir?.textContent, '打开所在目录')
+  assert.equal(openDir, null, '浏览器的打开网址能力不能用于打开宿主目录')
   const copyPath = block.querySelector('[data-role="store-copy-path"]')
   assert.equal(copyPath?.textContent, '复制路径')
   assert.equal(plugin.document.querySelectorAll('.rd-row').length, 0, '没有任何配置行')

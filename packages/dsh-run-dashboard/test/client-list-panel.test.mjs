@@ -408,7 +408,7 @@ test('列表区:终态菜单只留一个日志文件入口，彻底清空日志�
   await plugin.click(plugin.document.querySelector('[data-role="confirm-ok"]'))
   const del = plugin.calls.find((call) => call.path === '/runs/run-1' && call.method === 'DELETE')
   assert.ok(del !== undefined, '确认后发 DELETE /runs/run-1')
-  assert.deepEqual(JSON.parse(String(del.body)), { confirm: true }, '带确认体')
+  assert.deepEqual(JSON.parse(String(del.body)), { confirm: true, expectedArchiveRunId: null }, '仅确认清理当前记录')
 })
 
 test('列表区:其他工作区只显示一个默认收起的入口，计运行任务总数，展开逐行标明来源', async (t) => {
@@ -571,7 +571,9 @@ test('列表区:「更多」菜单清理已删除配置先确认,仅清理当前
   await plugin.refresh()
   const deletes = plugin.calls.filter((call) => call.method === 'DELETE')
   assert.deepEqual(deletes.map((call) => call.path), ['/runs/orphan-a', '/runs/orphan-b'], '只删当前工作区两条已确认终态的孤儿')
-  assert.deepEqual(deletes.map((call) => JSON.parse(String(call.body))), [{ confirm: true }, { confirm: true }], '每条都带明确确认体')
+  assert.deepEqual(deletes.map((call) => JSON.parse(String(call.body))), [
+    { confirm: true, expectedArchiveRunId: null }, { confirm: true, expectedArchiveRunId: null },
+  ], '每条都带明确清理范围')
   assert.deepEqual(deletes.map((call) => call.headers['x-dsh-workspace-id']), [WS_A.workspaceId, WS_A.workspaceId], '请求绑定当前工作区')
   assert.equal(plugin.document.querySelector('.rd-row[data-run-id="orphan-a"]'), null, '已清理孤儿行消失')
   assert.equal(plugin.document.querySelector('.rd-row[data-run-id="orphan-b"]'), null, '第二条已清理孤儿行消失')
@@ -1109,34 +1111,31 @@ test('列表区:准备和停止用方块，未确认显示警告方块，只有�
   }
   await plugin.refresh()
   await plugin.click(plugin.document.querySelector('.rd-ball'))
-  const panel = plugin.document.querySelector('.rd-float-panel')
-  panel.style.setProperty('--dsw-alias-state-success-primary', 'gray')
-  panel.style.setProperty('--dsw-alias-state-warn-primary', 'gray')
-  panel.style.setProperty('--dsw-alias-state-error-primary', 'gray')
+  // jsdom 不解析继承的自定义属性，核对计算样式中的主题槽位与各状态形状。
   const running = colorOf('running')
   const preparing = colorOf('starting')
   const stopped = colorOf('stopped')
   const exited = colorOf('exited')
   const failed = colorOf('failed-exit')
   const cleanup = colorOf('stop-unconfirmed-cleanup')
-  assert.equal(running.backgroundColor, 'rgb(34, 139, 85)', '正在运行使用绿色')
+  assert.equal(running.background, 'var(--rd-ok)', '运行使用成功色')
   assert.equal(running.borderRadius, '50%', '正在运行是圆点')
-  assert.equal(preparing.backgroundColor, 'rgb(34, 139, 85)', '准备中使用绿色')
+  assert.equal(preparing.background, running.background, '准备中使用成功色')
   assert.ok(['0', '0px'].includes(preparing.borderRadius), '准备中是正方形')
   const stopping = colorOf('stopping')
-  assert.equal(stopping.backgroundColor, running.backgroundColor)
+  assert.equal(stopping.background, running.background)
   assert.equal(stopping.borderRadius, preparing.borderRadius, '停止中与准备中都用方块')
   assert.equal(colorOf('stop-unconfirmed-live').borderRadius, preparing.borderRadius)
-  assert.notEqual(colorOf('stop-unconfirmed-live').backgroundColor, running.backgroundColor)
+  assert.equal(colorOf('stop-unconfirmed-live').background, 'var(--rd-warn)')
   for (const state of ['failed-exit', 'stop-unconfirmed-cleanup']) {
     assert.equal(colorOf(state).borderRadius, '50%', `${state} 仍用圆点`)
   }
   for (const normal of [stopped, exited]) {
-    assert.equal(normal.backgroundColor, 'rgb(138, 143, 152)', '正常停止使用实心灰色')
+    assert.equal(normal.background, 'var(--rd-text-3)', '正常停止使用次要文字色')
     assert.equal(normal.borderRadius, '50%', '正常停止是实心圆点')
   }
-  assert.equal(failed.backgroundColor, 'rgb(215, 68, 68)', '异常退出保持红色')
-  assert.equal(cleanup.backgroundColor, 'rgb(215, 68, 68)', '停止清理未确认保持红色')
+  assert.equal(failed.background, 'var(--rd-err)', '异常退出使用错误色')
+  assert.equal(cleanup.background, failed.background, '停止清理未确认使用错误色')
   const idle = colorOf('idle')
   assert.ok(['transparent', 'rgba(0, 0, 0, 0)'].includes(idle.backgroundColor), '未运行配置是空心圆')
   assert.equal(idle.borderRadius, '50%', '未运行配置为圆形')

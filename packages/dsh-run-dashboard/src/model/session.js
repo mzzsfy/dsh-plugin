@@ -87,7 +87,7 @@ export function applyRunsResult(state, runs) {
   if (runs.corrupted) return { ...state, storeCorrupted: true, storePath: runs.storePath ?? null, runsFailed: false }
   if (!runs.ok) return { ...state, runsFailed: true }
   return { ...state, storeCorrupted: false, storePath: null, runs: runs.runs, preparing: runs.preparing ?? null,
-    runsLoaded: true, runsFailed: false }
+    runsLoaded: true, runsFailed: false, droppedCount: runs.droppedCount ?? 0 }
 }
 
 /**

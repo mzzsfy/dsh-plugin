@@ -11,7 +11,7 @@ import { createSettingsStore, settingsPathOf } from '../src/lib/settings.mjs'
 import { createWorkspaceStore } from '../src/lib/workspace.mjs'
 import { disableAct, enableAct, installDom, loadReact, loadReactDom } from './helpers/real-dom.mjs'
 
-async function mountSdkSettings(t, service) {
+async function mountSdkSettings(t, service, { failRead = () => false } = {}) {
   const dom = installDom()
   enableAct()
   const React = loadReact()
@@ -27,6 +27,7 @@ async function mountSdkSettings(t, service) {
   const pending = []
   const submitted = []
   const request = (url, { method = 'GET', body } = {}) => {
+    if (url === '/sdks' && method === 'GET' && failRead()) return Promise.reject(new Error('无法刷新 SDK'))
     if (url === '/sdks' && method === 'POST') submitted.push(JSON.parse(body).sdk)
     const req = Object.assign(body ? [Buffer.from(body)] : [], { url, method })
     let reply
@@ -52,6 +53,11 @@ async function mountSdkSettings(t, service) {
   })
   await click(button('SDK'))
   return {
+    document: dom.document,
+    click,
+    field,
+    button,
+    type,
     async add(name, binDir) {
       await type('label', name)
       await type('bin', binDir)
@@ -74,6 +80,60 @@ async function mountSdkSettings(t, service) {
     },
   }
 }
+
+async function sdkFixture(t, options) {
+  const dataDir = await mkdtemp(join(tmpdir(), 'rd-sdk-stale-'))
+  const settingsStore = createSettingsStore({ dataDir })
+  const service = createService({ dataDir, settingsStore, spawnProcess: () => assert.fail('设置不得执行程序') })
+  t.after(async () => {
+    await service.shutdown()
+    await rm(dataDir, { recursive: true, force: true, maxRetries: 5 })
+  })
+  await service.init()
+  await settingsStore.upsertSdks([{ sdkId: 'one', name: '甲', binDir: dataDir }, { sdkId: 'two', name: '乙', binDir: dataDir }])
+  const view = await mountSdkSettings(t, service, options)
+  const disk = async () => JSON.parse(await readFile(settingsPathOf(dataDir), 'utf8')).sdks
+  return { view, settingsStore, disk }
+}
+
+test('闭环 18：删除后刷新失败，不再显示被删 SDK，剩余旧行在重读前不可写', async t => {
+  let failed = false
+  const { view, disk } = await sdkFixture(t, { failRead: () => failed })
+  failed = true
+  await view.remove('甲')
+  const star = name => view.document.querySelector(`button[aria-label="将 ${name} 设为默认"]`)
+  assert.ok(!star('甲'), '删除成功后不再显示甲')
+  assert.equal(star('乙').disabled, true)
+  assert.match(view.document.body.textContent, /无法刷新 SDK/)
+  assert.deepEqual((await disk()).map(item => item.sdkId), ['two'])
+  failed = false
+  await view.click(view.document.querySelector('[data-settings="settings-reload"]'))
+  assert.equal(star('乙').disabled, false)
+  await view.makeDefault('乙')
+  assert.deepEqual((await disk()).map(item => [item.sdkId, item.isDefault]), [['two', true]])
+})
+
+test('闭环 18：另一窗口已删除，设默认收到冲突，不复活 SDK，并给出反馈', async t => {
+  const { view, settingsStore, disk } = await sdkFixture(t)
+  await settingsStore.removeSdk('one')
+  await view.makeDefault('甲')
+  assert.deepEqual((await disk()).map(item => item.sdkId), ['two'])
+  assert.ok(!view.document.querySelector('button[aria-label="将 甲 设为默认"]'))
+  assert.match(view.document.querySelector('[role="alert"]')?.textContent ?? '', /已删除|已变更/)
+})
+
+test('闭环 18：编辑草稿在无关重读后仍用打开时基准，不能覆盖其他窗口变更', async t => {
+  const { view, settingsStore, disk } = await sdkFixture(t)
+  await view.click(view.document.querySelector('button[aria-label="编辑 SDK 甲"]'))
+  await view.type('label', '我的修改')
+  const [original] = await disk()
+  await settingsStore.upsertSdks([{ ...original, name: '其他窗口' }])
+  await view.makeDefault('乙')
+  await view.click(view.button('保存 SDK'))
+  assert.equal((await disk())[0].name, '其他窗口')
+  assert.equal(view.field('label').value, '我的修改')
+  assert.match(view.field('form-error')?.textContent ?? '', /已变更/)
+})
 
 test('ACC-TARGET-12：设置页删除后手动新增同名同路径 SDK，自动发新 ID，配置与本机目标的原绑定仍失效', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-sdk-identity-'))

@@ -173,8 +173,10 @@ test('正常:复制保留 sdkProfileId 与 sdkValues,写盘形态与原配置同
     const copy = raw.configs.find((item) => item.configId === copied.configId)
     assert.equal(copy.sdkProfileId, 'go-123')
     assert.deepEqual(copy.sdkValues, source.sdkValues, '值表整块原样带过来')
-    assert.equal(digestOfConfig(source), digestOfConfig(copy), '任务内容不变,digest 不变')
-    assert.equal(semanticKeyOfConfig(source), semanticKeyOfConfig(copy), '语义身份不变')
+    assert.deepEqual([source.task.command, source.task.args], ['node', ['server.js']], '复制不改原生投影')
+    const effective = { ...source, task: { ...source.task, command: 'go', args: ['run', 'main.go'] } }
+    assert.equal(digestOfConfig(effective), digestOfConfig(copy), '新任务按当前模板生成')
+    assert.equal(semanticKeyOfConfig(effective), semanticKeyOfConfig(copy), '与实际执行的语义身份一致')
 
     const tasks = await readRawJson(tasksPathOf(workspace))
     for (const task of tasks.tasks) {

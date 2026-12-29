@@ -105,6 +105,7 @@ export function viewOf(config, notice = null) {
     label: config.label,
     command: config.command,
     args: Array.isArray(config.args) ? [...config.args] : [],
+    ...(config.templateOverride && { templateOverride: true }),
     options: {
       cwd: config.options?.cwd ?? null,
       env: { ...(config.options?.env ?? {}) },
@@ -201,7 +202,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
 
   function detailOf(configs, notes) {
     const noticeOf = (config) => {
-      const notice = notes?.find((item) => item.configId === config.configId && item.type === 'command-changed')
+      const notice = notes?.find((item) => item.configId === config.configId && (item.type === 'command-changed' || item.templateOverride))
       return notice ?? null
     }
     return configs.map((config) => {
@@ -744,10 +745,11 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       // 副本排在原配置之后:hidden 不继承,其余字段(分组、lifecycle、targetId)继承。
       // task 副本要整块换成新任务名 —— 展开 ...source 会把它一起带过来,那样副本与原配置指着同一条任务
       const group = groupPlan(loaded.ledger, ensureGroup)
+      const effective = loaded.configs.find(item => item.configId === configId)
       const copy = normalizeConfig({
         ...source,
         ...(source.sdkId ? { targetId: null } : {}),
-        task: { ...(source.task ?? {}), taskLabel: decided.label },
+        task: { ...(source.task ?? {}), taskLabel: decided.label, command: effective.command, args: effective.args },
         group: group.name ?? (typeof groupOverride === 'string' ? groupOverride : source.group),
         configId: id.configId,
         label: decided.label,
@@ -856,7 +858,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
         ...scanned,
         suggestions: annotateSuggestions({
           suggestions: scanned.suggestions,
-          configs: loaded.ledger.configs,
+          configs: loaded.configs,
           tasks: loaded.tasks ?? [],
         }),
       }
@@ -901,7 +903,7 @@ export function createConfigEditor({ workspace, settings, orphanIds, onDeleted, 
       ].filter((label) => typeof label === 'string' && label.trim() !== '')
       const state = {
         configs,
-        semantics: new Set(configs.map((config) => semanticKeyOfConfig(config))),
+        semantics: new Set(loaded.configs.filter(config => !config.unresolvedTemplate).map(semanticKeyOfConfig)),
         labels: new Set(labels.map((label) => normalizeName(label))),
         skipped: 0,
         planned: [],

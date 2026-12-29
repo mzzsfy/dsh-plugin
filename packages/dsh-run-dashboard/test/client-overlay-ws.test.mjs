@@ -147,7 +147,7 @@ test('ACC-WS-23 实测叠加:全局运行记录损坏与文件级损坏同时成
   const text = plugin.document.querySelector('.rd-list')?.textContent ?? ''
   assert.match(text, /运行记录文件损坏/, '错误文案')
   assert.match(text, /\/data\/runs\.json/, '路径')
-  assert.match(text, /打开所在目录/, '打开所在目录入口')
+  assert.doesNotMatch(text, /打开所在目录/, '不将宿主路径当作浏览器网址')
   assert.match(text, /复制路径/, '复制路径入口')
 })
 

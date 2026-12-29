@@ -20,7 +20,7 @@ export function onceTaskLabelOf({ command, args }) {
     : `${text.slice(0, ONCE_TASK_LABEL_LIMIT - 1)}…`
 }
 
-export function createOnceTaskStore({ files, frames, events, onRemove, logger }) {
+export function createOnceTaskStore({ files, frames, events, onRemove, onTruncate, logger }) {
   const tasks = new Map()
   let sequence = 0
 
@@ -35,7 +35,7 @@ export function createOnceTaskStore({ files, frames, events, onRemove, logger })
     const id = randomUUID()
     // 冒号不属于持久配置的合法字符；旧页面的操作不能命中重启后同序号的任务。
     const runId = `ai-once:${id}`
-    const { file, writer, remove: removeFile, openReader, identity } = await files.open(id)
+    const { file, writer, remove: removeFile, openReader, identity } = await files.open(id, (size, handle) => onTruncate?.(runId, size, handle))
     const label = onceTaskLabelOf({ command, args })
     const record = {
       ...createRecord({ workspace, runId, configId: runId }),
@@ -54,7 +54,7 @@ export function createOnceTaskStore({ files, frames, events, onRemove, logger })
       runId,
       start() {
         record.startedAt = new Date().toISOString()
-        tasks.set(runId, { config, record, removeFile })
+        tasks.set(runId, { config, record, removeFile, writer })
         frames.clearPoint(runId, record.runSeq, file)
         frames.cursorOf(runId).setIdentity(identity)
         changed()
@@ -68,20 +68,22 @@ export function createOnceTaskStore({ files, frames, events, onRemove, logger })
         if (!tasks.has(runId)) return
         const written = await writer.write(buffer)
         if (!tasks.has(runId) || writer.stale()) return
-        if (!written.ok || record.logWriteFailed) {
-          const status = writer.state()
-          const changed = record.logWriteFailed !== status.logWriteFailed || record.logWriteFailedReason !== status.logWriteFailedReason
-          const holeStartByte = record.holeStart
+        if (written.recovery) {
+          const { hole, status } = written.recovery
+          frames.advance(runId, hole.holeEndByte)
           Object.assign(record, status)
-          if (written.ok) {
-            const holeEndByte = written.byteStart
-            frames.advance(runId, holeEndByte)
-            frames.recovery(record, { holeStartByte, holeEndByte, droppedBytesNow: holeEndByte - holeStartByte })
-          } else if (changed) frames.state(record)
+          frames.recovery(record, hole)
         }
-        if (written.ok) {
+        if (written.byteEnd > written.byteStart) {
+          if (!written.ok) buffer = buffer.subarray(0, written.byteEnd - written.byteStart)
           frames.output(runId, record.runSeq, { startByte: written.byteStart, endByte: written.byteEnd, buffer, identity })
           events?.emit('output', runId, { byteStart: written.byteStart, buffer, runSeq: record.runSeq, main: true })
+        }
+        if (!written.ok) {
+          const status = writer.state()
+          const changed = !record.logWriteFailed || record.logWriteFailedReason !== status.logWriteFailedReason
+          Object.assign(record, status)
+          if (changed) frames.state(record)
         }
       },
       async finish(result) {
@@ -109,6 +111,7 @@ export function createOnceTaskStore({ files, frames, events, onRemove, logger })
   return {
     prepare,
     byRunId: runId => tasks.get(runId)?.record ?? null,
+    writerOf: runId => tasks.get(runId)?.writer,
     unconfirmed(workspace) {
       const rows = []
       for (const { record } of tasks.values()) {

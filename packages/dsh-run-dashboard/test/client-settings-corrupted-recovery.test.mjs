@@ -13,7 +13,7 @@ const repaired = {
   sdkProfiles: [{ id: 'java', name: 'Java', fields: [] }],
 }
 
-async function mount(t, initialServers = damaged) {
+async function mount(t, initialServers = damaged, canOpen = true) {
   enableAct()
   const dom = installDom()
   const React = loadReact()
@@ -38,7 +38,7 @@ async function mount(t, initialServers = damaged) {
   const Section = createSettingsSection({
     h: React.createElement, hooks: React, toolIcon: () => null,
     request: async (path, options) => (await fetch(`http://host/api/dsh-run-dashboard${path}`, options)).json(),
-    openInHost: path => opened.push(path), copyText: text => copied.push(text),
+    openInHost: canOpen ? path => opened.push(path) : undefined, copyText: text => copied.push(text),
   })
   await React.act(async () => root.render(React.createElement(Section)))
   await settle(React)
@@ -54,6 +54,14 @@ async function mount(t, initialServers = damaged) {
   }
   return { React, document, calls, copied, opened, one, click, retry }
 }
+
+test('闭环 39：宿主没有打开目录的能力时，只提供可用的复制和重载操作', async t => {
+  const { one, click, copied } = await mount(t, damaged, false)
+  assert.equal(one('[data-settings="settings-open-dir"]'), null)
+  await click('[data-settings="settings-copy-path"]')
+  assert.deepEqual(copied, [damaged.path])
+  assert.ok(one('[data-settings="settings-reload"]'))
+})
 
 test('损坏期间只读重试，保留路径入口，不显示过期目录或可操作的旧连接', async t => {
   const { document, copied, opened, one, click, retry } = await mount(t, { ok: true, servers: repaired.servers })

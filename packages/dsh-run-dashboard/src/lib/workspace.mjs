@@ -97,7 +97,10 @@ async function readTasksFile(workspace) {
     return { ok: false, reason: 'storage-path-invalid', detail: String(error?.code ?? error) }
   }
   const parsed = parseTasksText(text)
-  if (parsed.ok === false) return { ok: false, reason: parsed.reason, detail: parsed.message, rawText: text }
+  if (parsed.ok === false) {
+    const detail = parsed.reason === 'syntax-error' ? `tasks.json：${parsed.message.slice(0, 240)}` : parsed.message
+    return { ok: false, reason: parsed.reason, detail, rawText: text }
+  }
   if (!isPlainObject(parsed.value) || (parsed.value.tasks !== undefined && !Array.isArray(parsed.value.tasks))) {
     return { ok: false, reason: 'shape-invalid', detail: '顶层必须是对象,tasks 必须是数组', rawText: text }
   }
@@ -115,7 +118,7 @@ function unclaimedLabelsOf(reconciled) {
 
 // 一条配置此刻能不能运行,以及不能时的原因(r24 L860 的顺序:设置损坏 > 命令为空 > 目标不可用)。
 // 运行态冲突(run-active)由服务层按记录补,存储层不管记录
-function availabilityOf(config, settings, settingsOk, fieldConflict = false) {
+function availabilityOf(config, settings, settingsOk, fieldConflict, run) {
   if (settingsOk === false) return { runnable: false, reason: 'settings-corrupted' }
   if (typeof config?.command !== 'string' || config.command.trim() === '') return { runnable: false, reason: 'command-missing' }
   const resolved = resolveConfigTarget(settings, config)
@@ -123,7 +126,6 @@ function availabilityOf(config, settings, settingsOk, fieldConflict = false) {
   if (!sdkToolsAvailable(settings, config, resolved)) return { runnable: false, reason: 'sdk-unavailable' }
   // r24 L130:用户给 DSH 任务手工加了 DSH 字段(dependsOn),配置不可运行
   if (fieldConflict === true) return { runnable: false, reason: 'task-field-conflict' }
-  const run = resolveProfileRun(config, settings)
   if (!run.ok) return { runnable: false, reason: run.reason }
   return { runnable: true, reason: null }
 }
@@ -192,15 +194,26 @@ export function snapshotOf({ workspace, supplement, tasks, settings, notes }) {
   const ledger = { ...diskLedger, configs: reconciled.configs }
   const settingsOk = settings?.ok !== false
   const fieldConflicts = taskFieldConflictConfigIdsOf(reconciled, tasks.tasks)
+  const commandNotes = new Map(reconciled.notes.filter(note => note.type === 'command-changed').map(note => [note.configId, note]))
   const configs = reconciled.configs.map((config) => {
-    // 可运行判定:设置可读、命令非空、目标能解析(r24 L860 的 reason 取值顺序)
-    const availability = availabilityOf(config, settingsOk ? settings.settings : null, settingsOk, fieldConflicts.has(config.configId))
+    // 只向读取面投影当前执行命令；文件归属、版本与覆盖基准仍按原文比较。
+    const run = settingsOk ? resolveProfileRun(config, settings.settings) : null
+    const availability = availabilityOf(config, settings.settings, settingsOk, fieldConflicts.has(config.configId), run)
+    const effective = run?.ok && config.command?.trim() ? run.config : config
+    const templateOverride = effective.command !== config.command || !isDeepStrictEqual(effective.args, config.args)
+    if (templateOverride) {
+      const note = commandNotes.get(config.configId)
+      if (note) note.templateOverride = true
+      else reconciled.notes.push({ type: 'template-override', configId: config.configId, label: config.label, templateOverride: true })
+    }
     const out = {
       configId: config.configId,
       label: config.label,
       taskLabel: taskLabelOf(config),
-      command: config.command,
-      args: [...(config.args ?? [])],
+      command: effective.command,
+      args: [...(effective.args ?? [])],
+      ...(templateOverride && { templateOverride: true }),
+      ...(config.sdkProfileId && !run?.ok && { unresolvedTemplate: true }),
       options: { cwd: config.options?.cwd ?? null, env: { ...(config.options?.env ?? {}) } },
       targetId: config.sdkId ? settings.settings?.sdks?.find(item => item.sdkId === config.sdkId)?.targetId ?? null : config.targetId ?? null,
       group: config.group ?? null,

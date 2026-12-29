@@ -117,8 +117,8 @@ test('保存:勾选作为运行目标把标志落在连接行上,取消勾选去
     assert.deepEqual(afterSave.targets, [], '不再产生 ssh 目标')
     assert.equal(afterSave.dockerServers[0].asEnvironment, true, '标志落在连接行上')
     assert.equal((await store.listDockerServers()).servers.find(item => item.serverId === saved.serverId)?.asEnvironment, true)
-    // 再保存同连接但未传标志:勾选还原封不动(按传入的规范载荷重写)
-    await store.saveDockerServer({ name: '研发引擎', transport: 'ssh', sshHost: 'dev17', asEnvironment: true })
+    // 再保存同连接但未传标志：保留原选择。
+    await store.saveDockerServer({ name: '研发引擎', transport: 'ssh', sshHost: 'dev17' })
     assert.equal(JSON.parse(await readFile(settingsPathOf(dir), 'utf8')).dockerServers[0].asEnvironment, true)
     // 取消勾选:连接行去掉标志
     await store.saveDockerServer({ name: '研发引擎', transport: 'ssh', sshHost: 'dev17' }, { asEnvironment: false })

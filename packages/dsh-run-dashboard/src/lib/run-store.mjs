@@ -39,6 +39,12 @@ function sameLocalExit(record, disk) {
     disk.startedAt === record.startedAt && !disk.containerLogType && !record.containerLogType
 }
 
+// 全库回灌和按编号恢复使用同一判定：已经可能拉起的记录必须有退出证据才能释放。
+function restoredRecord(record) {
+  if (record.mainLaunchPending || isInterruptible(record.state)) return applyHostInterrupt(record)
+  return isRemovedByHostInterrupt(record.state) ? null : record
+}
+
 // 校正的「变了没有」按落盘字段判:两份记录先各自规整到落盘形态(RECORD_FIELDS 封闭,
 // 内存里的 readyAt 等非落盘字段不参与),再逐字段比对。字段数不同视为不同,缺失按 undefined 处理
 function diskEqual(a, b) {
@@ -226,8 +232,8 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
       if (corrupted) return { ok: true, record: row, needsReload: true }
       const current = records.get(row.runId)
       if (current) return { ok: true, record: current, localExitConfirmed: row.localExitConfirmed === true }
-      if (isRemovedByHostInterrupt(row.state)) return { ok: true, record: null }
-      const record = isInterruptible(row.state) ? applyHostInterrupt(row) : row
+      const record = restoredRecord(row)
+      if (!record) return { ok: true, record: null }
       this.replace(record)
       return { ok: true, record, restored: true }
     },
@@ -430,13 +436,13 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
       const changes = []
       for (const [runId, record] of [...records]) {
         if (owned.has(runId)) continue
-        if (isRemovedByHostInterrupt(record.state)) {
+        const next = restoredRecord(record)
+        if (!next) {
           this.remove(runId, 'host-interrupted')
           changes.push({ runId, action: 'removed', state: record.state })
           continue
         }
-        if (isInterruptible(record.state)) {
-          const next = applyHostInterrupt(record)
+        if (next !== record) {
           records.set(runId, next)
           emitRecord(record, next)
           changes.push({ runId, action: 'to-live', state: record.state })

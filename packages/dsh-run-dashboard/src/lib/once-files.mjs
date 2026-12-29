@@ -94,7 +94,7 @@ export function createOnceFiles({ dataDir, logger = console }) {
     }
   }
 
-  async function create(id) {
+  async function create(id, onTruncate) {
     await init()
     const parent = await (directory ??= makeDirectory())
     await checkDirectory(dir, parent)
@@ -112,7 +112,7 @@ export function createOnceFiles({ dataDir, logger = console }) {
       }
       throw error
     }
-    const writer = createLogWriter({ file })
+    const writer = createLogWriter({ file, onTruncate })
     let removing
 
     // 临时日志不轮转。只读创建时的文件，不接受路径被替换后指向的新内容。
@@ -163,12 +163,12 @@ export function createOnceFiles({ dataDir, logger = console }) {
     }
   }
 
-  async function open(id) {
+  async function open(id, onTruncate) {
     if (closing) throw new Error('临时日志已关闭')
     if (typeof id !== 'string' || !UUID.test(id)) throw new TypeError('临时日志 id 必须是 UUID')
     if (owned.has(id)) throw new Error('重复的临时日志 id')
     owned.set(id, null)
-    const task = create(id)
+    const task = create(id, onTruncate)
     pending.add(task)
     try {
       const log = await task

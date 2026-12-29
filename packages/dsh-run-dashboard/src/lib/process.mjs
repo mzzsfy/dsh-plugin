@@ -7,6 +7,7 @@
 
 import { createLogWriter } from './log-writer.mjs'
 import { forwardOutput, rangeCleared } from './process-output.mjs'
+import { checkExecutable, DEFAULT_STEP_TIMEOUT_MS } from './prepare.mjs'
 import { decodeBytes } from './log-reader.mjs'
 import { windowsScriptOf } from './targets.mjs'
 import { mkdir, rm, writeFile } from 'node:fs/promises'
@@ -36,7 +37,7 @@ export const timingsFor = (targetType) => STOP_TIMINGS[targetType] ?? STOP_TIMIN
  * 进程管理器。持有 runId → 运行实例的映射,负责拉起与停止。
  * 所有对外的动作都返回结构化结果,不抛出。
  */
-export function createProcessManager({ spawnProcess, resolveExecutable, carrierProbe, hasInstance, timings = timingsFor, onOutput, onExit, onAutoForceFailed, onWriterState, onFileReplaced }) {
+export function createProcessManager({ spawnProcess, resolveExecutable, carrierProbe, hasInstance, timings = timingsFor, onOutput, onExit, onAutoForceFailed, onWriterState, onFileReplaced, onFileTruncated }) {
   /** @type {Map<string, object>} */
   const handles = new Map()
 
@@ -90,10 +91,12 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
       // 失败那一路把「这次失败期间丢了多少」也带上,但恢复帧的认法是恢复那一路,
       // 调用方只认 recovered 为真的那一次
       onFailure: (info, state) => onWriterState?.(runId, { failed: true, recovered: false, ...info, ...state }),
+      onDropped: state => onWriterState?.(runId, { cumulative: true, ...state }),
       // 恢复信息原样传上去:空洞三键只在恢复帧上出现,丢掉它们面板就收不到缺口提示
       onRecovery: (hole, state) => onWriterState?.(runId, { failed: false, recovered: true, ...state, ...hole }),
       // 写端先发现文件被换掉:读取侧要按新文件重建,不能继续写进没人读的旧 inode
       onReplace: (info) => onFileReplaced?.(runId, info),
+      onTruncate: (size, handle) => onFileTruncated?.(runId, size, handle),
     })
   }
 
@@ -110,7 +113,10 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
   // 落盘成功之后把同一段原始字节交给帧通道。落盘与分发必须共用同一次写入结果:
   // 各记各的写入位置时,准备阶段的字节进了文件却没进当前代帧(共享窗口的 writtenPos 仍是 0)
   function dispatchWritten(runId, bytes, result, writer) {
-    if (result.ok === false) return
+    if (result.ok === false) {
+      if (!(result.byteEnd > result.byteStart)) return
+      bytes = bytes.subarray(0, result.byteEnd - result.byteStart)
+    }
     // 旧代写端:文件被换掉之后旧句柄写进的是没人读的旧 inode,这段字节不属于当前代,
     // 推进当前窗口会把新代的写入位置顶到前面去
     if (writer?.stale?.() === true) return
@@ -136,16 +142,6 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     await writer.close()
   }
 
-    // 主命令拿不到时必须把准备段那个 writer 一起收掉,否则它的句柄一直开着、写入位置也悬空。
-    // 写入位置已经由主命令接管时什么都不做。
-    function discardPrepareWriter(runId) {
-      const writer = prepareWriters.get(runId)
-      if (writer === undefined) return null
-      prepareWriters.delete(runId)
-      void Promise.resolve(writer.freeze()).then(() => writer.close())
-      return writer
-    }
-
   // 事务失败/取消:把这一段事务留下的 writer 放完、关掉,之后的输出不再进这一代
   async function releaseWriter(runId) {
     const writer = handles.get(runId)?.writer ?? prepareWriters.get(runId) ?? null
@@ -158,7 +154,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
 
   // 拉一个进程。返回 { ok, pid } 或 { ok:false, reason }
   // invocation 由 targets.mjs 组装:{kind, argv, env, cwd},五种目标同一条路径
-  async function start({ runId, logFile, invocation, targetType, stopCarrier, carrierInstance, target, canStart, binding, readyMarker, onMain }) {
+  async function start({ runId, logFile, invocation, targetType, stopCarrier, carrierInstance, target, canStart, binding, readyMarker, onMain, onLookup, beforeSpawn }) {
     if (handles.has(runId)) return { ok: false, reason: 'already-running' }
     const file = logFile
     // 准备阶段已经开过 writer 就接管它,保证整轮输出写进同一个位置
@@ -171,25 +167,22 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     }
 
     // Windows 本地目标:命令行落成临时脚本再交给 cmd,理由见 targets.mjs
-    const resolved = await materializeInvocation(runId, invocation)
-    let child
-    // 直接进程才预检可执行文件:承载类的命令由目标内的外壳解释,
-    // 找不到命令时外壳自己会往 stderr 写一行,那一行照常进日志
-    if (resolved.kind === 'direct' && typeof resolveExecutable === 'function') {
-      try {
-        await resolveExecutable(resolved.argv[0])
-      } catch (error) {
-        await writer.close()
-        discardPrepareWriter(runId)
-        return { ok: false, reason: 'spawn-failed', detail: String(error?.message ?? error) }
-      }
-    }
-    if (canStart && !canStart()) {
+    const abortStart = async (reason, detail) => {
       await writer.close()
       await dropScriptFile(runId)
-      return { ok: false, reason: 'cancelled' }
+      return { ok: false, reason, ...(detail && { detail }) }
     }
+    let child
     try {
+      const resolved = await materializeInvocation(runId, invocation)
+      if (canStart && !canStart()) return abortStart('cancelled')
+      // 承载类命令由目标外壳解释；本机查找必须允许取消，即使宿主不响应信号。
+      if (resolved.kind === 'direct' && resolveExecutable) {
+        const problem = await checkExecutable(resolved, resolveExecutable, onLookup, DEFAULT_STEP_TIMEOUT_MS)
+        if (problem) return abortStart('spawn-failed', problem)
+      }
+      if (beforeSpawn && !await beforeSpawn()) return abortStart('write-failed')
+      if (canStart && !canStart()) return abortStart('cancelled')
       child = resolved.kind === 'ssh' ? spawnProcess(resolved) : spawnProcess({
         argv: resolved.argv,
         cwd: resolved.cwd,
@@ -198,9 +191,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
         env: resolved.env,
       })
     } catch (error) {
-      await writer.close()
-      discardPrepareWriter(runId)
-      return { ok: false, reason: 'spawn-failed', detail: String(error?.message ?? error) }
+      return abortStart('spawn-failed', String(error?.message ?? error))
     }
 
     const handle = {
@@ -481,21 +472,25 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
   }
 
   // 放弃确认:解除对进程的监听,停止收集输出,不改记录
-  function abandon(runId) {
+  async function abandon(runId) {
     const handle = handleOf(runId)
-    if (handle === null) return { ok: true }
+    if (handle === null) {
+      await closePrepareWriter(runId)
+      return { ok: true }
+    }
     clearTimeout(handle.graceTimer)
     handle.observation.abort()
     handle.exited = true
     notifyProbes(handle, { state: 'exited', code: handle.exitCode })
     // 不再收输出:先销毁管道,再把已经进队列的写入放完
     handle.detach?.()
-    void Promise.resolve(handle.writer.freeze()).then(() => handle.writer.close())
     handles.delete(runId)
     void dropScriptFile(runId)
     // 放弃确认也要叫醒等退出的人,否则他们的 Promise 永远挂着
     for (const waiter of [...handle.exitWaiters]) waiter({ ok: true })
     handle.exitWaiters.clear()
+    await handle.writer.freeze()
+    await handle.writer.close()
     return { ok: true }
   }
 
@@ -551,7 +546,6 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     openPrepareWriter,
     appendOutput,
     closePrepareWriter,
-    discardPrepareWriter,
     releaseWriter,
     stopGracefully,
     forceStop,
@@ -566,6 +560,6 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     handleOf,
     isRunning: (runId) => handles.has(runId),
     activeCount: () => handles.size,
-    writerOf: (runId) => handles.get(runId)?.writer ?? null,
+    writerOf: runId => handles.get(runId)?.writer ?? prepareWriters.get(runId) ?? null,
   }
 }

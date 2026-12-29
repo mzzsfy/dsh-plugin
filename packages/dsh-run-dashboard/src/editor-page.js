@@ -417,6 +417,10 @@ export function afterSave(state, payload) {
 
 // 保存失败:字段级错误标红且不锁死编辑器;not-found 给出「另存为新配置」
 export function saveFailureOf(result) {
+  if (result?.inconsistent || result?.keptExternal || result?.restoreFailed) {
+    const reason = result.keptExternal ? '已保留外部修改' : '未能恢复原任务文件'
+    return { kind: 'inconsistent', locked: true, text: `${reason}，任务和配置可能不一致。请先复制草稿内容，再核对两份文件并重新加载。` }
+  }
   if (result?.code === 'config/invalid') {
     return { kind: 'field', parameter: result.parameter ?? null, reason: result.reason ?? null, locked: false }
   }
@@ -428,7 +432,9 @@ export function saveFailureOf(result) {
     return { kind: 'not-found', locked: false, actions: ['save-as'], text: '保存失败：配置已被删除' }
   }
   if (result?.code === 'config/corrupted') {
-    return { kind: 'corrupted', reason: result.reason ?? null, locked: false, text: '保存失败：补充文件里的 taskLabel 与任务文件对不上，请重新加载工作区后重试' }
+    const cause = result.reason === 'taskLabel-mismatch' ? '补充文件里的 taskLabel 与任务文件对不上'
+      : result.reason === 'syntax-error' ? `文件语法错误${result.detail ? `：${result.detail}` : ''}` : '配置或任务文件损坏'
+    return { kind: 'corrupted', reason: result.reason ?? null, locked: false, text: `保存失败：${cause}，请核对文件并重新加载工作区后重试` }
   }
   return { kind: 'internal', locked: false, text: '保存失败' }
 }
