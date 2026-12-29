@@ -141,16 +141,50 @@ const historyView = async (current = { ...run, previous }) => {
     }
     return matchLog(request, 1)
   }, current)
-  assert.ok(v.q('[data-role="previous-run"]'))
+  assert.ok(v.q('.rd-more [data-role="previous-run"]'), '上次运行只在更多菜单内')
   return v
 }
+
+async function moreAction({ q, click }, role) {
+  if (!q('.rd-more').open) await click('.rd-more summary')
+  await click(`.rd-more[open] [data-role="${role}"]`)
+  if (q('.rd-more')?.open) await click('.rd-more summary')
+}
+
+test('上次运行紧跟只看异常，开关前后日志区都不占切换或摘要行', async () => {
+  const v = await historyView({ ...run, previous, state: 'failed-exit', exitCode: 2 })
+  const { q, log } = v
+  const currentLog = log()
+  const entry = () => q('.rd-more [data-role="previous-run"]')
+  const noBar = () => {
+    assert.ok(!q('.rd-float-body :is([data-role="history"], [data-role="history-more"], [data-role="previous-run"]), [data-role="current-run"]'))
+    assert.doesNotMatch(q('.rd-log-pane').textContent, /上次运行|当前运行/)
+  }
+  assert.equal(entry().type, 'checkbox')
+  assert.equal(entry().getAttribute('aria-label'), '上次运行')
+  assert.ok(q('[data-role="only-issues"]').closest('label').nextElementSibling === entry().closest('label'))
+  assert.equal(entry().checked, false)
+  noBar()
+  await moreAction(v, 'previous-run')
+  assert.equal(entry().checked, true)
+  assert.match(log(), /latest/)
+  assert.match(q('.rd-more [data-role="history"]').textContent, /退出码 17/)
+  const actions = q('.rd-more [data-role="history-more"]')
+  assert.match(actions.getAttribute('aria-label') ?? actions.textContent, /上次运行更多操作.*退出码 17/)
+  noBar()
+  await moreAction(v, 'previous-run')
+  assert.equal(entry().checked, false)
+  assert.equal(log(), currentLog)
+  assert.ok(!q('[data-role="history-more"]'))
+  noBar()
+})
 
 test('上次运行的搜索、原文、单独清理都指向独立编号，禁用过程控制且不订阅历史，成功回当前跟随', async () => {
   const v = await historyView()
   const { p, q, click, log, output } = v
   const opened = []
   p.dom.window.open = url => { opened.push(url); return {} }
-  await click('[data-role="previous-run"]')
+  await moreAction(v, 'previous-run')
   assert.match(log(), /latest/)
   assert.match(q('[data-role="history"]').textContent, /17/)
   assert.ok(p.selectedSources().every(source => source.readyState === 2))
@@ -159,7 +193,7 @@ test('上次运行的搜索、原文、单独清理都指向独立编号，禁�
   assert.equal(q('[data-role="resume-log"]').textContent, '返回日志末尾')
   await click('[data-role="resume-log"]')
   assert.match(log(), /latest/)
-  await click('[data-role="history-more"]')
+  await moreAction(v, 'history-more')
   assert.equal(q('[data-menu-item="stop"], [data-menu-item="restart"], [data-menu-item="run"]'), null)
   await click('[data-role="open-log-file"]')
   await click('[data-role="open-log-file"]')
@@ -170,7 +204,7 @@ test('上次运行的搜索、原文、单独清理都指向独立编号，禁�
   assert.match(confirm, /不影响当前/)
   assert.equal(p.calls.some(call => call.method === 'DELETE'), false)
   await click('[data-role="confirm-ok"]')
-  assert.equal(q('[data-role="history"]'), null)
+  assert.ok(!q('[data-role="history"], [data-role="previous-run"]'))
   await output(8, 'back\n')
   assert.equal(log(), 'runningback')
   const calls = p.calls.filter(call => call.path.includes('archive-1') || call.path.startsWith('/search/'))
@@ -182,29 +216,30 @@ test('上次运行的搜索、原文、单独清理都指向独立编号，禁�
 
 test('保留同号状态帧的历史摘要，外部清理时撤销确认并自动回当前', async () => {
   const { p, q, click, log } = await historyView()
-  await click('[data-role="previous-run"]')
+  await moreAction({ q, click }, 'previous-run')
   await p.emitFrame({ kind: 'state', ...run })
   assert.match(log(), /latest/)
-  await click('[data-role="history-more"]')
+  await moreAction({ q, click }, 'history-more')
   await click('[data-menu-item="clear"]')
   await p.emitFrame({ kind: 'end', runId: previous.runId, runSeq: previous.runSeq, reason: 'cleared' })
   assert.equal(q('[data-role="confirm"]'), null)
-  assert.equal(q('[data-role="history"]'), null)
+  assert.ok(!q('[data-role="history"], [data-role="previous-run"]'))
   assert.equal(log(), 'running')
   assert.equal(p.calls.some(call => call.method === 'DELETE'), false)
 })
 
 test('新编号取代选中的运行时回到当前，按需补读上次摘要，不复活老编号', async () => {
   const current = { ...run, previous }
-  const { p, q, click } = await historyView(current)
-  await click('[data-role="previous-run"]')
+  const v = await historyView(current)
+  const { p, q } = v
+  await moreAction(v, 'previous-run')
   Object.assign(current, { runId: 'new', runSeq: 1, previous: { ...previous, runId: 'archive-2' } })
   await p.emitFrame({ kind: 'state', ...run, runId: 'new', runSeq: 1, archiveRunId: 'archive-2' })
   assert.match(p.selectedSources().at(-1).url, /runId=new/)
-  assert.equal(q('[data-role="current-run"]')?.getAttribute('aria-pressed'), 'true')
-  await click('[data-role="previous-run"]')
+  assert.equal(q('[data-role="previous-run"]')?.checked, false)
+  await moreAction(v, 'previous-run')
   assert.equal(p.calls.some(call => call.path === '/runs/archive-2/log'), true)
-  await click('[data-role="current-run"]')
+  await moreAction(v, 'previous-run')
   assert.match(p.selectedSources().at(-1).url, /runId=new/)
 })
 
@@ -226,7 +261,7 @@ test('新实例受理仍在准备：清空点淘汰前次历史后，按新代�
   Object.assign(current, { state: 'running', runSeq: 3, previous: { ...previous, runId: 'archive-2' } })
   await p.emitFrame({ kind: 'state', ...run, runId: 'new', runSeq: 3, archiveRunId: 'archive-2' })
   assert.ok(q('[data-role="previous-run"]'))
-  await click('[data-role="previous-run"]')
+  await moreAction({ q, click }, 'previous-run')
   assert.equal(p.calls.at(-1).path, '/runs/archive-2/log')
 })
 

@@ -9412,14 +9412,15 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   function createListView({ React }) {
     const h = React.createElement;
     const { useEffect, useRef } = React;
-    function ShowHiddenToggle({ checked, onChange, label = listText.showHidden, role = "show-hidden" }) {
+    function MenuToggle({ checked, onChange, label, role, disabled = false, title }) {
       return h(
         "label",
-        { className: "rd-switch rd-listbar__switch" },
+        { className: "rd-switch rd-listbar__switch", title },
         h("input", {
           type: "checkbox",
           "data-role": role,
           "aria-label": label,
+          disabled,
           checked: checked === true,
           onChange: (event) => onChange(event.target.checked === true)
         }),
@@ -9861,7 +9862,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         )
       );
     }
-    return { ShowHiddenToggle, Row, OtherTasks, Menu, Confirm };
+    return { MenuToggle, Row, OtherTasks, Menu, Confirm };
   }
 
   // src/client-list/detail.js
@@ -11051,11 +11052,16 @@ ${SCAN_KIND_TONE_RULES}
 .rd-more > summary { list-style: none; cursor: pointer; }
 .rd-more > summary::-webkit-details-marker { display: none; }
 .rd-more > summary svg { stroke-width: 2.5; }
-.rd-more[open] > summary { color: var(--rd-accent); background: var(--rd-bg-hover); }
-.rd-more > .rd-listbar { position: absolute; inset: calc(100% + 3px) 0 auto auto; z-index: 50; width: max-content; padding: 10px 12px; background: var(--rd-bg-panel); border: 1px solid var(--rd-line); border-radius: var(--dsw-radius-md); flex-direction: column; align-items: stretch; gap: 4px; }
+.rd-more[open] > summary, .rd-more:has([data-role="previous-run"]:checked) > summary { color: var(--rd-accent); background: var(--rd-bg-hover); }
+.rd-more > .rd-listbar { position: absolute; inset: calc(100% + 3px) 0 auto auto; z-index: 50; width: max-content; padding: 10px 12px; background: var(--rd-bg-panel); border: 1px solid var(--rd-line); border-radius: var(--dsw-radius-md); flex-direction: column; align-items: stretch; gap: 4px; overflow-y: auto; overscroll-behavior: contain; }
 /* 命中整行输入框，避免按下标签时焦点先落到面板而收起菜单。 */
 .rd-more .rd-listbar__switch { position: relative; min-height: 26px; }
 .rd-more .rd-listbar__switch > input { inset: 0; z-index: 1; width: 100%; height: 100%; margin: 0; cursor: pointer; }
+.rd-more .rd-listbar__switch:has(input[type="checkbox"]:disabled) { opacity: 0.5; }
+.rd-more .rd-listbar__switch > input[type="checkbox"]:disabled { cursor: not-allowed; }
+.rd-more .rd-history { justify-content: space-between; padding: 4px; }
+.rd-more .rd-history__summary { font-size: 12px; line-height: 18px; color: var(--rd-text-2); }
+.rd-more .rd-history__summary time { display: block; }
 .rd-more__log-actions { display: flex; flex-direction: column; gap: 2px; padding-top: 4px; border-top: 1px solid var(--rd-line-soft); }
 .rd-float-close {
   border: none;
@@ -12272,10 +12278,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 .rd-log-text--error { color: var(--dsw-alias-state-error-primary); }
 /* 日志视图:「查找条 + 控制台」同处一个框内,对齐 IDEA 控制台内嵌查找条 */
 .rd-logview { position: relative; display: flex; flex-direction: column; gap: 0; min-height: 0; flex: 1 1 auto; }
-.rd-history { display: flex; gap: 4px; align-items: center; padding: 2px 6px; border-bottom: 1px solid var(--rd-line-soft); }
-.rd-history .rd-button { flex: none; }
-.rd-history [aria-pressed=true] { color: var(--rd-accent); background: var(--rd-bg-selected); border-color: currentColor; }
-.rd-history__summary { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; flex: 1; min-width: 0; }
 .rd-logbox { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); overflow: hidden; }
 .rd-log-pane {
   display: flex;
@@ -14031,7 +14033,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (workspace === null) return { target: null, hint: { workspaceId: null } };
         return { target: { ...workspace, workspaceId: workspace.id }, hint: { workspaceId: workspace.id, title: workspace.title } };
       }
-      const { ShowHiddenToggle, OtherTasks, Row, Menu, Confirm } = createListView({ React });
+      const { MenuToggle, OtherTasks, Row, Menu, Confirm } = createListView({ React });
       const Panel = ({ barProps, dragTitle, closePanel, width, height }) => {
         const [version, bump] = useReducer((value) => value + 1, 0);
         const [logActions, setLogActions] = useState(null);
@@ -15805,6 +15807,7 @@ ${state.loaded.path ?? ""}`;
           if (!archived || !logWorkspaceId || busy) return;
           event.preventDefault();
           const rect = event.currentTarget.getBoundingClientRect();
+          if (moreRef.current) moreRef.current.open = false;
           pageSession.menu = {
             x: event.clientX || rect.left,
             y: event.clientY || rect.bottom,
@@ -15817,49 +15820,11 @@ ${state.loaded.path ?? ""}`;
           };
           bump();
         };
-        const historyBar = () => {
-          const switchTo = (id) => {
-            pageSession.archiveId = id;
-            pageSession.menu = null;
-            keepLogOpen(pageSession, null);
-            bump();
-          };
-          const summary = [
-            badgeTextOfRun(previous.state),
-            previous.exitCode != null && `退出码 ${previous.exitCode}`,
-            previous.startedAt && new Date(previous.startedAt).toLocaleString()
-          ].filter(Boolean).join(" · ");
-          return h(
-            "div",
-            { className: "rd-history", "data-role": "history", role: "group", "aria-label": "切换日志" },
-            h("button", {
-              className: "rd-button",
-              type: "button",
-              "data-role": "current-run",
-              "aria-pressed": !archived,
-              onClick: () => switchTo(null)
-            }, "当前运行"),
-            h("button", {
-              className: "rd-button",
-              type: "button",
-              "data-role": "previous-run",
-              "aria-pressed": archived,
-              disabled: !workspaceOf(previous),
-              title: workspaceOf(previous) ? summary : "所属工作区未注册，无法查看上次运行",
-              onClick: () => switchTo(previous.runId)
-            }, "上次运行"),
-            archived ? h("span", { className: "rd-muted rd-history__summary", title: `${summary} · ${previous.runId}` }, summary) : null,
-            archived ? h("button", {
-              className: "rd-icon",
-              type: "button",
-              "data-role": "history-more",
-              "aria-label": "上次运行更多操作",
-              "aria-haspopup": "menu",
-              title: "原始日志与清理",
-              disabled: busy || !logWorkspaceId,
-              onClick: openArchiveMenu
-            }, "⋯") : null
-          );
+        const switchHistory = (value) => {
+          pageSession.archiveId = value ? previous.runId : null;
+          pageSession.menu = null;
+          keepLogOpen(pageSession, null);
+          bump();
         };
         const rowNodeOf = (row) => h(Row, {
           key: row.key ?? `row-${row.record?.runId ?? row.config?.configId}`,
@@ -16347,7 +16312,8 @@ ${state.loaded.path ?? ""}`;
         const orphanCleanupEnabled = orphanCleanup.clearableRunIds.length > 0 && busy === false;
         const orphanCleanupTitle = busy === true ? listText.clearDeletedBusy : orphanCleanup.clearableRunIds.length === 0 ? listText.clearDeletedUnavailable : listText.clearDeletedTitle(orphanCleanup.clearableRunIds.length);
         const showIssuesToggle = !storeCorrupted && (issueRows.length > 0 || onlyIssues);
-        const moreVisible = showHiddenToggle || showIssuesToggle || logMenuVisible || showOrphanCleanup;
+        const moreVisible = showHiddenToggle || showIssuesToggle || previous !== null || logMenuVisible || showOrphanCleanup;
+        const historyUnavailable = previous && !archived && !workspaceOf(previous);
         const resetLogOpenCountdown = () => {
           const next = openLogResetCountdown(pageSession);
           if (next === pageSession.logOpen) return;
@@ -16425,18 +16391,20 @@ ${state.loaded.path ?? ""}`;
             moreVisible ? h(
               "details",
               { className: "rd-more", ref: moreRef },
-              h("summary", { className: "rd-float-reload", title: "更多", "aria-label": "更多" }, toolIcon("more")),
+              h("summary", { className: "rd-float-reload", title: archived ? "更多 · 正在查看上次运行" : "更多", "aria-label": "更多" }, toolIcon("more")),
               h(
                 "div",
-                { className: "rd-listbar" },
-                showHiddenToggle ? h(ShowHiddenToggle, {
+                { className: "rd-listbar", style: { maxHeight: height - PANEL_BAR_HEIGHT - 2 * PANEL_BORDER } },
+                showHiddenToggle ? h(MenuToggle, {
+                  label: listText.showHidden,
+                  role: "show-hidden",
                   checked: pageSession.list.showHidden === true,
                   onChange: (value) => {
                     pageSession.list = { ...pageSession.list, showHidden: value };
                     bump();
                   }
                 }) : null,
-                showIssuesToggle ? h(ShowHiddenToggle, {
+                showIssuesToggle ? h(MenuToggle, {
                   label: `只看异常（${issueRows.length}）`,
                   role: "only-issues",
                   checked: onlyIssues,
@@ -16446,6 +16414,35 @@ ${state.loaded.path ?? ""}`;
                     bump();
                   }
                 }) : null,
+                previous ? h(MenuToggle, {
+                  label: "上次运行",
+                  role: "previous-run",
+                  checked: archived,
+                  onChange: switchHistory,
+                  disabled: historyUnavailable,
+                  title: historyUnavailable ? "所属工作区未注册，无法查看上次运行" : void 0
+                }) : null,
+                archived ? h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "rd-menu__item rd-history",
+                    "data-role": "history-more",
+                    "aria-haspopup": "menu",
+                    title: "原始日志与清理",
+                    disabled: busy || !logWorkspaceId,
+                    onClick: openArchiveMenu
+                  },
+                  h("span", { className: "rd-accessible-label" }, "上次运行更多操作："),
+                  h(
+                    "span",
+                    { className: "rd-history__summary", "data-role": "history" },
+                    badgeTextOfRun(previous.state),
+                    previous.exitCode != null ? ` · 退出码 ${previous.exitCode}` : null,
+                    previous.startedAt ? h("time", null, new Date(previous.startedAt).toLocaleString()) : null
+                  ),
+                  toolIcon("more")
+                ) : null,
                 showOrphanCleanup ? h("button", {
                   type: "button",
                   className: "rd-menu__item",
@@ -16674,7 +16671,6 @@ ${state.loaded.path ?? ""}`;
             h(
               "div",
               { className: "rd-log-pane", style: { flexGrow: `${100 - split}` } },
-              previous ? historyBar() : null,
               pageSession.openLogRunId === null ? h(
                 "div",
                 { className: "rd-empty rd-log-guide" },

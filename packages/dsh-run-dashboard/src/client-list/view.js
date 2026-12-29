@@ -14,16 +14,17 @@ export function createListView({ React }) {
   const h = React.createElement
   const { useEffect, useRef } = React
 
-  // 更多菜单内的列表筛选开关。
+  // 更多菜单内的视图开关。
   // 开关的类名按插件 client 规约:<前缀>-switch > input + <前缀>-switch__track > <前缀>-switch__thumb
-  function ShowHiddenToggle({ checked, onChange, label = listText.showHidden, role = 'show-hidden' }) {
+  function MenuToggle({ checked, onChange, label, role, disabled = false, title }) {
     return h(
       'label',
-      { className: 'rd-switch rd-listbar__switch' },
+      { className: 'rd-switch rd-listbar__switch', title },
       h('input', {
         type: 'checkbox',
         'data-role': role,
         'aria-label': label,
+        disabled,
         checked: checked === true,
         onChange: (event) => onChange(event.target.checked === true),
       }),
@@ -475,5 +476,5 @@ export function createListView({ React }) {
     )
   }
 
-  return { ShowHiddenToggle, Row, OtherTasks, Menu, Confirm }
+  return { MenuToggle, Row, OtherTasks, Menu, Confirm }
 }
