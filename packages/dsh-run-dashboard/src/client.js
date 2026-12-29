@@ -3683,6 +3683,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         selectedWorkspacePath: null,
         selectedConfigId: null,
         selectedDisplay: null,
+        displayRows: new Map(),
+        displayReads: new Map(),
         openLogRunId: null,
         archiveId: null,
         // 行操作被拒的原因:只给当前选中对象那一条,保留到下一次重新读取(r24 L522)
@@ -3859,20 +3861,23 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           frames.length = keep
         }
         reconcile(pageSession.replayResidue)
-        for (const [frames, read] of pendingRunReads) if (read.snapshot) reconcile(frames)
+        for (const [frames, snapshot] of pendingRunReads) if (snapshot) reconcile(frames)
       }
       function checkedRuns(body, hint, frames, sequence) {
         if (sequence < runReads.current.applied) return null
         runReads.current.applied = sequence
-        // 较新的整份快照会重放自己的在途帧；旧重放只需保留此后新到的增量。
-        if (pageSession.replayPending && sequence > runReads.current.replay) pageSession.replayResidue.length = 0
         const read = readRunsResponse(body, hint)
-        if (!queuedCounts.current || !read.ok) return read
-        // 在途读与更新的计数冲突时，只拒收运行列表。配置、一次性任务和日志恢复仍正常结算。
-        const latest = badgeRuns.current
-        const runs = frames.reduce(applyRunFrame, read.runs)
-        if (latest && countsMatch({ runsLoaded: true, runs }, countSnapshot({ ok: true, runs: latest }))) return read
-        return { ok: false, corrupted: latest === null, superseded: true }
+        if (!read.ok) return read
+        if (queuedCounts.current) {
+          const latest = badgeRuns.current
+          const runs = frames.reduce(applyRunFrame, read.runs)
+          if (!latest || !countsMatch({ runsLoaded: true, runs }, countSnapshot({ ok: true, runs: latest }))) {
+            return { ok: false, corrupted: latest === null, superseded: true }
+          }
+        }
+        // 只有真正接管列表的快照才会重放自己的在途帧；失败不能吞掉旧重放积压的增量。
+        if (pageSession.replayPending && sequence > runReads.current.replay) pageSession.replayResidue.length = 0
+        return read
       }
       function finishRunRead(frames) {
         pendingRunReads.delete(frames)
@@ -3893,17 +3898,17 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         else if (result?.corrupted) badgeRuns.current = null
       }
       const panelRead = (path, workspaceId, request) => readPanelSnapshot(fetchJson, path, workspaceId, request)
-      function beginRunRead({ snapshot = true, displayIds } = {}) {
+      function beginRunRead({ snapshot = true } = {}) {
         const frames = []
         if (snapshot) badgeRead.current = frames
-        pendingRunReads.set(frames, { snapshot, displayIds })
+        pendingRunReads.set(frames, snapshot)
         return frames
       }
       function noteRunFrame(frame) {
         if (badgeRuns.current) badgeRuns.current = applyRunFrame(badgeRuns.current, frame)
         for (const frames of pendingRunReads.keys()) frames.push(frame)
       }
-      const { onceReads } = pageSession
+      const { onceReads, displayReads, displayRows } = pageSession
       const onceRefresh = useMemo(() => ({ pending: null, timer: null, earliest: 0, missing: new Set(), reconcile: false }), [])
       function cancelOnceRefresh() {
         onceRefresh.pending?.abort()
@@ -3918,6 +3923,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         onceRefresh.active = true
         return () => {
           onceRefresh.active = false
+          // 收起只作废请求，不把尚未查明的行判为已删除。
+          for (const id of displayReads.keys()) displayReads.set(id, null)
           cancelOnceRefresh()
         }
       }, [])
@@ -4009,6 +4016,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         bump()
       }, [])
       const reload = useCallback(async (boundWorkspace = null, { clearFeedback = true, probe = false, rejectToken = pageSession.rejectToken } = {}) => {
+        if (!onceRefresh.active) return
         beforeTerminal.clear()
         pageSession.rowDrag?.cancel()
         pageSession.menu = null
@@ -4019,10 +4027,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         // 会话号与读取序号一起捕获:序号会被新一轮 apply 复位,单看序号挡不住跨会话碰撞
         const generation = pageGeneration
         const token = ++pageSession.readToken
-        const displayIds = new Set()
-        const readFrames = beginRunRead({ displayIds })
+        const priorRuns = pageSession.state.runsLoaded ? pageSession.state.runs : badgeRuns.current ?? []
+        const readFrames = beginRunRead()
         let onceRead
-        const current = () => generation === pageGeneration && token === pageSession.readToken
+        const current = () => onceRefresh.active && generation === pageGeneration && token === pageSession.readToken
         setBusy(true)
         try {
           const probeTarget = readTargetWorkspace()
@@ -4057,8 +4065,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const scanSequence = ++scanReads.current.issued
           const scanBody = await panelRead(probe === true ? '/scan?probe=1' : '/scan', readId)
           if (current() === false || channelUnavailable(scanBody)) return
-          // 扫描期间的帧可能比重连快照还早。只记需要补标题的编号，不重放到随后发出的运行快照上。
-          for (const frame of readFrames) displayIds.add(frame.runId)
+          // 扫描期间的帧可能比重连快照还早，不重放到随后发出的运行快照上。
           readFrames.length = 0
           const sequence = ++runReads.current.issued
           const [runsBody, settingsBody] = await Promise.all([
@@ -4074,16 +4081,18 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const runs = checkedRuns(runsBody, { workspaceId: readId, title: target?.title ?? null }, readFrames, sequence)
           const keepScan = scanSequence < scanReads.current.applied && sameLoaded(target)
           if (!keepScan) scanReads.current.applied = scanSequence
+          const scan = keepScan ? null : readScanResponse(scanBody, { workspaceId: readId, title: target?.title ?? null })
+          const beforeMerge = pageSession.state.runs
           const next = keepScan ? applyRunsResult(pageSession.state, runs) : applyReadResult(pageSession.state, {
             target,
-            scan: { ...readScanResponse(scanBody, { workspaceId: readId, title: target?.title ?? null }), ...(readSettings ? { settingsCorrupted, settingsPath } : {}) },
+            scan: { ...scan, ...(readSettings ? { settingsCorrupted, settingsPath } : {}) },
             runs,
           })
           if (pageSession.state.loaded?.id !== next.loaded?.id || pageSession.state.loaded?.path !== next.loaded?.path) cancelOnceRefresh()
           if (onceRead.reconcile && next.loaded?.id === readId) onceRefresh.reconcile = true
           mergeOnce(onceRead, next, runsBody, scanBody)
           if (runs) pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) }
-          if (!keepScan) settleDisplay(displayIds, readFrames)
+          settleDisplay(scan, priorRuns, beforeMerge)
           confirmBadge(readFrames, runs)
           if (isOnceRunId(pageSession.selectedRunId) || (pageSession.state.loadState === 'ok' && !pageSession.state.targetUnreachable)) correctSelection()
           // 重新读取只丢弃已经不成立的结束提示,不补发(需求第 2 节)
@@ -4106,31 +4115,46 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }
       }, [])
       // 完整扫描是配置列表的基准。增量中新见的记录先补取显示摘要；失败和在途都不是删除证据。
-      const displayReads = useMemo(() => new Map(), [])
-      function settleDisplay(ids, frames) {
-        const state = pageSession.state
-        if (state.loadFailure !== null || state.targetUnreachable || state.staleError) return
-        pageSession.displayRows = new Map()
-        displayReads.clear()
-        for (const frame of frames) ids.add(frame.runId)
-        readMissingDisplay(state.runs, ids)
+      function settleDisplay(scan, priorRuns, beforeMerge) {
+        const { loaded, runs, configs } = pageSession.state
+        if (!loaded) return
+        // /scan 在读配置之后才探测运行。只有发起扫描前已有的编号可据此确认删除。
+        const full = scan?.ok && scan.workspace
+        const known = new Set((full ? priorRuns : beforeMerge).map(run => run.runId))
+        const listed = new Set(configs.map(config => config.configId))
+        const ids = new Set()
+        for (const run of runs) {
+          if (run.workspace === loaded.path && !known.has(run.runId) && !run.configLabel && !listed.has(run.configId)) ids.add(run.runId)
+        }
+        if (full) {
+          for (const id of displayRows.keys()) if (!ids.has(id)) displayRows.delete(id)
+          for (const id of displayReads.keys()) if (!ids.has(id)) displayReads.delete(id)
+        }
+        readMissingDisplay(runs, ids)
       }
       function readMissingDisplay(records, ids) {
         const { loaded, configs } = pageSession.state
-        if (!loaded || !ids.size) return
+        if (!loaded) return
+        // 重连或计数校准也会收到删除时冻结的名称；它比已有摘要和在途请求更新。
+        for (const { runId, configLabel } of records) {
+          if (configLabel) {
+            displayRows.delete(runId)
+            displayReads.delete(runId)
+          }
+        }
+        if (!ids.size) return
         const known = new Set(configs.map(config => config.configId))
-        const cache = pageSession.displayRows ??= new Map()
-        for (const { workspace, runId, configId } of records) {
-          if (!ids.has(runId) || workspace !== loaded.path || !configId || known.has(configId)
-            || isOnceRunId(runId) || cache.has(runId) || displayReads.get(runId)) continue
+        for (const { workspace, runId, configId, configLabel } of records) {
+          if (!ids.has(runId) || workspace !== loaded.path || !configId || configLabel || known.has(configId)
+            || isOnceRunId(runId) || displayRows.has(runId) || displayReads.get(runId)) continue
           const request = Symbol()
           displayReads.set(runId, request)
           void fetchJson(`/runs/${encodeURIComponent(runId)}/display`, {}, loaded.id).catch(() => null).then(result => {
             if (displayReads.get(runId) !== request) return
             displayReads.delete(runId)
-            if (!onceRefresh.active || cache !== pageSession.displayRows || !sameLoaded(loaded)
+            if (!onceRefresh.active || !sameLoaded(loaded)
               || !pageSession.state.runs.some(run => run.runId === runId && run.configId === configId && run.workspace === workspace)) return
-            if (result?.ok && (result.config === null || result.config?.configId === configId)) cache.set(runId, result.config)
+            if (result?.ok && (result.config === null || result.config?.configId === configId)) displayRows.set(runId, result.config)
             else displayReads.set(runId, null)
             bump()
           })
@@ -4171,7 +4195,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         onCounts.current = async snapshot => {
           badgeRead.current = null
           badgeRuns.current = snapshot.ok ? snapshot.runs : null
-          queuedCounts.current = !!replayRequest.current || [...pendingRunReads.values()].some(read => read.snapshot)
+          queuedCounts.current = !!replayRequest.current || [...pendingRunReads.values()].some(Boolean)
           if (snapshot.ok && queuedCounts.current) reconcileBufferedFrames(snapshot)
           if (queuedCounts.current || pageSession.state.staleError === 'subprocess-unavailable') return
           const state = pageSession.state
@@ -4207,7 +4231,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             const before = pageSession.state.runs
             const next = applyRunFrame(before, frame)
             pageSession.state = { ...pageSession.state, runs: next }
-            if (frame.kind === 'state') readMissingDisplay(next, new Set([frame.runId]))
+            if (frame.kind === 'state' && (displayReads.has(frame.runId) || !before.some(run => run.runId === frame.runId))) {
+              readMissingDisplay(next, new Set([frame.runId]))
+            }
             noteEndNotice(frame, before, next)
             if (next !== before) correctSelection()
             bump()
@@ -4258,7 +4284,19 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         // 在线校准不关闭选中流，也不阻塞增量；断线重放才需要拦住日志与列表帧。
         const readFrames = calibrating ? beginRunRead() : null
         if (!calibrating) {
-          pageSession.replayResidue = []
+          // 同号可能先升代再清理。旧连接只结算明确的删除，不把旧状态带进下一次重放。
+          const frames = pageSession.replayResidue
+          if (frames.length) {
+            const runs = pageSession.state.runs
+            const seq = new Map(runs.map(run => [run.runId, run.runSeq]))
+            const cleared = new Set()
+            for (const frame of frames) {
+              if (frame.kind === 'state' && frame.runSeq > seq.get(frame.runId)) seq.set(frame.runId, frame.runSeq)
+              if (frame.reason === 'cleared' && frame.runSeq === seq.get(frame.runId)) cleared.add(frame.runId)
+            }
+            if (cleared.size) pageSession.state = { ...pageSession.state, runs: runs.filter(run => !cleared.has(run.runId)) }
+            pageSession.replayResidue = frames.filter(frame => frame.kind === 'end' && frame.reason === 'cleared')
+          }
           pageSession.replayPending = true
         }
         const onceRead = loaded && onceReads.begin(loaded.id)
@@ -4306,9 +4344,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           pageSession.state = { ...pageSession.state, runs: applyRunFrame(pageSession.state.runs, frame) }
         }
         const missing = new Set(pageSession.state.runs.filter(run => !older.has(run.runId) || displayReads.has(run.runId)).map(run => run.runId))
-        for (const { displayIds } of pendingRunReads.values()) {
-          if (displayIds) for (const id of missing) displayIds.add(id)
-        }
         readMissingDisplay(pageSession.state.runs, missing)
         confirmBadge(request, read)
         if (read?.ok || residue.length) correctSelection()
@@ -5031,17 +5066,18 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       // 记录操作后的全局快照也要合入在途帧。无工作区时不读取配置。
       const rowRead = useRef(0)
       const settleRows = async (before, { reread = false, rejectToken = pageSession.rejectToken } = {}) => {
+        if (!onceRefresh.active) return
         const generation = pageGeneration
         const readToken = pageSession.readToken
         const token = ++rowRead.current
         const scanSequence = ++scanReads.current.issued
         const onceRead = before && onceReads.begin(before.id)
-        const displayIds = new Set()
-        const readFrames = beginRunRead({ displayIds })
+        const priorRuns = pageSession.state.runs
+        const readFrames = beginRunRead()
         const sequence = ++runReads.current.issued
         const [runsBody, scanBody] = await fetchBoth(before)
         finishRunRead(readFrames)
-        if (generation !== pageGeneration || !sameLoaded(before) || readToken !== pageSession.readToken || token !== rowRead.current) {
+        if (!onceRefresh.active || generation !== pageGeneration || !sameLoaded(before) || readToken !== pageSession.readToken || token !== rowRead.current) {
           return onceReads.cancel(onceRead)
         }
         const hint = { workspaceId: before?.id, title: before?.title }
@@ -5064,7 +5100,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }
         if (onceRead) mergeOnce(onceRead, next, runsBody, scanBody)
         else pageSession.state = next
-        if (applyScan) settleDisplay(displayIds, readFrames)
+        settleDisplay(applyScan ? scan : null, priorRuns, current.runs)
         confirmBadge(readFrames, runs)
         if (reread === true) {
           pageSession.notices = pageSession.notices.filter(item => item.kind === 'reject' && item.rejectId !== rejectToken)
@@ -6290,8 +6326,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const logMenuItems = currentLogActions === null ? [] : logMenuOf(currentLogActions)
       const logMenuVisible = logMenuItems.some((item) => item.enabled === true)
       // 配置读取可信时才判定孤儿;损坏/迁移/不可访问下配置列表不可信,不能据此删除记录
+      const confirmedOrphans = plan.orphans.filter(({ record }) => !displayReads.has(record.runId))
       const orphanCleanup = anomaly === ANOMALY.NONE || anomaly === ANOMALY.NOT_WRITABLE
-        ? orphanCleanupOf(plan.orphans)
+        ? orphanCleanupOf(confirmedOrphans)
         : { clearableRunIds: [], blocked: 0, total: 0 }
       const showOrphanCleanup = orphanCleanup.total > 0 && !onlyIssues && !state.runsFailed
       const orphanCleanupEnabled = orphanCleanup.clearableRunIds.length > 0 && busy === false
@@ -6405,7 +6442,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 onClick: () => {
                   if (moreRef.current !== null) moreRef.current.open = false
                   if (orphanCleanupEnabled === false) return
-                  const archives = clearableArchives(plan.orphans)
+                  const archives = clearableArchives(confirmedOrphans)
                   pageSession.confirm = {
                     kind: 'clearDeleted',
                     workspace: state.loaded,

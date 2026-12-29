@@ -15,7 +15,7 @@
 
 import { open } from 'node:fs/promises'
 import { isUtf8 } from 'node:buffer'
-import { expectedLengthOf } from './log-reader.mjs'
+import { expectedLengthOf, readExact } from './log-reader.mjs'
 
 // 默认容量:单实例日志内存上限的缺省值(16 MiB)
 export const WINDOW_BYTES = 16 * 1024 * 1024
@@ -76,17 +76,24 @@ export function splitFrameRanges(startByte, endByte, buffer, { limitBytes = FRAM
 
 // 从文件里读回 [from, to) 这一段;超出文件长度的部分截掉。
 // 给了 handle 就用它读并且不关:调用方保证读的是同一个文件
-async function readSlice(file, from, to, given, identity = null) {
+async function readSlice(file, from, to, given, identity = null, sampledSize) {
   const handle = given ?? (await open(file, 'r'))
   try {
-    const stat = await handle.stat({ bigint: true })
+    // 回灌时调用方已在同一读句柄上核准长度，不能在写队列外另采一个起点。
+    const stat = sampledSize === undefined || identity !== null ? await handle.stat({ bigint: true }) : null
     if (identity !== null && `${stat.dev}:${stat.ino}` !== identity) return null
-    const start = Math.max(0, Math.min(from, Number(stat.size)))
-    const end = Math.max(start, Math.min(to, Number(stat.size)))
+    const size = sampledSize ?? Number(stat.size)
+    const start = Math.max(0, Math.min(from, size))
+    const end = Math.max(start, Math.min(to, size))
     if (end <= start) return { buffer: Buffer.alloc(0), start, end }
-    const buffer = Buffer.alloc(end - start)
-    const { bytesRead } = await handle.read(buffer, 0, end - start, start)
-    return { buffer: buffer.subarray(0, bytesRead), start, end: start + bytesRead }
+    const { ok, buffer } = await readExact(handle, start, end)
+    // 只有句柄长度能证明截短，短读或读取中断不能用来降低封存位置。
+    if (!ok) {
+      const size = Number((await handle.stat()).size)
+      if (size > start + buffer.length) throw new Error('日志窗口读取不完整')
+      return { buffer: buffer.subarray(0, Math.max(0, size - start)), start: Math.min(start, size), end: size }
+    }
+    return { buffer, start, end }
   } finally {
     if (given === undefined) await handle.close()
   }
@@ -126,8 +133,8 @@ export function createFrameWindow({ file = '', runSeq = 1, capacity = WINDOW_BYT
   let capacityBytes = capacity
   let currentFile = file
   let fileIdentity = identity
-  // 写入位置的来源:fresh 表示这一代刚过清空点(此刻文件长度为 0),watermark 表示按当时的写入位置起算
-  const originFresh = origin === 'fresh'
+  // 清空点和已确认的截短都可以给出有效的零位置，只有未回灌的窗口没有边界。
+  let positionKnown = origin === 'fresh' || writtenPos > 0
   // 翻页从最老一行的行首开始；帧只重放实际保留的字节，切口可以在该行内部。
   let startByte = 0
   let endByte = 0
@@ -166,6 +173,7 @@ export function createFrameWindow({ file = '', runSeq = 1, capacity = WINDOW_BYT
 
   function clearTo(position) {
     resetVersion++
+    positionKnown = true
     startByte = Math.max(0, position)
     endByte = startByte
     replayStart = startByte
@@ -178,11 +186,10 @@ export function createFrameWindow({ file = '', runSeq = 1, capacity = WINDOW_BYT
 
   return {
     runSeq: () => seq,
+    hasPosition: () => positionKnown,
     capacity: () => capacityBytes,
     file: () => currentFile,
     identity: () => fileIdentity,
-    // 这一代的写入位置是从清空点(0)起算的
-    originFresh,
 
     // 窗口覆盖的字节区间;空窗口时 startByte 等于 endByte(仍是当前位置,不是 0)
     range: () => ({ startByte, endByte }),
@@ -231,6 +238,7 @@ export function createFrameWindow({ file = '', runSeq = 1, capacity = WINDOW_BYT
     },
 
     setWritten(next) {
+      positionKnown = true
       written = Math.max(0, next)
     },
 
@@ -253,7 +261,7 @@ export function createFrameWindow({ file = '', runSeq = 1, capacity = WINDOW_BYT
         return { startByte, endByte, line: lineNo }
       }
       const lower = Math.max(0, upper - capacityBytes)
-      const buffer = await readSlice(currentFile, Math.max(0, lower - MAX_CODE_POINT_BYTES + 1), upper, given)
+      const buffer = await readSlice(currentFile, Math.max(0, lower - MAX_CODE_POINT_BYTES + 1), upper, given, null, fileSize)
       const keep = alignedStart(buffer.buffer, Math.min(buffer.buffer.length, lower - buffer.start))
       const cut = buffer.start + keep
       const first = cut === buffer.end ? cut : await lineStartOfFile(currentFile, cut, given)
@@ -262,7 +270,7 @@ export function createFrameWindow({ file = '', runSeq = 1, capacity = WINDOW_BYT
       if (version !== resetVersion) return { startByte, endByte, line: lineNo }
       // 文件回读期间仍可收到实时输出，保留已经追加的后缀。
       const suffix = endByte > upper ? slice(upper, endByte) : null
-      if (suffix && suffix.length < endByte - upper) return { startByte, endByte, line: lineNo }
+      if (suffix && (suffix.length < endByte - upper || buffer.end < upper)) return { startByte, endByte, line: lineNo }
       buffered = buffer.buffer.length - keep
       chunks = buffered === 0 ? [] : [compact(buffer.buffer.subarray(keep))]
       startByte = first
@@ -275,7 +283,7 @@ export function createFrameWindow({ file = '', runSeq = 1, capacity = WINDOW_BYT
         endByte += suffix.length
         evict()
       }
-      return { startByte, endByte, line: lineNo }
+      return { startByte, endByte, line: lineNo, shorter: buffer.end < upper }
     },
 
     // 追加一段成功写入的字节。byteStart 必须等于窗口末端:它是 DSH 顺序写出的下一段
@@ -288,6 +296,7 @@ export function createFrameWindow({ file = '', runSeq = 1, capacity = WINDOW_BYT
       chunks.push(compact(buffer))
       buffered += buffer.length
       endByte = byteStart + buffer.length
+      positionKnown = true
       written = Math.max(written, endByte)
       evict()
     },

@@ -179,6 +179,37 @@ test('15 临时命令的文件截短后先写，保留的前缀仍可续读', { 
   } finally { stdout.end(); exit({ exitCode: 0 }); await pending }
 })
 
+test('15 临时命令在截短采样时写入最后一行并退出，重读不丢最后一行', { timeout: 15000 }, async t => {
+  const stdout = new PassThrough()
+  const { promise: done, resolve: exit } = Promise.withResolvers()
+  const { service, exec, request } = await fixture(t, () => ({ stdout, done }))
+  const first = Promise.withResolvers()
+  service.frames.subscribe({ deliver(frame) { if (frame.kind === 'output') first.resolve(frame) } })
+  const pending = exec('0')
+  try {
+    stdout.write('A\nB\n')
+    const { runId } = await first.promise
+    const record = service.recordOf(runId)
+    await truncate(record.logPath, 2)
+    const open = record.openReader
+    t.mock.method(record, 'openReader', async () => {
+      const reader = await open()
+      const stat = reader.handle.stat.bind(reader.handle)
+      t.mock.method(reader.handle, 'stat', async options => {
+        const snapshot = await stat(options)
+        stdout.end('C\n')
+        exit({ exitCode: 0 })
+        return snapshot
+      }, { times: 1 })
+      return reader
+    }, { times: 1 })
+    const path = `/runs/${encodeURIComponent(runId)}/log`
+    assert.equal((await request(path)).totalBytes, 2)
+    await pending
+    assert.deepEqual((await request(path)).lines.map(line => line.text), ['A', 'C'])
+  } finally { stdout.end(); exit({ exitCode: 0 }); await pending }
+})
+
 test('慢连接跨终态不漏积压前缀，结束后重连从磁盘续读', { timeout: 15_000 }, async t => {
   const stdout = new PassThrough()
   const { promise: done, resolve: exit } = Promise.withResolvers()

@@ -473,10 +473,15 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     currentRecord: runId => logRecords.byRunId(runId),
     pathOf: logPathForRecord,
     onSettledRead: runId => frameHub.releaseIdle(runId),
-    syncWriter: (runId, info) => {
-      const writer = processes.writerOf(runId) ?? onceTasks.writerOf(runId)
-      if (info?.generation === true) return writer?.truncateGeneration()
-      return writer?.syncPosition(info)
+    syncWriter: (runId, inspect) => (processes.writerOf(runId) ?? onceTasks.writerOf(runId))?.syncPosition(inspect),
+    async onShorterSeal(record, logEndByte) {
+      if (record.archived || record.ephemeral) return
+      const updated = store.update(record.runId, { logEndByte })
+      if (!updated) return
+      const saved = await store.persist()
+      // 窗口仍记住更短的位置；仅撤销未落盘的记录值，下一次读取才能重试。
+      if (!saved.ok && store.byRunId(record.runId) === updated) store.update(record.runId, { logEndByte: record.logEndByte })
+      return saved
     },
     // 文件被外部替换:这是记录的一代更替(L859),新代要落进记录再广播——
     // 不落盘的话重启后又回到旧代,快照与游标判断都会对着旧代算。
@@ -919,14 +924,16 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
   }
 
   // 换号后旧记录不再可寻，必须在新事务进入可取消的队列之前保存来源。
-  async function archiveBeforeQueue(record, previous, { source = record, canCommit } = {}) {
+  async function archiveBeforeQueue(record, previous, { source = record, canCommit, window } = {}) {
     if (!previous || !isConfirmedTerminal(previous.state)) return true
     const key = logKey(record.workspace, record.configId)
     // 取消会立即删除新号；源日志仍由本次复制占用，不能让下一次启动提前截断。
     busyLogs.set(key, record)
     const old = previousRuns.of(previous)
     try {
-      const saved = await previousRuns.archive(previous, logPathForRecord(source), canCommit)
+      const file = logPathForRecord(source)
+      const logEndByte = await logWindows.archiveEnd(previous, window)
+      const saved = await previousRuns.archive({ ...previous, logEndByte }, file, canCommit)
       if (!saved) return false
       if (old && !previousRuns.byRunId(old.runId)) forgetPrevious(old)
     } catch {
@@ -1035,8 +1042,9 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       admittedDestinations.set(successor, admission)
       store.replaceInstance(runId, successor)
       const next = store.update(successor, { state: 'restarting', restartTransaction: 'preparing', queued: true })
+      const window = logWindows.peek(runId)
       retireInstance(runId, successor)
-      if (!await archiveBeforeQueue(next, previous)) {
+      if (!await archiveBeforeQueue(next, previous, { window })) {
         discardAdmission(successor)
         return
       }

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, open, readFile, rm, truncate } from 'node:fs/promises'
+import { appendFile, mkdtemp, open, readFile, rm, truncate } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createLogWriter, reasonOfError } from '../src/lib/log-writer.mjs'
@@ -132,6 +132,7 @@ test('15 失败期截短撤销旧空洞，从新文件尾起只计新洞，整�
   await append('abc')
   await truncate(file, 1)
   assert.equal((await service.readLog({ runId })).totalBytes, 1)
+  await appendFile(file, 'YYYY')
   await append('1234567')
   await append('!')
   assert.equal(await readFile(file, 'utf8'), 's' + '\0'.repeat(7) + '!')

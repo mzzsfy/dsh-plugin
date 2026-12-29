@@ -15,7 +15,8 @@ async function panel(t, { configs = [a, b], runs = [], routes, groups = [] } = {
       const result = routes?.(call)
       if (result !== undefined) return result
       if (call.path === '/runs') return { ok: true, runs }
-      if (call.path === '/scan') return scanOf(WS_A.path, configs, groups, [])
+      if (call.path === '/scan') return scanOf(WS_A.path, configs, groups, runs.filter(row => row.workspace === WS_A.path))
+      if (call.path.endsWith('/display')) return { ok: true, config: null }
       if (call.path === '/editor') return { ok: true, workspace: WS_A.path, revision: 1, writable: true, configs,
         groups, targets: [], sdks: [], base: { ledger: { configs }, tasks: [] } }
       if (call.path.endsWith('/log')) return { ok: true, lines: [], runSeq: 1, nextByte: 0, atEnd: true }
@@ -214,6 +215,51 @@ test('17 较早的手动刷新先落地时不清空较新重放期间到达的�
   assert.equal(row('run-b'), null)
 })
 
+test('17 重放期间清理后，较新的全局快照失败不能丢弃清理帧', async t => {
+  const replay = Promise.withResolvers()
+  const runs = [run('b')]
+  let mode = 'initial'
+  const { p, row, click } = await panel(t, { runs, routes({ path }) {
+    if (path !== '/runs') return
+    if (mode === 'replay') return replay.promise
+    if (mode === 'reload') return { ok: false, code: 'network' }
+  } })
+  const source = p.sources.find(item => !item.url.includes('runId='))
+  mode = 'replay'
+  await p.deliverRaw(source, 'error', {})
+  await p.deliverRaw(source, 'open', {})
+  await p.emitFrame({ kind: 'end', runId: 'run-b', runSeq: 1, reason: 'cleared' })
+  mode = 'reload'
+  await click('[data-role="reload"]')
+  replay.resolve({ ok: true, runs })
+  await p.refresh()
+  assert.equal(row('run-b'), null)
+})
+
+test('17 连续重连时后一次读取也失败，已收到的清理帧仍生效', async t => {
+  const replay = Promise.withResolvers()
+  let reads = 0
+  const { p, row } = await panel(t, { runs: [{ ...run('a'), runSeq: 2 }, run('b'), run('c')], routes({ path }) {
+    if (path !== '/runs' || !reads) return
+    return ++reads === 2 ? replay.promise : { ok: false, code: 'network' }
+  } })
+  const source = p.sources.find(item => !item.url.includes('runId='))
+  reads = 1
+  await p.deliverRaw(source, 'error', {})
+  await p.deliverRaw(source, 'open', {})
+  await p.emitFrame({ kind: 'state', ...run('b'), runSeq: 2 })
+  await p.emitFrame({ kind: 'end', runId: 'run-a', runSeq: 1, reason: 'cleared' })
+  await p.emitFrame({ kind: 'end', runId: 'run-b', runSeq: 2, reason: 'cleared' })
+  await p.emitFrame({ kind: 'end', runId: 'run-c', runSeq: 1, reason: 'cleared' })
+  await p.deliverRaw(source, 'error', {})
+  await p.deliverRaw(source, 'open', {})
+  replay.resolve({ ok: true, runs: [run('b')] })
+  await p.refresh()
+  assert.ok(row('run-a'))
+  assert.equal(row('run-b'), null)
+  assert.equal(row('run-c'), null)
+})
+
 test('17 重连得到新运行后，旧操作回读只合入配置，不能撤销重放', async t => {
   let mode = 'start'
   const pending = Promise.withResolvers()
@@ -275,6 +321,155 @@ for (const late of [false, true]) {
   })
 }
 
+for (const action of ['操作回读', '手动重载', '扫描内部新增', '扫描失败']) {
+  test(`31 ${action}只有运行快照捕获新增记录时，补读标题而非误报删除`, async t => {
+    const runs = [run('a', 'running')]
+    const pending = Promise.withResolvers()
+    const { p, row, click, menu } = await panel(t, { runs, routes({ path }) {
+      if (path === '/runs/run-c/display') return pending.promise
+      if (path === '/scan' && runs.length > 1 && action === '扫描失败') return { ok: false, code: 'network' }
+      if (path === '/scan') return scanOf(WS_A.path, [a, b], [], action === '扫描内部新增' ? runs.filter(row => row.workspace === WS_A.path) : [runs[0]])
+    } })
+    runs.push({ ...run('c', 'running'), configLabel: null }, { ...run('gone'), configLabel: '冻结名称' }, { ...run('other'), workspace: '/work/b' })
+    if (action === '操作回读') await menu('run-a', 'stop')
+    else await click('[data-role="reload"]')
+    assert.doesNotMatch(row('run-c').textContent, /配置已删除/)
+    pending.resolve({ ok: true, config: entry('c', '快照新增', 3000) })
+    await p.refresh()
+    assert.match(row('run-c').textContent, /快照新增/)
+    assert.equal(p.calls.filter(call => call.path.endsWith('/display')).length, 1)
+  })
+}
+
+test('31 较早的重载只采纳运行列表，不漏掉本次新见的标题', async t => {
+  const stop = Promise.withResolvers(), scan = Promise.withResolvers()
+  const runs = [run('a', 'running')]
+  let hold = false
+  const { p, click, row, menu } = await panel(t, { runs, routes({ path }) {
+    if (path.endsWith('/stop')) return stop.promise
+    if (path === '/scan' && hold) return scan.promise
+    if (path.endsWith('/display')) return { ok: true, config: entry('c', '新快照', 3000) }
+  } })
+  await menu('run-a', 'stop')
+  hold = true
+  await click('[data-role="reload"]')
+  hold = false
+  runs[0] = run('a', 'stopped')
+  stop.resolve({ ok: true })
+  await p.refresh()
+  runs.push(run('c'))
+  scan.resolve(scanOf(WS_A.path, [a, b], [], []))
+  await p.refresh()
+  assert.match(row('run-c').textContent, /新快照/)
+})
+
+test('31 重开面板等待扫描时仍保留未知，不把已确认删除的后续状态降级', async t => {
+  const scan = Promise.withResolvers()
+  const gone = { ...run('gone', 'running'), configLabel: '旧名称' }
+  let hold = false
+  const { p, click, row, q } = await panel(t, { runs: [gone], routes({ path }) {
+    if (path.endsWith('/display')) return { ok: false, code: 'network' }
+    if (path === '/scan' && hold) return scan.promise
+  } })
+  await p.emitFrame({ kind: 'state', ...run('gone') })
+  await p.emitFrame({ kind: 'state', ...run('c') })
+  assert.match(row('run-gone').textContent, /配置已删除/)
+  assert.match(row('run-c').textContent, /配置状态未知/)
+  hold = true
+  await click('.rd-float-close')
+  await click('.rd-ball')
+  try {
+    assert.match(row('run-c').textContent, /配置状态未知/)
+    assert.ok(q('[data-menu-item="clearDeleted"]').disabled)
+  } finally { scan.resolve(scanOf(WS_A.path, [a, b], [], [gone])); await p.refresh() }
+})
+
+for (const mode of ['已缓存', '失败', '在途']) {
+  test(`31 重连收到冻结名时作废${mode}的摘要，保留清理入口`, async t => {
+    const runs = [run('a', 'running')]
+    const display = Promise.withResolvers()
+    const summary = { ok: true, config: entry('c', '旧标题', 3000) }
+    const { p, q, row } = await panel(t, { runs, routes({ path }) {
+      if (path.endsWith('/display')) return mode === '在途' ? display.promise : mode === '失败' ? { ok: false } : summary
+    } })
+    await p.emitFrame({ kind: 'state', ...run('c', 'running') })
+    assert.match(row('run-c').textContent, mode === '已缓存' ? /旧标题/ : /配置状态未知/)
+    runs.push({ ...run('c'), configLabel: '冻结名称' })
+    const source = p.sources.find(item => !item.url.includes('runId='))
+    await p.deliverRaw(source, 'error', {})
+    await p.deliverRaw(source, 'open', {})
+    display.resolve(summary)
+    await p.refresh()
+    assert.match(row('run-c').textContent, /冻结名称（配置已删除）/)
+    assert.ok(q('[data-menu-item="clearDeleted"]:enabled'))
+    await p.contextMenu(row('run-c'))
+    assert.equal(q('[data-menu-item="editConfig"]'), null)
+  })
+}
+
+test('31 收起前移出分组的迟到回执不得打断新面板的扫描', async t => {
+  const change = Promise.withResolvers(), scan = Promise.withResolvers()
+  let reopen = false
+  const { p, q, click, row, menu } = await panel(t, { configs: [{ ...a, group: '构建' }], groups: [{ name: '构建' }], runs: [run('a')], routes({ path }) {
+    if (path === '/configs/group') return change.promise
+    if (path === '/scan' && reopen) return scan.promise
+  } })
+  await menu('run-a', 'manageGroup')
+  await click('[data-menu-item="moveOutGroup"]')
+  await click('.rd-float-close')
+  reopen = true
+  await click('.rd-ball')
+  change.resolve({ ok: true, revision: 2 })
+  await p.refresh()
+  scan.resolve(scanOf(WS_A.path, [entry('a', '新面板', 1000)], [], []))
+  await p.refresh()
+  assert.match(row('run-a').textContent, /新面板/)
+  assert.equal(q('[data-role="open-configs"]').disabled, false)
+  assert.equal(p.calls.filter(call => call.path === '/scan').length, 2)
+})
+
+test('31 收起后旧重载才返回，不能在后台发摘要或在重开时误报删除', async t => {
+  const snapshot = Promise.withResolvers(), scan = Promise.withResolvers()
+  let mode = 'initial'
+  const { p, row, click } = await panel(t, { runs: [run('a')], routes({ path }) {
+    if (path === '/runs' && mode === 'reload') return snapshot.promise
+    if (path === '/scan' && mode === 'reopen') return scan.promise
+  } })
+  mode = 'reload'
+  await click('[data-role="reload"]')
+  await click('.rd-float-close')
+  mode = 'reopen'
+  snapshot.resolve({ ok: true, runs: [run('a'), run('c')] })
+  await p.refresh()
+  await click('.rd-ball')
+  try {
+    assert.equal(p.calls.filter(call => call.path.endsWith('/display')).length, 0)
+    assert.doesNotMatch(row('run-c')?.textContent ?? '', /配置已删除/)
+  } finally { scan.resolve(scanOf(WS_A.path, [a, b], [], [])); await p.refresh() }
+})
+
+test('31 摘要未决或读取失败的终态行不进入已删除配置的批量清理', async t => {
+  const pending = Promise.withResolvers()
+  const runs = [{ ...run('gone'), configLabel: '已删项' }]
+  const { p, q, row, click, writes } = await panel(t, { runs, routes({ path }) {
+    if (path.endsWith('/display')) return pending.promise
+  } })
+  runs.push(run('c'))
+  await p.emitFrame({ ...run('c'), kind: 'state' })
+  assert.match(row('run-c').textContent, /配置状态未知/)
+  await click('.rd-more summary')
+  await click('[data-menu-item="clearDeleted"]')
+  assert.match(q('[data-role="confirm"]').textContent, /清理当前工作区中 1 条已删除配置的运行记录/)
+  await click('[data-role="confirm-cancel"]')
+  pending.resolve({ ok: false, code: 'network' })
+  await p.refresh()
+  await click('.rd-more summary')
+  await click('[data-menu-item="clearDeleted"]')
+  assert.match(q('[data-role="confirm"]').textContent, /清理当前工作区中 1 条已删除配置的运行记录/)
+  await p.click(q('[data-role="confirm-ok"]'))
+  assert.deepEqual(writes().map(call => call.path), ['/runs/run-gone'])
+})
+
 test('31 操作回读等待扫描期间重连新增运行，保留补读的配置标题', async t => {
   const pending = Promise.withResolvers()
   let stopping = false
@@ -293,6 +488,7 @@ test('31 操作回读等待扫描期间重连新增运行，保留补读的配�
   pending.resolve(scanOf(WS_A.path, [a, b], [], []))
   await p.refresh()
   assert.match(row('run-c').textContent, /重连新增/)
+  assert.equal(p.calls.filter(call => call.path.endsWith('/display')).length, 1)
 })
 
 test('31 老扫描响应来得比重放晚，不能抹掉重放新增的标题', async t => {

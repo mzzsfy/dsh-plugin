@@ -79,7 +79,6 @@ export function createLogWriter({ file, onFailure, onDropped, onRecovery, onRepl
   let failedReason = null
   let failedDetail = null
   let closed = false
-  let truncateGeneration = 0
   // 打开那一刻的文件身份,以及是否已经为「文件被换掉」通知过一次
   let openedIdentity = null
   let replacedNotified = false
@@ -176,10 +175,14 @@ export function createLogWriter({ file, onFailure, onDropped, onRecovery, onRepl
   // 失败时不抛出:日志写不进去不该让进程停下来(第 13 节)。
   // 调用方不等上一次写完就发下一段,所以这里串行化:写入位置由前一次的结果决定。
   let writeChain = Promise.resolve()
-  function write(chunk) {
-    const task = writeChain.then(() => writeOnce(chunk))
+  function enqueue(operation) {
+    const task = writeChain.then(operation)
     writeChain = task.catch(() => {})
     return task
+  }
+
+  function write(chunk) {
+    return enqueue(() => writeOnce(chunk))
   }
 
   async function writeOnce(chunk) {
@@ -206,8 +209,11 @@ export function createLogWriter({ file, onFailure, onDropped, onRecovery, onRepl
           } else if (onPath && onPath.size < writtenPos) {
             // 读取之前也可能先来输出，按写队列当下看到的文件尾对齐。
             resetPosition(Number(onPath.size))
-            truncateGeneration++
-            await onTruncate?.(writtenPos, target)
+            const restored = await onTruncate?.(writtenPos, target)
+            if (Number.isSafeInteger(restored) && restored < writtenPos) resetPosition(restored)
+          } else if (droppedNow > 0 && onPath?.size > writtenPos) {
+            // 跨洞续写前移除外部补尾，否则已有字节会冒充写失败留下的零字节。
+            await target.truncate(writtenPos)
           }
         }
       }
@@ -308,22 +314,10 @@ export function createLogWriter({ file, onFailure, onDropped, onRecovery, onRepl
     return writtenPos
   }
 
-  // 复核与窗口重建占同一个队列位置。若排在前面的输出已处理截短，不重复回退。
-  function syncPosition({ identity, fileSize, generation = truncateGeneration, applyShrink }) {
-    const task = writeChain.then(async () => {
-      if (!handle || closed || replacedNotified || openedIdentity !== identity) return false
-      const current = await handle.stat().catch(() => null)
-      if (generation !== truncateGeneration) return true
-      if (current && fileSize < writtenPos) {
-        const prior = writtenPos
-        const boundary = Math.min(fileSize, current.size)
-        if (current.size < prior) resetPosition(boundary)
-        await applyShrink(boundary, failed, current.size >= prior)
-      }
-      return true
-    })
-    writeChain = task.catch(() => {})
-    return task
+  // 长度采样与截短校正必须排在下一笔写入、封存之前；分页和检索不占写队列。
+  function syncPosition(inspect) {
+    return enqueue(() => inspect(handle && !closed && !replacedNotified
+      ? { identity: openedIdentity, failed, resetPosition } : null))
   }
 
   return {
@@ -336,7 +330,6 @@ export function createLogWriter({ file, onFailure, onDropped, onRecovery, onRepl
     finishStartup,
     write,
     syncPosition,
-    truncateGeneration: () => truncateGeneration,
     resetPosition,
     freeze,
     close,

@@ -166,29 +166,37 @@ test('启动受理悬挂不拦截其他工作区的计数恢复，不重复提�
   assert.equal(p.calls.filter(call => call.path === '/runs' && call.method === 'POST').length, 1)
 })
 
-test('收起后启动回执才抵达，旧面板的行回读不得撤销球收到的公共通知', async t => {
-  const gate = Promise.withResolvers()
-  const { p, q, push, badge } = await mount(t, method => method === 'POST' ? gate.promise : { ok: true, runs: [] })
-  await p.click(q('.rd-ball'))
-  await p.contextMenu(q('[data-config-id="web"]'))
-  await p.click(q('[data-menu-item="run"]'))
-  await p.click(q('.rd-float-close'))
-  const pending = p.holdEach('/scan')
-  gate.resolve({ ok: true, ...local, state: 'queued' })
-  await p.refresh()
-  await pending.waitFor(1)
-  await push(snapshot(remote))
-  assert.equal(badge(), '1')
-  pending.release(0)
-  pending.stop()
-  await p.refresh()
-  const releaseFailed = p.hold('/runs')
-  await p.click(q('.rd-ball'))
-  await p.click(q('.rd-float-close'))
-  assert.equal(badge(), '1')
-  releaseFailed()
-  await p.refresh()
-})
+for (const late of [false, true]) {
+  test(`收起${late ? '后' : '前'}启动回执抵达，旧面板的行回读不得撤销球收到的公共通知`, async t => {
+    const gate = Promise.withResolvers()
+    const { p, q, push, badge } = await mount(t, method => method === 'POST' ? gate.promise : { ok: true, runs: [] })
+    await p.click(q('.rd-ball'))
+    await p.contextMenu(q('[data-config-id="web"]'))
+    await p.click(q('[data-menu-item="run"]'))
+    if (late) await p.click(q('.rd-float-close'))
+    const scans = () => p.calls.filter(call => call.path === '/scan').length
+    const before = scans()
+    const pending = p.holdEach('/scan')
+    gate.resolve({ ok: true, ...local, state: 'queued' })
+    await p.refresh()
+    if (late) assert.equal(scans(), before, '收起后不再发起新的行回读')
+    else {
+      await pending.waitFor(1)
+      await p.click(q('.rd-float-close'))
+    }
+    await push(snapshot(remote))
+    assert.equal(badge(), '1')
+    if (!late) pending.release(0)
+    pending.stop()
+    await p.refresh()
+    const releaseFailed = p.hold('/runs')
+    await p.click(q('.rd-ball'))
+    await p.click(q('.rd-float-close'))
+    assert.equal(badge(), '1')
+    releaseFailed()
+    await p.refresh()
+  })
+}
 
 test('重放与收起读取连续失败，沿用面板最新已知计数，不退回展开前的值', async t => {
   let data = { ok: true, runs: [] }

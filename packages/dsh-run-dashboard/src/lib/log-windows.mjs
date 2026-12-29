@@ -39,12 +39,14 @@ const isSettled = (record) => isConfirmedTerminal(record.state) === true
  *   onReplace  (runId, { oldSeq, newSeq, fileSize, identity, reason }) => void
  *              文件换代(身份变化 / 同身份截短后重建)的内部通知,供诊断与深搜失效使用
  */
-export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, currentRecord, syncWriter, onShrink = () => {}, onReplace = () => {}, onSettledRead } = {}) {
+export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, currentRecord, syncWriter, onShrink = () => {}, onReplace = () => {}, onSettledRead, onShorterSeal } = {}) {
   /** @type {Map<string, object>} runId → 活窗口 */
   const live = new Map()
   /** @type {Map<string, object[]>} runId → 死窗口,顺序旧 → 新 */
   const dead = new Map()
   const chains = new Map()
+  const retryRestore = new WeakSet()
+  const sampling = new WeakMap()
 
   const capacity = () => {
     const value = capacityOf()
@@ -57,10 +59,18 @@ export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, curr
   // 这一代窗口重建:清空保留内容,按当前文件的现有字节从第 1 行重新开始。
   // 读取上界固定为本次 stat 得到的文件长度,内容从**这一次解析已打开的句柄**读,
   // 不再按路径重开——两次打开之间文件可能又被轮转,重建的边界就来自另一个文件
-  const rebaseTo = async (window, fileSize, handle, { writtenPos = fileSize } = {}) => {
+  const restore = async (window, fileSize, handle) => {
+    retryRestore.add(window)
+    const result = await window.restore({ fileSize, handle })
+    retryRestore.delete(window)
+    return result
+  }
+  const rebaseTo = async (window, fileSize, handle) => {
     window.reset({ runSeq: window.runSeq(), writtenPos: 0, capacity: capacity() })
-    window.setWritten(writtenPos)
-    if (fileSize > 0) await window.restore({ fileSize, handle })
+    window.setWritten(fileSize)
+    const result = await restore(window, fileSize, handle)
+    if (result.shorter) window.setWritten(result.endByte)
+    return result.endByte
   }
 
   function bury(runId) {
@@ -93,10 +103,16 @@ export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, curr
     },
 
     // 终态封存时，明确的空日志与尚未从磁盘恢复的窗口不同。
-    endOf(record) {
-      const window = live.get(record.runId)
+    endOf(record, window = live.get(record.runId)) {
       if (window?.runSeq() !== record.runSeq) return record.logEndByte
-      return window.originFresh || window.writtenPosition() > 0 ? window.writtenPosition() : record.logEndByte
+      if (!window.hasPosition()) return record.logEndByte
+      return Math.min(record.logEndByte ?? Infinity, window.writtenPosition())
+    },
+
+    // 换号只等已开始的长度判定。排队的旧请求还没有文件证据，且可能正等实例移除通知。
+    async archiveEnd(record, window = live.get(record.runId)) {
+      await sampling.get(window)
+      return windows.endOf(record, window)
     },
 
     deadOf(runId) {
@@ -172,30 +188,84 @@ export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, curr
         return { clean: false, reason: 'log/unreadable', detail: opened.detail, file, cleared: true, runSeq }
       }
       try {
-        // 写端若在读取期间处理过截短，由它重建窗口；这份旧 stat 不再回退新内容。
-        const writerGeneration = syncWriter?.(record.runId, { generation: true })
-        const { dev, ino, size } = await opened.handle.stat({ bigint: true })
-        const stat = { dev, ino, size: Number(size) }
-        // 身份只判一次:这一次解析里所有判断都用同一份 stat。
-        // 已确认终态的记录不参与身份判定——它已经没有活跃写入,文件再怎么变都不换代
-        const identity = identityOf(stat)
-        const knownIdentity = window.identity()
-        // 两边都有身份才比;取不到身份(0/0)时按未知处理,退回长度口径。
-        // 已确认终态的记录不再换代:它没有活跃写入,文件怎么变都不算新的一代
-        const identityChanged = identity !== null && knownIdentity !== null && knownIdentity !== identity && !record.archived && !isSettled(record)
-        if (identityChanged) {
+        // 先把文件长度、可解码位置和写入位置定在同一次采样，再放行后续输出。
+        const inspect = async (writer, observedEnd) => {
+          const stat = await opened.handle.stat({ bigint: true })
+          const identity = identityOf(stat)
+          let size = Number(stat.size)
+          const known = window.identity()
+          if (identity && known && known !== identity && !record.archived && !isSettled(record)) {
+            return { identity, size, replaced: true }
+          }
+          if (identity) window.setIdentity(identity)
+          const wanted = capacity()
+          const cold = !window.hasPosition()
+          const resize = window.capacity() !== wanted
+          const recover = cold || retryRestore.has(window)
+          if (resize) window.setCapacity(wanted)
+          const before = cold ? record.logEndByte ?? size : window.writtenPosition()
+          if (observedEnd !== undefined && window.range().endByte === observedEnd) size = Math.min(size, observedEnd)
+          // 回灌要再次确认读取区间。正文读取允许并发输出，但不能等它成功才通知写端截短。
+          const refill = (recover || resize) && before > 0
+          if (refill || size < before) size = Math.min(size, (await opened.handle.stat()).size)
+          if (size < before) {
+            const owner = writer?.identity === identity ? writer : null
+            // 即使补读前缀失败，后续输出也必须从已核准的末尾开始。
+            owner?.resetPosition(size)
+            if (owner?.failed ?? (!isSettled(record) && record.logWriteFailed === true)) {
+              window.resetPosition(size)
+              onShrink(record.runId, { fileSize: size, wasFailing: true })
+            } else if (refill) {
+              window.resetPosition(size)
+              return { writtenPos: size, total: size, restore: true }
+            } else {
+              const end = await rebaseTo(window, size, opened.handle)
+              if (end < size) owner?.resetPosition(end)
+            }
+            return { writtenPos: window.writtenPosition(), total: window.completePosition(), restore: false }
+          }
+          if (cold) window.setWritten(before)
+          return { writtenPos: before, total: recover ? before : window.completePosition(), restore: refill }
+        }
+        const sample = async operation => {
+          const task = (!isSettled(record) && syncWriter?.(record.runId, operation)) || operation()
+          sampling.set(window, task)
+          try { return await task } finally { sampling.delete(window) }
+        }
+        let snapshot
+        try {
+          snapshot = await sample(inspect)
+          if (snapshot.restore && snapshot.writtenPos > 0) {
+            const restored = await restore(window, snapshot.writtenPos, opened.handle)
+            // 扩容回灌不占写队列；它若另见更短的文件，回到队列核准后再交付。
+            if (restored.shorter) {
+              const checked = await sample(writer => inspect(writer, restored.endByte))
+              snapshot.total = Math.min(snapshot.total, restored.endByte, checked.total)
+            }
+          }
+        } catch {
+          return { clean: false, reason: 'log/unreadable', detail: 'read-failed', file, cleared: true, runSeq }
+        }
+        if (snapshot.replaced) {
+          const { size, identity } = snapshot
           // 这是另一个文件了(删除后重建、外部替换):旧窗口整代转死,新窗口换一个代次,
           // 按当前文件从第 1 行重建。旧代遗留的游标由死窗口接待
           const oldSeq = window.runSeq()
           const nextSeq = oldSeq + 1
-          bury(record.runId)
           const next = spawn(record, { runSeq: nextSeq, writtenPos: 0, file, identity })
+          let total, totalLines
+          try {
+            total = await rebaseTo(next, size, opened.handle)
+            if (countLines) totalLines = (await measureLog(opened.handle, total)).totalLines
+          } catch {
+            return { clean: false, reason: 'log/unreadable', detail: 'read-failed', file, cleared: true, runSeq }
+          }
+          // 确认新文件可读后才发布换代。回灌失败时旧游标和记录仍须指向同一代。
+          if (live.get(record.runId) !== window) return { clean: false, reason: 'run/not-found', detail: 'file-missing' }
+          bury(record.runId)
           live.set(record.runId, next)
-          await rebaseTo(next, stat.size, opened.handle)
-          const total = Math.min(stat.size, next.writtenPosition())
-          const totalLines = countLines ? (await measureLog(opened.handle, total)).totalLines : undefined
           // 换代通知要等落地:调用方紧接着就会按新代去建快照或重订阅
-          await onReplace(record.runId, { oldSeq, newSeq: nextSeq, fileSize: stat.size, identity, reason: 'identity' })
+          await onReplace(record.runId, { oldSeq, newSeq: nextSeq, fileSize: size, identity, reason: 'identity' })
           return await handOff({
             clean: true,
             file,
@@ -212,54 +282,19 @@ export function createLogWindows({ capacityOf = () => WINDOW_BYTES, pathOf, curr
             writtenPos: next.writtenPosition(),
           })
         }
-        if (knownIdentity === null && identity !== null) window.setIdentity(identity)
-        // 终态记录遇到身份变化:不换代,但把身份登记到当前文件,免得每轮都比较
-        if (identityChanged === false && identity !== null && knownIdentity !== null && knownIdentity !== identity) window.setIdentity(identity)
-        // 写入位置未知有两种来源,必须分开处理:
-        //   - 刚过清空点(窗口 originFresh):文件长度就是 0,之后外部追加的字节不属于 DSH
-        //   - 宿主重启回灌时优先按封存边界，缺少边界才按物理长度重建。
-        // 这一步必须在容量重算之前:否则新代刚清空时会把外部追加的字节当成已落盘内容
-        if (window.writtenPosition() === 0) {
-          if (window.originFresh === true) {
-            window.setWritten(0)
-          } else {
-            const bound = Math.min(record.logEndByte ?? stat.size, stat.size)
-            window.setWritten(bound)
-            await window.restore({ fileSize: bound, handle: opened.handle })
-          }
+        // 回灌期间写端可能已处理了另一次截短。本页只能缩小，不能因随后补齐或追加而扩大。
+        const currentEnd = window.writtenPosition()
+        const writtenPos = Math.min(snapshot.writtenPos, currentEnd)
+        const total = Math.min(snapshot.total, writtenPos, window.completePosition())
+        // 只按实际窗口收窄封存；采样后的合法输出可能已写完并退出，不属于本页但仍属于本轮。
+        const latest = currentRecord ? currentRecord(record.runId) : record
+        if (latest?.runSeq === runSeq && latest.logEndByte > currentEnd && isSettled(latest)) {
+          const saved = await onShorterSeal?.(latest, currentEnd)
+          if (saved?.ok === false) return { clean: false, reason: 'log/unreadable', detail: 'read-failed', file, cleared: true, runSeq }
         }
-        // 容量可能被设置页改过:每次解析都按当前上限重算窗口。
-        // 调小立刻裁,调大从文件回读补齐;上界取这一代真正的写入位置,不拿文件长度顶替
-        const wanted = capacity()
-        if (window.capacity() !== wanted) {
-          window.setCapacity(wanted)
-          const bound = Math.min(stat.size, window.writtenPosition())
-          // 这一代写入位置仍是 0(刚清空、还没写过)时窗口必须保持为空,不能回灌外部追加的字节
-          if (bound > 0) await window.restore({ fileSize: bound, handle: opened.handle })
-        }
-        let shrink = null
-        if (stat.size < window.writtenPosition()) {
-          const applyShrink = (fileSize, failing, force = false) => {
-            if (!force && fileSize >= window.writtenPosition()) return
-            if (!failing) return rebaseTo(window, fileSize, opened.handle, force ? { writtenPos: window.writtenPosition() } : undefined)
-            window.resetPosition(fileSize)
-            shrink = { fileSize, wasFailing: true }
-          }
-          const active = !isSettled(record)
-          const synced = active && await syncWriter?.(record.runId, { identity, fileSize: stat.size, generation: writerGeneration, applyShrink })
-          if (!synced) {
-            // 读取期间写入器也可能刚退出。本页仍按初始快照封顶，不用旧长度重置共享窗口。
-            const size = active && syncWriter ? (await opened.handle.stat()).size : stat.size
-            await applyShrink(size, active && record.logWriteFailed === true)
-          }
-        }
-        // 同一页的行号、字节与窗口起点必须在统计行数之前一起固定。活跃的半字等补齐再读。
-        const writtenPos = window.writtenPosition()
-        const total = Math.min(stat.size, writtenPos, window.completePosition())
         const windowStartByte = window.isEmpty() ? total : Math.min(window.range().startByte, total)
         const windowStartLine = window.line()
         const totalLines = countLines ? (await measureLog(opened.handle, total)).totalLines : undefined
-        if (shrink !== null) onShrink(record.runId, shrink)
         return await handOff({
           clean: true,
           file,

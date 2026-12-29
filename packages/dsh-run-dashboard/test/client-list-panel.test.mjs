@@ -46,7 +46,7 @@ const makeRoutes = ({ configs = [], runs = [], extra = null } = {}) => ({ path, 
 const deletedConfigRoutesOf = ({ configs = [config('c1', 1000)], runs: initialRuns = [], fail = {} } = {}) => {
   const runs = [...initialRuns]
   const routes = ({ path, method }) => {
-    if (path === '/scan') return scanOf('/work/a', configs, [], [])
+    if (path === '/scan') return scanOf('/work/a', configs, [], runs.filter(row => row.workspace === '/work/a'))
     if (path === '/runs') return { ok: true, runs }
     if (method === 'DELETE' && path.startsWith('/runs/')) {
       const runId = decodeURIComponent(path.slice('/runs/'.length))
@@ -1001,7 +1001,7 @@ test('列表区:清理失败后重试成功会移除旧失败提示', async (t) 
 
 test('列表区:读取不可信时不提供清理入口,.vscode 不可写仍提供', async (t) => {
   const orphan = record('orphan-a', 'gone-a', 'stopped')
-  const okScan = () => scanOf('/work/a', [config('c1', 1000)], [], [])
+  const okScan = () => scanOf('/work/a', [config('c1', 1000)], [], [orphan])
   const corruptedScan = {
     ok: false,
     code: 'config/corrupted',
