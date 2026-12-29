@@ -139,28 +139,22 @@ async function renderedLogs(harness) {
   return harness.renderSection()
 }
 
-test('Given 请求日志展开 When 渲染 Then 筛选行有仅错误与清空, 设置行有控制台三档/落盘/单一保存', async () => {
+test('Given 请求日志展开 When 渲染 Then 筛选行有仅错误与清空, 设置行只有落盘与单一保存', async () => {
   const harness = createClientHarness()
   const tree = await renderedLogs(harness)
-  const optionNodes = nodesOf(tree, (node) => node.type === 'option')
-  assert.deepEqual(optionNodes.map((node) => node.props.value), ['off', 'error', 'all'])
-  assert.deepEqual(optionNodes.map((node) => node.props.children.join('')), ['关闭', '仅错误', '全部'])
-  const select = findNode(tree, (node) => node.type === 'select')
-  assert.equal(select.props.value, 'error', 'ui 未给值时代码内默认为 error')
   assert.equal(findNode(tree, (node) => node.type === 'input' && node.props?.['aria-label'] === '仅错误').props.checked, false)
   assert.equal(findNode(tree, (node) => node.type === 'input' && node.props?.['aria-label'] === '落盘').props.checked, false)
   const settings = findNode(tree, (node) => node.props?.className === 'tu-card__settings')
   assert.ok(settings, '设置行独立于筛选行')
-  assert.equal(nodesOf(settings, (node) => node.type === 'button' && (node.props?.children ?? []).includes('保存')).length, 1, '三项设置只共用一个保存按钮')
+  assert.equal(findNode(settings, (node) => node.type === 'select'), null, '不再提供宿主控制台输出档位')
+  assert.equal(nodesOf(settings, (node) => node.type === 'button' && (node.props?.children ?? []).includes('保存')).length, 1, '保留与落盘只共用一个保存按钮')
   assert.ok(buttonOfText(tree, '清空'), '必须有清空按钮')
-  assert.ok(findByText(tree, '写入宿主终端, 错误与中断始终记录在 error 档'), '控制台说明要说明终端语义')
   assert.ok(findByText(tree, 'dataDir/requests.log, 2MiB 轮转, 不含请求头'), '落盘说明要说明文件形态')
 })
 
-test('Given 服务端已有输出设置 When 展开 Then 控制台与落盘按 ui 回填', async () => {
-  const harness = createClientHarness({ ui: { requestLogConsole: 'all', requestLogFile: true } })
+test('Given 服务端已有落盘设置 When 展开 Then 落盘按 ui 回填', async () => {
+  const harness = createClientHarness({ ui: { requestLogFile: true } })
   const tree = await renderedLogs(harness)
-  assert.equal(findNode(tree, (node) => node.type === 'select').props.value, 'all')
   assert.equal(findNode(tree, (node) => node.type === 'input' && node.props?.['aria-label'] === '落盘').props.checked, true)
 })
 
@@ -191,7 +185,7 @@ test('Given 设置行 When 点击保存 Then 三项合并 POST /ui-settings 并�
   const saves = harness.requests.filter((request) => request.url === '/api/tunnel/ui-settings')
   assert.equal(saves.length, 1)
   assert.equal(saves[0].method, 'POST')
-  assert.deepEqual(saves[0].body, { requestLogLimit: 500, requestLogConsole: 'error', requestLogFile: false }, '保留条数/控制台/落盘一次提交')
+  assert.deepEqual(saves[0].body, { requestLogLimit: 500, requestLogFile: false }, '保留条数/落盘一次提交')
   assert.equal(harness.requests.filter((request) => request.url === '/api/tunnel/logs?limit=2000').length, before + 1, '成功后重新加载')
 })
 

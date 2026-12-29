@@ -72,9 +72,8 @@ export async function applyPlugin(webServer, options = {}) {
   const originalWarn = console.warn
   console.warn = (...args) => warnings.push(args.join(' '))
   let dispose
-  // 默认关掉控制台输出, 避免错误用例的日志行污染测试输出; 专门用例显式开启
-  const config = { connectTimeoutMs: options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT, dataDir, requestLogConsole: 'off' }
-  for (const key of ['requestLogLimit', 'requestLogConsole', 'requestLogFile', 'aiTools', 'idleStopMinutes', 'statusBarPosition']) {
+  const config = { connectTimeoutMs: options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT, dataDir }
+  for (const key of ['requestLogLimit', 'requestLogFile', 'aiTools', 'idleStopMinutes', 'statusBarPosition']) {
     if (options[key] !== undefined) config[key] = options[key]
   }
   try {
@@ -82,13 +81,14 @@ export async function applyPlugin(webServer, options = {}) {
   } finally {
     console.warn = originalWarn
   }
+  assert.deepEqual(warnings, [], 'apply 期间不得写宿主控制台')
   const tools = Object.fromEntries(toolsService.registered.map((tool) => [tool.name, tool]))
   // 宿主语义: 停用 = apply disposer + 各 effect 清理(逆序, fiber 回收)
   const disposeAll = () => {
     if (typeof dispose === 'function') dispose()
     for (const disposer of effectDisposers.reverse()) disposer()
   }
-  return { webServer, tools, dataDir, warnings, dispose: disposeAll, ctx, published }
+  return { webServer, tools, dataDir, dispose: disposeAll, ctx, published }
 }
 
 export function toolOf(plugin, name) {
@@ -130,6 +130,17 @@ export function storeRows(dataDir) {
     return JSON.parse(readFileSync(join(dataDir, 'tunnels.json'), 'utf8'))
   } catch {
     return []
+  }
+}
+
+// 事件日志是插件自有告警出口: 逐行 JSONL 取 message 供断言
+export function eventsOf(plugin) {
+  try {
+    return readFileSync(join(plugin.dataDir, 'events.log'), 'utf8')
+      .trim().split('\n').filter(Boolean).map((line) => JSON.parse(line).message)
+  } catch (error) {
+    if (error.code === 'ENOENT') return []
+    throw error
   }
 }
 

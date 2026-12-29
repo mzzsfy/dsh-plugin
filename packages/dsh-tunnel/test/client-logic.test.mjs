@@ -16,7 +16,7 @@ function loadLogic(navigator) {
   const end = clientSource.indexOf('/* LOGIC-END */')
   assert.ok(start >= 0 && end > start, '缺少 LOGIC 标记')
   const code = clientSource.slice(start, end)
-  return new Function('navigator', code + '\nreturn { accessUrlOf, accessLocalOnly, copyText, createRefreshGate, isPageVisible, entryLabelOf, isEntryLabelConflict, defaultEntryFor, entryHintOf, relativeTime, statusOf, statusTextOf, statusToneOf, statsTextOf, tunnelRowVM, portView, suggestName, tunnelBodyOf, targetTextOf, liveTunnels, openAgeText, statusBarSummary, statusBarRowVM, filterRequestLogs, requestLogToneOf, requestLogStatusText, requestLogMsText, requestLogTimeText, requestLogIsError, requestLogBytesText, requestLogHeaderRows, requestLogDetailRows, requestLogEmptyText, requestLogConsoleOf, requestLogFileOf, REQUEST_LOG_CONSOLE_OPTIONS, REQUEST_LOG_CONSOLE_MODES, REQUEST_LOG_CONSOLE_HINT, REQUEST_LOG_FILE_HINT, REQUEST_LOG_CONSOLE_OFF, REQUEST_LOG_CONSOLE_ERROR, REQUEST_LOG_CONSOLE_ALL, DEFAULT_REQUEST_LOG_CONSOLE, idleStopMinutesOf, idlePolicyText, rowToggleLabel, rowTogglePatch, stopAllNotice, statusBarDefaultPosition, statusBarMountOf, statusBarPriorityOf, clampFloatPlacement, floatAnchorOf, resolveFloatPlacement, readFloatStored, writeFloatStored, FLOAT_POSITION_KEY, FLOAT_MARGIN, FLOAT_ANCHOR_BOTTOM_LEFT, FLOAT_ANCHOR_BOTTOM, STATUSBAR_PRIORITY, DEFAULT_STATUSBAR_POSITION, PATH_PREFIX, NAME_RE, NAME_HAS_LETTER_RE, ENTRY_PATH, ENTRY_SUBDOMAIN, PORT_MIN, PORT_MAX, STALE_OPEN_MS, IDLE_STOP_MIN, IDLE_STOP_MAX, DEFAULT_IDLE_STOP_MINUTES }')(navigator)
+  return new Function('navigator', code + '\nreturn { accessUrlOf, accessLocalOnly, copyText, createRefreshGate, isPageVisible, entryLabelOf, isEntryLabelConflict, defaultEntryFor, entryHintOf, relativeTime, statusOf, statusTextOf, statusToneOf, statsTextOf, tunnelRowVM, portView, suggestName, tunnelBodyOf, targetTextOf, liveTunnels, openAgeText, statusBarSummary, statusBarRowVM, filterRequestLogs, requestLogToneOf, requestLogStatusText, requestLogMsText, requestLogTimeText, requestLogIsError, requestLogBytesText, requestLogHeaderRows, requestLogDetailRows, requestLogEmptyText, requestLogFileOf, REQUEST_LOG_FILE_HINT, idleStopMinutesOf, idlePolicyText, rowToggleLabel, rowTogglePatch, stopAllNotice, statusBarDefaultPosition, statusBarMountOf, statusBarPriorityOf, clampFloatPlacement, floatAnchorOf, resolveFloatPlacement, readFloatStored, writeFloatStored, FLOAT_POSITION_KEY, FLOAT_MARGIN, FLOAT_ANCHOR_BOTTOM_LEFT, FLOAT_ANCHOR_BOTTOM, STATUSBAR_PRIORITY, DEFAULT_STATUSBAR_POSITION, PATH_PREFIX, NAME_RE, NAME_HAS_LETTER_RE, ENTRY_PATH, ENTRY_SUBDOMAIN, PORT_MIN, PORT_MAX, STALE_OPEN_MS, IDLE_STOP_MIN, IDLE_STOP_MAX, DEFAULT_IDLE_STOP_MINUTES }')(navigator)
 }
 
 function constantOf(source, name) {
@@ -521,27 +521,16 @@ test('请求日志: 空态区分容量关闭 / 尚无请求 / 无匹配', () => 
   assert.equal(logic.requestLogEmptyText(0, true), '没有匹配的日志。', '有过滤条件时优先报无匹配')
 })
 
-test('请求日志输出设置: 控制台与落盘取值带回退默认', () => {
+test('请求日志落盘设置: 取值带回退默认', () => {
   const logic = loadLogic(undefined)
-  assert.deepEqual(logic.REQUEST_LOG_CONSOLE_OPTIONS, [
-    { value: 'off', label: '关闭' },
-    { value: 'error', label: '仅错误' },
-    { value: 'all', label: '全部' },
-  ])
-  for (const ui of [undefined, null, {}, { requestLogConsole: 'bogus' }, { requestLogConsole: null }]) {
-    assert.equal(logic.requestLogConsoleOf(ui), 'error', JSON.stringify(ui))
-  }
-  for (const mode of ['off', 'error', 'all']) assert.equal(logic.requestLogConsoleOf({ requestLogConsole: mode }), mode)
   for (const ui of [undefined, null, {}, { requestLogFile: 'true' }, { requestLogFile: 1 }]) {
     assert.equal(logic.requestLogFileOf(ui), false, JSON.stringify(ui))
   }
   assert.equal(logic.requestLogFileOf({ requestLogFile: true }), true)
-  assert.equal(logic.DEFAULT_REQUEST_LOG_CONSOLE, 'error')
 })
 
-test('请求日志: 设置说明文案覆盖终端语义与落盘形态', () => {
+test('请求日志: 设置说明文案只描述自有落盘形态', () => {
   const logic = loadLogic(undefined)
-  assert.match(logic.REQUEST_LOG_CONSOLE_HINT, /写入宿主终端, 错误与中断始终记录在 error 档/)
   assert.match(logic.REQUEST_LOG_FILE_HINT, /dataDir\/requests\.log, 2MiB 轮转, 不含请求头/)
 })
 

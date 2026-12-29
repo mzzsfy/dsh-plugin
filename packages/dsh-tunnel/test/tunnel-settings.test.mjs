@@ -8,7 +8,7 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { FakeHost, FUNCTION_FALLBACK, startTarget } from './support/fake-host.mjs'
-import { applyPlugin, list, open, storeRows, tempDataDir } from './support/plugin.mjs'
+import { applyPlugin, eventsOf, list, open, storeRows, tempDataDir } from './support/plugin.mjs'
 
 const cleanup = []
 test.after(async () => {
@@ -215,36 +215,50 @@ test('Given 工具面 When 注册 Then 只有统一入口 tunnel, list 默认不
   assert.equal(result.ok, true)
 })
 
-test('Given 默认配置 When 读 Config/SETTINGS_SCHEMA Then 日志输出偏好有默认值且 volatile', async () => {
+test('Given 默认配置 When 读 Config/SETTINGS_SCHEMA Then 日志落盘偏好有默认值且 volatile', async () => {
   const { Config, SETTINGS_SCHEMA } = await import('../src/index.js')
-  assert.equal(Config.dict.requestLogConsole.meta.default, 'error')
-  assert.equal(Config.dict.requestLogConsole.meta.volatile, true)
+  assert.equal('requestLogConsole' in Config.dict, false, '不再提供宿主控制台输出档位')
+  assert.equal('requestLogConsole' in SETTINGS_SCHEMA.dict, false)
   assert.equal(Config.dict.requestLogFile.meta.default, false)
   assert.equal(Config.dict.requestLogFile.meta.volatile, true)
-  assert.equal(SETTINGS_SCHEMA.dict.requestLogConsole.meta.default, 'error')
   assert.equal(SETTINGS_SCHEMA.dict.requestLogFile.meta.default, false)
 })
 
-test('Given ui-settings 写日志输出偏好 When 合法 Then 回写并回读; 非法值 400', async () => {
+test('Given ui-settings 写日志落盘偏好 When 合法 Then 回写并回读; 非法值 400', async () => {
   const { createSettingsService } = await import('./support/plugin.mjs')
   const settings = createSettingsService({ requestLogLimit: 100 })
-  const { host } = await scenario({ settings: settings.service, requestLogConsole: 'error' })
+  const { host } = await scenario({ settings: settings.service })
   const status = JSON.parse((await request(host, '/api/tunnel/status')).body)
-  assert.equal(status.ui.requestLogConsole, 'error')
+  assert.equal('requestLogConsole' in status.ui, false, 'ui 不再暴露宿主控制台档位')
   assert.equal(status.ui.requestLogFile, false)
   const ok = await request(host, '/api/tunnel/ui-settings', {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ requestLogConsole: 'all', requestLogFile: true }),
+    body: JSON.stringify({ requestLogLimit: 200, requestLogFile: true }),
   })
   assert.equal(ok.status, 200)
-  assert.equal(settings.store.tunnel.requestLogConsole, 'all')
   assert.equal(settings.store.tunnel.requestLogFile, true)
   assert.equal(JSON.parse(ok.body).ui.requestLogFile, true)
-  for (const body of [{ requestLogConsole: 'loud' }, { requestLogFile: 'yes' }]) {
+  for (const body of [{ requestLogConsole: 'all' }, { requestLogFile: 'yes' }]) {
     const bad = await request(host, '/api/tunnel/ui-settings', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     })
     assert.equal(bad.status, 400)
   }
+})
+
+test('Given API 系统级错误 When 处理 Then 文案收敛并写插件事件日志', async () => {
+  const { createSettingsService } = await import('./support/plugin.mjs')
+  const settings = createSettingsService({ requestLogLimit: 100 })
+  const { host, plugin } = await scenario({ settings: settings.service })
+  settings.service.update = async () => {
+    throw Object.assign(new Error('设置存储损坏'), { code: 'EACCES' })
+  }
+  const bad = await request(host, '/api/tunnel/ui-settings', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ requestLogFile: true }),
+  })
+  assert.equal(bad.status, 400)
+  assert.equal(JSON.parse(bad.body).error, '操作失败(系统级错误, 详见插件事件日志)')
+  assert.ok(eventsOf(plugin).some((line) => line.includes('设置存储损坏')))
 })

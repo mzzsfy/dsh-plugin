@@ -9,7 +9,7 @@ import { mkdirSync, renameSync, rmdirSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { FakeHost, FUNCTION_FALLBACK, startTarget } from './support/fake-host.mjs'
-import { applyPlugin, close, createSettingsService, list, open, storeRows, tempDataDir, toolOf, update } from './support/plugin.mjs'
+import { applyPlugin, close, createSettingsService, eventsOf, list, open, storeRows, tempDataDir, toolOf, update } from './support/plugin.mjs'
 import { DEFAULT_IDLE_STOP_MINUTES, IDLE_STOP_MAX, IDLE_SWEEP_MS, MS_PER_MINUTE } from '../src/idle-stop.mjs'
 
 const cleanup = []
@@ -261,6 +261,7 @@ test('TUN-05 写盘故障期间自动停用、启用、停止全部、删除均�
   const snapshot = await list(plugin)
   assert.equal(snapshot.tunnels[0].active, false)
   assert.match(snapshot.persistenceWarning, warning)
+  assert.ok(eventsOf(plugin).some((line) => line.includes('写盘失败')), '写盘失败须落插件事件日志')
   assert.match(JSON.parse((await request(host, '/api/tunnel/tunnels')).body).persistenceWarning, warning)
   assert.match((await update(plugin, { name, patch: { enabled: true } })).persistenceWarning, warning)
   const stop = await request(host, '/api/tunnel/stop', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })

@@ -1,7 +1,7 @@
 // api: REST 路由 /api/tunnel/*。宿主 webServer 仅支持 exact/prefix 注册,
 // 本插件注册一条 prefix, handler 内按 method + 路径段表驱动分发(:name 路径段捕获);
 // 隧道增删改查直通宿主半区 tunnelsApi(open/list/close 同一入口, 与 ai 工具面同表);
-// 错误语义对齐仓内惯例: 业务错误中文透传, 系统级错误收敛固定文案并落服务端日志。
+// 错误语义对齐仓内惯例: 业务错误中文透传, 系统级错误收敛固定文案并落插件事件日志。
 
 const BODY_MAX_BYTES = 64 * 1024
 
@@ -13,7 +13,7 @@ export const MESSAGES = {
   bodyTooLarge: '请求体超过上限',
   crossOrigin: '跨源请求被拒绝',
   badContentType: 'content-type 须为 application/json',
-  systemError: '操作失败(系统级错误, 详见服务端日志)',
+  systemError: '操作失败(系统级错误, 详见插件事件日志)',
 }
 
 function sendJson(res, status, payload) {

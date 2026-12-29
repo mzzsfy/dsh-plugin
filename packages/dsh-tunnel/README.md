@@ -6,6 +6,11 @@
 
 ![主面板](https://raw.githubusercontent.com/mzzsfy/dsh-plugin/main/assets/screenshots/dsh-tunnel/board.png)
 
+## 未发布变化
+
+- 插件服务端不再向宿主进程终端写日志: 常规请求失败(502/504/中断等)只进内存请求日志与可选的 `requestLogFile` 落盘; 隧道表读写失败、坏行跳过、激活失败、空闲停用、监听面不可用、分发与转发同步异常、请求日志写盘失败、API 系统异常等插件级事件写 `dataDir/events.log`(JSONL, 2MiB 轮转一份)。
+- 移除 `requestLogConsole` 设置与 GUI 控制台档位; 配置、设置页与 `status.ui` 不再提供该字段, `ui-settings` 只处理白名单字段(单传旧字段因空补丁回 400, 与有效字段同传时被忽略)。
+
 ## 0.7.0 变化
 
 - 目标主机可指向任意 IP/主机名(`targetHost` / `options.host`,缺省仍为本机);ai 工具面新增 `probe` 与 `update` 两个 action,当前 `tunnel` 工具共 7 个 action:`open`/`list`/`ports`/`probe`/`update`/`close`/`logs`。
@@ -79,11 +84,12 @@
 
 ## 请求日志
 
-- 内存环形缓冲, 全局一份, 默认保留最近 500 条(`requestLogLimit`, 0 关闭, 上限 2000);插件停用或宿主重启即清空。容量为 0 时连输出端(控制台/文件)也一并停记。
+- 内存环形缓冲, 全局一份, 默认保留最近 500 条(`requestLogLimit`, 0 关闭, 上限 2000);插件停用或宿主重启即清空。容量为 0 时连文件输出端也一并停记。
 - 条目字段:`id`(单调序号, 供单条详情)/`at`(请求开始)/`tunnel`/`targetHost`(本机为空串)/`targetPort`/`client`(客户端地址)/`kind`(http/ws)/`method`/`path`(客户端原始 URL, 截断)/`status`(上游响应码, 插件判定 502/504, 0 表示客户端提前断开)/`ms`(到响应头或 WS 握手的耗时)/`durationMs`(转发结束或 WS 关闭的总耗时)/`bytes`(HTTP 响应体字节)/`error`(失败原因)/`reqHeaders`/`resHeaders`(白名单头, 仅详情与 `detail=1` 返回)。头部只记录排障相关项, `cookie`/`authorization`/`set-cookie` 永不进入日志。
-- 输出端: `requestLogConsole`(`off`/`error`/`all`, 默认 `error`)把完成后的条目以 `dsh-tunnel: <状态> <方法> <隧道> <路径> <耗时> [字节] client=… target=… [error=…]` 打到宿主终端, 失败/中断用 warn, 其余用 info;`requestLogFile`(默认关闭)按 JSONL 追加到 `dataDir/requests.log`(2MiB 轮转一份 `.1`, 不含头部), 写盘失败只告警一次并在本次开启期间不再重试。
-- GUI: 设置 > 穿透隧道底部「请求日志」卡片, 默认折叠;展开或点「刷新」才请求, 不做轮询;搜索框与「仅错误」开关组合过滤, 首屏 50 条、其余一次展开;点击某行懒加载该条详情(客户端/目标端口/首字节耗时/总耗时/字节/请求头/响应头/错误);「清空」只清内存与当前显示, 不影响转发;展开后可改保留条数、控制台级别与落盘开关, 一次保存即时生效并物理裁剪旧条目, 调高不复现。
-- REST: `GET /api/tunnel/logs?name=&limit=&status=&minMs=&sinceMinutes=&detail=1` → `{ok, limit, total, returned, items, summary}`(`limit` 为当前容量上限, `summary` 含按隧道聚合/状态分布/高频错误/最大耗时);`GET /api/tunnel/logs/:id` 返回单条详情;`POST /api/tunnel/logs/clear` 清空;`POST /api/tunnel/ui-settings` 请求体可含 `aiTools`/`requestLogLimit`/`requestLogConsole`/`requestLogFile`/`idleStopMinutes`/`statusBarPosition`, 回 `{ok, ui}`。
+- 输出端: 不写宿主控制台;`requestLogFile`(默认关闭)按 JSONL 追加到 `dataDir/requests.log`(2MiB 轮转一份 `.1`, 不含头部), 写盘失败记入 `events.log` 且本次开启期间不再重试。
+- 事件日志: 隧道表读写失败、坏行跳过、激活失败、空闲停用、监听面不可用、分发与转发同步异常、请求日志写盘失败、API 系统异常等插件级事件写 `dataDir/events.log`(JSONL, `at`/`message`, 2MiB 轮转一份), 写盘失败静默; 正常注册与恢复成功不写事件日志。
+- GUI: 设置 > 穿透隧道底部「请求日志」卡片, 默认折叠;展开或点「刷新」才请求, 不做轮询;搜索框与「仅错误」开关组合过滤, 首屏 50 条、其余一次展开;点击某行懒加载该条详情(客户端/目标端口/首字节耗时/总耗时/字节/请求头/响应头/错误);「清空」只清内存与当前显示, 不影响转发;展开后可改保留条数与落盘开关, 一次保存即时生效并物理裁剪旧条目, 调高不复现。
+- REST: `GET /api/tunnel/logs?name=&limit=&status=&minMs=&sinceMinutes=&detail=1` → `{ok, limit, total, returned, items, summary}`(`limit` 为当前容量上限, `summary` 含按隧道聚合/状态分布/高频错误/最大耗时);`GET /api/tunnel/logs/:id` 返回单条详情;`POST /api/tunnel/logs/clear` 清空;`POST /api/tunnel/ui-settings` 请求体可含 `aiTools`/`requestLogLimit`/`requestLogFile`/`idleStopMinutes`/`statusBarPosition`, 回 `{ok, ui}`。
 - ai: `tunnel(action='logs', query='status=errors&minMs=200&detail=1', limit?, name?)` 返回同一份缓冲与摘要;查询串与 REST 参数同义, 非法键或档位报错;`aiTools` 关闭时一并注销。日志包含客户端地址与路径, 排障够用但不做审计, 长期留存请按需开启落盘并自行管理文件。
 
 ## REST
@@ -94,18 +100,18 @@
 - `GET /api/tunnel/ports?all=1&refresh=1`;`GET /api/tunnel/probe?port=8090&host=192.168.1.20`(省略 host 探本机)
 - `GET /api/tunnel/logs?name=&limit=&status=&minMs=&sinceMinutes=&detail=1` → `{ok, limit, total, returned, items, summary}`
 - `GET /api/tunnel/logs/:id` → `{ok, item}`(带头部);`POST /api/tunnel/logs/clear` → `{ok, cleared}`
-- `GET /api/tunnel/status` → `{ui,total,lanOrigin}`(`ui` 含 `aiTools/requestLogLimit/requestLogConsole/requestLogFile/idleStopMinutes/statusBarPosition`)
-- `POST /api/tunnel/ui-settings` 请求体 `{aiTools?}` / `{requestLogLimit?}` / `{requestLogConsole?}` / `{requestLogFile?}` / `{idleStopMinutes?}` / `{statusBarPosition?}`, 回 `{ok, ui}`
+- `GET /api/tunnel/status` → `{ui,total,lanOrigin}`(`ui` 含 `aiTools/requestLogLimit/requestLogFile/idleStopMinutes/statusBarPosition`)
+- `POST /api/tunnel/ui-settings` 请求体 `{aiTools?}` / `{requestLogLimit?}` / `{requestLogFile?}` / `{idleStopMinutes?}` / `{statusBarPosition?}`, 回 `{ok, ui}`
 
 上述管理 API 经共享 route-gate 回问宿主 `webserver/authorize`，写操作要求 JSON 并校验来源同源。转发给目标应用的流量不是管理 API，不要假设宿主登录能保护被代理的服务。开放前请核对目标应用的认证和网络可达范围。
 
 ## client 依赖
 
-设置分区通过 `@mzzsfy/dsh-common-tools/client` 订阅数据变更, 装载行 `tunnel-dsh-common-tools` 随本包 `cordis.patch.yml` 自带(依赖 `^0.5.0`), 宿主按包名合并成一份 client 模块。公共模块缺失时装载层报告具体依赖错误;宿主 React 缺失时控制台报告原因并禁用分区。剪贴板在非安全上下文(内网 http)自动降级到选区复制。
+设置分区通过 `@mzzsfy/dsh-common-tools/client` 订阅数据变更, 装载行 `tunnel-dsh-common-tools` 随本包 `cordis.patch.yml` 自带(依赖 `^0.5.0`), 宿主按包名合并成一份 client 模块。公共模块缺失时装载层报告具体依赖错误;宿主 React 缺失时浏览器控制台报告原因并禁用分区。剪贴板在非安全上下文(内网 http)自动降级到选区复制。
 
 ## 验证
 
-- `npm test`: 298 用例全绿, 覆盖双入口行为、目标主机(缺省本机/远端转发落地/探活按主机/字段与长度校验/回环才判自代理环/落盘与旧盘兼容/远端不可达对外文案)、故障边界、REST/CSRF/超限 413、统一路由闸门、ai 开关注销与统一入口分发、端口发现、自动命名、enabled/PATCH、IPv6 目标、状态矩阵、请求日志(环形滚动/容量 0/按名与状态/慢请求/时间窗过滤/摘要聚合/单条详情/清空/头部白名单/HTTP 与 WS 埋点/HTTP 502/504/WS 502/504/404/客户端断开/物理裁剪/REST 过滤与控制台输出与 JSONL 落盘轮转)、空闲自动停用(默认阈值/在途请求不中断/0 关闭/非法值回退与 400/手动启用重置/WS 回收/重启计时起点/落盘恢复/客户端断开收尾/编辑在途不误停/自动停用后手动停用/重新启用给满窗口/坏配置回退/阈值回填与编辑保护/设置卡片往返)、停止全部(路由全摘/upgrade 回收/条目保留为停用/幂等/重启不恢复/REST 计数/写路由闸门)、行内快捷停启(PATCH 直达/无需菜单/启用停用标签)、设置分区与底部状态条注册、状态条落点切换(偏好悬浮只挂 overlay 不占底栏/底栏被占用时保持悬浮不抛错/偏好改回底栏且空出立刻让回/底栏仍被占用继续悬浮/悬浮态只读偏好不拉列表)、可见性门控、空态判定、超时摘要、常量同源(状态条渲染与弹窗交互由真机覆盖)。
+- `npm test`: 309 用例全绿, 覆盖双入口行为、目标主机(缺省本机/远端转发落地/探活按主机/字段与长度校验/回环才判自代理环/落盘与旧盘兼容/远端不可达对外文案)、故障边界、REST/CSRF/超限 413、统一路由闸门、ai 开关注销与统一入口分发、端口发现、自动命名、enabled/PATCH、IPv6 目标、状态矩阵、请求日志(环形滚动/容量 0/按名与状态/慢请求/时间窗过滤/摘要聚合/单条详情/清空/头部白名单/HTTP 与 WS 埋点/HTTP 502/504/WS 502/504/404/客户端断开/物理裁剪/REST 过滤/JSONL 落盘轮转/不写宿主控制台/控制台字段移除与旧字段 400/落盘失败事件留痕)、事件日志(JSONL/轮转/写盘失败静默与恢复后重试/数据目录删除后重建)、空闲自动停用(默认阈值/在途请求不中断/0 关闭/非法值回退与 400/手动启用重置/WS 回收/重启计时起点/落盘恢复/客户端断开收尾/编辑在途不误停/自动停用后手动停用/重新启用给满窗口/坏配置回退/阈值回填与编辑保护/设置卡片往返)、停止全部(路由全摘/upgrade 回收/条目保留为停用/幂等/重启不恢复/REST 计数/写路由闸门)、行内快捷停启(PATCH 直达/无需菜单/启用停用标签)、设置分区与底部状态条注册、状态条落点切换(偏好悬浮只挂 overlay 不占底栏/底栏被占用时保持悬浮不抛错/偏好改回底栏且空出立刻让回/底栏仍被占用继续悬浮/悬浮态只读偏好不拉列表)、可见性门控、空态判定、超时摘要、常量同源(状态条渲染与弹窗交互由真机覆盖)。
 - 隔离宿主 + 真机浏览器: 设置分区可见、创建/打开/停用/启用/编辑/删除、path/subdomain 转发与统计更新;底部状态条随隧道出现/消失,单条/多条文案正确,点击打开内嵌管理弹窗,嵌套弹窗 Esc 只关最上层。
 - 停止全部与行内快捷停启真机(0.2.2-rc.5, 2026-12-04): 行内「停用」即时 PATCH 且标签转「启用」、底部条条数同步;「启用」恢复;点底部「停止」后 toast 报停止条数、底部条消失、`/api/tunnel/tunnels` 三条全 disabled、`tunnels.json` 保留三条 `enabled:false`(随后 `appstop`/`webstop` 又被手动启用, 现为 `enabled:true`, `idlecheck` 仍为自动停用;停用期状态仅文字留档);亮/暗主题与 375px 下按钮可见、无横向溢出。
 - 请求日志卡真机(0.2.2-rc.1, 2026-11-23): 折叠不请求、展开加载、200/404 条目、容量 2/0/500 即时生效、375px 无横向滚动、暗色主题。统一入口与日志增强(0.6.0)待本轮真机复验。

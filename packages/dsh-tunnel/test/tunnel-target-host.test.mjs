@@ -9,7 +9,7 @@ import { once } from 'node:events'
 
 import { FakeHost, startTarget } from './support/fake-host.mjs'
 import {
-  applyPlugin, list, open, storeRows, tempDataDir, toolOf, tunnelPrefixCount, update,
+  applyPlugin, eventsOf, list, open, storeRows, tempDataDir, toolOf, tunnelPrefixCount, update,
 } from './support/plugin.mjs'
 
 const cleanup = []
@@ -21,7 +21,7 @@ async function scenario(options = {}) {
   const host = new FakeHost()
   await host.listen()
   host.installFallback('host-fallback')
-  const plugin = await applyPlugin(host, { requestLogConsole: 'off', ...options })
+  const plugin = await applyPlugin(host, options)
   cleanup.push(() => plugin.dispose(), () => host.dispose())
   return { host, plugin }
 }
@@ -101,7 +101,7 @@ test('Given 未指定主机 When 落盘与重载 Then 缺省主机随行落盘�
   assert.equal(stored.targetHost, '127.0.0.1')
   assert.equal(stored.targetPort, target.port)
   plugin.dispose()
-  const revived = await applyPlugin(host, { dataDir, requestLogConsole: 'off' })
+  const revived = await applyPlugin(host, { dataDir })
   cleanup.push(() => revived.dispose())
   const [row] = (await list(revived)).tunnels
   assert.equal(row.targetHost, '127.0.0.1')
@@ -215,7 +215,7 @@ test('Given 目标主机段非法 When 落盘恢复 Then 跳过该行不影响�
   ]))
   const { plugin } = await scenario({ dataDir })
   assert.deepEqual((await list(plugin)).tunnels.map((row) => row.name), ['fine'])
-  assert.ok(plugin.warnings.some((line) => line.includes('targetHost')))
+  assert.ok(eventsOf(plugin).some((line) => line.includes('targetHost')))
 })
 
 test('Given 请求日志 When 目标为远端 Then 条目带目标主机', async () => {

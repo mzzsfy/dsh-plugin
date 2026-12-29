@@ -12,7 +12,7 @@ import { once } from 'node:events'
 
 import { FakeHost, RESOURCE_FALLBACK, FUNCTION_FALLBACK, startTarget } from './support/fake-host.mjs'
 import {
-  applyPlugin, close, list, open, storeRows, tempDataDir, tunnelPrefixCount, PORT_MAX,
+  applyPlugin, close, eventsOf, list, open, storeRows, tempDataDir, tunnelPrefixCount, PORT_MAX,
 } from './support/plugin.mjs'
 
 const WS_HEADERS = {
@@ -545,7 +545,7 @@ test('场景19 恢复: Given 混合形态持久化 Then 两类都恢复; 失败�
   await open(plugin, { name: 'other', targetPort: target.port })
   const rows = storeRows(dataDir).map((row) => row.name).sort()
   assert.deepEqual(rows, ['clash', 'other', 'pat', 'sub'])
-  assert.ok(plugin.warnings.some((line) => line.includes('clash')), '恢复失败须留告警')
+  assert.ok(eventsOf(plugin).some((line) => line.includes('clash')), '恢复失败须留告警')
 })
 
 test('场景19b path 占位释放: Given 恢复失败的 path 行 When 占位释放且 list Then 自动重激活', async () => {
@@ -631,8 +631,8 @@ test('场景20 旧字段兼容: Given 持久化行带 wsPaths 与非法 entry Th
   cleanup.push(() => plugin.dispose(), () => host.dispose())
   const listed = (await list(plugin)).tunnels
   assert.deepEqual(listed.map((row) => [row.name, row.active]), [['legacy', true]])
-  assert.ok(plugin.warnings.some((line) => line.includes('bad')))
-  assert.ok(plugin.warnings.some((line) => line.includes('127')))
+  assert.ok(eventsOf(plugin).some((line) => line.includes('bad')))
+  assert.ok(eventsOf(plugin).some((line) => line.includes('127')))
 })
 
 test('场景20b 隧道表原子写: Given 旧固定 .tmp 名被占 Then 独立临时文件照常落盘且无残留', async () => {
@@ -644,7 +644,7 @@ test('场景20b 隧道表原子写: Given 旧固定 .tmp 名被占 Then 独立�
   const outcome = await open(plugin, { name: 'app', targetPort: PORT_MAX - 1 })
   assert.equal(outcome.ok, true)
   assert.deepEqual(storeRows(dataDir).map((row) => row.name), ['app'])
-  assert.equal(plugin.warnings.some((line) => line.includes('写盘失败')), false, '固定名被占不得影响本实例写盘')
+  assert.equal(eventsOf(plugin).some((line) => line.includes('写盘失败')), false, '固定名被占不得影响本实例写盘')
   const leftovers = readdirSync(dataDir, { withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name.endsWith('.tmp'))
   assert.deepEqual(leftovers, [], '临时文件按写入者唯一, 成功后必须清理')
@@ -669,7 +669,7 @@ test('场景21 自代理环: Given targetPort 为宿主监听端口 Then open �
   const second = await applyPlugin(host, { dataDir })
   cleanup.push(() => second.dispose())
   assert.deepEqual((await list(second)).tunnels, [])
-  assert.ok(second.warnings.some((line) => line.includes('自代理环')))
+  assert.ok(eventsOf(second).some((line) => line.includes('自代理环')))
 })
 
 test('场景22 宿主关闭: Given 隧道上挂着 upgrade 连接 Then host.close 在超时内收敛', async () => {

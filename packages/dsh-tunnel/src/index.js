@@ -19,9 +19,10 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { setupCommonTools, createChangeNotifier } from '@mzzsfy/dsh-common-tools/host'
 import { createApi, MESSAGES, ROUTE_PREFIX as API_PREFIX } from './api.mjs'
 import { probeTcpPort, scanListeningPorts } from './discovery.mjs'
+import { createEventLog } from './event-log.mjs'
 import { createIdleStop, DEFAULT_IDLE_STOP_MINUTES, IDLE_STOP_MAX, IDLE_STOP_MIN } from './idle-stop.mjs'
 import { createRequestLog, DEFAULT_REQUEST_LOG_LIMIT, isRequestLogStatusFilter, pickRequestHeaders, pickResponseHeaders, REQUEST_LOG_KIND_HTTP, REQUEST_LOG_KIND_WS, REQUEST_LOG_LIMIT_MAX, REQUEST_LOG_LIMIT_MIN, REQUEST_LOG_QUERY_MAX, REQUEST_LOG_STATUS_FILTERS, summarize } from './request-log.mjs'
-import { createRequestLogSinks, DEFAULT_REQUEST_LOG_CONSOLE, REQUEST_LOG_CONSOLE_MODES } from './request-log-sink.mjs'
+import { createRequestLogSinks } from './request-log-sink.mjs'
 import { withRouteGate } from './route-gate.mjs'
 
 export const name = 'dsh-tunnel'
@@ -41,7 +42,6 @@ const STORE_FILE = 'tunnels.json'
 const STORE_TMP_SUFFIX = '.tmp'
 // rename 的临时文件若被外部清理, 重建重试的写尝试总次数
 const STORE_WRITE_ATTEMPTS = 3
-const WARN_TAG = 'dsh-tunnel: '
 const IDLE_HELP = '启用空闲停用时，HTTP 请求开始和 WebSocket 握手重新计时，后续帧不续期。在途 HTTP 暂缓停用；到期扫描停用时断开 WebSocket，保留配置。'
 const STORE_WARNING = '隧道表写盘失败，当前变更仅在本次运行生效。重启可能按旧配置重新开放隧道，请检查数据目录并重新保存。'
 
@@ -131,8 +131,6 @@ const aiToolsField = () => z.boolean().default(true)
   .description('允许 ai 调用隧道工具(tunnel), 关闭即向 ai 注销; 设置页与 REST 管理不受影响')
 const requestLogLimitField = () => z.number().step(1).min(REQUEST_LOG_LIMIT_MIN).max(REQUEST_LOG_LIMIT_MAX).default(DEFAULT_REQUEST_LOG_LIMIT)
   .description('内存中滚动保留的最近请求条数, 0 关闭; 需要长期留档时另开 requestLogFile 落盘')
-const requestLogConsoleField = () => z.union(REQUEST_LOG_CONSOLE_MODES.map((mode) => z.const(mode))).default(DEFAULT_REQUEST_LOG_CONSOLE)
-  .description('请求日志同时输出到宿主控制台: error(仅错误与中断)/all(全部)/off; 设置页与 ai 查询不受影响')
 const requestLogFileField = () => z.boolean().default(false)
   .description('请求日志按 JSONL 追加到 dataDir/requests.log(2MiB 轮转 1 份, 不含请求头); 默认关闭')
 const idleStopMinutesField = () => z.number().step(1).min(IDLE_STOP_MIN).max(IDLE_STOP_MAX).default(DEFAULT_IDLE_STOP_MINUTES)
@@ -148,7 +146,6 @@ export const Config = z.object({
     .description('隧道表持久化目录'),
   aiTools: volatileField(aiToolsField()),
   requestLogLimit: volatileField(requestLogLimitField()),
-  requestLogConsole: volatileField(requestLogConsoleField()),
   requestLogFile: volatileField(requestLogFileField()),
   idleStopMinutes: volatileField(idleStopMinutesField()),
   statusBarPosition: volatileField(statusBarPositionField()),
@@ -158,7 +155,6 @@ export const SETTINGS_SCHEMA = z.object({
   connectTimeoutMs: timeoutField(),
   aiTools: aiToolsField(),
   requestLogLimit: requestLogLimitField(),
-  requestLogConsole: requestLogConsoleField(),
   requestLogFile: requestLogFileField(),
   idleStopMinutes: idleStopMinutesField(),
   statusBarPosition: statusBarPositionField(),
@@ -471,7 +467,7 @@ function reachReasonOf(error, timedOut) {
 }
 
 // 一次转发只落一条日志: 响应头到达即入缓冲(GUI/ai 立即可见), 转发结束补总耗时与字节;
-// 失败或客户端提前断开先落状态再收尾。输出端(控制台/文件)在收尾时消费最终条目。
+// 失败或客户端提前断开先落状态再收尾。文件输出端在收尾时消费最终条目。
 function createLogEmitter(log, record, req, kind) {
   const startedAt = Date.now()
   const base = {
@@ -653,20 +649,20 @@ function storePath(dataDir) {
   return join(dataDir, STORE_FILE)
 }
 
-// 损坏文件按空表处理并告警, 不阻塞激活(禁止加载崩溃)
-function loadStore(dataDir) {
+// 损坏文件按空表处理并记事件日志, 不阻塞激活(禁止加载崩溃)
+function loadStore(dataDir, warn) {
   let raw
   try {
     raw = readFileSync(storePath(dataDir), 'utf8')
   } catch (error) {
-    if (error.code !== 'ENOENT') console.warn(`${WARN_TAG}隧道表读取失败, 按空表处理: ${error.message}`)
+    if (error.code !== 'ENOENT') warn(`隧道表读取失败, 按空表处理: ${error.message}`)
     return []
   }
   try {
     const rows = JSON.parse(raw)
     return Array.isArray(rows) ? rows : []
   } catch {
-    console.warn(`${WARN_TAG}隧道表损坏, 按空表处理: ${storePath(dataDir)}`)
+    warn(`隧道表损坏, 按空表处理: ${storePath(dataDir)}`)
     return []
   }
 }
@@ -678,7 +674,7 @@ function storeTempPath(path) {
 }
 
 // 落盘失败不撤销运行期操作，调用方须区分已执行和已持久化。
-function saveStore(dataDir, rows) {
+function saveStore(dataDir, rows, warn) {
   const path = storePath(dataDir)
   try {
     for (let attempt = 1; ; attempt += 1) {
@@ -696,7 +692,7 @@ function saveStore(dataDir, rows) {
       }
     }
   } catch (error) {
-    console.warn(`${WARN_TAG}隧道表写盘失败: ${error.message}`)
+    warn(`隧道表写盘失败: ${error.message}`)
     return false
   }
 }
@@ -725,7 +721,7 @@ function installListener(webServer, server) {
     try {
       return webServer[DISPATCH_PROP]?.(kind, req)
     } catch (error) {
-      console.warn(`${WARN_TAG}隧道分发异常, 交回宿主: ${error.message}`)
+      readLogger(webServer)?.warn?.(`隧道分发异常, 交回宿主: ${error.message}`)
       return undefined
     }
   }
@@ -735,7 +731,7 @@ function installListener(webServer, server) {
       try {
         forwardHttp(req, res, { ...match, timeoutMs: readTimeout(webServer), proto: protocolOf(webServer), log: readLogger(webServer) })
       } catch (error) {
-        console.warn(`${WARN_TAG}HTTP 转发失败: ${error.message}`)
+        readLogger(webServer)?.warn?.(`HTTP 转发失败: ${error.message}`)
         if (!res.headersSent) respondJson(res, 500, { ok: false, error: '隧道转发失败' })
         else res.destroy()
       }
@@ -796,8 +792,10 @@ function protocolOf(webServer) {
 
 export function apply(ctx, config) {
   const webServer = ctx.webServer
+  const dataDir = config.dataDir
+  const eventLog = createEventLog({ dataDir })
   if (!listenerUsable(webServer)) {
-    console.warn(`${WARN_TAG}宿主监听面形状不匹配(webServer.server/register), 插件停用`)
+    eventLog.warn('宿主监听面形状不匹配(webServer.server/register), 插件停用')
     return () => {}
   }
   const server = webServer.server
@@ -809,23 +807,20 @@ export function apply(ctx, config) {
   // 可变绑定: 偏好改动经 legacy watch / 0.1.7+ volatile-update 回写
   let connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT
   let requestLogLimit = DEFAULT_REQUEST_LOG_LIMIT
-  let requestLogConsole = DEFAULT_REQUEST_LOG_CONSOLE
   let requestLogFile = false
   let idleStopMinutes = DEFAULT_IDLE_STOP_MINUTES
   let statusBarPosition = DEFAULT_STATUSBAR_POSITION
-  const dataDir = config.dataDir
   const requestLog = createRequestLog(() => requestLogLimit)
   const logSinks = createRequestLogSinks({
     dataDir,
-    readConsole: () => requestLogConsole,
     readFile: () => requestLogFile,
-    warn: (line) => console.warn(`${WARN_TAG}${line}`),
-    tag: WARN_TAG,
+    warn: (line) => eventLog.warn(line),
   })
   // 监听层经该载体记录并输出: 旧代 wrapper 调用期读取, 重载后跟当前代
   const logger = {
     record: (entry) => requestLog.record(entry),
     sink: (entry) => logSinks.emit(entry),
+    warn: (line) => eventLog.warn(line),
   }
 
   const settingsRef = { current: null }
@@ -867,8 +862,6 @@ export function apply(ctx, config) {
       requestLogLimit = logLimit
       requestLog.trim()
     }
-    const consoleMode = readPref('requestLogConsole')
-    requestLogConsole = REQUEST_LOG_CONSOLE_MODES.includes(consoleMode) ? consoleMode : DEFAULT_REQUEST_LOG_CONSOLE
     requestLogFile = readPref('requestLogFile') === true
     // 阈值非法(配置被改坏/旧形态)回退默认而不是 0: 关闭必须是显式选择
     const idleMinutes = readPref('idleStopMinutes')
@@ -950,7 +943,7 @@ export function apply(ctx, config) {
       targetHost: targetHost ?? TARGET_HOST_LOCAL,
       targetPort,
       ...(autoStoppedAt === undefined ? {} : { autoStoppedAt }),
-    })))
+    })), eventLog.warn)
     persistenceWarning = saved ? undefined : STORE_WARNING
   }
   const storeStatus = () => persistenceWarning ? { persistenceWarning } : {}
@@ -963,7 +956,7 @@ export function apply(ctx, config) {
     deactivate(row.name)
     persist()
     changes.refresh()
-    console.warn(`${WARN_TAG}隧道 ${row.name} 空闲超过 ${limit} 分钟, 已自动停用`)
+    eventLog.warn(`隧道 ${row.name} 空闲超过 ${limit} 分钟, 已自动停用`)
   }
 
   function invalidateHealth(name) {
@@ -1315,27 +1308,27 @@ export function apply(ctx, config) {
   installListener(webServer, server)
 
   // 激活恢复: 先入行表再激活, 激活失败的行留在磁盘待下次重试(不得被后续 persist 抹掉)
-  for (const raw of loadStore(dataDir)) {
+  for (const raw of loadStore(dataDir, eventLog.warn)) {
     if (!validateName(raw?.name) || !validatePort(raw?.targetPort)) {
-      console.warn(`${WARN_TAG}隧道表存在非法行, 已跳过: ${JSON.stringify(raw)}`)
+      eventLog.warn(`隧道表存在非法行, 已跳过: ${JSON.stringify(raw)}`)
       continue
     }
     if (rows.has(raw.name)) {
-      console.warn(`${WARN_TAG}隧道表存在重复名 ${raw.name}, 仅保留首行`)
+      eventLog.warn(`隧道表存在重复名 ${raw.name}, 仅保留首行`)
       continue
     }
     if (raw.entry !== undefined && !VALID_ENTRIES.has(raw.entry)) {
-      console.warn(`${WARN_TAG}隧道 ${raw.name} 的 entry 非法, 已跳过: ${String(raw.entry)}`)
+      eventLog.warn(`隧道 ${raw.name} 的 entry 非法, 已跳过: ${String(raw.entry)}`)
       continue
     }
     // 旧盘没有 targetHost, 缺省即本机
     const targetHost = normalizeTargetHost(raw.targetHost)
     if (targetHost === undefined) {
-      console.warn(`${WARN_TAG}隧道 ${raw.name} 的 targetHost 非法, 已跳过: ${String(raw.targetHost)}`)
+      eventLog.warn(`隧道 ${raw.name} 的 targetHost 非法, 已跳过: ${String(raw.targetHost)}`)
       continue
     }
     if (selfProxyReason(webServer, targetHost, raw.targetPort) !== undefined) {
-      console.warn(`${WARN_TAG}隧道 ${raw.name} 的目标为宿主监听端口 ${webServer.port}(自代理环), 已跳过`)
+      eventLog.warn(`隧道 ${raw.name} 的目标为宿主监听端口 ${webServer.port}(自代理环), 已跳过`)
       continue
     }
     const row = {
@@ -1353,7 +1346,7 @@ export function apply(ctx, config) {
       activate(row)
     } catch (error) {
       row.error = String(error.message)
-      console.warn(`${WARN_TAG}隧道 ${row.name} 激活失败, 保留待下次激活重试: ${row.error}`)
+      eventLog.warn(`隧道 ${row.name} 激活失败, 保留待下次激活重试: ${row.error}`)
     }
   }
 
@@ -1445,7 +1438,7 @@ export function apply(ctx, config) {
   })
   ctx.on('loader/volatile-update', applyPreferences)
 
-  const UI_PREF_KEYS = ['aiTools', 'requestLogLimit', 'requestLogConsole', 'requestLogFile', 'idleStopMinutes', 'statusBarPosition']
+  const UI_PREF_KEYS = ['aiTools', 'requestLogLimit', 'requestLogFile', 'idleStopMinutes', 'statusBarPosition']
   const uiValidators = {
     aiTools: (value) => {
       if (typeof value !== 'boolean') throw new Error('aiTools 须为布尔')
@@ -1454,12 +1447,6 @@ export function apply(ctx, config) {
     requestLogLimit: (value) => {
       if (!Number.isInteger(value) || value < REQUEST_LOG_LIMIT_MIN || value > REQUEST_LOG_LIMIT_MAX) {
         throw new Error(`requestLogLimit 须为 ${REQUEST_LOG_LIMIT_MIN}..${REQUEST_LOG_LIMIT_MAX} 整数`)
-      }
-      return value
-    },
-    requestLogConsole: (value) => {
-      if (!REQUEST_LOG_CONSOLE_MODES.includes(value)) {
-        throw new Error(`requestLogConsole 须为 ${REQUEST_LOG_CONSOLE_MODES.join('/')}`)
       }
       return value
     },
@@ -1480,7 +1467,7 @@ export function apply(ctx, config) {
       return value
     },
   }
-  const readUi = () => ({ aiTools: aiToolsNow(), requestLogLimit, requestLogConsole, requestLogFile, idleStopMinutes, statusBarPosition })
+  const readUi = () => ({ aiTools: aiToolsNow(), requestLogLimit, requestLogFile, idleStopMinutes, statusBarPosition })
   const persistPatch = async (patch) => {
     const svc = settingsRef.current
     if (svc) {
@@ -1500,7 +1487,7 @@ export function apply(ctx, config) {
       if (body?.[key] === undefined) continue
       patch[key] = uiValidators[key](body[key])
     }
-    if (Object.keys(patch).length === 0) throw new Error('aiTools/requestLogFile 须为布尔; requestLogLimit 与 idleStopMinutes 须为整数; requestLogConsole 与 statusBarPosition 须为枚举值')
+    if (Object.keys(patch).length === 0) throw new Error('aiTools/requestLogFile 须为布尔; requestLogLimit 与 idleStopMinutes 须为整数; statusBarPosition 须为枚举值')
     if (!(await persistPatch(patch))) return { ok: false, error: SETTINGS_UNAVAILABLE }
     applyPreferences()
     changes.refresh()
@@ -1512,7 +1499,7 @@ export function apply(ctx, config) {
     readUi,
     updateUi,
     lanOrigin: () => lanOriginOf(webServer),
-    logSystem: (line) => console.warn(`${WARN_TAG}${line}`),
+    logSystem: (line) => eventLog.warn(line),
   })
   ctx.effect(() => {
     const disposeApiRoute = webServer.register({
@@ -1525,7 +1512,7 @@ export function apply(ctx, config) {
         } catch (error) {
           res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
           res.end(JSON.stringify({ error: MESSAGES.systemError }))
-          console.warn(`${WARN_TAG}${String(error && error.stack || error)}`)
+          eventLog.warn(String(error && error.stack || error))
         }
       }),
     })

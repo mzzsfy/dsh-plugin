@@ -140,17 +140,6 @@ const MS_PER_SECOND = 1000
 const STATUS_ABORTED = 0
 const BYTES_PER_KB = 1024
 const BYTES_PER_MB = BYTES_PER_KB * 1024
-const REQUEST_LOG_CONSOLE_OFF = 'off'
-const REQUEST_LOG_CONSOLE_ERROR = 'error'
-const REQUEST_LOG_CONSOLE_ALL = 'all'
-const REQUEST_LOG_CONSOLE_MODES = [REQUEST_LOG_CONSOLE_OFF, REQUEST_LOG_CONSOLE_ERROR, REQUEST_LOG_CONSOLE_ALL]
-const DEFAULT_REQUEST_LOG_CONSOLE = REQUEST_LOG_CONSOLE_ERROR
-const REQUEST_LOG_CONSOLE_OPTIONS = [
-  { value: REQUEST_LOG_CONSOLE_OFF, label: '关闭' },
-  { value: REQUEST_LOG_CONSOLE_ERROR, label: '仅错误' },
-  { value: REQUEST_LOG_CONSOLE_ALL, label: '全部' },
-]
-const REQUEST_LOG_CONSOLE_HINT = '写入宿主终端, 错误与中断始终记录在 error 档'
 const REQUEST_LOG_FILE_HINT = 'dataDir/requests.log, 2MiB 轮转, 不含请求头'
 
 // 仅错误的判定与 host 的 errors 档同构: 4xx/5xx 与客户端中断
@@ -224,11 +213,6 @@ function requestLogEmptyText(capacity, filtering) {
   if (capacity === 0) return '请求日志已关闭(requestLogLimit=0)。'
   if (!Number.isInteger(capacity)) return '还没有请求经过隧道。'
   return '还没有请求经过隧道。日志最多保留 ' + capacity + ' 条。'
-}
-
-function requestLogConsoleOf(ui) {
-  const value = ui?.requestLogConsole
-  return REQUEST_LOG_CONSOLE_MODES.includes(value) ? value : DEFAULT_REQUEST_LOG_CONSOLE
 }
 
 function requestLogFileOf(ui) {
@@ -1297,7 +1281,6 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       const [onlyErrors, setOnlyErrors] = useState(false)
       const [limit, setLimit] = useState(LOG_PAGE_LIMIT)
       const [draftCapacity, setDraftCapacity] = useState('')
-      const [consoleMode, setConsoleMode] = useState(() => requestLogConsoleOf(ui))
       const [fileEnabled, setFileEnabled] = useState(() => requestLogFileOf(ui))
       const [openId, setOpenId] = useState(null)
       const [detail, setDetail] = useState(null)
@@ -1310,12 +1293,10 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       const openIdRef = useRef(null)
       useEffect(() => () => { aliveRef.current = false }, [])
       // 只在服务端值变化时回填, 避免后台刷新冲掉正在编辑的设置
-      const savedConsole = requestLogConsoleOf(ui)
       const savedFile = requestLogFileOf(ui)
       useEffect(() => {
-        setConsoleMode(savedConsole)
         setFileEnabled(savedFile)
-      }, [savedConsole, savedFile])
+      }, [savedFile])
       const collapseDetail = () => {
         openIdRef.current = null
         setOpenId(null)
@@ -1366,7 +1347,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       const capacityDraft = Number(draftCapacity)
       const capacityValid = draftCapacity !== '' && Number.isInteger(capacityDraft) && capacityDraft >= LOG_LIMIT_MIN && capacityDraft <= LOG_LIMIT_MAX
       const filtering = query.trim() !== '' || onlyErrors
-      // 保留条数 / 控制台 / 落盘 三项合并提交, 成功后按服务端 ui 回填并重载
+      // 保留条数 / 落盘 两项合并提交, 成功后按服务端 ui 回填并重载
       const saveSettings = async () => {
         if (!capacityValid) {
           setError('保留条数须为 ' + LOG_LIMIT_MIN + '..' + LOG_LIMIT_MAX + ' 整数')
@@ -1376,7 +1357,6 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         setError('')
         const outcome = await request('POST', '/ui-settings', {
           requestLogLimit: capacityDraft,
-          requestLogConsole: consoleMode,
           requestLogFile: fileEnabled,
         })
         if (!aliveRef.current) return
@@ -1386,7 +1366,6 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           return
         }
         const nextUi = outcome.data?.ui ?? {}
-        setConsoleMode(requestLogConsoleOf(nextUi))
         setFileEnabled(requestLogFileOf(nextUi))
         if (Number.isInteger(nextUi.requestLogLimit)) {
           setCapacity(nextUi.requestLogLimit)
@@ -1455,14 +1434,6 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
                 onChange: (event) => setDraftCapacity(event.target.value),
               }),
               h('span', null, '条')),
-            h('label', { className: 'tu-log__setting' },
-              h('span', null, '控制台'),
-              h('select', {
-                className: 'tu-input tu-input--select',
-                'aria-label': '请求日志控制台输出',
-                value: consoleMode,
-                onChange: (event) => setConsoleMode(event.target.value),
-              }, REQUEST_LOG_CONSOLE_OPTIONS.map((option) => h('option', { key: option.value, value: option.value }, option.label)))),
             h(switchToggle, { checked: fileEnabled, label: '落盘', onChange: (event) => setFileEnabled(event.target.checked) }),
             h('button', {
               type: 'button',
@@ -1470,7 +1441,6 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               disabled: saving || !capacityValid,
               onClick: saveSettings,
             }, saving ? '保存中…' : '保存'),
-            h('span', { className: 'tu-hint' }, REQUEST_LOG_CONSOLE_HINT),
             h('span', { className: 'tu-hint' }, REQUEST_LOG_FILE_HINT)),
           items === null
             ? h('div', { className: 'tu-skeleton' }, h('div', { className: 'tu-skeleton__line' }), h('div', { className: 'tu-skeleton__line' }), h('div', { className: 'tu-skeleton__line' }))

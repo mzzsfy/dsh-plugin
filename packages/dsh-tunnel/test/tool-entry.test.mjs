@@ -20,7 +20,7 @@ async function scenario() {
   const host = new FakeHost()
   await host.listen()
   host.installFallback('host-fallback')
-  const plugin = await applyPlugin(host, { requestLogConsole: 'off' })
+  const plugin = await applyPlugin(host, {})
   cleanup.push(() => plugin.dispose(), () => host.dispose())
   return { host, plugin }
 }

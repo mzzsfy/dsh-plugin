@@ -5,12 +5,12 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import net from 'node:net'
 import { once } from 'node:events'
-import { readFileSync } from 'node:fs'
+import { mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { LOG_FILE_NAME } from '../src/request-log-sink.mjs'
 import { FakeHost, FUNCTION_FALLBACK, startTarget } from './support/fake-host.mjs'
-import { applyPlugin, createSettingsService, open, toolOf } from './support/plugin.mjs'
+import { applyPlugin, createSettingsService, eventsOf, open, tempDataDir, toolOf } from './support/plugin.mjs'
 
 const WS_HEADERS = {
   connection: 'Upgrade',
@@ -89,6 +89,14 @@ async function firstLog(plugin) {
     await new Promise((resolve) => setTimeout(resolve, 25))
   }
   return undefined
+}
+
+async function waitForEvent(plugin, fragment) {
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    if (eventsOf(plugin).some((line) => line.includes(fragment))) return true
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  return false
 }
 
 test('Given 路径隧道指向在线目标 When 一次 GET Then 日志记录方法/原始路径/状态/耗时', async () => {
@@ -452,20 +460,53 @@ test('Given requestLogFile 开启 When 请求完成 Then 追加 JSONL 落盘', a
   assert.equal(row.status, 200)
 })
 
-test('Given requestLogConsole=all When 请求完成 Then 输出结构化日志行', async () => {
-  const target = await startTarget((req, res) => { res.writeHead(201); res.end('ok') })
-  cleanup.push(() => target.stop())
+test('Given 目标拒连 When 请求完成 Then 不写宿主控制台且日志仍记录', async () => {
   const infoLines = []
+  const warnLines = []
   const originalInfo = console.info
+  const originalWarn = console.warn
   console.info = (...args) => infoLines.push(args.join(' '))
+  console.warn = (...args) => warnLines.push(args.join(' '))
+  let host
+  let plugin
+  let status
   try {
-    const { host, plugin } = await scenario({ requestLogConsole: 'all' })
+    ({ host, plugin } = await scenario())
     cleanup.push(() => plugin.dispose(), () => host.dispose())
-    await open(plugin, { name: 'app', targetPort: target.port })
-    await request(host, '/p/app/log')
+    await open(plugin, { name: 'app', targetPort: 1 })
+    status = (await request(host, '/p/app/log')).status
   } finally {
     console.info = originalInfo
+    console.warn = originalWarn
   }
-  assert.equal(infoLines.length, 1)
-  assert.match(infoLines[0], /^dsh-tunnel: 201 GET app \/p\/app\/log \d+ms 2B client=127\.0\.0\.1 target=\d+$/)
+  assert.equal(status, 502)
+  assert.deepEqual(infoLines, [])
+  assert.deepEqual(warnLines, [])
+  const [entry] = (await logsOf(plugin)).items
+  assert.equal(entry.status, 502)
+})
+
+test('Given 请求日志落盘不可写 When 请求完成 Then 写盘失败记入事件日志且不写宿主控制台', async () => {
+  const dataDir = tempDataDir()
+  mkdirSync(join(dataDir, 'requests.log'))
+  const infoLines = []
+  const warnLines = []
+  const originalInfo = console.info
+  const originalWarn = console.warn
+  console.info = (...args) => infoLines.push(args.join(' '))
+  console.warn = (...args) => warnLines.push(args.join(' '))
+  let host
+  let plugin
+  try {
+    ({ host, plugin } = await scenario({ dataDir, requestLogFile: true }))
+    cleanup.push(() => plugin.dispose(), () => host.dispose())
+    await open(plugin, { name: 'app', targetPort: 1 })
+    await request(host, '/p/app/x')
+  } finally {
+    console.info = originalInfo
+    console.warn = originalWarn
+  }
+  assert.deepEqual(infoLines, [])
+  assert.deepEqual(warnLines, [])
+  assert.equal(await waitForEvent(plugin, '请求日志写盘失败'), true)
 })

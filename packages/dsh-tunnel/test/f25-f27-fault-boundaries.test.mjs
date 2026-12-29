@@ -10,7 +10,7 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { FakeHost } from './support/fake-host.mjs'
-import { applyPlugin, close, list, open, tempDataDir, tunnelPrefixCount, PORT_MAX } from './support/plugin.mjs'
+import { applyPlugin, close, eventsOf, list, open, tempDataDir, tunnelPrefixCount, PORT_MAX } from './support/plugin.mjs'
 
 const WS_HEADERS = {
   connection: 'Upgrade', upgrade: 'websocket',
@@ -183,7 +183,7 @@ test('F27 自代理环: Given targetPort 为宿主监听端口 Then 两面都拒
   const restored = await applyPlugin(host, { dataDir })
   cleanup.push(() => restored.dispose())
   assert.deepEqual((await list(restored)).tunnels, [])
-  assert.ok(restored.warnings.some((line) => line.includes('自代理环')))
+  assert.ok(eventsOf(restored).some((line) => line.includes('自代理环')))
 })
 
 test('F27-b 停止/清理: close 幂等摘除路由与持久行', async () => {
