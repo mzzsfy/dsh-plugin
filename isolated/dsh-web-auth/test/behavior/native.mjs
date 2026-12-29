@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { setTimeout as delay } from 'node:timers/promises'
 import { launch } from '../e2e/password.mjs'
-import { check, withStation } from '../e2e/station.mjs'
+import { check, waitForNativeToken, withStation } from '../e2e/station.mjs'
 import { openSettings } from './settings.mjs'
 
 const result = { case: 'AUTH-16', mode: 'B' }
@@ -9,14 +8,11 @@ let phase = 'station'
 const timeout = 20 * 1000
 
 async function verify(station) {
-  const { base, owns, env, nativeToken, deadline, signal } = station
+  const { base, owns, env, signal } = station
   result.version = station.version
   result.port = station.port
   phase = 'publication'
-  while (!nativeToken()) {
-    check(owns() && Date.now() < deadline, 'publication')
-    await delay(250, undefined, { signal })
-  }
+  const token = await waitForNativeToken(station)
   phase = 'browser'
   const browser = await launch(env, signal)
   const close = () => { void browser.close().catch(() => {}) }
@@ -38,7 +34,7 @@ async function verify(station) {
     check(owns() && !signal.aborted && (await context.cookies()).length === 0, 'fresh')
     // 只在此空上下文中兑换本轮官方入口，不把带凭据的地址交给页面或浏览历史。
     const options = { maxRedirects: 0, timeout, headers: { origin: base, referer: `${base}/` } }
-    const entry = await context.request.get(`${base}/`, { ...options, params: { token: nativeToken() } })
+    const entry = await context.request.get(`${base}/`, { ...options, params: { token } })
     result.exchange = entry.status()
     check(entry.status() === 303 && owns(), 'exchange')
     phase = 'inventory'

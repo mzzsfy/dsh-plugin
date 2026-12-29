@@ -25,6 +25,25 @@ export function check(condition, label) {
   if (!condition) throw Object.assign(new Error(label), { fixture: label })
 }
 
+export function remaining(deadline, label) {
+  const ms = deadline - Date.now()
+  check(ms > 0, label)
+  return ms
+}
+
+export async function waitForNativeToken({ nativeEntry, deadline, signal, owns }) {
+  while (true) {
+    signal.throwIfAborted()
+    check(owns(), 'host-not-owned')
+    const entry = nativeEntry()
+    if (entry) {
+      check(entry.published < deadline, 'entry-unavailable')
+      return entry.token
+    }
+    await delay(Math.min(250, remaining(deadline, 'entry-unavailable')), undefined, { signal })
+  }
+}
+
 const startupErrors = {
   'module-not-found': /MODULE_NOT_FOUND|Cannot find (module|package)/i,
   'unsupported-module': /ERR_(?:PACKAGE|UNSUPPORTED|UNKNOWN_FILE)/,
@@ -160,7 +179,7 @@ function launch({ bin, modules }, env, port) {
   let listening = false
   let busy = false
   let failed = false
-  let token
+  let entry
   const diagnostics = new Set()
   const errors = createInterface({ input: child.stderr })
   errors.on('line', line => {
@@ -184,7 +203,7 @@ function launch({ bin, modules }, env, port) {
   lines.on('line', line => {
     const marker = `dsh web: ${base}/?token=`
     const value = line.trim().slice(marker.length)
-    if (line.startsWith(marker) && /^[\w-]+$/.test(value)) token = value
+    if (line.startsWith(marker) && /^[\w-]+$/.test(value)) entry ??= { token: value, published: Date.now() }
   })
   const alive = () => Boolean(child.pid) && child.exitCode === null && child.signalCode === null
   const owns = () => alive() && listening && !busy && !failed && child.connected
@@ -232,7 +251,7 @@ function launch({ bin, modules }, env, port) {
       }
     }
   }
-  return { base, port, protect, stop, owns, alive, busy: () => busy, nativeToken: () => token,
+  return { base, port, protect, stop, owns, alive, busy: () => busy, nativeEntry: () => entry,
     diagnostic: () => ({ exitCode: child.exitCode, categories: [...diagnostics] }) }
 }
 
@@ -299,18 +318,18 @@ async function runInstance(mode, files, run, fault, abort, uses) {
       while (!station.owns() && !station.busy()) {
         abort.signal.throwIfAborted()
         check(station.alive(), 'host-early-exit')
-        check(Date.now() < deadline, 'bind-timeout')
-        await delay(100)
+        await delay(Math.min(100, remaining(deadline, 'bind-timeout')), undefined, { signal: abort.signal })
       }
       if (station.busy()) {
         await station.stop()
         station = undefined
         continue
       }
+      remaining(deadline, 'bind-timeout')
       const watchdog = setTimeout(interrupt, RUN_MS)
       try {
         abort.signal.throwIfAborted()
-        const result = await run({ base: station.base, port, owns: station.owns, nativeToken: station.nativeToken,
+        const result = await run({ base: station.base, port, owns: station.owns, nativeEntry: station.nativeEntry,
           mode, env, deadline, signal: abort.signal,
           version: files.version, plugin: files.plugin, pluginVersion: files.pluginVersion,
           setupCode: hostEnv.DSH_WEB_AUTH_SETUP_CODE })

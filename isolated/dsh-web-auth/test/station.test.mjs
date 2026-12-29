@@ -8,7 +8,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import { workstationBusyReason } from '../../../scripts/compat/prune.mjs'
-import { withStation } from './e2e/station.mjs'
+import { waitForNativeToken, withStation } from './e2e/station.mjs'
 
 // 只替换进程和监听边界；工位、占用和释放走真实文件系统。
 function fixture(t, stopping) {
@@ -66,6 +66,45 @@ test('公共工位正常收尾后才交付结果，释放两处占用', async t 
   assert.equal(existsSync(child.root), false)
   assert.equal(workstationBusyReason(install), null)
   assert.equal(workstationBusyReason(child.root), null)
+})
+
+test('宿主报告已监听时已超过启动截止，不交付工位并释放占用', async t => {
+  const { run, child, install } = fixture(t, () => {})
+  const clock = t.mock.method(Date, 'now', () => 0)
+  child.once('message', () => clock.mock.mockImplementation(() => Number.MAX_SAFE_INTEGER))
+  let invoked = false
+  await assert.rejects(run(() => { invoked = true }), { fixture: 'bind-timeout' })
+  assert.equal(invoked, false)
+  assert.equal(existsSync(child.root), false)
+  assert.equal(workstationBusyReason(install), null)
+})
+
+test('原生入口按首次有效发布时刻判定，晚读和重复发布不影响按时到达的入口', async t => {
+  const { run, child } = fixture(t, () => {})
+  await run(async station => {
+    let now = station.deadline - 1
+    t.mock.method(Date, 'now', () => now)
+    const marker = `dsh web: ${station.base}/?token=`
+    child.stdout.write(`${marker}first\n`)
+    now = station.deadline + 1
+    child.stdout.write(`${marker}second\n`)
+    assert.ok(await waitForNativeToken(station) === 'first')
+  })
+})
+
+test('最后一次等待中才到达截止线的入口不可使用，但故障观察仍能看到发布', async t => {
+  const { run, child } = fixture(t, () => {})
+  await run(async station => {
+    let now = station.deadline - 1
+    t.mock.method(Date, 'now', () => now)
+    const marker = `dsh web: ${station.base}/?token=`
+    child.stdout.write(`${marker}\n`)
+    const pending = waitForNativeToken(station)
+    now = station.deadline
+    child.stdout.write(`${marker}late\n`)
+    await assert.rejects(pending, { fixture: 'entry-unavailable' })
+    assert.ok(station.nativeEntry())
+  })
 })
 
 test('公共工位停机中取消，正常清理后仍必须拒绝成功结果', async t => {

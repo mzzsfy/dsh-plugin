@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 import WebSocket from 'ws'
-import { check, withStation } from './station.mjs'
+import { check, remaining, waitForNativeToken, withStation } from './station.mjs'
 
 const IO_MS = 15 * 1000
 const KNOWN_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'UND_ERR_SOCKET', 'ENOENT', 'EPERM', 'EACCES', 'ERR_INVALID_ARG_TYPE', 'ERR_MODULE_NOT_FOUND'])
@@ -30,7 +30,7 @@ function requireHost(station) {
   check(station.owns(), 'host-not-owned')
 }
 
-async function http(station, path, { cookie, data } = {}) {
+async function http(station, path, { cookie, data, deadline = Infinity } = {}) {
   requireHost(station)
   const { base } = station
   const target = new URL(path, base)
@@ -39,7 +39,8 @@ async function http(station, path, { cookie, data } = {}) {
     redirect: 'manual', method: data === undefined ? 'GET' : 'POST',
     headers: { origin: base, referer: `${base}/`, ...(cookie && { cookie }),
       ...(data !== undefined && { 'content-type': 'application/json' }) },
-    body: JSON.stringify(data), signal: AbortSignal.any([station.signal, AbortSignal.timeout(IO_MS)]),
+    body: JSON.stringify(data), signal: AbortSignal.any([station.signal,
+      AbortSignal.timeout(Math.min(IO_MS, remaining(deadline, 'ready-timeout')))]),
   })
   const text = await response.text()
   let json
@@ -67,25 +68,29 @@ function rpcOk(json, rpcId, plugin) {
       row.fiberPhase === 'active' && (row.moduleName === plugin || row.moduleName?.startsWith(`${plugin}/`))))
 }
 
-async function mux(station, cookie) {
+async function mux(station, cookie, deadline = Infinity) {
   requireHost(station)
   const streamId = randomUUID()
+  const timeout = Math.min(IO_MS, remaining(deadline, 'ready-timeout'))
   const socket = new WebSocket(`${station.base.replace('http:', 'ws:')}${MUX}`, {
-    origin: station.base, headers: cookie ? { cookie } : {}, handshakeTimeout: IO_MS, followRedirects: false,
+    origin: station.base, headers: cookie ? { cookie } : {}, handshakeTimeout: timeout, followRedirects: false,
   })
+  let timer, abort
   try {
     return await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('mux-timeout')), IO_MS)
-      socket.once('close', () => { clearTimeout(timer); reject(new Error('mux-closed')) })
+      // 构造期间也可能越界，提前接住终止握手时的异步错误。
       socket.on('error', reject)
+      abort = () => reject(station.signal.reason)
+      station.signal.throwIfAborted()
+      station.signal.addEventListener('abort', abort, { once: true })
+      timer = setTimeout(() => reject(new Error('mux-timeout')), Math.min(timeout, remaining(deadline, 'ready-timeout')))
+      socket.once('close', () => reject(new Error('mux-closed')))
       socket.once('unexpected-response', (_req, res) => {
-        clearTimeout(timer)
         res.resume()
         resolve({ ws: res.statusCode, ready: false })
       })
       socket.once('open', () => socket.send(JSON.stringify({ type: 'open', streamId, endpoint: '$events', payload: { args: {} } })))
       socket.once('message', data => {
-        clearTimeout(timer)
         try {
           const frame = JSON.parse(data.toString())
           resolve({ ws: 101, ready: frame.type === 'item' && frame.streamId === streamId &&
@@ -94,6 +99,8 @@ async function mux(station, cookie) {
       })
     })
   } finally {
+    clearTimeout(timer)
+    station.signal.removeEventListener('abort', abort)
     socket.terminate()
   }
 }
@@ -130,37 +137,33 @@ async function observe(station, label, cookie, allowed) {
   record(socket, allowed === undefined ? undefined : allowed ? socket.ready : [401, 403].includes(socket.ws))
 }
 
-async function ready(station) {
+export async function ready(station) {
   stage('ready')
+  const { deadline } = station
   const path = { A: '/api/auth/status', B: '/', C: '/api/web-auth/status' }[station.mode]
-  while (Date.now() < station.deadline) {
-    requireHost(station)
+  while (true) {
     try {
-      const response = await http(station, path)
+      const response = await http(station, path, { deadline })
       const ok = station.mode === 'B' ? [401, 403].includes(response.status) : response.status === 200 &&
         (station.mode === 'A' ? response.json?.registered === false : response.json?.initialized === false)
       // 监听与页面就绪早于 Gateway；未注册的升级入口会被宿主直接断开，不能把断流算作拒绝。
       if (ok) {
-        const socket = await mux(station)
+        const socket = await mux(station, undefined, deadline)
+        requireHost(station)
+        remaining(deadline, 'ready-timeout')
         check([401, 403].includes(socket.ws), 'unexpected-anonymous-mux')
         return response.json
       }
     } catch (error) {
       if (!['ECONNRESET', 'UND_ERR_SOCKET', 'ECONNREFUSED'].includes(error.cause?.code ?? error.code)) throw error
     }
-    await delay(250, undefined, { signal: station.signal })
+    await delay(Math.min(250, remaining(deadline, 'ready-timeout')), undefined, { signal: station.signal })
   }
-  check(false, 'ready-timeout')
 }
 
 async function native(station) {
   stage('AUTH-07:native-publication')
-  while (!station.nativeToken() && Date.now() < station.deadline) {
-    requireHost(station)
-    await delay(250, undefined, { signal: station.signal })
-  }
-  const token = station.nativeToken()
-  check(token, 'entry-unavailable')
+  const token = await waitForNativeToken(station)
   for (const [kind, path, expected] of [['native-browser', '/', 303], ['native-api-answer', '/connect', 302]]) {
     stage(`AUTH-07:${kind}:exchange`)
     // $events 只能由显式参与交互的 API 客户端打开。
@@ -209,27 +212,29 @@ async function probe(station) {
 const tools = { http, observe, record, requireHost, rpcEnvelope, rpcOk, RPC, MUX, IO_MS,
   stage, browser: version => { report.browser = version } }
 
-try {
-  const { values } = parseArgs({ options: {
-    mode: { type: 'string' }, 'host-dir': { type: 'string' }, progress: { type: 'boolean' },
-  } })
-  progress = values.progress
-  stage('station')
-  await withStation({ mode: values.mode, hostDir: values['host-dir'] }, probe)
-  report.cleanup = 'ok'
-  report.ok = true
-} catch (error) {
-  report.ok = false
-  report.failure = phase
-  report.cause = error.fixture ?? (error?.name === 'TimeoutError' ? 'timeout' : 'check-or-fixture')
-  const code = error.cause?.code ?? error.code
-  if (KNOWN_CODES.has(code)) report.code = code
-  if (['TypeError', 'SyntaxError', 'RangeError', 'ReferenceError', 'AbortError'].includes(error.name)) report.error = error.name
-  const source = error.stack?.match(/(?:run|station|password)\.mjs:\d+:\d+/)?.[0]
-  if (source) report.source = source
-  if (error.startup) report.startup = error.startup
-  process.exitCode = 1
+if (import.meta.main) {
+  try {
+    const { values } = parseArgs({ options: {
+      mode: { type: 'string' }, 'host-dir': { type: 'string' }, progress: { type: 'boolean' },
+    } })
+    progress = values.progress
+    stage('station')
+    await withStation({ mode: values.mode, hostDir: values['host-dir'] }, probe)
+    report.cleanup = 'ok'
+    report.ok = true
+  } catch (error) {
+    report.ok = false
+    report.failure = phase
+    report.cause = error.fixture ?? (error?.name === 'TimeoutError' ? 'timeout' : 'check-or-fixture')
+    const code = error.cause?.code ?? error.code
+    if (KNOWN_CODES.has(code)) report.code = code
+    if (['TypeError', 'SyntaxError', 'RangeError', 'ReferenceError', 'AbortError'].includes(error.name)) report.error = error.name
+    const source = error.stack?.match(/(?:run|station|password)\.mjs:\d+:\d+/)?.[0]
+    if (source) report.source = source
+    if (error.startup) report.startup = error.startup
+    process.exitCode = 1
+  }
+  report.counts = { pass: 0, fail: 0, observed: 0 }
+  for (const { verdict } of report.results) report.counts[verdict]++
+  console.log(JSON.stringify(report, null, 2))
 }
-report.counts = { pass: 0, fail: 0, observed: 0 }
-for (const { verdict } of report.results) report.counts[verdict]++
-console.log(JSON.stringify(report, null, 2))

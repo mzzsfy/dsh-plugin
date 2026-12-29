@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { check, withFaultStation } from '../e2e/station.mjs'
+import { check, remaining, withFaultStation } from '../e2e/station.mjs'
 
 const WINDOW_MS = 10 * 1000
 const INTERVAL_MS = 500
@@ -9,23 +9,24 @@ const result = { case: 'AUTH-13', mode: 'C', fault: 'invalid-sqlite', windowMs: 
 const denied = status => [401, 403, 503].includes(status)
 let phase = 'station'
 
-async function verify(station, fault) {
-  const { base, owns, signal, nativeToken, port, version, pluginVersion, deadline, setupCode } = station
+export async function verify(station, fault) {
+  const { base, owns, signal, nativeEntry, port, version, pluginVersion, deadline, setupCode } = station
   Object.assign(result, { port, version, pluginVersion })
   function assertOwned() {
     signal.throwIfAborted()
     result.bound = owns()
-    result.nativePublished = Boolean(nativeToken())
+    result.nativePublished = Boolean(nativeEntry())
     result.lockObserved = fault.lockObserved
     result.lockReleased = fault.released()
     check(result.bound && !result.nativePublished, 'station')
   }
-  async function request(path, data) {
+  async function request(path, data, until = Infinity) {
     assertOwned()
+    const timeout = Math.min(REQUEST_MS, remaining(until, 'startup'))
     const response = await fetch(base + path, {
       method: data ? 'POST' : 'GET', redirect: 'manual',
       headers: { origin: base, referer: `${base}/`, ...(data && { 'content-type': 'application/json' }) },
-      body: JSON.stringify(data), signal: AbortSignal.any([signal, AbortSignal.timeout(REQUEST_MS)]),
+      body: JSON.stringify(data), signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
     })
     const text = await response.text()
     check(!response.headers.has('set-cookie') && !text.includes('__DSH_BOOT__'), 'unexpected-session')
@@ -35,12 +36,12 @@ async function verify(station, fault) {
   // 先确认故障分支确实执行、公开资源正常响应，再开始计时。未绑定、断线、全站 404 均不算拒绝证据。
   const startupDeadline = Math.min(deadline, Date.now() + 30 * 1000)
   while (true) {
-    assertOwned()
-    check(Date.now() < startupDeadline, 'startup')
-    const asset = await request('/favicon.svg')
+    const asset = await request('/favicon.svg', undefined, startupDeadline)
     result.asset = asset.status
+    assertOwned()
+    const left = remaining(startupDeadline, 'startup')
     if (asset.status === 200 && asset.svg && result.lockReleased) break
-    await delay(INTERVAL_MS, undefined, { signal })
+    await delay(Math.min(INTERVAL_MS, left), undefined, { signal })
   }
   phase = 'setup'
   const setup = await request('/api/web-auth/setup', {
@@ -74,13 +75,15 @@ async function verify(station, fault) {
   check(asset.status === 200 && asset.svg && result.lockReleased && result.storeUnchanged && result.samples > 1, 'final')
 }
 
-try {
-  await withFaultStation(process.argv[2], verify)
-  result.cleanup = 'ok'
-  result.ok = true
-} catch {
-  result.failure = phase
-  result.ok = false
-  process.exitCode = 1
+if (import.meta.main) {
+  try {
+    await withFaultStation(process.argv[2], verify)
+    result.cleanup = 'ok'
+    result.ok = true
+  } catch {
+    result.failure = phase
+    result.ok = false
+    process.exitCode = 1
+  }
+  console.log(JSON.stringify(result))
 }
-console.log(JSON.stringify(result))
