@@ -22,6 +22,7 @@
 
 ```sh
 npm --prefix isolated/dsh-web-auth test
+node --test scripts/compat/prune.test.mjs
 node isolated/dsh-web-auth/test/prepare.mjs 030
 node isolated/dsh-web-auth/test/prepare.mjs 040
 node isolated/dsh-web-auth/test/prepare.mjs 042
@@ -43,7 +44,7 @@ A 为旧版对照（0.3.0-rc.5 和旧插件 0.2.2）；B 为裸宿主；C 只增
 
 每次新建临时工位并检查监听归属，端口在 9296–9310 中随机选择。脚本自行准备互不重叠的 `DSH_HOME`、`DSH_CRON_BOARD_DATA_DIR`、`DSH_HISTORY_CACHE_DIR` 和 `DSH_USAGE_PANEL_DATA_DIR`。仅 C 的子进程设置 `DSH_WEB_AUTH_LAB=1` 和随机 `DSH_WEB_AUTH_SETUP_CODE`，测试收到的原生入口仅在内存中做原生协议对照。
 
-正常收尾会删除临时账号和 profile；中断或清理失败时可能残留，须先核实进程已退出。等所有准备和验收任务结束、确认宿主闭包无人占用后，再用 `node scripts/compat/prune.mjs` 回收可重建依赖。默认回收不删除 home；依赖准备中断后也要先核实、回收再重试。
+准备、组合和运行时在工位目录旁登记各自的占用；手动与定期回收会跳过正在使用的闭包。脚本中止或超时不算通过。正常收尾会删除临时账号和 profile；中断或清理失败时可能残留，须先核实进程已退出。等所有准备和验收任务结束后，再用 `node scripts/compat/prune.mjs` 回收可重建依赖。默认回收不删除 home；依赖准备中断后也要先核实、回收再重试。
 
 ## 交互契约
 
@@ -54,9 +55,12 @@ A 为旧版对照（0.3.0-rc.5 和旧插件 0.2.2）；B 为裸宿主；C 只增
 | `GET /status` | 初始化状态，不返回账号、凭据或设备信息 |
 | `POST /setup`、`POST /login` | 初始化另需 `setupCode`；接受 `username`、`password`，成功建立会话 |
 | `GET /settings` | 读取账号、会话有效期、设备、自动登记偏好及实际状态 |
-| `POST /settings` | 必须提供 `currentPassword`；`sessionDays` 仅影响新会话，`autoTrust` 和 `maxHosts` 不重置登录 |
-| `POST /account` | 校验当前密码，更新账号并要求重新登录 |
-| `POST /revoke`、`POST /logout` | 撤销指定会话或退出当前浏览器 |
+| `POST /settings` | 提供 `currentPassword` 和改动的 `sessionDays`、`autoTrust`、`maxHosts` 字段；省略项保持不变，天数仅影响新会话。保存后按实际回读值显示 |
+| `POST /account` | 必填 `currentPassword`，并提供 `username`、`password` 至少一项。更新后撤销所有登录，须重新登录 |
+| `POST /revoke` | 提供 `{ "id": "目标会话标识" }`，使用 `GET /settings` 返回的完整 `sessions[].id`，不是界面短编号 |
+| `POST /logout` | 提交空 JSON 对象 `{}`，退出当前浏览器 |
+
+写入成功均返回 HTTP 200 和 `{ "ok": true }`。首次创建冲突返回 409，应重新读取状态确认，不能据此认定已经创建。口令值不得含回车或换行；管道中 JSON 文档结尾的换行不属于口令。离线重置若提示已提交但清理异常，旧会话已撤销；按非零退出处理，核对工位与锁，不要盲目重复重置。
 
 用户名去除两端空白后限 1–64 个字符；密码为 12–128 个 Unicode 码点，不裁剪空白。SQLite 保存带独立盐的 scrypt 验证值和会话凭据摘要，不保存原始密码及令牌。会话绑定访问入口，默认 30 天，可选 1–180 天，最多 32 个，超额撤销最旧登录。进程内滑动窗口为 1 分钟，每来源 5 次、全局 20 次，计算失败和在途校验。独立实验数据在 `DSH_HOME/web-auth-lab`，不迁移上游数据。
 
