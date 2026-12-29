@@ -12,6 +12,7 @@ import {
   NEW_DRAFT_KEY,
   NO_SELECTION_TEXT,
   SAVE_ACTION,
+  environmentOf,
   fieldErrorOf,
   rowOf,
 } from './editor-page.js'
@@ -58,32 +59,19 @@ function scanGroupGlyphNode(h, folder) {
 
 // 重新加载是丢弃草稿的出口:第一次点击只在横幅上弹确认,确认后才调 onReload(r24 L227)
 const RELOAD_CONFIRM_TEXT = '确认重新加载？将丢弃未保存的修改'
-// 有未保存改动时关闭编辑器要先确认(r24 L14):Esc 与右上角关闭走这一条,取消按钮不弹
 const CLOSE_CONFIRM_TEXT = '放弃未保存的改动？'
-const ENV_MANAGE_HINT = '环境和 SDK 请在设置页的「运行看板」中管理；前往前请先保存当前配置并关闭编辑器。'
+const ENV_MANAGE_HINT = '如有改动，请先保存当前配置并关闭编辑器。要管理环境和 SDK，请在设置页打开「运行看板」，选择「执行目标」或「SDK」。'
 
 function closeConfirmNode(h, { onConfirm, onCancel }) {
-  return h('div', {
-    key: 'close-confirm',
-    className: 'rd-editor__banner rd-editor__banner--confirm',
-    'data-banner-confirm': 'close',
-  }, [
-    h('span', { key: 'text', className: 'rd-editor__banner-text' }, CLOSE_CONFIRM_TEXT),
-    h('button', {
-      key: 'confirm',
-      type: 'button',
-      className: 'rd-button rd-editor__banner-action rd-editor-close-confirm',
-      'data-action': 'confirm-close',
-      onClick: onConfirm,
-    }, '放弃'),
-    h('button', {
-      key: 'cancel',
-      type: 'button',
-      className: 'rd-button rd-editor__banner-action rd-editor-close-cancel',
-      'data-action': 'cancel-close',
-      onClick: onCancel,
-    }, '取消'),
-  ])
+  return h('div', { key: 'close-confirm', className: 'rd-editor__shade' },
+    h('div', { className: 'rd-editor__delete', role: 'alertdialog', 'aria-modal': true,
+      'aria-labelledby': 'rd-editor-close-title', 'data-banner-confirm': 'close' },
+      h('strong', { id: 'rd-editor-close-title' }, CLOSE_CONFIRM_TEXT),
+      h('div', { className: 'rd-confirm__actions' },
+        h('button', { type: 'button', className: 'rd-button rd-editor-close-cancel',
+          'data-action': 'cancel-close', onClick: onCancel }, '继续编辑'),
+        h('button', { type: 'button', className: 'rd-button rd-editor-close-confirm',
+          'data-action': 'confirm-close', onClick: onConfirm }, '放弃并关闭'))))
 }
 
 function reloadConfirmNode(h, { onConfirm, onCancel }) {
@@ -357,9 +345,13 @@ function scanPanelNode(h, {
     : visibleSuggestions.map((suggestion, index) => renderSuggestion(suggestion, index))
   const hasResultItems = (result?.suggestions?.length ?? 0) > 0
   const empty = loading !== true && result !== null && visibleSuggestions.length === 0
-  const emptyText = hasResultItems && filterActive
-    ? '没有符合条件的运行方式。清空搜索查看全部。'
-    : '没有识别到可运行的脚本或启动入口。可以关闭后手动新建配置。'
+  const noCandidates = empty && !hasResultItems
+  const rescan = h('button', {
+    key: 'rescan', type: 'button', className: 'rd-button', 'data-role': 'scan-rescan',
+    disabled: busy || loading, onClick: () => onRescan?.(),
+  }, '重新识别')
+  const error = scan.error ? h('div', { key: 'error', className: 'rd-editor__scan-error', role: 'alert', 'data-role': 'scan-error' }, scan.error) : null
+  const notice = scan.notice ? h('div', { key: 'notice', className: 'rd-editor__scan-notice', role: 'status', 'data-role': 'scan-notice' }, scan.notice) : null
   return h('div', {
     key: 'scan',
     tabIndex: -1,
@@ -370,8 +362,18 @@ function scanPanelNode(h, {
     'data-role': 'editor-scan',
   }, [
     h('div', { key: 'head', className: 'rd-editor__detail-head' },
-      h('span', { key: 'title', className: 'rd-editor__detail-title' }, '自动识别项目')),
-    h('div', { key: 'body', className: 'rd-editor__scan-body' }, [
+      h('span', { key: 'title', className: 'rd-editor__detail-title' }, '自动识别项目'),
+      noCandidates ? h('button', { type: 'button', className: 'rd-icon-button', 'data-role': 'scan-close',
+        'aria-label': '关闭自动识别', disabled: busy, onClick: onClose }, '×') : null),
+    h('div', { key: 'body', className: 'rd-editor__scan-body' }, noCandidates ? [
+      error, notice,
+      h('div', { key: 'empty', className: 'rd-editor__scan-empty', 'data-role': 'scan-empty' }, [
+        h('span', { key: 'status', role: 'status', 'data-role': 'scan-status' }, scanStatusText(result, 0)),
+        h('button', { key: 'manual', type: 'button', className: 'rd-button rd-button-primary',
+          'data-role': 'scan-manual', disabled: busy, onClick: onManual }, '手动新建'),
+        rescan,
+      ]),
+    ] : [
       h('span', { key: 'subtitle', className: 'rd-editor__scan-subtitle', 'data-role': 'scan-subtitle' },
         '自动识别当前项目里可运行的脚本和启动入口。选中后添加，就能在运行看板里启动；只读取项目文件，不会修改源码。'),
       h('span', { key: 'status', className: 'rd-editor__scan-status', 'data-role': 'scan-status', role: 'status' },
@@ -390,10 +392,7 @@ function scanPanelNode(h, {
           'data-role': 'scan-filter',
           onChange: event => onFilter?.(event.currentTarget.value),
         }),
-        h('button', {
-          key: 'rescan', type: 'button', className: 'rd-button', 'data-role': 'scan-rescan',
-          disabled: busy || loading, onClick: () => onRescan?.(),
-        }, '重新识别'),
+        rescan,
       ]),
       h('div', { key: 'toolbar', className: 'rd-editor__scan-toolbar' }, [
         h('button', {
@@ -439,18 +438,12 @@ function scanPanelNode(h, {
           key: 'collapsed-scope', className: 'rd-editor__scan-collapse-scope', 'data-role': 'scan-collapse-scope',
         }, '全选包含已折叠项') : null,
       ]) : null,
-      scan.error ? h('div', { key: 'error', className: 'rd-editor__scan-error', role: 'alert', 'data-role': 'scan-error' }, scan.error) : null,
-      scan.notice ? h('div', { key: 'notice', className: 'rd-editor__scan-notice', role: 'status', 'data-role': 'scan-notice' }, scan.notice) : null,
+      error, notice,
       ...suggestionNodes,
-      empty ? h('div', { key: 'empty', className: 'rd-editor__scan-empty', 'data-role': 'scan-empty' }, [
-        h('span', { key: 'text' }, emptyText),
-        hasResultItems && filterActive ? null : h('button', {
-          key: 'manual', type: 'button', className: 'rd-button', 'data-role': 'scan-manual',
-          onClick: () => onManual?.(),
-        }, '手动新建配置'),
-      ]) : null,
+      empty ? h('div', { key: 'empty', className: 'rd-editor__scan-empty', 'data-role': 'scan-empty' },
+        '没有符合条件的运行方式。清空搜索查看全部。') : null,
     ]),
-    h('div', { key: 'foot', className: 'rd-editor__scan-foot' }, [
+    noCandidates ? null : h('div', { key: 'foot', className: 'rd-editor__scan-foot' }, [
       h('span', { key: 'hint', className: 'rd-editor__scan-foot-hint', 'data-role': 'scan-foot-hint' },
         '添加后可在运行看板中直接启动；缺少运行环境时可在配置里调整'),
       h('div', { key: 'actions', className: 'rd-editor__scan-foot-actions' }, [
@@ -487,15 +480,10 @@ const FIELD_LABELS = Object.freeze({
   hidden: '隐藏',
 })
 
-const keptLines = (text) => {
-  const raw = String(text)
-  return raw === '' ? [] : raw.split('\n')
-}
-
 // 草稿上的显示值:数组摊成文本,可空的 order 用空串表示未定
 function textValueOf(draft, key) {
   if (key === 'args') return formatArguments(draft.args ?? [])
-  if (key === 'options.env') return (draft.envLines ?? []).map(({ key, value }) => key === '' && value === '' ? '' : value === undefined ? key : `${key}=${value}`).join('\n')
+  if (key === 'options.env') return (draft.envLines ?? []).map(({ key, value }) => value === undefined ? key : `${key}=${value}`).join('\n')
   if (key === 'options.cwd') return draft.cwd ?? ''
   if (key === 'order') return draft.order === null || draft.order === undefined ? '' : String(draft.order)
   return String(draft[key] ?? '')
@@ -504,10 +492,7 @@ function textValueOf(draft, key) {
 // 手势 -> 草稿补丁:编辑器内的编辑一律不写盘
 function patchOf(field, input) {
   if (field === 'args') return { args: parseArguments(input) }
-  if (field === 'options.env') return { envLines: keptLines(input).map(line => {
-    const at = line.indexOf('=')
-    return at < 0 ? { key: line } : { key: line.slice(0, at), value: line.slice(at + 1) }
-  }) }
+  if (field === 'options.env') return { envText: input }
   if (field === 'hidden') return { hidden: input === true }
   if (field === 'order') {
     const value = String(input).trim()
@@ -536,11 +521,19 @@ function createEnvironmentField(h, hooks) {
   return function EnvironmentField({ draft, disabled, textProps, onEdit, fieldError }) {
     const [bulk, setBulk] = hooks.useState(false)
     const rows = draft.envLines ?? []
-    const blank = { key: '', value: '' }
+    const blank = { key: '' }
     const visible = rows.length ? rows : [blank]
-    const multiline = rows.some(row => /[\r\n]/.test(row.value ?? ''))
-    const invalid = fieldError?.parameter === 'options.env'
-    const update = (index, patch) => onEdit({ envLines: visible.map((row, i) => i === index ? { ...row, ...patch } : row) })
+    const { errors, bulkHint } = environmentOf(rows)
+    const serverError = fieldError?.parameter === 'options.env' && !errors.size ? fieldError.text : null
+    const summary = bulk && errors.size ? [...errors.values()].join('\n') : serverError
+    const invalid = errors.size > 0 || serverError !== null
+    const envInvalid = { 'aria-invalid': true, 'aria-describedby': 'rd-env-error' }
+    const update = (index, patch) => onEdit({ envLines: visible.map((row, i) => {
+      if (i !== index) return row
+      const next = { ...row, ...patch }
+      if (!next.key && !next.value) return blank
+      return { key: next.key, value: next.value ?? '' }
+    }) })
     const add = event => {
       const root = event.currentTarget.closest('.rd-editor__env')
       const last = visible.at(-1)
@@ -553,22 +546,26 @@ function createEnvironmentField(h, hooks) {
       h('div', { className: 'rd-editor__env-head' },
         h('span', { className: 'rd-editor__field-label' }, ENV_EDITOR_LABEL),
         h('button', { type: 'button', 'data-env-action': 'mode', className: 'rd-editor__env-mode',
-          disabled: multiline, title: multiline ? '值中包含换行，请逐项编辑' : undefined,
+          disabled: Boolean(bulkHint), title: bulkHint,
           onClick: () => setBulk(!bulk) }, bulk ? '逐项编辑' : '批量编辑')),
       bulk ? h('textarea', { className: 'rd-editor__textarea', rows: 3, 'data-field': 'options.env',
+        ...(invalid && envInvalid), 'data-error-line': errors.keys().next().value,
         'aria-label': '批量编辑环境变量', value: textValueOf(draft, 'options.env'), ...textProps, spellCheck: false,
         placeholder: placeholderOf('options.env'), onChange: event => onEdit(patchOf('options.env', event.currentTarget.value)) })
         : h('div', { className: 'rd-editor__env-rows' },
           ...visible.map((row, index) => h('div', { key: index, className: 'rd-editor__env-row' },
             h('input', { className: 'rd-editor__input', 'data-env-key': index, 'aria-label': `变量名 ${index + 1}`, placeholder: '变量名',
+              ...(errors.has(index) && { 'aria-invalid': true, 'aria-describedby': `rd-env-error-${index}` }),
+              ...(serverError && index === 0 && envInvalid),
               value: row.key, ...textProps, spellCheck: false, autoComplete: 'off', onChange: event => update(index, { key: event.currentTarget.value }) }),
             h('span', { 'aria-hidden': true }, '='),
             h('input', { className: 'rd-editor__input', 'data-env-value': index, 'aria-label': `变量值 ${index + 1}`, placeholder: '值',
               value: row.value ?? '', ...textProps, spellCheck: false, autoComplete: 'off', onChange: event => update(index, { value: event.currentTarget.value }) }),
             h('button', { className: 'rd-icon-button', type: 'button', 'data-env-action': 'remove', disabled: disabled || !rows.length,
-              title: '移除变量', 'aria-label': `移除变量 ${index + 1}`, onClick: () => onEdit({ envLines: rows.filter((_, i) => i !== index) }) }, hooks.toolIcon?.('remove') ?? '−'))),
+              title: '移除变量', 'aria-label': `移除变量 ${index + 1}`, onClick: () => onEdit({ envLines: rows.filter((_, i) => i !== index) }) }, hooks.toolIcon?.('remove') ?? '−'),
+            errors.has(index) ? h('span', { id: `rd-env-error-${index}`, className: 'rd-editor__field-error', role: 'alert' }, errors.get(index)) : null)),
           h('button', { className: 'rd-editor__env-add', type: 'button', disabled, 'data-env-action': 'add', onClick: add }, hooks.toolIcon?.('add') ?? '+', '添加变量')),
-      invalid ? h('span', { className: 'rd-editor__field-error' }, fieldError.text) : null,
+      summary ? h('span', { id: envInvalid['aria-describedby'], className: 'rd-editor__field-error', role: 'alert' }, summary) : null,
       h('span', { className: 'rd-editor__field-help' }, bulk ? '每行一个 KEY=VALUE，只按第一个等号拆分。' : ENV_EDITOR_HELP))
   }
 }
@@ -840,7 +837,7 @@ function bannerNodeOf(h, { banner, busy, disabled, selectedId, onSave, onReload,
     key: 'banner',
     className: `rd-editor__banner rd-editor__banner--${severity}`,
     'data-banner': banner.kind,
-    role: 'status',
+    role: 'alert',
   }, children)
 }
 
@@ -910,7 +907,7 @@ export function createEditorView(h, hooks = {}) {
     const banner = bannerOf(state)
     const selectedId = state.selectedId
     const [reloadConfirm, setReloadConfirm] = useState(false)
-    const [closeConfirm, setCloseConfirm] = useState(false)
+    const [closeConfirm, setCloseConfirm] = useState(null)
     const [menuOpen, setMenuOpen] = useState(null)
     const [changeType, setChangeType] = useState(null)
     const [envHint, setEnvHint] = useState(null)
@@ -931,14 +928,22 @@ export function createEditorView(h, hooks = {}) {
     }, [scanOpen])
     const dialog = hooks.useRef?.(null)
     useEffect?.(() => {
+      const root = dialog?.current
       if (state.saveError?.kind === 'field') {
-        const root = dialog?.current
         const invalid = root?.querySelector('[aria-invalid="true"]') ?? root?.querySelector('.rd-editor__field--invalid input')
         invalid?.focus()
-        root?.querySelector('.rd-editor__field-error[role="alert"]')?.scrollIntoView?.({ block: 'nearest' })
+        if (invalid?.dataset.errorLine !== undefined) {
+          const index = Number(invalid.dataset.errorLine)
+          const lines = invalid.value.split('\n')
+          const start = lines.slice(0, index).reduce((offset, line) => offset + line.length + 1, 0)
+          invalid.setSelectionRange(start, start + lines[index].length)
+        }
+        const message = invalid?.ownerDocument.getElementById(invalid.getAttribute('aria-describedby'))
+        ;(message ?? root?.querySelector('.rd-editor__field-error[role="alert"]'))?.scrollIntoView?.({ block: 'nearest' })
+        return
       }
-      if (!['duplicate', 'inconsistent'].includes(state.saveError?.kind)) return
-      const pane = dialog?.current?.querySelector('.rd-editor__right')
+      if (!state.saveError) return
+      const pane = root?.querySelector('.rd-editor__right')
       if (pane) pane.scrollTop = 0
     }, [state.saveError])
     useEffect?.(() => { setChangeType(null); setEnvHint(null) }, [selectedId])
@@ -951,6 +956,14 @@ export function createEditorView(h, hooks = {}) {
     }
     const restoreListFocus = hooks.useRef?.(false)
     const leaveTrigger = hooks.useRef?.(null)
+    const requestClose = (event, exit = onClose) => {
+      if (busy || closeConfirm) return
+      if (!state.dirty) return exit?.()
+      setMenuOpen(null)
+      setReloadConfirm(false)
+      if (leaveTrigger) leaveTrigger.current = event?.currentTarget ?? dialog?.current?.ownerDocument.activeElement
+      setCloseConfirm({ exit })
+    }
     const dismissDelete = () => {
       if (restoreListFocus) restoreListFocus.current = true
       setDeletion(null)
@@ -965,6 +978,10 @@ export function createEditorView(h, hooks = {}) {
     }, [])
     useEffect?.(() => {
       const root = dialog?.current
+      if (closeConfirm) {
+        root?.querySelector('.rd-editor-close-cancel')?.focus()
+        return
+      }
       if (leave) {
         root?.querySelector('[data-role="editor-leave-cancel"]')?.focus()
         return
@@ -972,8 +989,10 @@ export function createEditorView(h, hooks = {}) {
       if (leaveTrigger?.current && !busy) {
         const trigger = leaveTrigger.current
         leaveTrigger.current = null
-        if (trigger.isConnected) trigger.focus()
-        else focusSelected()
+        if (!root?.querySelector('[aria-invalid="true"]:focus, .rd-editor__field--invalid :focus')) {
+          if (trigger.isConnected) trigger.focus()
+          else focusSelected()
+        }
       }
       if (!deletion && restoreListFocus?.current) {
         restoreListFocus.current = false
@@ -981,16 +1000,21 @@ export function createEditorView(h, hooks = {}) {
       }
       if (menuOpen) root?.querySelector('.rd-editor__more-menu button:enabled')?.focus({ preventScroll: true })
       if (deletion) root?.querySelector('[data-role="editor-delete-cancel"]')?.focus()
-      if (closeConfirm || reloadConfirm) root?.querySelector('.rd-editor-close-cancel, .rd-editor-reload-cancel')?.focus()
+      if (reloadConfirm) root?.querySelector('.rd-editor-reload-cancel')?.focus()
     }, [menuOpen, closeConfirm, reloadConfirm, deletion, leave, busy])
     useEffect?.(() => {
       if (selectedId === NEW_DRAFT_KEY) dialog?.current?.querySelector('[data-field="command"]')?.focus()
     }, [selectedId])
+    const scanManual = hooks.useRef?.(false)
     useEffect?.(() => {
       if (!scanOpen) return undefined
       const panel = dialog?.current?.querySelector('.rd-editor__scan')
       if (panel && !panel.contains(panel.ownerDocument.activeElement)) panel.focus({ preventScroll: true })
-      return () => { dialog?.current?.querySelector('[data-editor-action="scan"]')?.focus({ preventScroll: true }) }
+      return () => {
+        const manual = scanManual?.current
+        if (scanManual) scanManual.current = false
+        dialog?.current?.querySelector(manual ? '[data-field="command"]' : '[data-editor-action="scan"]')?.focus({ preventScroll: !manual })
+      }
     }, [scanOpen])
     useEffect?.(() => {
       if (importSuccessCount <= 0 || banner !== null || state.dirty === true) return undefined
@@ -1004,7 +1028,7 @@ export function createEditorView(h, hooks = {}) {
       if (!doc?.addEventListener) return undefined
       const onKey = (event) => {
         if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
-        const root = scanOpen ? dialog?.current?.querySelector('.rd-editor__scan') : deletion || leave ? dialog?.current?.querySelector('[role="alertdialog"]') : dialog?.current
+        const root = scanOpen ? dialog?.current?.querySelector('.rd-editor__scan') : deletion || leave || closeConfirm ? dialog?.current?.querySelector('[role="alertdialog"]') : dialog?.current
         if (event.key === 'Tab' && root) {
           const tabbable = [...root.querySelectorAll('button:enabled, input:enabled, select:enabled, textarea:enabled, summary')]
             .filter(node => node.getClientRects().length && !node.closest('[hidden]'))
@@ -1017,10 +1041,11 @@ export function createEditorView(h, hooks = {}) {
           return
         }
         if (event.key !== 'Escape') return
-        if (leave) {
+        if (leave || closeConfirm) {
           event.preventDefault()
           event.stopPropagation()
           setLeave(null)
+          setCloseConfirm(null)
           return
         }
         if (event.target?.getAttribute?.('data-role') === 'editor-config-filter') {
@@ -1046,15 +1071,12 @@ export function createEditorView(h, hooks = {}) {
         if (deletion) { if (!busy) dismissDelete(); return }
         if (changeType && changeType.id === selectedId) { setChangeType(null); return }
         if (menuOpen) { setMenuOpen(null); focusMore(); return }
-        if (closeConfirm || reloadConfirm) {
-          setCloseConfirm(false)
+        if (reloadConfirm) {
           setReloadConfirm(false)
           root?.querySelector('.rd-editor-close')?.focus()
           return
         }
-        if (busy) return
-        if (state.dirty === true) setCloseConfirm(true)
-        else onClose?.()
+        requestClose()
       }
       doc.addEventListener('keydown', onKey, true)
       return () => doc.removeEventListener('keydown', onKey, true)
@@ -1143,7 +1165,7 @@ export function createEditorView(h, hooks = {}) {
             h('div', { className: 'rd-editor__env-head' },
               h('label', { className: 'rd-editor__field-label', htmlFor: 'rd-editor-runtime' }, '运行于'),
               h('button', { type: 'button', className: 'rd-editor__env-mode',
-                'data-role': 'manage-environments', onClick: () => setEnvHint({ selectedId }) }, '管理环境和 SDK')),
+                'data-role': 'manage-environments', onClick: () => setEnvHint({ selectedId }) }, '如何管理环境和 SDK')),
             // 两级:一级是运行环境(本机/各目标机器),二级是该环境下的 SDK;也可只选环境用它默认的工具链
             h('select', { id: 'rd-editor-runtime', className: 'rd-editor__select', 'data-field': 'sdkId', disabled: disabled || state.settingsCorrupted,
               ...(runtimeError && invalidProps),
@@ -1230,7 +1252,7 @@ export function createEditorView(h, hooks = {}) {
           textProps,
           fieldError,
           placeholder: field === 'options.cwd' && target && target.type !== 'local' ? `${target.name ?? target.type} 内的目录，如 /app`
-              : placeholderOf(field),
+              : placeholderOf(field, state),
           suggestions: [],
           onEdit: applyEditTo,
         }))
@@ -1250,7 +1272,6 @@ export function createEditorView(h, hooks = {}) {
     const requestSwitch = (id, trigger) => {
       if (busy || leave) return false
       if (id === selectedId && id !== NEW_DRAFT_KEY) return true
-      setCloseConfirm(false)
       setReloadConfirm(false)
       if (state.draftDirty) {
         setMenuOpen(null)
@@ -1446,7 +1467,7 @@ export function createEditorView(h, hooks = {}) {
       rightChildren.push(importSuccessNode(h, {
         count: importSuccessCount,
         busy,
-        onDone: () => (state.dirty === true ? setCloseConfirm(true) : onClose?.()),
+        onDone: requestClose,
       }))
     }
     if (reloadConfirm === true) {
@@ -1456,15 +1477,6 @@ export function createEditorView(h, hooks = {}) {
           onReload?.()
         },
         onCancel: () => setReloadConfirm(false),
-      }))
-    }
-    if (closeConfirm === true) {
-      rightChildren.push(closeConfirmNode(h, {
-        onConfirm: () => {
-          setCloseConfirm(false)
-          onClose?.()
-        },
-        onCancel: () => setCloseConfirm(false),
       }))
     }
     if (draft === undefined) {
@@ -1479,7 +1491,7 @@ export function createEditorView(h, hooks = {}) {
           className: 'rd-icon-button rd-editor-close',
           'aria-label': '关闭编辑器',
           disabled: busy === true,
-          onClick: () => (state.dirty === true ? setCloseConfirm(true) : onClose?.()),
+          onClick: requestClose,
         }, icon('close') ?? '×'),
         menu('detail', [
           { id: 'save', label: '保存', glyph: 'save', run: () => onSave(saveAction) },
@@ -1503,7 +1515,7 @@ export function createEditorView(h, hooks = {}) {
       }
       rightChildren.push(...sectionNodes)
     }
-    rightChildren.push(h('div', { key: 'foot', className: 'rd-editor__foot' }, [
+    rightChildren.push(h('div', { key: 'foot', className: 'rd-editor__foot', hidden: Boolean(closeConfirm) }, [
       h('button', {
         key: 'save',
         type: 'button',
@@ -1516,7 +1528,7 @@ export function createEditorView(h, hooks = {}) {
         type: 'button',
         className: 'rd-button rd-editor-cancel',
         disabled: busy === true,
-        onClick: onCancel,
+        onClick: event => requestClose(event, onCancel),
       }, '取消'),
       state.mode === 'create' ? null : h('button', {
         key: 'duplicate',
@@ -1565,6 +1577,7 @@ export function createEditorView(h, hooks = {}) {
         groupOptions: activeScanGroupOptions,
         collapsedKeys: activeCollapsedKeys,
         onManual: () => {
+          if (scanManual) scanManual.current = true
           onScanClose?.()
           create()
         },
@@ -1579,9 +1592,11 @@ export function createEditorView(h, hooks = {}) {
         onSelectGroup: onScanGroupToggle,
       })
       : null
+    const inert = deletion || leave || closeConfirm || scanNode ? true : undefined
     return h('div', { key: 'dialog', ref: dialog, tabIndex: -1, className: 'rd-editor', role: 'dialog', 'aria-modal': true, 'aria-label': '配置编辑器' }, [
-      h('div', { key: 'left', inert: deletion || leave || scanNode ? true : undefined, className: 'rd-editor__left' }, leftChildren),
-      h('div', { key: 'right', inert: deletion || leave || scanNode ? true : undefined, className: 'rd-editor__right' }, rightChildren),
+      h('div', { key: 'left', inert, className: 'rd-editor__left' }, leftChildren),
+      h('div', { key: 'right', inert, className: 'rd-editor__right' }, rightChildren),
+      closeConfirm ? closeConfirmNode(h, { onConfirm: closeConfirm.exit, onCancel: () => setCloseConfirm(null) }) : null,
       leave ? h('div', { key: 'leave', className: 'rd-editor__shade' },
         h('div', { className: 'rd-editor__delete rd-editor__leave', role: 'alertdialog', 'aria-modal': true, 'aria-labelledby': 'rd-leave-title', 'aria-describedby': 'rd-leave-note' },
           h('strong', { id: 'rd-leave-title' }, `「${selectedLabel}」有未保存的改动`),

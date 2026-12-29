@@ -583,7 +583,8 @@ test('整算:当前命中按内容坐标取值,边缘不循环', async () => {
     const state = host.view.createSearchState()
     state.setPattern('error')
     state.recount({ lines: LINES })
-    assert.equal(host.view.hitCounterText(state.hit), '第 0 / 2 处', '有命中但没有当前命中')
+    assert.equal(host.view.hitCounterText(state.hit), '已加载区间内匹配 2 处', '有命中但没有当前命中')
+    assert.equal(state.hit.hit, null, '显示总数不自动定位')
     state.step('next')
     assert.equal(state.hit.index, 1)
     assert.equal(state.hit.hit.line, 2)
@@ -613,7 +614,7 @@ test('浅搜索:输入即匹配，Enter 不步进，点击下一处定位首条�
     await logView.flush()
     assert.equal(logView.typed(), 'error', '受控 input 的值就是落定后的关键词')
     assert.equal(logView.state.pattern, 'error', '普通输入立即落定关键词,不等到回车')
-    assert.equal(logView.counter(), '第 0 / 2 处', '输入即匹配:重算后尚未步进,显示第 0 / N 处')
+    assert.equal(logView.counter(), '已加载区间内匹配 2 处', '尚未步进时只显示匹配总数与搜索范围')
     assert.deepEqual(logView.events.at(-1), { pattern: 'error' }, '输入只提交关键词,不带方向')
     await host.key(q(host, '[data-find="input"]'), { key: 'Enter' })
     await logView.flush()
@@ -648,7 +649,7 @@ test('浅搜索:组合输入(IME)进行中不重算关键词,Enter/Esc 不步进
     valueSetter(input)('error')
     await host.dispatch(input, 'compositionend')
     assert.equal(logView.state.pattern, 'error', '组合结束后落定关键词')
-    assert.equal(logView.counter(), '第 0 / 2 处', '组合结束后重算命中')
+    assert.equal(logView.counter(), '已加载区间内匹配 2 处', '组合结束后重算命中')
   } finally {
     await host.unmount()
   }
@@ -790,7 +791,7 @@ test('矩阵:代次切换保留关键词、当前命中清零', async () => {
     await logView.update({ runSeq: 2 })
     assert.equal(logView.typed(), 'error', '关键词保留')
     assert.equal(q(host, '[data-find="caseSensitive"]').getAttribute('aria-pressed'), 'true', '选项保留')
-    assert.equal(logView.counter(), '第 0 / 2 处', '当前命中清零之后只显示第 0 / N 处')
+    assert.equal(logView.counter(), '已加载区间内匹配 2 处', '当前命中清零之后不显示序号')
   } finally {
     await host.unmount()
   }
@@ -857,7 +858,7 @@ test('矩阵:「清空显示」只清第 7 项,关键词与选项保留', async 
     assert.equal(logView.counter(), '第 1 / 2 处（已加载区间内）')
     logView.state.resetHits()
     await logView.paint()
-    assert.equal(logView.counter(), '第 0 / 2 处')
+    assert.equal(logView.counter(), '已加载区间内匹配 2 处')
     assert.equal(logView.typed(), 'error')
     assert.equal(logView.state.options.regex, true)
   } finally {
@@ -881,7 +882,7 @@ test('矩阵:收起再展开时第 6 项由宿主交回,第 7 项从头算', asy
     await again.paint()
     assert.equal(again.typed(), 'error', '关键词保留')
     assert.equal(q(host, '[data-find="wholeWord"]').getAttribute('aria-pressed'), 'true', '选项保留')
-    assert.equal(again.counter(), '第 0 / 2 处', '第 7 项重新从第 0 处开始')
+    assert.equal(again.counter(), '已加载区间内匹配 2 处', '重新展开后尚未定位')
   } finally {
     await host.unmount()
   }

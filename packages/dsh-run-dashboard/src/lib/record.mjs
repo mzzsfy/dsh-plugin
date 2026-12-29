@@ -41,8 +41,7 @@ export const RECORD_FIELDS = Object.freeze([
   'configLabel',
   'group',
   'order',
-  // 历史提示:上一次运行遗留的承载残留等,详情区第 4 项从它读;随记录落盘,
-  // 不进 Agent list 与状态帧(十八字段封闭),面板 /runs 快照照常带出
+  // 历史提示随记录落盘，面板快照与状态帧只带展示摘要，不进 Agent 列表。
   'history',
   // 详情区第 3 项的两栏(失败阶段、退出码)。随面板状态帧与 /runs 快照给面板,不进 Agent 接口
   'failureStage',
@@ -202,6 +201,9 @@ function isIsoTimestamp(value) {
   return Number.isNaN(parsed) === false
 }
 
+// 快照与状态帧只展示近期提示，避免旧记录的长历史反复占用推送通道。
+const HISTORY_SUMMARY_CHARS = 2 * 1024
+
 // 面板 `/runs` 的摘要:落盘字段 + 派生 logPath(r24 L760 的 list 口径十八个字段不吃 configLabel,由 service 减)
 export function recordSummary(record, { logPath }) {
   const state = displayRunState(record)
@@ -215,6 +217,9 @@ export function recordSummary(record, { logPath }) {
     const entries = summary.history.split(';')
     const reasons = new Set(entries)
     summary.history = entries.filter(entry => !entry.startsWith(prefix) || !reasons.has(entry.slice(prefix.length))).join(';')
+  }
+  if (summary.history?.length > HISTORY_SUMMARY_CHARS) {
+    summary.history = `…${summary.history.slice(1 - HISTORY_SUMMARY_CHARS).toWellFormed()}`
   }
   return summary
 }
@@ -239,7 +244,6 @@ export const FRAME_OMIT_FIELDS = Object.freeze([
   'configLabel',
   'group',
   'order',
-  'history',
 ])
 
 export function recordForFrame(record) {

@@ -122,15 +122,29 @@
   var ENV_EDITOR_LABEL = "环境变量";
   var ENV_EDITOR_HELP = "只覆盖本配置的变量，其他变量继承自运行环境。";
   var envToLines = (env) => env === null || env === void 0 ? [] : Object.keys(env).sort().map((key) => ({ key, value: String(env[key]) }));
-  var linesToEnv = (lines2) => {
-    const out = {};
-    for (const line of lines2 ?? []) {
-      const key = typeof line?.key === "string" ? line.key.trim() : "";
-      if (key === "") continue;
-      out[key] = typeof line?.value === "string" ? line.value : "";
+  function environmentOf(lines2 = []) {
+    const first = /* @__PURE__ */ new Map();
+    const errors = /* @__PURE__ */ new Map();
+    const entries = [];
+    let bulkHint;
+    for (const [index, row] of lines2.entries()) {
+      const key = row.key.trim();
+      const value = row.value ?? "";
+      if (/[\r\n]/.test(value)) bulkHint ??= "值中包含换行，请逐项编辑";
+      if (/[=\r\n]/.test(row.key)) {
+        bulkHint = "变量名不能包含等号或换行，请先修改。";
+        errors.set(index, `第 ${index + 1} 行：${bulkHint}`);
+      } else if (key === "") {
+        if (value !== "") errors.set(index, `第 ${index + 1} 行：请填写变量名或清空值。`);
+      } else if (first.has(key)) {
+        errors.set(index, `第 ${index + 1} 行：变量名与第 ${first.get(key)} 行重复，请修改或删除。`);
+      } else {
+        first.set(key, index + 1);
+        entries.push([key, value]);
+      }
     }
-    return out;
-  };
+    return { env: errors.size ? null : Object.fromEntries(entries), errors, bulkHint };
+  }
   var NEW_DRAFT_KEY = "__new__";
   var isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
   var sdkValueOf = (value) => {
@@ -164,6 +178,8 @@
     return fields2;
   };
   function payloadOfDraft(draft) {
+    const { env } = environmentOf(draft.envLines);
+    if (env === null) return null;
     const sdkFields = sdkFieldsOf(draft);
     const payload = {
       configId: draft.configId ?? void 0,
@@ -172,7 +188,7 @@
       args: Array.isArray(draft.args) ? [...draft.args] : [],
       options: {
         cwd: draft.cwd === "" || draft.cwd === void 0 || draft.cwd === null ? null : draft.cwd,
-        env: linesToEnv(draft.envLines ?? [])
+        env
       },
       group: draft.group === "" || draft.group === void 0 ? null : draft.group,
       hidden: draft.hidden === true,
@@ -220,9 +236,9 @@
       next.sdkValues = sdkValuesOf(patch.sdkValues);
     }
     if (patch.envText !== void 0) {
-      next.envLines = patch.envText.split("\n").map((line) => line.trim()).filter((line) => line !== "").map((line) => {
+      next.envLines = patch.envText === "" ? [] : patch.envText.split(/\r?\n/).map((line) => {
         const at = line.indexOf("=");
-        return at < 0 ? { key: line, value: "" } : { key: line.slice(0, at).trim(), value: line.slice(at + 1) };
+        return at < 0 ? { key: line } : { key: line.slice(0, at), value: line.slice(at + 1) };
       });
       delete next.envText;
     }
@@ -342,6 +358,7 @@
     "not-boolean": "只能是布尔值",
     "not-string-array": "必须是字符串数组",
     "not-string-map": "每个键与值都必须是字符串",
+    "invalid-env-lines": "请检查环境变量名，不能留空或重复。",
     invalid: "内容不合法",
     "shape": "configId 只能是小写字母、数字与连字符",
     "duplicate-config-id": "这个 configId 已被占用，请换一个",
@@ -1279,10 +1296,11 @@
 .rd-editor__more-menu [data-action=delete] { color: var(--rd-err); margin-top: 4px; border-top: 1px solid var(--rd-line); }
 .rd-editor__shade { position: absolute; inset: 0; z-index: 4; display: grid; place-items: center; background: color-mix(in srgb, var(--rd-text) 20%, transparent); padding: 16px; }
 .rd-editor__delete { display: grid; gap: 12px; width: min(360px, 100%); max-height: 100%; overflow: auto; min-width: 0; padding: 20px; background: var(--rd-bg-panel); border: 1px solid var(--rd-line); border-radius: var(--dsw-radius-md); box-shadow: var(--rd-shadow-overlay); overflow-wrap: anywhere; }
-.rd-editor__delete strong { font-size: 15px; }
+.rd-editor__delete strong { font-size: 16px; }
 .rd-editor__delete.rd-editor__leave { width: min(420px, 100%); }
 .rd-editor__leave .rd-editor__discard { color: var(--rd-err); border-color: transparent; }
 .rd-editor__leave .rd-editor__discard:hover:enabled { background: var(--dsw-alias-interactive-bg-hover-danger); }
+.rd-editor__delete .rd-editor-close-confirm:enabled, .rd-editor__delete .rd-editor-close-confirm:hover:enabled { background: var(--rd-err); color: var(--dsw-alias-bg-base); border-color: transparent; }
 .rd-editor__delete #rd-delete-note { color: var(--rd-text-2); }
 .rd-editor__delete .rd-button { min-height: 32px; padding-inline: 14px; }
 .rd-editor__delete [data-role=editor-delete-confirm] { color: var(--rd-err); border-color: currentColor; }
@@ -1304,13 +1322,14 @@
 }
 .rd-editor__textarea { resize: vertical; font-family: var(--ds-font-family-code); }
 .rd-editor__input:focus-visible, .rd-editor__textarea:focus-visible, .rd-editor__select:focus-visible {
-  outline: 2px solid var(--rd-bg-selected);
+  outline: 2px solid var(--dsw-alias-state-business-primary);
   border-color: var(--rd-accent);
 }
-.rd-editor__field--invalid .rd-editor__input,
+.rd-editor__field--invalid:not(.rd-editor__env) .rd-editor__input,
+.rd-editor__env [aria-invalid=true],
 .rd-editor__field--invalid .rd-editor__textarea,
 .rd-editor__field--invalid .rd-editor__select { border-color: var(--rd-err); }
-.rd-editor__field-error { color: var(--rd-err); font-size: 11px; }
+.rd-editor__field-error { color: var(--rd-text); font-size: 12px; line-height: 18px; border-inline-start: 2px solid var(--rd-err); padding-inline-start: 8px; }
 .rd-editor__env-head, .rd-editor__env-add { display: flex; align-items: center; gap: 4px; }
 .rd-editor__env-head { justify-content: space-between; }
 .rd-editor__env-mode, .rd-editor__env-add { padding: 0 4px; background: transparent; color: var(--rd-accent); border: 0; font: inherit; min-height: 26px; border-radius: var(--dsw-radius-sm); cursor: pointer; }
@@ -1320,6 +1339,10 @@
 .rd-editor__env-row .rd-icon-button { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; background: transparent; color: inherit; border: 0; border-radius: var(--dsw-radius-sm); cursor: pointer; }
 .rd-editor__env-row .rd-icon-button:enabled:hover { color: var(--rd-err); }
 .rd-editor__env-row input { font-family: var(--ds-font-family-code); }
+.rd-editor__env-row .rd-editor__field-error { grid-column: 1 / -1; }
+.rd-editor__env .rd-editor__field-error { white-space: pre-line; }
+.rd-editor__scan-empty > [role=status] { flex-basis: 100%; }
+.rd-editor__scan-empty .rd-button { min-height: 32px; padding-inline: 14px; }
 .rd-editor__banner {
   padding: 8px 12px;
   background: color-mix(in srgb, var(--rd-warn) 12%, transparent);
@@ -1356,6 +1379,7 @@
 .rd-editor__field:has(input[type=checkbox]) { flex-direction: row; align-items: center; }
 .rd-editor :is(input:not([type=checkbox]), textarea, select) { width: 100%; min-width: 0; max-width: 100%; min-height: 32px; padding: 4px 8px; font-size: 13px; }
 .rd-editor__foot { position: sticky; bottom: 0; margin-top: auto; background: var(--rd-bg-panel); z-index: 1; }
+.rd-editor__foot[hidden] { visibility: hidden; }
 .rd-editor__foot .rd-button { min-height: 32px; min-width: 76px; padding-inline: 16px; }
 .rd-editor-duplicate { order: -1; margin-inline-end: auto; }
 @media (max-width: 700px) {
@@ -1424,6 +1448,7 @@
     if (draft === null) return { ok: false, failure: { kind: "field", parameter: "label", reason: "empty", locked: false } };
     const mode = action === SAVE_ACTION.SAVE_AS ? "save-as" : action === SAVE_ACTION.CREATE ? "create" : "update";
     const configuration = payloadOfDraft(draft);
+    if (configuration === null) return { ok: false, failure: saveFailureOf({ code: "config/invalid", parameter: "options.env", reason: "invalid-env-lines" }) };
     const readiness = validateReadiness(configuration.readiness);
     if (!readiness.ok) return { ok: false, failure: saveFailureOf({ code: "config/invalid", parameter: readiness.field, reason: readiness.reason }) };
     if (mode === "save-as") delete configuration.configId;
@@ -1520,6 +1545,7 @@
     });
   }
   function placeholderOf(field, state = null) {
+    if (field === "order" && state?.mode === "edit") return "留空保留当前顺序";
     if (field !== "targetId") return FIELD_PLACEHOLDER[field] ?? null;
     if (state?.settingsCorrupted === true) return TARGET_PLACEHOLDER.SETTINGS_CORRUPTED;
     const selected = selectedConfigOf(state);
@@ -1635,7 +1661,10 @@
   function editDraft(state, configId, patch) {
     const draft = state.selectedId === configId ? state.drafts.get(configId) : void 0;
     if (draft === void 0) return state;
-    return updatedDrafts({ ...state, drafts: new Map(state.drafts).set(configId, applyEdit(draft, patch)) });
+    const edited = applyEdit(draft, patch);
+    const next = updatedDrafts({ ...state, drafts: new Map(state.drafts).set(configId, edited) });
+    if (state.saveError?.reason === "invalid-env-lines" && !environmentOf(edited.envLines).errors.size) next.saveError = null;
+    return next;
   }
   function orderDrafts(state, ids) {
     const drafts = /* @__PURE__ */ new Map();
@@ -4322,29 +4351,39 @@
   }
   var RELOAD_CONFIRM_TEXT = "确认重新加载？将丢弃未保存的修改";
   var CLOSE_CONFIRM_TEXT = "放弃未保存的改动？";
-  var ENV_MANAGE_HINT = "环境和 SDK 请在设置页的「运行看板」中管理；前往前请先保存当前配置并关闭编辑器。";
+  var ENV_MANAGE_HINT = "如有改动，请先保存当前配置并关闭编辑器。要管理环境和 SDK，请在设置页打开「运行看板」，选择「执行目标」或「SDK」。";
   function closeConfirmNode(h, { onConfirm, onCancel }) {
-    return h("div", {
-      key: "close-confirm",
-      className: "rd-editor__banner rd-editor__banner--confirm",
-      "data-banner-confirm": "close"
-    }, [
-      h("span", { key: "text", className: "rd-editor__banner-text" }, CLOSE_CONFIRM_TEXT),
-      h("button", {
-        key: "confirm",
-        type: "button",
-        className: "rd-button rd-editor__banner-action rd-editor-close-confirm",
-        "data-action": "confirm-close",
-        onClick: onConfirm
-      }, "放弃"),
-      h("button", {
-        key: "cancel",
-        type: "button",
-        className: "rd-button rd-editor__banner-action rd-editor-close-cancel",
-        "data-action": "cancel-close",
-        onClick: onCancel
-      }, "取消")
-    ]);
+    return h(
+      "div",
+      { key: "close-confirm", className: "rd-editor__shade" },
+      h(
+        "div",
+        {
+          className: "rd-editor__delete",
+          role: "alertdialog",
+          "aria-modal": true,
+          "aria-labelledby": "rd-editor-close-title",
+          "data-banner-confirm": "close"
+        },
+        h("strong", { id: "rd-editor-close-title" }, CLOSE_CONFIRM_TEXT),
+        h(
+          "div",
+          { className: "rd-confirm__actions" },
+          h("button", {
+            type: "button",
+            className: "rd-button rd-editor-close-cancel",
+            "data-action": "cancel-close",
+            onClick: onCancel
+          }, "继续编辑"),
+          h("button", {
+            type: "button",
+            className: "rd-button rd-editor-close-confirm",
+            "data-action": "confirm-close",
+            onClick: onConfirm
+          }, "放弃并关闭")
+        )
+      )
+    );
   }
   function reloadConfirmNode(h, { onConfirm, onCancel }) {
     return h("div", {
@@ -4620,7 +4659,17 @@
     const suggestionNodes = groups.length > 0 ? groups.map((node) => renderGroup(node)) : visibleSuggestions.map((suggestion, index) => renderSuggestion(suggestion, index));
     const hasResultItems = (result?.suggestions?.length ?? 0) > 0;
     const empty = loading !== true && result !== null && visibleSuggestions.length === 0;
-    const emptyText = hasResultItems && filterActive ? "没有符合条件的运行方式。清空搜索查看全部。" : "没有识别到可运行的脚本或启动入口。可以关闭后手动新建配置。";
+    const noCandidates = empty && !hasResultItems;
+    const rescan = h("button", {
+      key: "rescan",
+      type: "button",
+      className: "rd-button",
+      "data-role": "scan-rescan",
+      disabled: busy || loading,
+      onClick: () => onRescan?.()
+    }, "重新识别");
+    const error = scan.error ? h("div", { key: "error", className: "rd-editor__scan-error", role: "alert", "data-role": "scan-error" }, scan.error) : null;
+    const notice = scan.notice ? h("div", { key: "notice", className: "rd-editor__scan-notice", role: "status", "data-role": "scan-notice" }, scan.notice) : null;
     return h("div", {
       key: "scan",
       tabIndex: -1,
@@ -4633,9 +4682,32 @@
       h(
         "div",
         { key: "head", className: "rd-editor__detail-head" },
-        h("span", { key: "title", className: "rd-editor__detail-title" }, "自动识别项目")
+        h("span", { key: "title", className: "rd-editor__detail-title" }, "自动识别项目"),
+        noCandidates ? h("button", {
+          type: "button",
+          className: "rd-icon-button",
+          "data-role": "scan-close",
+          "aria-label": "关闭自动识别",
+          disabled: busy,
+          onClick: onClose
+        }, "×") : null
       ),
-      h("div", { key: "body", className: "rd-editor__scan-body" }, [
+      h("div", { key: "body", className: "rd-editor__scan-body" }, noCandidates ? [
+        error,
+        notice,
+        h("div", { key: "empty", className: "rd-editor__scan-empty", "data-role": "scan-empty" }, [
+          h("span", { key: "status", role: "status", "data-role": "scan-status" }, scanStatusText(result, 0)),
+          h("button", {
+            key: "manual",
+            type: "button",
+            className: "rd-button rd-button-primary",
+            "data-role": "scan-manual",
+            disabled: busy,
+            onClick: onManual
+          }, "手动新建"),
+          rescan
+        ])
+      ] : [
         h(
           "span",
           { key: "subtitle", className: "rd-editor__scan-subtitle", "data-role": "scan-subtitle" },
@@ -4663,14 +4735,7 @@
             "data-role": "scan-filter",
             onChange: (event) => onFilter?.(event.currentTarget.value)
           }),
-          h("button", {
-            key: "rescan",
-            type: "button",
-            className: "rd-button",
-            "data-role": "scan-rescan",
-            disabled: busy || loading,
-            onClick: () => onRescan?.()
-          }, "重新识别")
+          rescan
         ]),
         h("div", { key: "toolbar", className: "rd-editor__scan-toolbar" }, [
           h("button", {
@@ -4723,21 +4788,16 @@
             "data-role": "scan-collapse-scope"
           }, "全选包含已折叠项") : null
         ]) : null,
-        scan.error ? h("div", { key: "error", className: "rd-editor__scan-error", role: "alert", "data-role": "scan-error" }, scan.error) : null,
-        scan.notice ? h("div", { key: "notice", className: "rd-editor__scan-notice", role: "status", "data-role": "scan-notice" }, scan.notice) : null,
+        error,
+        notice,
         ...suggestionNodes,
-        empty ? h("div", { key: "empty", className: "rd-editor__scan-empty", "data-role": "scan-empty" }, [
-          h("span", { key: "text" }, emptyText),
-          hasResultItems && filterActive ? null : h("button", {
-            key: "manual",
-            type: "button",
-            className: "rd-button",
-            "data-role": "scan-manual",
-            onClick: () => onManual?.()
-          }, "手动新建配置")
-        ]) : null
+        empty ? h(
+          "div",
+          { key: "empty", className: "rd-editor__scan-empty", "data-role": "scan-empty" },
+          "没有符合条件的运行方式。清空搜索查看全部。"
+        ) : null
       ]),
-      h("div", { key: "foot", className: "rd-editor__scan-foot" }, [
+      noCandidates ? null : h("div", { key: "foot", className: "rd-editor__scan-foot" }, [
         h(
           "span",
           { key: "hint", className: "rd-editor__scan-foot-hint", "data-role": "scan-foot-hint" },
@@ -4781,23 +4841,16 @@
     order: "顺序",
     hidden: "隐藏"
   });
-  var keptLines = (text3) => {
-    const raw = String(text3);
-    return raw === "" ? [] : raw.split("\n");
-  };
   function textValueOf(draft, key) {
     if (key === "args") return formatArguments(draft.args ?? []);
-    if (key === "options.env") return (draft.envLines ?? []).map(({ key: key2, value }) => key2 === "" && value === "" ? "" : value === void 0 ? key2 : `${key2}=${value}`).join("\n");
+    if (key === "options.env") return (draft.envLines ?? []).map(({ key: key2, value }) => value === void 0 ? key2 : `${key2}=${value}`).join("\n");
     if (key === "options.cwd") return draft.cwd ?? "";
     if (key === "order") return draft.order === null || draft.order === void 0 ? "" : String(draft.order);
     return String(draft[key] ?? "");
   }
   function patchOf(field, input) {
     if (field === "args") return { args: parseArguments(input) };
-    if (field === "options.env") return { envLines: keptLines(input).map((line) => {
-      const at = line.indexOf("=");
-      return at < 0 ? { key: line } : { key: line.slice(0, at), value: line.slice(at + 1) };
-    }) };
+    if (field === "options.env") return { envText: input };
     if (field === "hidden") return { hidden: input === true };
     if (field === "order") {
       const value = String(input).trim();
@@ -4820,11 +4873,19 @@
     return function EnvironmentField({ draft, disabled, textProps, onEdit, fieldError }) {
       const [bulk, setBulk] = hooks.useState(false);
       const rows = draft.envLines ?? [];
-      const blank = { key: "", value: "" };
+      const blank = { key: "" };
       const visible = rows.length ? rows : [blank];
-      const multiline = rows.some((row) => /[\r\n]/.test(row.value ?? ""));
-      const invalid2 = fieldError?.parameter === "options.env";
-      const update = (index, patch) => onEdit({ envLines: visible.map((row, i) => i === index ? { ...row, ...patch } : row) });
+      const { errors, bulkHint } = environmentOf(rows);
+      const serverError = fieldError?.parameter === "options.env" && !errors.size ? fieldError.text : null;
+      const summary = bulk && errors.size ? [...errors.values()].join("\n") : serverError;
+      const invalid2 = errors.size > 0 || serverError !== null;
+      const envInvalid = { "aria-invalid": true, "aria-describedby": "rd-env-error" };
+      const update = (index, patch) => onEdit({ envLines: visible.map((row, i) => {
+        if (i !== index) return row;
+        const next = { ...row, ...patch };
+        if (!next.key && !next.value) return blank;
+        return { key: next.key, value: next.value ?? "" };
+      }) });
       const add = (event) => {
         const root = event.currentTarget.closest(".rd-editor__env");
         const last = visible.at(-1);
@@ -4844,8 +4905,8 @@
             type: "button",
             "data-env-action": "mode",
             className: "rd-editor__env-mode",
-            disabled: multiline,
-            title: multiline ? "值中包含换行，请逐项编辑" : void 0,
+            disabled: Boolean(bulkHint),
+            title: bulkHint,
             onClick: () => setBulk(!bulk)
           }, bulk ? "逐项编辑" : "批量编辑")
         ),
@@ -4853,6 +4914,8 @@
           className: "rd-editor__textarea",
           rows: 3,
           "data-field": "options.env",
+          ...invalid2 && envInvalid,
+          "data-error-line": errors.keys().next().value,
           "aria-label": "批量编辑环境变量",
           value: textValueOf(draft, "options.env"),
           ...textProps,
@@ -4870,6 +4933,8 @@
               "data-env-key": index,
               "aria-label": `变量名 ${index + 1}`,
               placeholder: "变量名",
+              ...errors.has(index) && { "aria-invalid": true, "aria-describedby": `rd-env-error-${index}` },
+              ...serverError && index === 0 && envInvalid,
               value: row.key,
               ...textProps,
               spellCheck: false,
@@ -4896,11 +4961,12 @@
               title: "移除变量",
               "aria-label": `移除变量 ${index + 1}`,
               onClick: () => onEdit({ envLines: rows.filter((_, i) => i !== index) })
-            }, hooks.toolIcon?.("remove") ?? "−")
+            }, hooks.toolIcon?.("remove") ?? "−"),
+            errors.has(index) ? h("span", { id: `rd-env-error-${index}`, className: "rd-editor__field-error", role: "alert" }, errors.get(index)) : null
           )),
           h("button", { className: "rd-editor__env-add", type: "button", disabled, "data-env-action": "add", onClick: add }, hooks.toolIcon?.("add") ?? "+", "添加变量")
         ),
-        invalid2 ? h("span", { className: "rd-editor__field-error" }, fieldError.text) : null,
+        summary ? h("span", { id: envInvalid["aria-describedby"], className: "rd-editor__field-error", role: "alert" }, summary) : null,
         h("span", { className: "rd-editor__field-help" }, bulk ? "每行一个 KEY=VALUE，只按第一个等号拆分。" : ENV_EDITOR_HELP)
       );
     };
@@ -5172,7 +5238,7 @@
       key: "banner",
       className: `rd-editor__banner rd-editor__banner--${severity}`,
       "data-banner": banner.kind,
-      role: "status"
+      role: "alert"
     }, children);
   }
   function actionButtonOf(h, { action, busy, disabled, selectedId, onSave, onReload, onOverwrite, onReselect }) {
@@ -5225,7 +5291,7 @@
       const banner = bannerOf(state);
       const selectedId = state.selectedId;
       const [reloadConfirm, setReloadConfirm] = useState(false);
-      const [closeConfirm, setCloseConfirm] = useState(false);
+      const [closeConfirm, setCloseConfirm] = useState(null);
       const [menuOpen, setMenuOpen] = useState(null);
       const [changeType, setChangeType] = useState(null);
       const [envHint, setEnvHint] = useState(null);
@@ -5246,14 +5312,22 @@
       }, [scanOpen]);
       const dialog = hooks.useRef?.(null);
       useEffect?.(() => {
+        const root = dialog?.current;
         if (state.saveError?.kind === "field") {
-          const root = dialog?.current;
           const invalid2 = root?.querySelector('[aria-invalid="true"]') ?? root?.querySelector(".rd-editor__field--invalid input");
           invalid2?.focus();
-          root?.querySelector('.rd-editor__field-error[role="alert"]')?.scrollIntoView?.({ block: "nearest" });
+          if (invalid2?.dataset.errorLine !== void 0) {
+            const index = Number(invalid2.dataset.errorLine);
+            const lines2 = invalid2.value.split("\n");
+            const start = lines2.slice(0, index).reduce((offset, line) => offset + line.length + 1, 0);
+            invalid2.setSelectionRange(start, start + lines2[index].length);
+          }
+          const message = invalid2?.ownerDocument.getElementById(invalid2.getAttribute("aria-describedby"));
+          (message ?? root?.querySelector('.rd-editor__field-error[role="alert"]'))?.scrollIntoView?.({ block: "nearest" });
+          return;
         }
-        if (!["duplicate", "inconsistent"].includes(state.saveError?.kind)) return;
-        const pane = dialog?.current?.querySelector(".rd-editor__right");
+        if (!state.saveError) return;
+        const pane = root?.querySelector(".rd-editor__right");
         if (pane) pane.scrollTop = 0;
       }, [state.saveError]);
       useEffect?.(() => {
@@ -5269,6 +5343,14 @@
       };
       const restoreListFocus = hooks.useRef?.(false);
       const leaveTrigger = hooks.useRef?.(null);
+      const requestClose = (event, exit = onClose) => {
+        if (busy || closeConfirm) return;
+        if (!state.dirty) return exit?.();
+        setMenuOpen(null);
+        setReloadConfirm(false);
+        if (leaveTrigger) leaveTrigger.current = event?.currentTarget ?? dialog?.current?.ownerDocument.activeElement;
+        setCloseConfirm({ exit });
+      };
       const dismissDelete = () => {
         if (restoreListFocus) restoreListFocus.current = true;
         setDeletion(null);
@@ -5285,6 +5367,10 @@
       }, []);
       useEffect?.(() => {
         const root = dialog?.current;
+        if (closeConfirm) {
+          root?.querySelector(".rd-editor-close-cancel")?.focus();
+          return;
+        }
         if (leave) {
           root?.querySelector('[data-role="editor-leave-cancel"]')?.focus();
           return;
@@ -5292,8 +5378,10 @@
         if (leaveTrigger?.current && !busy) {
           const trigger = leaveTrigger.current;
           leaveTrigger.current = null;
-          if (trigger.isConnected) trigger.focus();
-          else focusSelected();
+          if (!root?.querySelector('[aria-invalid="true"]:focus, .rd-editor__field--invalid :focus')) {
+            if (trigger.isConnected) trigger.focus();
+            else focusSelected();
+          }
         }
         if (!deletion && restoreListFocus?.current) {
           restoreListFocus.current = false;
@@ -5301,17 +5389,20 @@
         }
         if (menuOpen) root?.querySelector(".rd-editor__more-menu button:enabled")?.focus({ preventScroll: true });
         if (deletion) root?.querySelector('[data-role="editor-delete-cancel"]')?.focus();
-        if (closeConfirm || reloadConfirm) root?.querySelector(".rd-editor-close-cancel, .rd-editor-reload-cancel")?.focus();
+        if (reloadConfirm) root?.querySelector(".rd-editor-reload-cancel")?.focus();
       }, [menuOpen, closeConfirm, reloadConfirm, deletion, leave, busy]);
       useEffect?.(() => {
         if (selectedId === NEW_DRAFT_KEY) dialog?.current?.querySelector('[data-field="command"]')?.focus();
       }, [selectedId]);
+      const scanManual = hooks.useRef?.(false);
       useEffect?.(() => {
         if (!scanOpen) return void 0;
         const panel = dialog?.current?.querySelector(".rd-editor__scan");
         if (panel && !panel.contains(panel.ownerDocument.activeElement)) panel.focus({ preventScroll: true });
         return () => {
-          dialog?.current?.querySelector('[data-editor-action="scan"]')?.focus({ preventScroll: true });
+          const manual = scanManual?.current;
+          if (scanManual) scanManual.current = false;
+          dialog?.current?.querySelector(manual ? '[data-field="command"]' : '[data-editor-action="scan"]')?.focus({ preventScroll: !manual });
         };
       }, [scanOpen]);
       useEffect?.(() => {
@@ -5325,7 +5416,7 @@
         if (!doc?.addEventListener) return void 0;
         const onKey = (event) => {
           if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
-          const root = scanOpen ? dialog?.current?.querySelector(".rd-editor__scan") : deletion || leave ? dialog?.current?.querySelector('[role="alertdialog"]') : dialog?.current;
+          const root = scanOpen ? dialog?.current?.querySelector(".rd-editor__scan") : deletion || leave || closeConfirm ? dialog?.current?.querySelector('[role="alertdialog"]') : dialog?.current;
           if (event.key === "Tab" && root) {
             const tabbable = [...root.querySelectorAll("button:enabled, input:enabled, select:enabled, textarea:enabled, summary")].filter((node) => node.getClientRects().length && !node.closest("[hidden]"));
             const first = tabbable[0] ?? root;
@@ -5337,10 +5428,11 @@
             return;
           }
           if (event.key !== "Escape") return;
-          if (leave) {
+          if (leave || closeConfirm) {
             event.preventDefault();
             event.stopPropagation();
             setLeave(null);
+            setCloseConfirm(null);
             return;
           }
           if (event.target?.getAttribute?.("data-role") === "editor-config-filter") {
@@ -5376,15 +5468,12 @@
             focusMore();
             return;
           }
-          if (closeConfirm || reloadConfirm) {
-            setCloseConfirm(false);
+          if (reloadConfirm) {
             setReloadConfirm(false);
             root?.querySelector(".rd-editor-close")?.focus();
             return;
           }
-          if (busy) return;
-          if (state.dirty === true) setCloseConfirm(true);
-          else onClose?.();
+          requestClose();
         };
         doc.addEventListener("keydown", onKey, true);
         return () => doc.removeEventListener("keydown", onKey, true);
@@ -5493,7 +5582,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
                   className: "rd-editor__env-mode",
                   "data-role": "manage-environments",
                   onClick: () => setEnvHint({ selectedId })
-                }, "管理环境和 SDK")
+                }, "如何管理环境和 SDK")
               ),
               // 两级:一级是运行环境(本机/各目标机器),二级是该环境下的 SDK;也可只选环境用它默认的工具链
               h(
@@ -5606,7 +5695,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             disabled,
             textProps,
             fieldError,
-            placeholder: field === "options.cwd" && target && target.type !== "local" ? `${target.name ?? target.type} 内的目录，如 /app` : placeholderOf(field),
+            placeholder: field === "options.cwd" && target && target.type !== "local" ? `${target.name ?? target.type} 内的目录，如 /app` : placeholderOf(field, state),
             suggestions: [],
             onEdit: applyEditTo
           }));
@@ -5625,7 +5714,6 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const requestSwitch = (id, trigger) => {
         if (busy || leave) return false;
         if (id === selectedId && id !== NEW_DRAFT_KEY) return true;
-        setCloseConfirm(false);
         setReloadConfirm(false);
         if (state.draftDirty) {
           setMenuOpen(null);
@@ -5857,7 +5945,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         rightChildren.push(importSuccessNode(h, {
           count: importSuccessCount,
           busy,
-          onDone: () => state.dirty === true ? setCloseConfirm(true) : onClose?.()
+          onDone: requestClose
         }));
       }
       if (reloadConfirm === true) {
@@ -5867,15 +5955,6 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             onReload?.();
           },
           onCancel: () => setReloadConfirm(false)
-        }));
-      }
-      if (closeConfirm === true) {
-        rightChildren.push(closeConfirmNode(h, {
-          onConfirm: () => {
-            setCloseConfirm(false);
-            onClose?.();
-          },
-          onCancel: () => setCloseConfirm(false)
         }));
       }
       if (draft === void 0) {
@@ -5890,7 +5969,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             className: "rd-icon-button rd-editor-close",
             "aria-label": "关闭编辑器",
             disabled: busy === true,
-            onClick: () => state.dirty === true ? setCloseConfirm(true) : onClose?.()
+            onClick: requestClose
           }, icon("close") ?? "×"),
           menu("detail", [
             { id: "save", label: "保存", glyph: "save", run: () => onSave(saveAction) },
@@ -5914,7 +5993,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         }
         rightChildren.push(...sectionNodes);
       }
-      rightChildren.push(h("div", { key: "foot", className: "rd-editor__foot" }, [
+      rightChildren.push(h("div", { key: "foot", className: "rd-editor__foot", hidden: Boolean(closeConfirm) }, [
         h("button", {
           key: "save",
           type: "button",
@@ -5927,7 +6006,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           type: "button",
           className: "rd-button rd-editor-cancel",
           disabled: busy === true,
-          onClick: onCancel
+          onClick: (event) => requestClose(event, onCancel)
         }, "取消"),
         state.mode === "create" ? null : h("button", {
           key: "duplicate",
@@ -5971,6 +6050,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         groupOptions: activeScanGroupOptions,
         collapsedKeys: activeCollapsedKeys,
         onManual: () => {
+          if (scanManual) scanManual.current = true;
           onScanClose?.();
           create();
         },
@@ -5984,9 +6064,11 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         onGroupOption: changeScanGroupOption,
         onSelectGroup: onScanGroupToggle
       }) : null;
+      const inert = deletion || leave || closeConfirm || scanNode ? true : void 0;
       return h("div", { key: "dialog", ref: dialog, tabIndex: -1, className: "rd-editor", role: "dialog", "aria-modal": true, "aria-label": "配置编辑器" }, [
-        h("div", { key: "left", inert: deletion || leave || scanNode ? true : void 0, className: "rd-editor__left" }, leftChildren),
-        h("div", { key: "right", inert: deletion || leave || scanNode ? true : void 0, className: "rd-editor__right" }, rightChildren),
+        h("div", { key: "left", inert, className: "rd-editor__left" }, leftChildren),
+        h("div", { key: "right", inert, className: "rd-editor__right" }, rightChildren),
+        closeConfirm ? closeConfirmNode(h, { onConfirm: closeConfirm.exit, onCancel: () => setCloseConfirm(null) }) : null,
         leave ? h(
           "div",
           { key: "leave", className: "rd-editor__shade" },
@@ -6199,7 +6281,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   var SEARCH_PAGE_SIZE = 100;
   var hitCounterText = ({ total, index }) => {
     if (total === 0) return "已加载区间内无匹配";
-    if (index === 0) return `第 0 / ${total} 处`;
+    if (index === 0) return `已加载区间内匹配 ${total} 处`;
     return `第 ${index} / ${total} 处（已加载区间内）`;
   };
   var DEEP_MESSAGE = Object.freeze({
@@ -9090,14 +9172,18 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     const remote = new Set(Array.isArray(body.remoteLogRunIds) ? body.remoteLogRunIds : []);
     const runs = rows.filter((row) => isObject3(row) && text(row.runId) !== null);
     const dropped = Number.isSafeInteger(body.droppedCount) && body.droppedCount > 0 ? body.droppedCount : 0;
+    const preparing = preparingOf(body.preparing);
     return {
       ok: true,
       corrupted: false,
       storePath: null,
       workspaceId: text(hint.workspaceId),
-      runs: runs.map((row) => remote.has(row.runId) ? { ...row, remoteLog: true } : row),
+      runs: runs.map((row) => {
+        const record = remote.has(row.runId) ? { ...row, remoteLog: true } : row;
+        return preparing?.runId === row.runId ? { ...record, preparing } : record;
+      }),
       droppedCount: dropped + (rows.length - runs.length),
-      preparing: preparingOf(body.preparing)
+      preparing
     };
   }
   function preparingOf(raw) {
@@ -9188,16 +9274,21 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     if (frame.kind === "state") {
       const record = { ...frame, runId, runSeq };
       delete record.kind;
+      if ("preparing" in record) {
+        const holder = preparingOf(record.preparing);
+        record.preparing = holder?.runId === runId ? holder : null;
+      }
       const index = runs.findIndex((row) => row.runId === runId);
+      if (Number.isInteger(runs[index]?.runSeq) && runs[index].runSeq > runSeq) return runs;
+      const next = record.preparing ? runs.map((row) => row.preparing && row.runId !== runId ? { ...row, preparing: null } : row) : [...runs];
       if (index === -1) {
-        const remaining = record.workspace && record.configId ? runs.filter((row) => row.workspace !== record.workspace || row.configId !== record.configId) : runs;
+        const remaining = record.workspace && record.configId ? next.filter((row) => row.workspace !== record.workspace || row.configId !== record.configId) : next;
         return [...remaining, { ...record, logOriginUnknown: true }];
       }
-      const next = [...runs];
-      if (Number.isInteger(runs[index].runSeq) && runs[index].runSeq > runSeq) return runs;
       const prior = runs[index];
       const changed = prior.runSeq !== runSeq || record.state !== void 0 && prior.state !== record.state;
       const details = changed ? { failureStage: null, failureDetail: null, exitCode: null } : null;
+      if (changed && prior.preparing && !record.preparing) record.preparing = null;
       next[index] = prior.runSeq === runSeq ? { ...prior, ...details, ...record } : { ...prior, ...details, ...record, remoteLog: false, logPath: null, logOriginUnknown: true };
       return next;
     }
@@ -9322,6 +9413,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   function rejectOf({ configId, label, result }) {
     const code = typeof result?.code === "string" ? result.code : "internal";
     const reason = typeof result?.reason === "string" && result.reason !== "" ? result.reason : null;
+    if (code === "config/not-found") return { configId, label, code, reason, text: "配置已不存在，现有实例不受影响。请重新加载或新建配置。" };
     if (reason === "invalid-remote-directory") return { configId, label, code, reason, text: "请填写远端绝对目录或项目内相对目录，不能使用本机盘符" };
     if (reason === "project-unavailable") return { configId, label, code, reason, text: result.detail || "项目交付失败，请检查本地文件清单和远程环境。" };
     if (code === "target/unavailable" && reason === "placeholder" && typeof result.detail === "string") {
@@ -9473,7 +9565,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         text: stopText,
         // 停止是记录级操作:只看按钮表,「属于其他工作区」只置灰运行与重启
         enabled: stopEnabled === true,
-        title: runGray !== null ? runGray : stopEnabled === false ? "当前状态没有可停止的实例" : stopText
+        title: stopEnabled ? stopText : "当前状态没有可停止的实例"
       }
     ];
   }
@@ -9756,6 +9848,15 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         h("div", { className: "rd-list rd-list--other", role: "listbox", "aria-label": "其他工作区" }, rows)
       );
     }
+    function menuAnchor(event) {
+      const button = event.currentTarget;
+      const rect = event.type === "click" && event.detail === 0 ? button.getBoundingClientRect() : null;
+      return {
+        x: rect?.left ?? event.clientX,
+        y: rect?.bottom ?? event.clientY,
+        trigger: button.closest(".rd-more")?.querySelector("summary") ?? button
+      };
+    }
     const focusItemsOf = (root) => [...root?.querySelectorAll?.(".rd-menu__item:not(:disabled)") ?? []];
     function groupChoices(menu, inline) {
       const current = menu.target.inGroup;
@@ -9811,7 +9912,10 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           event.preventDefault();
           event.stopPropagation?.();
           if (inGroups) back();
-          else onClose();
+          else {
+            menu.trigger?.focus({ preventScroll: true });
+            onClose();
+          }
         };
         doc?.addEventListener?.("mousedown", onDocDown, true);
         doc?.addEventListener?.("keydown", onKeyDown2, true);
@@ -9820,7 +9924,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           doc?.removeEventListener?.("keydown", onKeyDown2, true);
         };
       }, [menu, onClose, inGroups]);
-      React.useEffect(() => {
+      React.useLayoutEffect(() => {
         const root = rootRef.current;
         if (!root) {
           setGroupMenu(null);
@@ -9870,6 +9974,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const pick = (item) => {
         if (item.id === "manageGroup") return showChoices();
         if (item.id === "back") return back();
+        menu.trigger?.focus({ preventScroll: true });
         onPick(item);
       };
       const drawItems = (items, main) => {
@@ -9945,16 +10050,61 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       );
     }
     function Confirm({ prompt, onCancel, onConfirm, onInput }) {
+      const dialogRef = useRef(null);
       const focusRef = useRef(null);
-      useEffect(() => {
-        if (prompt === null) return void 0;
-        focusRef.current?.focus?.();
-        return void 0;
+      React.useLayoutEffect(() => {
+        const dialog = dialogRef.current;
+        if (!dialog) return;
+        const panel = dialog.closest(".rd-float-panel");
+        const trigger = dialog.ownerDocument.activeElement;
+        const guard = (event) => {
+          if (dialog.contains(event.target)) return;
+          event.preventDefault();
+          event.stopPropagation();
+          if (event.type === "focusin") focusRef.current.focus();
+        };
+        const events = ["click", "contextmenu", "focusin"];
+        for (const type of events) panel?.addEventListener(type, guard, true);
+        focusRef.current.autofocus = true;
+        dialog.showModal?.();
+        focusRef.current.focus();
+        return () => {
+          for (const type of events) panel?.removeEventListener(type, guard, true);
+          if (dialog.open) dialog.close();
+          if (trigger?.isConnected && !trigger.disabled) trigger.focus({ preventScroll: true });
+          else panel?.focus({ preventScroll: true });
+        };
       }, [prompt !== null]);
       if (prompt === null) return null;
+      const cancel = (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        onCancel();
+      };
+      const onKeyDown = (event) => {
+        if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
+        if (event.key === "Escape") return cancel(event);
+        if (event.key !== "Tab") return;
+        const controls = event.currentTarget.querySelectorAll("input:enabled, button:enabled");
+        const first = controls[0];
+        const last = controls[controls.length - 1];
+        if (event.target !== (event.shiftKey ? first : last) && event.target !== event.currentTarget) return;
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      };
       return h(
-        "div",
-        { className: "rd-confirm", role: "alertdialog", "data-role": "confirm", "aria-labelledby": "rd-confirm-title" },
+        "dialog",
+        {
+          ref: dialogRef,
+          className: "rd-confirm",
+          role: "alertdialog",
+          "data-role": "confirm",
+          "aria-modal": true,
+          "aria-labelledby": "rd-confirm-title",
+          "aria-describedby": prompt.notes?.map((_, index) => `rd-confirm-note-${index}`).join(" ") || void 0,
+          onKeyDown,
+          onCancel: cancel
+        },
         h("div", { className: "rd-confirm__text", id: "rd-confirm-title" }, prompt.text),
         prompt.input === void 0 ? null : h("input", {
           ref: focusRef,
@@ -9971,7 +10121,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             onConfirm();
           }
         }),
-        ...(prompt.notes ?? []).map((note, index) => h("div", { key: `note-${index}`, className: "rd-confirm__note" }, note)),
+        ...(prompt.notes ?? []).map((note, index) => h("div", { key: `note-${index}`, id: `rd-confirm-note-${index}`, className: "rd-confirm__note" }, note)),
         h(
           "div",
           { className: "rd-confirm__actions" },
@@ -9980,7 +10130,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         )
       );
     }
-    return { MenuToggle, Row, OtherTasks, Menu, Confirm };
+    return { MenuToggle, Row, OtherTasks, Menu, Confirm, menuAnchor };
   }
 
   // src/client-list/detail.js
@@ -10011,6 +10161,16 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     starting: "主命令拉起"
   });
   var phaseTextOf = (phase) => HOLDER_PHASE_TEXT[phase] ?? phase;
+  var PREPARE_FAILURE_TEXT = Object.freeze({
+    [FAILURE_CAUSE.BUILD]: "前置构建",
+    [FAILURE_CAUSE.BEFORE_RUN]: "启动前步骤"
+  });
+  function exitCodeTextOf(record) {
+    const code = exitCodeOf(record.exitCode);
+    if (code !== UNKNOWN_EXIT_CODE) return `退出码 ${code}`;
+    const unknown = `退出码未知（${code}）`;
+    return PREPARE_FAILURE_TEXT[record.state] ? `主命令未启动，运行${unknown}` : unknown;
+  }
   function elapsedTextOf(ms) {
     const total = Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1e3) : 0;
     if (total < 60) return `已用 ${total} 秒`;
@@ -10050,11 +10210,13 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     if (record !== null && hasFailureMark(state) === true) {
       const stage = record.failureStage ?? null;
       const detail = record.failureDetail ?? null;
-      const parts = [stage === null ? null : `失败阶段：${stage}`, detail].filter((part) => part !== null);
+      const step = PREPARE_FAILURE_TEXT[state];
+      const reason = step && typeof detail === "string" && detail.startsWith("退出码 ") ? `${step}${detail}` : detail;
+      const parts = [stage === null ? null : `失败阶段：${stage}`, reason].filter((part) => part !== null);
       push("failure", parts.join("；"));
     }
     if (record !== null && isTerminal(state) === true) {
-      push("exit-code", `退出码 ${exitCodeOf(record.exitCode)}`);
+      push("exit-code", exitCodeTextOf(record));
     }
     if (record !== null && typeof record.history === "string" && record.history !== "") {
       push("history", record.history);
@@ -11290,6 +11452,21 @@ ${SCAN_KIND_TONE_RULES}
   .rd-toolbar-new span { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
 }
 .rd-float-title .rd-workspace__title { flex: 0 1 auto; font-size: 13px; }
+.rd-float-title:has(.rd-log-source) .rd-workspace__title { max-width: 34%; }
+.rd-log-source {
+  display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%;
+  margin-inline-start: 8px; padding: 3px 7px; border-radius: var(--dsw-radius-sm);
+  background: var(--rd-bg-subtle); border: 1px solid var(--rd-line); color: var(--rd-text);
+  font: inherit; cursor: pointer;
+}
+.rd-log-source:hover { background: var(--rd-bg-hover); }
+.rd-log-source__name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.rd-log-source__mode { flex: none; color: var(--rd-text-2); }
+@container rd-panel (max-width: 480px) {
+  .rd-float-title:has(.rd-log-source) { flex-direction: column; align-items: stretch; justify-content: center; }
+  .rd-float-title:has(.rd-log-source) .rd-workspace__title { max-width: none; font-size: 11px; line-height: 14px; color: var(--rd-text-2); }
+  .rd-log-source { padding: 0; line-height: 19px; margin: 0; background: transparent; border: none; }
+}
 .rd-float-actions .rd-float-close { margin-inline-start: 6px; }
 .rd-float-bar :is(button,summary):focus-visible { outline: 2px solid var(--rd-accent); outline-offset: -2px; }
 /* body 是唯一内容容器:块级默认会让 rd-panel 的 flex:1 失效塌陷,必须自己是列 flex */
@@ -11477,6 +11654,9 @@ ${SCAN_KIND_TONE_RULES}
 .rd-list-pane .rd-list { padding-block: 6px; min-width: 0; flex-shrink: 0; }
 .rd-list .rd-row__spacer { display: none; }
 .rd-row {
+  --rd-ok: color-mix(in srgb, var(--dsw-alias-state-success-primary) 60%, var(--rd-text));
+  --rd-err: color-mix(in srgb, var(--dsw-alias-state-error-primary) 80%, var(--rd-text));
+  --rd-warn: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 60%, var(--rd-text));
   display: flex;
   align-items: center;
   gap: 8px;
@@ -11649,6 +11829,9 @@ ${SCAN_KIND_TONE_RULES}
 /* 「还有 N 条」收纳条:链接样式,不占一整块 */
 .rd-notice--more,
 .rd-notice--end-more {
+  border: none;
+  font-family: inherit;
+  min-height: 24px;
   background: transparent;
   color: var(--rd-accent);
   cursor: pointer;
@@ -11671,7 +11854,7 @@ ${SCAN_KIND_TONE_RULES}
 .rd-empty--error { color: var(--rd-err); }
 .rd-empty--guide { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 24px 16px; }
 .rd-empty__desc { max-width: 520px; color: var(--rd-text-2); font-size: 14px; line-height: 22px; }
-.rd-empty__desc-title { color: var(--rd-text); font-weight: 600; }
+.rd-list-pane--empty > .rd-list { margin-block: auto; }
 .rd-empty__actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin-top: 4px; }
 .rd-empty__actions .rd-button-primary { align-self: auto; }
 .rd-empty-new, .rd-empty-scan { margin: 0; }
@@ -12014,16 +12197,21 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 /* 分组之间的分隔线:项按操作组排开 */
 .rd-menu__sep { height: 1px; margin: 4px 2px; background: var(--rd-line-soft); flex: 0 0 auto; }
 /* 二次确认:小模态形态,标题半粗、note 次级色、按钮右对齐 */
-.rd-confirm {
+html:has(dialog.rd-confirm[open]) { overflow: hidden; }
+.rd-confirm::backdrop { background: color-mix(in srgb, var(--dsw-alias-label-primary) 32%, transparent); }
+.rd-confirm :is(button, input):focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 2px; }
+.rd-confirm[open] {
   position: fixed;
-  z-index: 960;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
+  inset: 0;
+  margin: auto;
+  color: var(--rd-text);
+  font: inherit;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 8px;
   width: min(360px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
   max-height: calc(100dvh - 24px);
   overflow: auto;
   overflow-wrap: anywhere;
@@ -12273,15 +12461,18 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 .rd-find__input:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
 /* 日志框内嵌查找条(暗色适配):与日志底色同一稿,输入框/按钮用 IDE 暗色 */
 .rd-logbox .rd-find {
+  position: relative;
   background: var(--dsw-alias-bg-layer-2);
   color: var(--dsw-alias-label-primary);
   border: none;
   border-bottom: 1px solid var(--dsw-alias-border-l2);
   border-radius: 0;
-  padding: 4px 6px;
-  gap: 4px;
+  padding: 4px 36px 4px 6px;
+  gap: 2px;
 }
 .rd-logbox .rd-find__input {
+  flex: 1 1 84px;
+  min-width: 84px;
   height: 24px;
   padding: 2px 8px;
   border: 1px solid var(--dsw-alias-border-l3);
@@ -12295,7 +12486,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 .rd-logbox .rd-find .rd-button {
   height: 24px;
   min-width: 24px;
-  padding: 0 6px;
+  padding: 0 4px;
   border: 1px solid transparent;
   border-radius: var(--dsw-radius-sm);
   background: transparent;
@@ -12313,7 +12504,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 }
 .rd-logbox .rd-find .rd-find__toggle--on:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 20%, transparent); }
 .rd-logbox .rd-find__count { color: var(--dsw-alias-label-secondary); font-size: 12px; font-variant-numeric: tabular-nums; padding: 0 4px; }
-.rd-logbox .rd-find__close { font-size: 16px; width: 24px; padding: 0; }
+.rd-logbox .rd-find .rd-find__close { position: absolute; top: 4px; right: 6px; font-size: 16px; width: 24px; padding: 0; }
 .rd-logbox .rd-find + .rd-log { border-top: none; }
 .rd-find__toggle--on { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent); color: var(--dsw-alias-label-primary); font-weight: 600; }
 .rd-find__count { flex: 0 0 auto; white-space: nowrap; }
@@ -12429,7 +12620,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 /* 每行是「行号列 + 正文」两段,长行折成多行时行号只标在第一折 */
 .rd-log-line { display: flex; align-items: flex-start; padding: 0 12px 0 0; }
 .rd-log-tail { color: var(--rd-text-2); padding-inline-end: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.rd-log-tail :is([data-item="failure"], [data-item="log-write-failed"], [data-item="rejected"]) { color: var(--rd-err); }
+.rd-log-tail :is([data-item="failure"], [data-item="log-write-failed"], [data-item="rejected"]) { color: color-mix(in srgb, var(--rd-err) 75%, var(--rd-text)); }
 .rd-log-line:hover { background: var(--dsw-alias-interactive-bg-hover); }
 .rd-log-text {
   flex: 1 1 auto;
@@ -12515,6 +12706,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 .rd-log-new:hover { background: var(--dsw-alias-button-primary-hover); }
 .rd-log-new:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
 .rd-log-error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  overflow-wrap: anywhere;
   color: var(--dsw-alias-label-primary);
   font-size: 12px;
   line-height: 1.5;
@@ -12524,6 +12720,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 }
 .rd-log .rd-log-error,
 .rd-logbox .rd-log-error { margin: 6px 8px 0; }
+.rd-log-error > button { margin-inline-start: auto; }
 /* 行号列始终显示,窄到放不下时自身横向滚动;行内容靠折行 */
 .rd-log-no {
   flex: 0 0 auto;
@@ -13218,6 +13415,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       function atStartOf(page) {
         return page?.atStart === true;
       }
+      function logReadError(page) {
+        if (page.code !== "log/unreadable") return page.code;
+        const reason = page.reason === "file-missing" ? "找不到日志文件" : page.reason === "permission-denied" ? "没有读取日志文件的权限" : "无法读取日志文件";
+        return `${reason}（${page.code}）`;
+      }
       const SearchBar = createSearchBar({ h, hooks: { useState, useRef, useEffect } });
       const DeepSearchModal = createDeepSearchModal({ h, hooks: { useState, useEffect, useRef } });
       const EditorView = createEditorView(h, { useState, useEffect, useRef, toolIcon });
@@ -13247,6 +13449,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const [runSeq, setRunSeq] = useState(record?.runSeq ?? null);
         const openedClearedRef = useRef(false);
         const openedStateRef = useRef(null);
+        const [streamReady, setStreamReady] = useState(false);
+        const waitingForLog = record?.cleared === false && !streamReady && !openedClearedRef.current;
         const [loaded, setLoaded] = useState(false);
         const cursor = useRef(0);
         const confirmedBytes = useRef(0);
@@ -13255,8 +13459,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const runSeqRef = seqRef;
         const stepRef = useRef(LOG_STEPS[0]);
         const upInFlight = useRef(false);
-        const readFloor = useRef(0);
-        const readFloorSeq = useRef(null);
         const atStartRef = useRef(false);
         const linesRef = useRef([]);
         const [holes, setHoles] = useState([]);
@@ -13314,18 +13516,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           };
         }, []);
         const takeOutput = useCallback((frame) => {
-          if (stopped()) return;
           const before = cursor.current;
-          const floor = readFloorSeq.current === seqRef.current ? readFloor.current : null;
-          if (floor !== null && (floor === before || typeof frame.endByte === "number" && frame.endByte <= floor)) return;
           if (typeof frame.endByte === "number" && frame.endByte <= before) return;
-          const cut = Math.max(0, (floor ?? before) - frame.startByte);
+          const cut = Math.max(0, before - frame.startByte);
           const invalid2 = frame.text?.includes("�") && Number.isInteger(frame.endByte) && frame.endByte - frame.startByte !== utf8BytesOf(frame.text) ? cutInvalidFrame(frame, cut) : null;
           const text3 = invalid2?.text ?? codeUnitSafeCut(frame.text, cut);
           if (text3 === "") return;
           const fromCursor = frame.startByte <= before;
-          const end = typeof frame.endByte === "number" ? frame.endByte : before + utf8BytesOf(text3);
-          cursor.current = floor !== null && end > floor ? floor : end;
+          cursor.current = typeof frame.endByte === "number" ? frame.endByte : before + utf8BytesOf(text3);
           setLines((previous) => appendLogText(previous, text3, fromCursor ? before : frame.startByte, invalid2?.ends));
         }, []);
         const cancelOpening = useCallback(() => {
@@ -13346,7 +13544,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             result = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`, { signal: opening.signal }, workspaceId);
           } catch (error2) {
             if (opening.signal.aborted) return;
-            throw error2;
+            result = { ok: false, code: String(error2?.message ?? error2) };
           } finally {
             if (openingRef.current === opening) {
               openingRef.current = null;
@@ -13354,6 +13552,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             }
           }
           if (opening.signal.aborted || !aliveRef.current || seqOrderOf(result.runSeq, seqRef.current) === "stale") return;
+          const pending = pendingFrames.current;
+          pendingFrames.current = [];
+          const flushPending = () => {
+            for (const frame of pending) if (frame.runSeq === seqRef.current) takeOutput(frame);
+          };
           if (result.ok === false) {
             if (RECOVER_GONE.includes(result.code)) {
               goneRef.current = true;
@@ -13361,18 +13564,25 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               setLines([]);
               clearGaps();
               resetHoles();
-            }
-            setError(result.code);
+            } else flushPending();
+            setError(logReadError(result));
             return;
           }
           setError(null);
+          openedClearedRef.current = result.cleared === true;
+          openedStateRef.current = result.state ?? null;
+          setLoaded(true);
+          const end = result.nextByte ?? 0;
+          const confirmed = result.totalBytes ?? end;
+          if (result.runSeq === seqRef.current && end < cursor.current && confirmed >= confirmedBytes.current) {
+            confirmedBytes.current = confirmed;
+            flushPending();
+            return;
+          }
           if (Number.isInteger(result.runSeq)) {
             setRunSeq(result.runSeq);
             seqRef.current = result.runSeq;
           }
-          openedClearedRef.current = result.cleared === true;
-          openedStateRef.current = result.state ?? null;
-          setLoaded(true);
           stepRef.current = LOG_STEPS[0];
           atStartRef.current = false;
           setAtStart(false);
@@ -13382,26 +13592,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const rows = rowsOfPage(result);
           linesRef.current = rows;
           setLines(rows);
-          cursor.current = result.nextByte ?? 0;
-          confirmedBytes.current = result.totalBytes ?? cursor.current;
+          cursor.current = end;
+          confirmedBytes.current = confirmed;
           logRevision.current += 1;
-          if (stopped()) {
-            readFloor.current = Math.max(readFloor.current, result.totalBytes ?? cursor.current);
-            readFloorSeq.current = result.runSeq;
-          } else {
-            readFloor.current = 0;
-            readFloorSeq.current = null;
-          }
-          if (typeof terminalSeq.current === "number" && terminalSeq.current === result.runSeq) {
-            terminalSeq.current = null;
-          }
           firstFrameRef.current = true;
-          const pending = pendingFrames.current;
-          pendingFrames.current = [];
-          for (const frame of pending) {
-            if (frame.runSeq !== seqRef.current) continue;
-            takeOutput(frame);
-          }
+          flushPending();
         }, [runId, workspaceId, noRecord, clearGaps, takeOutput, cancelOpening, archived]);
         const loadEarlier = useCallback(async () => {
           if (upInFlight.current || atStartRef.current) return;
@@ -13483,10 +13678,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 return;
               }
               if (!current() || seqOrderOf(page.runSeq, seqRef.current) === "stale") return;
-              if (stopped()) {
-                readFloor.current = Math.max(readFloor.current, page.totalBytes ?? page.nextByte ?? 0);
-                readFloorSeq.current = page.runSeq;
-              }
               const outcome = retryOutcomeOf({ page, anchor, confirmedBytes: confirmedBytes.current });
               if (outcome.step === "gone") {
                 goneRef.current = true;
@@ -13572,7 +13763,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 clearGaps();
                 resetHoles();
                 linesRef.current = [];
-                readFloor.current = 0;
                 cursor.current = 0;
               }
               confirmedBytes.current = page.totalBytes ?? end;
@@ -13582,7 +13772,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               cursor.current = Math.max(cursor.current, end);
               openedClearedRef.current = page.cleared === true || openedClearedRef.current;
               setLoaded(true);
-              if (stopped()) readFloor.current = Math.max(readFloor.current, end);
               flushStaged();
               recoveryRef.current = { ...recoveryState(), failures: fromConnection ? 0 : recoveryRef.current.failures };
               setError(null);
@@ -13618,7 +13807,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           // 选中配置而没有记录:日志区按「配置尚无记录」取值
           selectionKind: noRecord === true ? "config" : "record",
           clearedView,
-          cleared: record?.cleared === true || openedCleared,
+          cleared: record?.cleared === true || streamReady || openedCleared || record?.cleared == null && error !== null,
           state: record?.state ?? openedState2,
           loading: inFlight > 0,
           readFailure: error,
@@ -13827,6 +14016,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               onGenerationRef.current(frame.runSeq, kind, frame);
               return;
             }
+            if (kind === "output" && stopped()) return;
+            if (waitingForLog && (frame.cleared === true || kind === "output")) setStreamReady(true);
             if (kind === "end") {
               if (["cleared", "cancelled", "interrupted"].includes(frame.reason) && !frame.instanceId) {
                 onGenerationRef.current(frame.runSeq, kind, frame);
@@ -13848,8 +14039,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               }
               return;
             }
-            if (kind !== "output" || stopped()) return;
-            if (openingRef.current !== null) {
+            if (kind !== "output") return;
+            if (waitingForLog || openingRef.current !== null) {
               pendingFrames.current.push(frame);
               return;
             }
@@ -13885,12 +14076,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             }
             takeOutput(frame);
           },
-          [runId, stageOrDeliver, takeOutput, showTransient, stopFollow]
+          [runId, stageOrDeliver, takeOutput, showTransient, stopFollow, waitingForLog]
         );
         const handleFrameRef = useRef(handleFrame);
         handleFrameRef.current = handleFrame;
         scheduleRecoveryRef.current = (triggeredBy, fromConnection = false) => {
-          if (flowRef.current !== null) return;
+          if (waitingForLog || goneRef.current || flowRef.current !== null) return;
           if (fromConnection && openingRef.current) {
             cancelOpening();
             for (const frame of pendingFrames.current) stageOrDeliver(frame);
@@ -13930,8 +14121,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           linesRef.current = [];
           terminalSeq.current = null;
           pendingFrames.current = [];
-          readFloor.current = 0;
-          readFloorSeq.current = null;
           followRef.current = !archived;
           setFollow(!archived);
           setLines([]);
@@ -13940,24 +14129,18 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           clearGaps();
           resetHoles();
           recoveryRef.current = recoveryState();
-          if (noRecord !== true) {
-            void reload().catch((caught) => {
-              if (aliveRef.current) setError(String(caught?.message ?? caught));
-            });
-          }
           return () => {
             aliveRef.current = false;
             openingRef.current?.abort();
           };
         }, [runId, noRecord, reload, clearGaps, archived]);
-        const lastGate = useRef(pageSession.replayPending ? null : gate);
+        const lastGate = useRef(null);
         useEffect(() => {
-          if (pageSession.replayPending === true) return;
-          if (archived || noRecord) return;
-          if (lastGate.current === gate) return;
+          if (noRecord || waitingForLog || !archived && pageSession.replayPending) return;
+          if (lastGate.current === null) void reload();
+          else if (!archived && lastGate.current !== gate) scheduleRecoveryRef.current("connection", true);
           lastGate.current = gate;
-          scheduleRecoveryRef.current("connection", true);
-        }, [gate, noRecord, archived]);
+        }, [gate, noRecord, archived, waitingForLog, reload]);
         useEffect(() => {
           if (goneRef.current !== true) return;
           linesRef.current = [];
@@ -14107,7 +14290,19 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           // 顶部叠放:瞬时提示 > 损坏错误 > 读取失败 > 已到开头 > 加载标记
           toast === null ? null : h("div", { className: "rd-toast" }, toast.text),
           corrupted ? h("div", { className: "rd-log-error" }, "运行记录文件损坏") : null,
-          error !== null && displayMode === LOG_DISPLAY.content ? h("div", { className: "rd-log-error" }, `读取失败: ${error}`) : null
+          !corrupted && error !== null && displayMode === LOG_DISPLAY.content ? h(
+            "div",
+            { className: "rd-log-error", role: "alert" },
+            h("span", null, `读取失败：${error}`),
+            RECOVER_GONE.includes(error) ? null : h("button", {
+              type: "button",
+              className: "rd-button",
+              disabled: inFlight > 0 || !archived && pageSession.replayPending,
+              onClick: () => {
+                if (!openingRef.current && !upInFlight.current && !flowRef.current && !goneRef.current) void reload();
+              }
+            }, "重试读取")
+          ) : null
         );
       };
       function emptyPageSession() {
@@ -14213,7 +14408,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (workspace === null) return { target: null, hint: { workspaceId: null } };
         return { target: { ...workspace, workspaceId: workspace.id }, hint: { workspaceId: workspace.id, title: workspace.title } };
       }
-      const { MenuToggle, OtherTasks, Row, Menu, Confirm } = createListView({ React });
+      const { MenuToggle, OtherTasks, Row, Menu, Confirm, menuAnchor } = createListView({ React });
       const Panel = ({ barProps, dragTitle, closePanel, width, height, onCounts, badgeRuns }) => {
         const [version, bump] = useReducer((value) => value + 1, 0);
         const [logActions, setLogActions] = useState(null);
@@ -14421,6 +14616,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (next === pageSession.state) return;
           pageSession.state = next;
           if (frame.kind === "end") {
+            const focused = listPaneRef.current?.ownerDocument.activeElement;
+            if (focused?.closest(".rd-row, .rd-menu") && focused.closest(".rd-float-panel")) returnFocus.current = true;
             pageSession.notices = pageSession.notices.filter((item) => item.configId !== frame.runId);
             if (pageSession.selectedRunId === frame.runId) correctSelection();
           }
@@ -14471,6 +14668,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             const plan2 = planTargetRead({ target, loaded: pageSession.state.loaded });
             if (plan2.action !== "read") {
               const sequence3 = ++runReads.current.issued;
+              if (!pageSession.runsReady && !pageSession.state.loaded) onceRefresh.loading = onceRead = {};
               const body = pageSession.state.loaded === null ? await panelRead("/runs") : null;
               if (current()) {
                 if (channelUnavailable(body)) return;
@@ -14480,6 +14678,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                   pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) };
                   pageSession.runsReady = true;
                   correctSelection();
+                  if (onceRead?.reconcile) pageSession.requestReplay();
                 }
                 confirmBadge(readFrames, globalRuns);
                 bump();
@@ -14513,7 +14712,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               runs
             });
             if (pageSession.state.loaded?.id !== next.loaded?.id || pageSession.state.loaded?.path !== next.loaded?.path) cancelOnceRefresh();
-            if (onceRead.reconcile && next.loaded?.id === readId) onceRefresh.reconcile = true;
+            const reconcileRuns = onceRead.reconcile && !pageSession.runsReady;
+            if (onceRead.reconcile && !reconcileRuns && next.loaded?.id === readId) onceRefresh.reconcile = true;
             mergeOnce(onceRead, next, runsBody, scanBody);
             if (runs) pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) };
             settleDisplay(scan, priorRuns, beforeMerge);
@@ -14528,6 +14728,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (clearFeedback === true || pageSession.rejectToken === rejectToken) pageSession.rejected = null;
             pageSession.runsReady = true;
             pageSession.logOpen = openLogClearFailure(openLogReset(pageSession.logOpen));
+            if (reconcileRuns) pageSession.requestReplay();
             bump();
           } finally {
             if (onceRefresh.loading === onceRead) onceRefresh.loading = null;
@@ -15084,7 +15285,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const host = pageSession.editorHost;
           const current = pageSession.editorState;
           if (host === null || host === void 0) return;
-          if (current === null) return disposeEditor();
+          if (current === null) {
+            disposeEditor();
+            returnFocus.current = true;
+            bump();
+            return;
+          }
           if (pageSession.editorRoot === null) {
             try {
               pageSession.editorRoot = ReactDOMClient.createRoot(host);
@@ -15298,7 +15504,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             let cleanupNotice = latest.cleanupNotice;
             if (result?.cleanupFailures?.length) {
               const failures = result.cleanupFailures.map((item) => {
-                if (item.runId) return `${item.runId}（${cleanupFailureReason(item)}）。可在看板「更多」中选择「清理已删除配置」，或用 runner_run 的 run.clear 指定该运行编号并确认清理。`;
+                if (item.runId) {
+                  const live = pageSession.state.runs.find((run) => run.runId === item.runId && run.workspace === bound.path && run.configId === draft.configId);
+                  const batch = !pageSession.onlyIssues && !pageSession.state.runsFailed && isConfirmedTerminal(live?.state);
+                  const hint = batch ? "也可在看板「更多」中选择「清理已删除配置」。" : "";
+                  return `${item.runId}（${cleanupFailureReason(item)}）。请用 runner_run 的 run.clear 指定该运行编号并确认清理。${hint}`;
+                }
                 const query = new URLSearchParams({ configId: item.configId ?? draft.configId, confirm: "true" });
                 return `上次运行（归档不可读）。修复归档存储后，在原工作区调用 runner_run，action="run.clear"，query="${query}"，不传 id。`;
               });
@@ -15510,7 +15721,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const revision = pageSession.state.revision;
           const readToken = pageSession.readToken;
           const rejectToken = pageSession.rejectToken;
-          if (before === null && !["stop", "abandon", "clear"].includes(action)) return { ok: false, code: "workspace/unavailable" };
+          const cancellingRestart = action === "restart" && args.cancelRestart === true;
+          if (before === null && !cancellingRestart && !["stop", "abandon", "clear"].includes(action)) return { ok: false, code: "workspace/unavailable" };
           const generation = pageGeneration;
           if (action === "stop") {
             pendingStops.set(args.runId, args);
@@ -15527,7 +15739,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 pendingRunReads.delete(startFrames);
               }
             } else if (action === "restart") {
-              result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}/restart`, { method: "POST", body: JSON.stringify({ cancelRestart: args.cancelRestart === true }) }, before.id);
+              result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}/restart`, { method: "POST", body: JSON.stringify({ cancelRestart: cancellingRestart }) }, before?.id);
             } else if (action === "stop") {
               result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}/stop`, { method: "POST", body: JSON.stringify({ force: args.force === true }) }, before?.id);
             } else if (action === "abandon") {
@@ -15585,7 +15797,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                   workspace: before.path,
                   state: result.state,
                   runSeq: result.runSeq,
-                  cleared: result.cleared === true,
+                  cleared: result.cleared,
                   logOriginUnknown: true
                 };
                 const records = startFrames.filter((frame) => frame.runId === result.runId).reduce(applyRunFrame, [accepted]);
@@ -15669,6 +15881,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           }
           const runIds = [...confirm.archives.keys()];
           if (runIds.length === 0) return;
+          returnFocus.current = true;
           setBusy(true);
           try {
             let cleared = 0;
@@ -16130,17 +16343,16 @@ ${state.loaded.path ?? ""}`;
           notes: archived || foreignLog ? [] : state.notes,
           rejected: archived || foreignLog ? null : pageSession.rejected,
           configDeleted: openLogRun !== null && !foreignLog && openLogConfig === null && !displayReads.has(activeRun?.runId),
-          preparing: state.preparing ?? null,
+          preparing: state.runs.find((run) => run.preparing)?.preparing ?? null,
           settingsPath: foreignLog ? null : state.settingsPath
         }).lines.filter((line) => !["name", "badge", "vscode-diff", "log-path"].includes(line.key));
         const openArchiveMenu = (event) => {
           if (!archived || !logWorkspaceId || busy) return;
           event.preventDefault();
-          const rect = event.currentTarget.getBoundingClientRect();
+          const anchor = menuAnchor(event);
           if (moreRef.current) moreRef.current.open = false;
           pageSession.menu = {
-            x: event.clientX || rect.left,
-            y: event.clientY || rect.bottom,
+            ...anchor,
             items: [
               { id: "copyRunId", text: listText.menu.copyRunId, enabled: true },
               guardAction({ id: "clear", text: "清理上次运行", enabled: true })
@@ -16169,8 +16381,7 @@ ${state.loaded.path ?? ""}`;
             const reset = openLogResetCountdown(pageSession);
             if (reset !== pageSession.logOpen) pageSession.logOpen = reset;
             pageSession.menu = {
-              x: Math.max(0, Number(event?.clientX) || 0),
-              y: Math.max(0, Number(event?.clientY) || 0),
+              ...menuAnchor(event),
               items: rowMenuOf({
                 kind: row.kind === "config" && row.record ? "record" : row.kind,
                 state: row.record?.state ?? "idle",
@@ -16347,7 +16558,10 @@ ${state.loaded.path ?? ""}`;
             const { record, label } = confirm.row;
             return void commitConfig("abandon", { runId: record.runId, configId: record.configId, label });
           }
-          if (confirm.kind === "clear") return void commitConfig("clear", confirm);
+          if (confirm.kind === "clear") {
+            returnFocus.current = true;
+            return void commitConfig("clear", confirm);
+          }
           if (confirm.kind === "clearOnce") return void clearOnce(confirm);
           if (confirm.kind === "clearDeleted") return void clearDeletedConfigs(confirm);
           if (confirm.kind === "moveToNewGroup") {
@@ -16420,8 +16634,7 @@ ${state.loaded.path ?? ""}`;
           });
           const gray = grayReasonsOf({ anomaly: anomaly2, belongsOther: false });
           pageSession.menu = {
-            x: Math.max(0, Number(event?.clientX) || 0),
-            y: Math.max(0, Number(event?.clientY) || 0),
+            ...menuAnchor(event),
             items: groupHeaderMenuOf({ members, writableGray: gray.newConfig }),
             workspace: state.loaded,
             target: { kind: "group", groupName }
@@ -16601,6 +16814,7 @@ ${state.loaded.path ?? ""}`;
         const { newConfig: newBlocked, editConfig: editBlocked } = grayReasonsOf({ anomaly });
         const showHiddenToggle = hostSwitched === false && state.loaded !== null && displayConfigs.length > 0 && state.storeCorrupted === false;
         const listSearchEmpty = showListSearch && listSearch.active && searchMatchCount === 0;
+        const emptyProject = emptyState && anomaly === ANOMALY.NONE && !onlyIssues && !listSearchEmpty && state.runsLoaded && !state.runsFailed && plan.orphans.length === 0 && plan.others.length === 0 && pageSession.openLogRunId === null;
         const listSearchBar = showListSearch ? h("div", { className: "rd-list-search", "data-role": "list-search", role: "search" }, [
           h("div", { key: "row", className: "rd-list-search__row" }, [
             h("span", { key: "icon", className: "rd-list-search__icon", "aria-hidden": "true" }, toolIcon("search")),
@@ -16660,6 +16874,17 @@ ${state.loaded.path ?? ""}`;
         const selectedKeyOf = () => `${pageSession.selectedWorkspacePath ?? ""}|${pageSession.selectedRunId ?? ""}|${pageSession.selectedConfigId ?? ""}`;
         const selectionKeyRef = useRef(selectedKeyOf());
         const listPaneRef = useRef(null);
+        const returnFocus = useRef(false);
+        React.useLayoutEffect(() => {
+          if (!returnFocus.current || busy) return;
+          returnFocus.current = false;
+          const pane = listPaneRef.current;
+          const doc = pane?.ownerDocument;
+          if (!doc || doc.activeElement !== doc.body) return;
+          const selected = pane.querySelector(".rd-row--selected");
+          const fallback = pane.closest(".rd-float-panel")?.querySelector('[data-role="reload"]');
+          (selected ?? fallback)?.focus({ preventScroll: true });
+        });
         React.useLayoutEffect(() => {
           const pane = listPaneRef.current;
           if (!pane) return;
@@ -16688,6 +16913,11 @@ ${state.loaded.path ?? ""}`;
           const delta = rect.height >= paneRect.height ? rect.top - paneRect.top : rect.bottom > paneRect.bottom ? rect.bottom - paneRect.bottom : rect.top - paneRect.top;
           if (delta !== 0) pane.scrollTop += delta;
         }, [version]);
+        const filteredOut = logId !== null && (onlyIssues ? !issueRows.some(selectedRowOf) : listSearch.active && !foreignLog && !matchedConfigRows.has(rowByConfig.get(pageSession.selectedConfigId)) && !orphanRows.some(selectedRowOf));
+        const sourceMode = archived ? "上次运行" : onlyIssues ? "不在异常列表" : "已被筛选隐藏";
+        const sourceAction = archived ? "返回当前运行" : onlyIssues ? "关闭只看异常" : "清除筛选";
+        const sourceName = openLogLabel || logId;
+        const sourceTitle = `${sourceName} · ${sourceMode}，${sourceAction}`;
         const header = h(
           "div",
           { ...barProps, onPointerDown: (event) => {
@@ -16710,7 +16940,27 @@ ${state.loaded.path ?? ""}`;
           h(
             "span",
             { className: "rd-float-title" },
-            h("span", { className: "rd-workspace__title", title: state.loaded?.path ?? "" }, state.loaded?.title ?? "没有工作区")
+            h("span", { className: "rd-workspace__title", title: state.loaded?.path ?? "" }, state.loaded?.title ?? "没有工作区"),
+            archived || filteredOut ? h(
+              "button",
+              {
+                type: "button",
+                className: "rd-log-source",
+                "data-role": "log-source",
+                title: sourceTitle,
+                "aria-label": sourceTitle,
+                onClick: () => {
+                  returnFocus.current = true;
+                  if (archived) switchHistory(false);
+                  else if (onlyIssues) {
+                    pageSession.onlyIssues = false;
+                    bump();
+                  } else clearListSearch();
+                }
+              },
+              h("span", { className: "rd-log-source__name" }, sourceName),
+              h("span", { className: "rd-log-source__mode" }, `· ${sourceMode} ×`)
+            ) : null
           ),
           h(
             "div",
@@ -16728,7 +16978,7 @@ ${state.loaded.path ?? ""}`;
             moreVisible ? h(
               "details",
               { className: "rd-more", ref: moreRef },
-              h("summary", { className: "rd-float-reload", title: archived ? "更多 · 正在查看上次运行" : "更多", "aria-label": "更多" }, toolIcon("more")),
+              h("summary", { className: "rd-float-reload", title: archived ? "更多 · 正在查看上次运行" : "更多", "aria-label": archived ? "更多 · 正在查看上次运行" : "更多" }, toolIcon("more")),
               h(
                 "div",
                 { className: "rd-listbar", style: { maxHeight: height - PANEL_BAR_HEIGHT - 2 * PANEL_BORDER } },
@@ -16775,7 +17025,7 @@ ${state.loaded.path ?? ""}`;
                     "span",
                     { className: "rd-history__summary", "data-role": "history" },
                     badgeTextOfRun(previous.state),
-                    previous.exitCode != null ? ` · 退出码 ${previous.exitCode}` : null,
+                    ` · ${exitCodeTextOf(previous)}`,
                     previous.startedAt ? h("time", null, new Date(previous.startedAt).toLocaleString()) : null
                   ),
                   toolIcon("more")
@@ -16790,6 +17040,7 @@ ${state.loaded.path ?? ""}`;
                   onClick: () => {
                     if (moreRef.current !== null) moreRef.current.open = false;
                     if (orphanCleanupEnabled === false) return;
+                    moreRef.current?.querySelector("summary")?.focus({ preventScroll: true });
                     const archives = clearableArchives(confirmedOrphans);
                     pageSession.confirm = {
                       kind: "clearDeleted",
@@ -16840,7 +17091,7 @@ ${state.loaded.path ?? ""}`;
             },
             h(
               "div",
-              { ref: listPaneRef, className: "rd-list-pane", style: { flexGrow: `${split}` } },
+              { ref: listPaneRef, className: emptyProject ? "rd-list-pane rd-list-pane--empty" : "rd-list-pane", style: { flexGrow: `${split}` } },
               state.runsFailed ? h(
                 "div",
                 { className: "rd-notice", role: "alert" },
@@ -16869,6 +17120,7 @@ ${state.loaded.path ?? ""}`;
                   disabled: action.id === "rebuild-tasks" && (busy || !state.target || !!pageSession.tasksRebuild),
                   onClick: (event) => {
                     event.preventDefault();
+                    if (action.id === "rebuild-tasks") event.currentTarget.focus({ preventScroll: true });
                     onReadFailureAction(action.id);
                   }
                 }, action.label))),
@@ -16882,13 +17134,13 @@ ${state.loaded.path ?? ""}`;
                   "data-role": item.role ?? "notice"
                 }, item.text));
                 if (area.expanded === true || area.hiddenCount > 0) {
-                  nodes.push(h("div", {
+                  nodes.push(h("button", {
                     key: `notice-${area.key}-more`,
                     className: "rd-notice rd-notice--more",
                     "data-role": "notice-more",
                     "data-notice-kind": area.key,
-                    role: "button",
-                    tabIndex: 0,
+                    type: "button",
+                    "aria-expanded": area.expanded === true,
                     onClick: () => toggleNoticeArea(area.key)
                   }, area.expanded === true ? "收起" : `还有 ${area.hiddenCount} 条`));
                 }
@@ -16906,11 +17158,11 @@ ${state.loaded.path ?? ""}`;
                   onClick: () => viewEndNotice(item.runId)
                 }, "查看详情")
               )),
-              endToggle ? h("div", {
+              endToggle ? h("button", {
                 className: "rd-notice rd-notice--end-more",
                 "data-role": "end-notice-more",
-                role: "button",
-                tabIndex: 0,
+                type: "button",
+                "aria-expanded": endPacked.expanded === true,
                 onClick: () => {
                   pageSession.endExpanded = pageSession.endExpanded !== true;
                   bump();
@@ -16935,10 +17187,7 @@ ${state.loaded.path ?? ""}`;
                 ]) : null,
                 storeCorrupted || listSearchEmpty ? null : sequenceNodes,
                 !onlyIssues && emptyState && listSearchEmpty !== true ? h("div", { className: "rd-empty rd-empty--guide", "data-role": "empty-guide" }, [
-                  storeCorrupted ? null : h("div", { key: "desc", className: "rd-empty__desc" }, [
-                    h("strong", { key: "title", className: "rd-empty__desc-title" }, "还没有运行配置。"),
-                    "运行配置决定运行看板启动什么命令。可以让看板自动识别当前项目，也可以手动新建。"
-                  ]),
+                  storeCorrupted ? null : h("div", { key: "desc", className: "rd-empty__desc" }, "还没有运行配置。"),
                   h("div", { key: "actions", className: "rd-empty__actions" }, [
                     h("button", {
                       key: "empty-scan",
@@ -16974,7 +17223,7 @@ ${state.loaded.path ?? ""}`;
                 rowNodeOf
               }) : null
             ),
-            h("div", {
+            emptyProject ? null : h("div", {
               className: "rd-splitter",
               role: "separator",
               tabIndex: 0,
@@ -16987,7 +17236,7 @@ ${state.loaded.path ?? ""}`;
               "aria-valuenow": Math.round(split),
               onPointerDown: onSplitDown
             }),
-            h(
+            emptyProject ? null : h(
               "div",
               { className: "rd-log-pane", style: { flexGrow: `${100 - split}` } },
               pageSession.openLogRunId === null ? h(
@@ -17248,6 +17497,13 @@ ${state.loaded.path ?? ""}`;
         const [runningCount, setRunningCount] = useState();
         const badgeRuns = useRef(null);
         const ballButton = useRef(null);
+        const panelElement = useRef(null);
+        const wasExpanded = useRef(false);
+        React.useLayoutEffect(() => {
+          if (expanded) panelElement.current?.querySelector('[data-role="reload"]')?.focus({ preventScroll: true });
+          else if (wasExpanded.current) ballButton.current?.focus({ preventScroll: true });
+          wasExpanded.current = expanded;
+        }, [expanded]);
         const dragRef = useRef(null);
         const panelDragRef = useRef(null);
         ballRef.current = ball;
@@ -17461,7 +17717,7 @@ ${state.loaded.path ?? ""}`;
           const rect = panelRect ?? defaultPanelRect(refitBall(ball));
           return h(
             "div",
-            { className: "rd-float-panel", tabIndex: -1, style: { left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px` } },
+            { className: "rd-float-panel", ref: panelElement, tabIndex: -1, style: { left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px` } },
             h(Panel, {
               width: rect.width,
               height: rect.height,

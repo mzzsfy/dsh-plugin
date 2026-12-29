@@ -716,7 +716,7 @@ test('真实接线:筛选输入框保持焦点，Esc 先清空搜索，空值再
   assert.equal(doc.activeElement, doc.querySelector('[data-editor-action="scan"]'), '关闭后焦点回到扫描按钮')
 })
 
-test('真实接线:原本零结果再输入搜索词仍显示无结果文案并保留手动新建', async (t) => {
+test('真实接线:无候选只保留手动新建与重扫，不提供无效的筛选、全选和导入', async (t) => {
   const fake = board({ scanSuggestions: [] })
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
@@ -728,27 +728,24 @@ test('真实接线:原本零结果再输入搜索词仍显示无结果文案并�
 
   await plugin.refresh()
   await openEmptyScan(plugin)
-  assert.match(doc.querySelector('[data-role="scan-empty"]').textContent,
-    /没有识别到可运行的脚本或启动入口。可以关闭后手动新建配置。/)
-
-  const input = doc.querySelector('[data-role="scan-filter"]')
-  await plugin.typeInto(input, 'python')
-  assert.equal(plugin.pageSession.editorScan.filter, 'python')
-  assert.equal(plugin.pageSession.editorScan.result.suggestions.length, 0)
+  for (const role of ['scan-filter', 'scan-toggle-all', 'scan-group-options', 'scan-import']) {
+    assert.equal(doc.querySelector(`[data-role="${role}"]`), null)
+  }
+  await plugin.click(doc.querySelector('[data-role="scan-rescan"]'))
+  await waitFor(plugin, () => plugin.pageSession.editorScan?.loading === false, '重新识别未完成')
+  assert.equal(plugin.calls.filter(call => call.path === '/configs/scan').length, 2)
   const empty = doc.querySelector('[data-role="scan-empty"]')
-  assert.match(empty.textContent,
-    /没有识别到可运行的脚本或启动入口。可以关闭后手动新建配置。/,
-    '零结果在筛选后仍保持无结果文案')
+  assert.match(empty.textContent, /没有识别到可运行的脚本或启动入口/)
   assert.equal(empty.textContent.includes('没有符合条件的运行方式'), false, '不误报为筛选无匹配')
   const manual = empty.querySelector('[data-role="scan-manual"]')
-  assert.ok(manual !== null, '零结果筛选后仍保留手动新建入口')
+  assert.ok(manual !== null, '重扫无候选后仍保留手动新建入口')
 
   await plugin.click(manual)
   await waitFor(plugin, () => plugin.pageSession.editorScan === null
     && plugin.pageSession.editorState?.mode === 'create'
     && doc.querySelector('.rd-editor [data-field="command"]') !== null, '手动新建未进入新草稿')
   assert.equal(doc.querySelector('[data-role="editor-scan"]'), null)
-  assert.ok(doc.querySelector('.rd-editor') !== null)
+  assert.equal(doc.activeElement, doc.querySelector('.rd-editor [data-field="command"]'), '手动新建后应可直接输入命令，而不是重新触发扫描')
 })
 
 test('真实接线:扫描失败显示中文错误且保留当前编辑器', async (t) => {

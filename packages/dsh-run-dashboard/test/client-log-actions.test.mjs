@@ -138,7 +138,7 @@ test('日志页不渲染 Node DEP0190 警告与 trace 提示，浅搜索也不�
   await plugin.typeInto(input, 'DEP0190')
   assert.match(doc.querySelector('[data-find="count"]')?.textContent ?? '', /无匹配/, '隐藏的警告不进入搜索统计')
   await plugin.typeInto(input, 'server')
-  assert.match(doc.querySelector('[data-find="count"]')?.textContent ?? '', /\/ 1 处/, '正常输出仍可被搜索')
+  assert.equal(doc.querySelector('[data-find="count"]')?.textContent, '已加载区间内匹配 1 处', '正常输出仍可被搜索')
 })
 
 test('尚无输出的日志不提供日志菜单，更多只保留隐藏配置开关', async (t) => {

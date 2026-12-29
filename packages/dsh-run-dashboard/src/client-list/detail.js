@@ -4,7 +4,7 @@
 // 测试直接对这里做纯函数断言。十项编号与需求一致,条件不成立时不占位。
 
 import { badgeTextOfRun } from './format.js'
-import { exitCodeOf, hasFailureMark, isTerminal } from '../lib/state.mjs'
+import { exitCodeOf, FAILURE_CAUSE, hasFailureMark, isTerminal, UNKNOWN_EXIT_CODE } from '../lib/state.mjs'
 
 // 第 5 项固定的一句:VS Code 直接运行与看板运行的差异说明(只读)
 export const VSCODE_RUN_DIFF_TEXT =
@@ -44,6 +44,18 @@ const HOLDER_PHASE_TEXT = Object.freeze({
   starting: '主命令拉起',
 })
 const phaseTextOf = (phase) => HOLDER_PHASE_TEXT[phase] ?? phase
+
+const PREPARE_FAILURE_TEXT = Object.freeze({
+  [FAILURE_CAUSE.BUILD]: '前置构建',
+  [FAILURE_CAUSE.BEFORE_RUN]: '启动前步骤',
+})
+
+export function exitCodeTextOf(record) {
+  const code = exitCodeOf(record.exitCode)
+  if (code !== UNKNOWN_EXIT_CODE) return `退出码 ${code}`
+  const unknown = `退出码未知（${code}）`
+  return PREPARE_FAILURE_TEXT[record.state] ? `主命令未启动，运行${unknown}` : unknown
+}
 
 // 已用时长(单调时钟,不计宿主休眠):秒 / 分秒 / 时分
 export function elapsedTextOf(ms) {
@@ -109,12 +121,14 @@ export function detailLinesOf({
   if (record !== null && hasFailureMark(state) === true) {
     const stage = record.failureStage ?? null
     const detail = record.failureDetail ?? null
-    const parts = [stage === null ? null : `失败阶段：${stage}`, detail].filter((part) => part !== null)
+    const step = PREPARE_FAILURE_TEXT[state]
+    const reason = step && typeof detail === 'string' && detail.startsWith('退出码 ') ? `${step}${detail}` : detail
+    const parts = [stage === null ? null : `失败阶段：${stage}`, reason].filter((part) => part !== null)
     push('failure', parts.join('；'))
   }
   // 3 退出码:所有已确认终态统一追加一行,未知值归一为 UNKNOWN_EXIT_CODE
   if (record !== null && isTerminal(state) === true) {
-    push('exit-code', `退出码 ${exitCodeOf(record.exitCode)}`)
+    push('exit-code', exitCodeTextOf(record))
   }
 
   // 4 历史提示:有值就显示,不论记录此刻是什么状态

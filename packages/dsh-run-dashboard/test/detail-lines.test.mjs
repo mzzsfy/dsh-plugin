@@ -57,7 +57,7 @@ test('详情区:失败类终态写阶段与原因,全部已确认终态统一追
     config: { configId: 'c1' },
   }).lines
   assert.match(lineOf(noCode, 'failure'), /用户放弃确认/)
-  assert.equal(lineOf(noCode, 'exit-code'), '退出码 -1', '未知退出码统一为 -1')
+  assert.equal(lineOf(noCode, 'exit-code'), '退出码未知（-1）', '未能确认退出时说明未知，不推断为未启动')
 
   // 非失败终态不写失败原因,但统一追加退出码行
   const ok = detailLinesOf({
@@ -74,6 +74,22 @@ test('详情区:失败类终态写阶段与原因,全部已确认终态统一追
     config: { configId: 'c1' },
   }).lines
   assert.equal(lineOf(running, 'exit-code'), null)
+})
+
+for (const [stage, name] of [['build', '前置构建'], ['beforeRun', '启动前步骤']]) {
+  test(`详情区:${name}失败时区分步骤退出码与未启动的主命令`, () => {
+    const record = { state: `failed-${stage}`, failureStage: stage, failureDetail: '退出码 1', exitCode: -1 }
+    const { lines } = detailLinesOf({ record })
+    assert.match(lineOf(lines, 'failure'), new RegExp(`${name}退出码 1`))
+    assert.equal(lineOf(lines, 'exit-code'), '主命令未启动，运行退出码未知（-1）')
+    assert.equal(record.exitCode, -1, '原始记录仍用协议值')
+  })
+}
+
+test('详情区:前置构建未报告步骤退出码，不给原始原因补造数字', () => {
+  const { lines } = detailLinesOf({ record: { state: 'failed-build', failureStage: 'build', failureDetail: '编译失败' } })
+  assert.equal(lineOf(lines, 'failure'), '失败阶段：build；编译失败')
+  assert.equal(lineOf(lines, 'exit-code'), '主命令未启动，运行退出码未知（-1）')
 })
 
 test('详情区:历史提示有值才显示', () => {

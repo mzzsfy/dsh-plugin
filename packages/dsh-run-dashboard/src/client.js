@@ -51,12 +51,13 @@ import { anomalyOf, buttonTableOf, grayReasonsOf, groupHeaderMenuOf, isRecordLev
 import { createListState, listPlanOf, orphanCleanupOf, packNotices } from './client-list/state.js'
 import { ANOMALY } from './client-list/visibility.js'
 import { createListView } from './client-list/view.js'
-import { detailLinesOf } from './client-list/detail.js'
+import { detailLinesOf, exitCodeTextOf } from './client-list/detail.js'
 import { dropEndNotice, endNoticeOf, packEndNotices, pruneEndNotices, recordEndNotice } from './client-list/end-notice.js'
 import { noticeAreasOf } from './client-list/notices.js'
 import { readFailureOf } from './client-list/read-failure.js'
 import { draggableOf } from './client-list/drop.js'
 import { beginListDrag } from './client-list/drag.js'
+import { isConfirmedTerminal } from './lib/state.mjs'
 import { applyOrderBatch } from './lib/order.mjs'
 import { applyRunFrame, readRunsResponse, readScanResponse } from './model/readout.js'
 import { issueRowsOf, readinessLabel } from './client-run-status.js'
@@ -483,6 +484,21 @@ ${SCAN_KIND_TONE_RULES}
   .rd-toolbar-new span { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
 }
 .rd-float-title .rd-workspace__title { flex: 0 1 auto; font-size: 13px; }
+.rd-float-title:has(.rd-log-source) .rd-workspace__title { max-width: 34%; }
+.rd-log-source {
+  display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%;
+  margin-inline-start: 8px; padding: 3px 7px; border-radius: var(--dsw-radius-sm);
+  background: var(--rd-bg-subtle); border: 1px solid var(--rd-line); color: var(--rd-text);
+  font: inherit; cursor: pointer;
+}
+.rd-log-source:hover { background: var(--rd-bg-hover); }
+.rd-log-source__name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.rd-log-source__mode { flex: none; color: var(--rd-text-2); }
+@container rd-panel (max-width: 480px) {
+  .rd-float-title:has(.rd-log-source) { flex-direction: column; align-items: stretch; justify-content: center; }
+  .rd-float-title:has(.rd-log-source) .rd-workspace__title { max-width: none; font-size: 11px; line-height: 14px; color: var(--rd-text-2); }
+  .rd-log-source { padding: 0; line-height: 19px; margin: 0; background: transparent; border: none; }
+}
 .rd-float-actions .rd-float-close { margin-inline-start: 6px; }
 .rd-float-bar :is(button,summary):focus-visible { outline: 2px solid var(--rd-accent); outline-offset: -2px; }
 /* body 是唯一内容容器:块级默认会让 rd-panel 的 flex:1 失效塌陷,必须自己是列 flex */
@@ -670,6 +686,9 @@ ${SCAN_KIND_TONE_RULES}
 .rd-list-pane .rd-list { padding-block: 6px; min-width: 0; flex-shrink: 0; }
 .rd-list .rd-row__spacer { display: none; }
 .rd-row {
+  --rd-ok: color-mix(in srgb, var(--dsw-alias-state-success-primary) 60%, var(--rd-text));
+  --rd-err: color-mix(in srgb, var(--dsw-alias-state-error-primary) 80%, var(--rd-text));
+  --rd-warn: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 60%, var(--rd-text));
   display: flex;
   align-items: center;
   gap: 8px;
@@ -842,6 +861,9 @@ ${SCAN_KIND_TONE_RULES}
 /* 「还有 N 条」收纳条:链接样式,不占一整块 */
 .rd-notice--more,
 .rd-notice--end-more {
+  border: none;
+  font-family: inherit;
+  min-height: 24px;
   background: transparent;
   color: var(--rd-accent);
   cursor: pointer;
@@ -864,7 +886,7 @@ ${SCAN_KIND_TONE_RULES}
 .rd-empty--error { color: var(--rd-err); }
 .rd-empty--guide { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 24px 16px; }
 .rd-empty__desc { max-width: 520px; color: var(--rd-text-2); font-size: 14px; line-height: 22px; }
-.rd-empty__desc-title { color: var(--rd-text); font-weight: 600; }
+.rd-list-pane--empty > .rd-list { margin-block: auto; }
 .rd-empty__actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin-top: 4px; }
 .rd-empty__actions .rd-button-primary { align-self: auto; }
 .rd-empty-new, .rd-empty-scan { margin: 0; }
@@ -1207,16 +1229,21 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 /* 分组之间的分隔线:项按操作组排开 */
 .rd-menu__sep { height: 1px; margin: 4px 2px; background: var(--rd-line-soft); flex: 0 0 auto; }
 /* 二次确认:小模态形态,标题半粗、note 次级色、按钮右对齐 */
-.rd-confirm {
+html:has(dialog.rd-confirm[open]) { overflow: hidden; }
+.rd-confirm::backdrop { background: color-mix(in srgb, var(--dsw-alias-label-primary) 32%, transparent); }
+.rd-confirm :is(button, input):focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 2px; }
+.rd-confirm[open] {
   position: fixed;
-  z-index: 960;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
+  inset: 0;
+  margin: auto;
+  color: var(--rd-text);
+  font: inherit;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 8px;
   width: min(360px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
   max-height: calc(100dvh - 24px);
   overflow: auto;
   overflow-wrap: anywhere;
@@ -1466,15 +1493,18 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 .rd-find__input:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
 /* 日志框内嵌查找条(暗色适配):与日志底色同一稿,输入框/按钮用 IDE 暗色 */
 .rd-logbox .rd-find {
+  position: relative;
   background: var(--dsw-alias-bg-layer-2);
   color: var(--dsw-alias-label-primary);
   border: none;
   border-bottom: 1px solid var(--dsw-alias-border-l2);
   border-radius: 0;
-  padding: 4px 6px;
-  gap: 4px;
+  padding: 4px 36px 4px 6px;
+  gap: 2px;
 }
 .rd-logbox .rd-find__input {
+  flex: 1 1 84px;
+  min-width: 84px;
   height: 24px;
   padding: 2px 8px;
   border: 1px solid var(--dsw-alias-border-l3);
@@ -1488,7 +1518,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 .rd-logbox .rd-find .rd-button {
   height: 24px;
   min-width: 24px;
-  padding: 0 6px;
+  padding: 0 4px;
   border: 1px solid transparent;
   border-radius: var(--dsw-radius-sm);
   background: transparent;
@@ -1506,7 +1536,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 }
 .rd-logbox .rd-find .rd-find__toggle--on:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 20%, transparent); }
 .rd-logbox .rd-find__count { color: var(--dsw-alias-label-secondary); font-size: 12px; font-variant-numeric: tabular-nums; padding: 0 4px; }
-.rd-logbox .rd-find__close { font-size: 16px; width: 24px; padding: 0; }
+.rd-logbox .rd-find .rd-find__close { position: absolute; top: 4px; right: 6px; font-size: 16px; width: 24px; padding: 0; }
 .rd-logbox .rd-find + .rd-log { border-top: none; }
 .rd-find__toggle--on { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 12%, transparent); color: var(--dsw-alias-label-primary); font-weight: 600; }
 .rd-find__count { flex: 0 0 auto; white-space: nowrap; }
@@ -1622,7 +1652,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 /* 每行是「行号列 + 正文」两段,长行折成多行时行号只标在第一折 */
 .rd-log-line { display: flex; align-items: flex-start; padding: 0 12px 0 0; }
 .rd-log-tail { color: var(--rd-text-2); padding-inline-end: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.rd-log-tail :is([data-item="failure"], [data-item="log-write-failed"], [data-item="rejected"]) { color: var(--rd-err); }
+.rd-log-tail :is([data-item="failure"], [data-item="log-write-failed"], [data-item="rejected"]) { color: color-mix(in srgb, var(--rd-err) 75%, var(--rd-text)); }
 .rd-log-line:hover { background: var(--dsw-alias-interactive-bg-hover); }
 .rd-log-text {
   flex: 1 1 auto;
@@ -1708,6 +1738,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 .rd-log-new:hover { background: var(--dsw-alias-button-primary-hover); }
 .rd-log-new:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
 .rd-log-error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  overflow-wrap: anywhere;
   color: var(--dsw-alias-label-primary);
   font-size: 12px;
   line-height: 1.5;
@@ -1717,6 +1752,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
 }
 .rd-log .rd-log-error,
 .rd-logbox .rd-log-error { margin: 6px 8px 0; }
+.rd-log-error > button { margin-inline-start: auto; }
 /* 行号列始终显示,窄到放不下时自身横向滚动;行内容靠折行 */
 .rd-log-no {
   flex: 0 0 auto;
@@ -2626,6 +2662,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       return page?.atStart === true
     }
 
+    function logReadError(page) {
+      if (page.code !== 'log/unreadable') return page.code
+      const reason = page.reason === 'file-missing' ? '找不到日志文件'
+        : page.reason === 'permission-denied' ? '没有读取日志文件的权限' : '无法读取日志文件'
+      return `${reason}（${page.code}）`
+    }
+
     // 日志区。搜索与清空显示/恢复显示入口由日志页右键菜单和顶栏「更多」菜单提供
     // 正文按显示判定取值;瞬时提示、「已到开头」、「有新输出」各占一层。
     // 浅搜索条与深搜模态框:渲染与手势都在独立文件里,这里只负责挂载与状态持有
@@ -2665,6 +2708,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       // 打开日志响应里的 cleared(未随记录摘要到达时的兜底,随 runId 重开而变化)
       const openedClearedRef = useRef(false)
       const openedStateRef = useRef(null)
+      // 首次清空不换代；选中流可能先于全局摘要证实文件已就绪。
+      const [streamReady, setStreamReady] = useState(false)
+      const waitingForLog = record?.cleared === false && !streamReady && !openedClearedRef.current
       // 是否已有可显示的内容(用来区分「尚无输出」与「0 行」)
       const [loaded, setLoaded] = useState(false)
       const cursor = useRef(0)
@@ -2678,8 +2724,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const runSeqRef = seqRef
       const stepRef = useRef(LOG_STEPS[0])
       const upInFlight = useRef(false)
-      const readFloor = useRef(0)
-      const readFloorSeq = useRef(null)
       const atStartRef = useRef(false)
       // 行列表的 ref:向上加载要读第一条的行号,但它不进依赖
       const linesRef = useRef([])
@@ -2751,22 +2795,18 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }
       }, [])
 
-      // 把一帧输出放进已加载区间:帧前先查空洞登记,再按起点与游标的三分支处理
+      // 终结只在收帧入口拦截。此前接纳的在途输出仍按同一游标去重，不能被较早的尾页截断。
       const takeOutput = useCallback((frame) => {
-        if (stopped()) return
         const before = cursor.current
-        const floor = readFloorSeq.current === seqRef.current ? readFloor.current : null
-        if (floor !== null && (floor === before || (typeof frame.endByte === 'number' && frame.endByte <= floor))) return
         if (typeof frame.endByte === 'number' && frame.endByte <= before) return
         // 帧与已显示内容重叠时只在游标处切一刀,切点按码点退
-        const cut = Math.max(0, (floor ?? before) - frame.startByte)
+        const cut = Math.max(0, before - frame.startByte)
         const invalid = frame.text?.includes('\ufffd') && Number.isInteger(frame.endByte) && frame.endByte - frame.startByte !== utf8BytesOf(frame.text)
           ? cutInvalidFrame(frame, cut) : null
         const text = invalid?.text ?? codeUnitSafeCut(frame.text, cut)
         if (text === '') return
         const fromCursor = frame.startByte <= before
-        const end = typeof frame.endByte === 'number' ? frame.endByte : before + utf8BytesOf(text)
-        cursor.current = floor !== null && end > floor ? floor : end
+        cursor.current = typeof frame.endByte === 'number' ? frame.endByte : before + utf8BytesOf(text)
         setLines((previous) => appendLogText(previous, text, fromCursor ? before : frame.startByte, invalid?.ends))
       }, [])
 
@@ -2791,7 +2831,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           result = await fetchJson(`/runs/${encodeURIComponent(runId)}/log?limitLines=${LOG_TAIL_LINES}`, { signal: opening.signal }, workspaceId)
         } catch (error) {
           if (opening.signal.aborted) return
-          throw error
+          result = { ok: false, code: String(error?.message ?? error) }
         } finally {
           if (openingRef.current === opening) {
             openingRef.current = null
@@ -2799,6 +2839,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           }
         }
         if (opening.signal.aborted || !aliveRef.current || seqOrderOf(result.runSeq, seqRef.current) === 'stale') return
+        const pending = pendingFrames.current
+        pendingFrames.current = []
+        const flushPending = () => {
+          for (const frame of pending) if (frame.runSeq === seqRef.current) takeOutput(frame)
+        }
         if (result.ok === false) {
           if (RECOVER_GONE.includes(result.code)) {
             goneRef.current = true
@@ -2807,18 +2852,26 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             setLines([])
             clearGaps()
             resetHoles()
-          }
-          setError(result.code)
+          } else flushPending()
+          setError(logReadError(result))
           return
         }
         setError(null)
+        openedClearedRef.current = result.cleared === true
+        openedStateRef.current = result.state ?? null
+        setLoaded(true)
+        const end = result.nextByte ?? 0
+        const confirmed = result.totalBytes ?? end
+        // 重试读到的同代文件可能落后于实时帧；只有已确认的文件长度回退才算截短。
+        if (result.runSeq === seqRef.current && end < cursor.current && confirmed >= confirmedBytes.current) {
+          confirmedBytes.current = confirmed
+          flushPending()
+          return
+        }
         if (Number.isInteger(result.runSeq)) {
           setRunSeq(result.runSeq)
           seqRef.current = result.runSeq
         }
-        openedClearedRef.current = result.cleared === true
-        openedStateRef.current = result.state ?? null
-        setLoaded(true)
         // 打开是矩阵事件:阶梯、已到开头、空洞登记、缺口分隔条、连续失败一起重置
         stepRef.current = LOG_STEPS[0]
         atStartRef.current = false
@@ -2829,28 +2882,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const rows = rowsOfPage(result)
         linesRef.current = rows
         setLines(rows)
-        cursor.current = result.nextByte ?? 0
-        confirmedBytes.current = result.totalBytes ?? cursor.current
+        cursor.current = end
+        confirmedBytes.current = confirmed
         logRevision.current += 1
-        if (stopped()) {
-          readFloor.current = Math.max(readFloor.current, result.totalBytes ?? cursor.current)
-          readFloorSeq.current = result.runSeq
-        } else {
-          readFloor.current = 0
-          readFloorSeq.current = null
-        }
-        if (typeof terminalSeq.current === 'number' && terminalSeq.current === result.runSeq) {
-          terminalSeq.current = null
-        }
         // 首帧:打开响应到达且行写进区间后,下一条 effect 把视口贴到末尾(IDEA 控制台打开即停在最新输出)
         firstFrameRef.current = true
         // 这次打开在途时到达的帧不算漏掉:它们的起点落在读到的末尾之后就是新内容,接上去
-        const pending = pendingFrames.current
-        pendingFrames.current = []
-        for (const frame of pending) {
-          if (frame.runSeq !== seqRef.current) continue
-          takeOutput(frame)
-        }
+        flushPending()
       }, [runId, workspaceId, noRecord, clearGaps, takeOutput, cancelOpening, archived])
 
       // 向上加载一页:只有在途没有别的向上加载、且没到开头时才发
@@ -2944,10 +2982,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               return
             }
             if (!current() || seqOrderOf(page.runSeq, seqRef.current) === 'stale') return
-            if (stopped()) {
-              readFloor.current = Math.max(readFloor.current, page.totalBytes ?? page.nextByte ?? 0)
-              readFloorSeq.current = page.runSeq
-            }
             const outcome = retryOutcomeOf({ page, anchor, confirmedBytes: confirmedBytes.current })
             // 记录在断线期间被清理或删除:进度置空闲,不发补读,留下的那一帧让选择消失表处理
             if (outcome.step === 'gone') {
@@ -3040,7 +3074,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               clearGaps()
               resetHoles()
               linesRef.current = []
-              readFloor.current = 0
               cursor.current = 0
             }
             confirmedBytes.current = page.totalBytes ?? end
@@ -3050,7 +3083,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             cursor.current = Math.max(cursor.current, end)
             openedClearedRef.current = page.cleared === true || openedClearedRef.current
             setLoaded(true)
-            if (stopped()) readFloor.current = Math.max(readFloor.current, end)
             flushStaged()
             recoveryRef.current = { ...recoveryState(), failures: fromConnection ? 0 : recoveryRef.current.failures }
             setError(null)
@@ -3097,7 +3129,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         // 选中配置而没有记录:日志区按「配置尚无记录」取值
         selectionKind: noRecord === true ? 'config' : 'record',
         clearedView,
-        cleared: record?.cleared === true || openedCleared,
+        cleared: record?.cleared === true || streamReady || openedCleared || (record?.cleared == null && error !== null),
         state: record?.state ?? openedState,
         loading: inFlight > 0,
         readFailure: error,
@@ -3338,6 +3370,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             onGenerationRef.current(frame.runSeq, kind, frame)
             return
           }
+          if (kind === 'output' && stopped()) return
+          if (waitingForLog && (frame.cleared === true || kind === 'output')) setStreamReady(true)
           // 终结帧结束的是这一代的输出帧流
           if (kind === 'end') {
             if (['cleared', 'cancelled', 'interrupted'].includes(frame.reason) && !frame.instanceId) {
@@ -3362,9 +3396,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             }
             return
           }
-          if (kind !== 'output' || stopped()) return
+          if (kind !== 'output') return
           // 打开类读取在途时先攒着:它的内容有打开响应带回来,这几帧不当作漏掉
-          if (openingRef.current !== null) {
+          if (waitingForLog || openingRef.current !== null) {
             pendingFrames.current.push(frame)
             return
           }
@@ -3401,14 +3435,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           }
           takeOutput(frame)
         },
-        [runId, stageOrDeliver, takeOutput, showTransient, stopFollow],
+        [runId, stageOrDeliver, takeOutput, showTransient, stopFollow, waitingForLog],
       )
       const handleFrameRef = useRef(handleFrame)
       handleFrameRef.current = handleFrame
 
       // 同步接收本轮剩余帧后才开始恢复。旧请求完成时不能解锁或覆盖下一次恢复。
       scheduleRecoveryRef.current = (triggeredBy, fromConnection = false) => {
-        if (flowRef.current !== null) return
+        if (waitingForLog || goneRef.current || flowRef.current !== null) return
         if (fromConnection && openingRef.current) {
           cancelOpening()
           for (const frame of pendingFrames.current) stageOrDeliver(frame)
@@ -3451,8 +3485,6 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         linesRef.current = []
         terminalSeq.current = null
         pendingFrames.current = []
-        readFloor.current = 0
-        readFloorSeq.current = null
         followRef.current = !archived
         setFollow(!archived)
         setLines([])
@@ -3461,27 +3493,20 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         clearGaps()
         resetHoles()
         recoveryRef.current = recoveryState()
-        if (noRecord !== true) {
-          void reload().catch((caught) => {
-            if (aliveRef.current) setError(String(caught?.message ?? caught))
-          })
-        }
         return () => {
           aliveRef.current = false
           openingRef.current?.abort()
         }
       }, [runId, noRecord, reload, clearGaps, archived])
 
-      // 全局对账结束(闸门换新)后恢复选中流:只按锚点补读,不清区间、不动游标。
-      // 首次打开已读取一次末尾；只有真正经历过断线才需要恢复。
-      const lastGate = useRef(pageSession.replayPending ? null : gate)
+      // 首次就绪与断线对账可以同时完成，只读一次。其后换闸门才按锚点补读。
+      const lastGate = useRef(null)
       useEffect(() => {
-        if (pageSession.replayPending === true) return
-        if (archived || noRecord) return
-        if (lastGate.current === gate) return
+        if (noRecord || waitingForLog || (!archived && pageSession.replayPending)) return
+        if (lastGate.current === null) void reload()
+        else if (!archived && lastGate.current !== gate) scheduleRecoveryRef.current('connection', true)
         lastGate.current = gate
-        scheduleRecoveryRef.current('connection', true)
-      }, [gate, noRecord, archived])
+      }, [gate, noRecord, archived, waitingForLog, reload])
 
       // 打开了记录但记录消失:丢掉旧区间,剩下的交给选择消失表
       useEffect(() => {
@@ -3651,7 +3676,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         // 顶部叠放:瞬时提示 > 损坏错误 > 读取失败 > 已到开头 > 加载标记
         toast === null ? null : h('div', { className: 'rd-toast' }, toast.text),
         corrupted ? h('div', { className: 'rd-log-error' }, '运行记录文件损坏') : null,
-        error !== null && displayMode === LOG_DISPLAY.content ? h('div', { className: 'rd-log-error' }, `读取失败: ${error}`) : null,
+        !corrupted && error !== null && displayMode === LOG_DISPLAY.content ? h('div', { className: 'rd-log-error', role: 'alert' },
+          h('span', null, `读取失败：${error}`),
+          RECOVER_GONE.includes(error) ? null : h('button', {
+            type: 'button', className: 'rd-button', disabled: inFlight > 0 || (!archived && pageSession.replayPending),
+            onClick: () => {
+              if (!openingRef.current && !upInFlight.current && !flowRef.current && !goneRef.current) void reload()
+            },
+          }, '重试读取')) : null,
       )
     }
 
@@ -3769,7 +3801,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       if (workspace === null) return { target: null, hint: { workspaceId: null } }
       return { target: { ...workspace, workspaceId: workspace.id }, hint: { workspaceId: workspace.id, title: workspace.title } }
     }
-    const { MenuToggle, OtherTasks, Row, Menu, Confirm } = createListView({ React })
+    const { MenuToggle, OtherTasks, Row, Menu, Confirm, menuAnchor } = createListView({ React })
     const Panel = ({ barProps, dragTitle, closePanel, width, height, onCounts, badgeRuns }) => {
       const [version, bump] = useReducer((value) => value + 1, 0)
       const [logActions, setLogActions] = useState(null)
@@ -3990,6 +4022,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (next === pageSession.state) return
         pageSession.state = next
         if (frame.kind === 'end') {
+          const focused = listPaneRef.current?.ownerDocument.activeElement
+          if (focused?.closest('.rd-row, .rd-menu') && focused.closest('.rd-float-panel')) returnFocus.current = true
           pageSession.notices = pageSession.notices.filter(item => item.configId !== frame.runId)
           if (pageSession.selectedRunId === frame.runId) correctSelection()
         }
@@ -4043,6 +4077,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const plan = planTargetRead({ target, loaded: pageSession.state.loaded })
           if (plan.action !== 'read') {
             const sequence = ++runReads.current.issued
+            if (!pageSession.runsReady && !pageSession.state.loaded) onceRefresh.loading = onceRead = {}
             const body = pageSession.state.loaded === null ? await panelRead('/runs') : null
             if (current()) {
               if (channelUnavailable(body)) return
@@ -4052,6 +4087,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) }
                 pageSession.runsReady = true
                 correctSelection()
+                if (onceRead?.reconcile) pageSession.requestReplay()
               }
               confirmBadge(readFrames, globalRuns)
               bump()
@@ -4089,7 +4125,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             runs,
           })
           if (pageSession.state.loaded?.id !== next.loaded?.id || pageSession.state.loaded?.path !== next.loaded?.path) cancelOnceRefresh()
-          if (onceRead.reconcile && next.loaded?.id === readId) onceRefresh.reconcile = true
+          // 首读中断时队列可能从无到有，必须对账完整快照（含临时任务）。切区已做过全局对账，只补目标区临时任务。
+          const reconcileRuns = onceRead.reconcile && !pageSession.runsReady
+          if (onceRead.reconcile && !reconcileRuns && next.loaded?.id === readId) onceRefresh.reconcile = true
           mergeOnce(onceRead, next, runsBody, scanBody)
           if (runs) pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) }
           settleDisplay(scan, priorRuns, beforeMerge)
@@ -4106,6 +4144,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (clearFeedback === true || pageSession.rejectToken === rejectToken) pageSession.rejected = null
           pageSession.runsReady = true
           pageSession.logOpen = openLogClearFailure(openLogReset(pageSession.logOpen))
+          if (reconcileRuns) pageSession.requestReplay()
           bump()
         } finally {
           if (onceRefresh.loading === onceRead) onceRefresh.loading = null
@@ -4686,7 +4725,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const host = pageSession.editorHost
         const current = pageSession.editorState
         if (host === null || host === undefined) return
-        if (current === null) return disposeEditor()
+        if (current === null) {
+          disposeEditor()
+          returnFocus.current = true
+          bump()
+          return
+        }
         if (pageSession.editorRoot === null) {
           try {
             pageSession.editorRoot = ReactDOMClient.createRoot(host)
@@ -4901,7 +4945,12 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           let cleanupNotice = latest.cleanupNotice
           if (result?.cleanupFailures?.length) {
             const failures = result.cleanupFailures.map(item => {
-              if (item.runId) return `${item.runId}（${cleanupFailureReason(item)}）。可在看板「更多」中选择「清理已删除配置」，或用 runner_run 的 run.clear 指定该运行编号并确认清理。`
+              if (item.runId) {
+                const live = pageSession.state.runs.find(run => run.runId === item.runId && run.workspace === bound.path && run.configId === draft.configId)
+                const batch = !pageSession.onlyIssues && !pageSession.state.runsFailed && isConfirmedTerminal(live?.state)
+                const hint = batch ? '也可在看板「更多」中选择「清理已删除配置」。' : ''
+                return `${item.runId}（${cleanupFailureReason(item)}）。请用 runner_run 的 run.clear 指定该运行编号并确认清理。${hint}`
+              }
               const query = new URLSearchParams({ configId: item.configId ?? draft.configId, confirm: 'true' })
               return `上次运行（归档不可读）。修复归档存储后，在原工作区调用 runner_run，action="run.clear"，query="${query}"，不传 id。`
             })
@@ -5118,7 +5167,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const revision = pageSession.state.revision
         const readToken = pageSession.readToken
         const rejectToken = pageSession.rejectToken
-        if (before === null && !['stop', 'abandon', 'clear'].includes(action)) return { ok: false, code: 'workspace/unavailable' }
+        const cancellingRestart = action === 'restart' && args.cancelRestart === true
+        if (before === null && !cancellingRestart && !['stop', 'abandon', 'clear'].includes(action)) return { ok: false, code: 'workspace/unavailable' }
         const generation = pageGeneration
         if (action === 'stop') {
           pendingStops.set(args.runId, args)
@@ -5137,7 +5187,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             }
           } else if (action === 'restart') {
             // 重启回执只预告新编号。退出前仍由旧实例接受控制，按状态帧或快照切换。
-            result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}/restart`, { method: 'POST', body: JSON.stringify({ cancelRestart: args.cancelRestart === true }) }, before.id)
+            result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}/restart`, { method: 'POST', body: JSON.stringify({ cancelRestart: cancellingRestart }) }, before?.id)
           } else if (action === 'stop') {
             result = await fetchJson(`/runs/${encodeURIComponent(args.runId)}/stop`, { method: 'POST', body: JSON.stringify({ force: args.force === true }) }, before?.id)
           } else if (action === 'abandon') {
@@ -5193,7 +5243,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             const live = runs.find(run => run.workspace === before.path && run.configId === configId)
             if (!live || (live.runId === args.runId && live.runId !== result.runId)) {
               const accepted = { runId: result.runId, configId, workspace: before.path, state: result.state,
-                runSeq: result.runSeq, cleared: result.cleared === true, logOriginUnknown: true }
+                runSeq: result.runSeq, cleared: result.cleared, logOriginUnknown: true }
               const records = startFrames.filter(frame => frame.runId === result.runId).reduce(applyRunFrame, [accepted])
               pageSession.state = { ...pageSession.state, runs: [...runs.filter(run => run !== live), ...records] }
             }
@@ -5280,6 +5330,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }
         const runIds = [...confirm.archives.keys()]
         if (runIds.length === 0) return
+        returnFocus.current = true
         setBusy(true)
         try {
           let cleared = 0
@@ -5791,16 +5842,16 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         notes: archived || foreignLog ? [] : state.notes,
         rejected: archived || foreignLog ? null : pageSession.rejected,
         configDeleted: openLogRun !== null && !foreignLog && openLogConfig === null && !displayReads.has(activeRun?.runId),
-        preparing: state.preparing ?? null,
+        preparing: state.runs.find(run => run.preparing)?.preparing ?? null,
         settingsPath: foreignLog ? null : state.settingsPath,
       }).lines.filter(line => !['name', 'badge', 'vscode-diff', 'log-path'].includes(line.key))
       const openArchiveMenu = event => {
         if (!archived || !logWorkspaceId || busy) return
         event.preventDefault()
-        const rect = event.currentTarget.getBoundingClientRect()
+        const anchor = menuAnchor(event)
         if (moreRef.current) moreRef.current.open = false
         pageSession.menu = {
-          x: event.clientX || rect.left, y: event.clientY || rect.bottom,
+          ...anchor,
           items: [
             { id: 'copyRunId', text: listText.menu.copyRunId, enabled: true },
             guardAction({ id: 'clear', text: '清理上次运行', enabled: true }),
@@ -5829,8 +5880,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const reset = openLogResetCountdown(pageSession)
           if (reset !== pageSession.logOpen) pageSession.logOpen = reset
           pageSession.menu = {
-            x: Math.max(0, Number(event?.clientX) || 0),
-            y: Math.max(0, Number(event?.clientY) || 0),
+            ...menuAnchor(event),
             items: rowMenuOf({
               kind: row.kind === 'config' && row.record ? 'record' : row.kind,
               state: row.record?.state ?? 'idle',
@@ -5998,7 +6048,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const { record, label } = confirm.row
           return void commitConfig('abandon', { runId: record.runId, configId: record.configId, label })
         }
-        if (confirm.kind === 'clear') return void commitConfig('clear', confirm)
+        if (confirm.kind === 'clear') {
+          returnFocus.current = true
+          return void commitConfig('clear', confirm)
+        }
         if (confirm.kind === 'clearOnce') return void clearOnce(confirm)
         if (confirm.kind === 'clearDeleted') return void clearDeletedConfigs(confirm)
         if (confirm.kind === 'moveToNewGroup') {
@@ -6075,8 +6128,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         })
         const gray = grayReasonsOf({ anomaly: anomaly2, belongsOther: false })
         pageSession.menu = {
-          x: Math.max(0, Number(event?.clientX) || 0),
-          y: Math.max(0, Number(event?.clientY) || 0),
+          ...menuAnchor(event),
           items: groupHeaderMenuOf({ members, writableGray: gray.newConfig }),
           workspace: state.loaded,
           target: { kind: 'group', groupName },
@@ -6272,6 +6324,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const { newConfig: newBlocked, editConfig: editBlocked } = grayReasonsOf({ anomaly })
       const showHiddenToggle = hostSwitched === false && state.loaded !== null && displayConfigs.length > 0 && state.storeCorrupted === false
       const listSearchEmpty = showListSearch && listSearch.active && searchMatchCount === 0
+      const emptyProject = emptyState && anomaly === ANOMALY.NONE && !onlyIssues && !listSearchEmpty
+        && state.runsLoaded && !state.runsFailed && plan.orphans.length === 0 && plan.others.length === 0
+        && pageSession.openLogRunId === null
       const listSearchBar = showListSearch
         ? h('div', { className: 'rd-list-search', 'data-role': 'list-search', role: 'search' }, [
           h('div', { key: 'row', className: 'rd-list-search__row' }, [
@@ -6352,6 +6407,17 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const selectedKeyOf = () => `${pageSession.selectedWorkspacePath ?? ''}|${pageSession.selectedRunId ?? ''}|${pageSession.selectedConfigId ?? ''}`
       const selectionKeyRef = useRef(selectedKeyOf())
       const listPaneRef = useRef(null)
+      const returnFocus = useRef(false)
+      React.useLayoutEffect(() => {
+        if (!returnFocus.current || busy) return
+        returnFocus.current = false
+        const pane = listPaneRef.current
+        const doc = pane?.ownerDocument
+        if (!doc || doc.activeElement !== doc.body) return
+        const selected = pane.querySelector('.rd-row--selected')
+        const fallback = pane.closest('.rd-float-panel')?.querySelector('[data-role="reload"]')
+        ;(selected ?? fallback)?.focus({ preventScroll: true })
+      })
       React.useLayoutEffect(() => {
         const pane = listPaneRef.current
         if (!pane) return
@@ -6385,6 +6451,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (delta !== 0) pane.scrollTop += delta
       }, [version])
 
+      // 筛选不换选中对象。仅在来源不明显时占用标题余量，保持日志视口与滚动位置不变。
+      const filteredOut = logId !== null && (onlyIssues
+        ? !issueRows.some(selectedRowOf)
+        : listSearch.active && !foreignLog && !matchedConfigRows.has(rowByConfig.get(pageSession.selectedConfigId)) && !orphanRows.some(selectedRowOf))
+      const sourceMode = archived ? '上次运行' : onlyIssues ? '不在异常列表' : '已被筛选隐藏'
+      const sourceAction = archived ? '返回当前运行' : onlyIssues ? '关闭只看异常' : '清除筛选'
+      const sourceName = openLogLabel || logId
+      const sourceTitle = `${sourceName} · ${sourceMode}，${sourceAction}`
       const header = h('div', { ...barProps, onPointerDown: event => {
         if (event.target.closest('button, details, input, a')) return
         dragTitle(event)
@@ -6398,7 +6472,17 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           },
         }, toolIcon('reload', 'rd-refresh-glyph'), h('span', { className: 'rd-accessible-label' }, '重新加载工作区')),
         h('span', { className: 'rd-float-title' },
-          h('span', { className: 'rd-workspace__title', title: state.loaded?.path ?? '' }, state.loaded?.title ?? '没有工作区')),
+          h('span', { className: 'rd-workspace__title', title: state.loaded?.path ?? '' }, state.loaded?.title ?? '没有工作区'),
+          archived || filteredOut ? h('button', {
+            type: 'button', className: 'rd-log-source', 'data-role': 'log-source', title: sourceTitle, 'aria-label': sourceTitle,
+            onClick: () => {
+              returnFocus.current = true
+              if (archived) switchHistory(false)
+              else if (onlyIssues) { pageSession.onlyIssues = false; bump() }
+              else clearListSearch()
+            },
+          }, h('span', { className: 'rd-log-source__name' }, sourceName),
+          h('span', { className: 'rd-log-source__mode' }, `· ${sourceMode} ×`)) : null),
         h('div', { className: 'rd-float-actions' },
           emptyState || state.loaded === null ? null : h('button', {
             type: 'button', className: 'rd-float-reload rd-toolbar-new', 'data-role': 'open-configs',
@@ -6406,7 +6490,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             onClick: () => void openEditor('manage', pageSession.selectedWorkspacePath === state.loaded.path ? pageSession.selectedConfigId : null),
           }, toolIcon('configs'), h('span', null, '运行配置')),
           moreVisible ? h('details', { className: 'rd-more', ref: moreRef },
-            h('summary', { className: 'rd-float-reload', title: archived ? '更多 · 正在查看上次运行' : '更多', 'aria-label': '更多' }, toolIcon('more')),
+            h('summary', { className: 'rd-float-reload', title: archived ? '更多 · 正在查看上次运行' : '更多', 'aria-label': archived ? '更多 · 正在查看上次运行' : '更多' }, toolIcon('more')),
             h('div', { className: 'rd-listbar', style: { maxHeight: height - PANEL_BAR_HEIGHT - 2 * PANEL_BORDER } },
               showHiddenToggle ? h(MenuToggle, {
                 label: listText.showHidden, role: 'show-hidden',
@@ -6430,7 +6514,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 disabled: busy || !logWorkspaceId, onClick: openArchiveMenu,
               }, h('span', { className: 'rd-accessible-label' }, '上次运行更多操作：'),
               h('span', { className: 'rd-history__summary', 'data-role': 'history' },
-                badgeTextOfRun(previous.state), previous.exitCode != null ? ` · 退出码 ${previous.exitCode}` : null,
+                badgeTextOfRun(previous.state), ` · ${exitCodeTextOf(previous)}`,
                 previous.startedAt ? h('time', null, new Date(previous.startedAt).toLocaleString()) : null), toolIcon('more')) : null,
               showOrphanCleanup ? h('button', {
                 type: 'button',
@@ -6442,6 +6526,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                 onClick: () => {
                   if (moreRef.current !== null) moreRef.current.open = false
                   if (orphanCleanupEnabled === false) return
+                  moreRef.current?.querySelector('summary')?.focus({ preventScroll: true })
                   const archives = clearableArchives(confirmedOrphans)
                   pageSession.confirm = {
                     kind: 'clearDeleted',
@@ -6482,7 +6567,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         },
         h(
           'div',
-          { ref: listPaneRef, className: 'rd-list-pane', style: { flexGrow: `${split}` } },
+          { ref: listPaneRef, className: emptyProject ? 'rd-list-pane rd-list-pane--empty' : 'rd-list-pane', style: { flexGrow: `${split}` } },
           state.runsFailed ? h('div', { className: 'rd-notice', role: 'alert' },
             state.runsLoaded ? '读取运行记录失败，上次快照已过期。' : '读取运行记录失败，运行状态未知。',
             h('button', { type: 'button', className: 'rd-notice__action', 'data-role': 'retry-runs', disabled: busy || pageSession.replayPending,
@@ -6502,6 +6587,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                   disabled: action.id === 'rebuild-tasks' && (busy || !state.target || !!pageSession.tasksRebuild),
                   onClick: (event) => {
                     event.preventDefault()
+                    if (action.id === 'rebuild-tasks') event.currentTarget.focus({ preventScroll: true })
                     onReadFailureAction(action.id)
                   },
                 }, action.label))),
@@ -6517,13 +6603,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               'data-role': item.role ?? 'notice',
             }, item.text))
             if (area.expanded === true || area.hiddenCount > 0) {
-              nodes.push(h('div', {
+              nodes.push(h('button', {
                 key: `notice-${area.key}-more`,
                 className: 'rd-notice rd-notice--more',
                 'data-role': 'notice-more',
                 'data-notice-kind': area.key,
-                role: 'button',
-                tabIndex: 0,
+                type: 'button',
+                'aria-expanded': area.expanded === true,
                 onClick: () => toggleNoticeArea(area.key),
               }, area.expanded === true ? '收起' : `还有 ${area.hiddenCount} 条`))
             }
@@ -6542,11 +6628,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             }, '查看详情')
           )),
           endToggle
-            ? h('div', {
+            ? h('button', {
               className: 'rd-notice rd-notice--end-more',
               'data-role': 'end-notice-more',
-              role: 'button',
-              tabIndex: 0,
+              type: 'button',
+              'aria-expanded': endPacked.expanded === true,
               onClick: () => {
                 pageSession.endExpanded = pageSession.endExpanded !== true
                 bump()
@@ -6577,10 +6663,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             storeCorrupted || listSearchEmpty ? null : sequenceNodes,
             !onlyIssues && emptyState && listSearchEmpty !== true
               ? h('div', { className: 'rd-empty rd-empty--guide', 'data-role': 'empty-guide' }, [
-                storeCorrupted ? null : h('div', { key: 'desc', className: 'rd-empty__desc' }, [
-                  h('strong', { key: 'title', className: 'rd-empty__desc-title' }, '还没有运行配置。'),
-                  '运行配置决定运行看板启动什么命令。可以让看板自动识别当前项目，也可以手动新建。',
-                ]),
+                storeCorrupted ? null : h('div', { key: 'desc', className: 'rd-empty__desc' }, '还没有运行配置。'),
                 h('div', { key: 'actions', className: 'rd-empty__actions' }, [
                   h('button', {
                     key: 'empty-scan',
@@ -6619,7 +6702,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             })
             : null,
         ),
-        h('div', {
+        emptyProject ? null : h('div', {
           className: 'rd-splitter',
           role: 'separator',
           tabIndex: 0,
@@ -6632,7 +6715,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           'aria-valuenow': Math.round(split),
           onPointerDown: onSplitDown
         }),
-        h(
+        emptyProject ? null : h(
           'div',
           { className: 'rd-log-pane', style: { flexGrow: `${100 - split}` } },
           pageSession.openLogRunId === null
@@ -6906,6 +6989,13 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const [runningCount, setRunningCount] = useState()
       const badgeRuns = useRef(null)
       const ballButton = useRef(null)
+      const panelElement = useRef(null)
+      const wasExpanded = useRef(false)
+      React.useLayoutEffect(() => {
+        if (expanded) panelElement.current?.querySelector('[data-role="reload"]')?.focus({ preventScroll: true })
+        else if (wasExpanded.current) ballButton.current?.focus({ preventScroll: true })
+        wasExpanded.current = expanded
+      }, [expanded])
       const dragRef = useRef(null)
       const panelDragRef = useRef(null)
       // 面板内 Panel 挂上来的重新加载入口:标题栏按钮经它调用
@@ -7124,7 +7214,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const rect = panelRect ?? defaultPanelRect(refitBall(ball))
         return h(
           'div',
-          { className: 'rd-float-panel', tabIndex: -1, style: { left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px` } },
+          { className: 'rd-float-panel', ref: panelElement, tabIndex: -1, style: { left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px` } },
           h(Panel, { width: rect.width, height: rect.height, closePanel, dragTitle: onPanelBarDown, onCounts, badgeRuns,
             barProps: { className: 'rd-float-bar', onPointerMove: onPanelPointerMove, onPointerUp: onPanelPointerUp, onPointerCancel: onPanelPointerCancel, onLostPointerCapture: onPanelPointerCancel },
           }),

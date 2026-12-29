@@ -274,6 +274,56 @@ test('行内异常反馈:排队记录显示名额被谁占着(含另一个工作
   assert.match(feedback?.textContent ?? '', /名额被「构建服务」的 build 占着（已用 2 分 5 秒）/, '名额持有者可能是另一个工作区的配置')
   assert.ok(feedback?.querySelector('[data-item="queue"]') !== null, '排队位置带 data-item')
   assert.ok(feedback?.querySelector('[data-item="slot-holder"]') !== null, '名额持有者带 data-item')
+  await plugin.emitFrame({ kind: 'state', ...record('r-b', 'cb', 'failed-build', '/work/b'), preparing: null })
+  assert.doesNotMatch(feedbackOf(plugin).textContent, /构建服务/, '释放名额后不能继续显示旧持有者')
+  const preparing = { runId: 'r-c', configId: 'c2', workspace: '/work/a', label: '下一项', phase: 'build', elapsedMs: 0 }
+  await plugin.emitFrame({ kind: 'state', ...record('r-c', 'c2', 'building'), preparing })
+  assert.match(feedbackOf(plugin).textContent, /名额被「下一项」/, '不刷新即可看到下一位持有者')
+  const holder = { ...preparing, runId: 'r-d', configId: 'c3', label: '新占位' }
+  await plugin.emitFrame({ kind: 'state', ...record('r-d', 'c3', 'building'), preparing: holder })
+  assert.match(feedbackOf(plugin).textContent, /名额被「新占位」/, '即使漏了原持有者的释放帧，也只能有一个持有者')
+  await plugin.emitFrame({ kind: 'state', ...record('r-d', 'c3', 'running'), preparing: null })
+  assert.doesNotMatch(feedbackOf(plugin).textContent, /名额被/, '释放新占位时旧持有者不能复现')
+})
+
+for (const origin of ['首读', '在途帧', '断线期间']) test(`首次打开等待设置期间断线交接，${origin}出现的队列与占位者一起对账`, async t => {
+  const settings = Promise.withResolvers()
+  let moved = false
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A),
+    routes: ({ path }) => {
+      if (path === '/settings') return settings.promise
+      if (path === '/scan') return scanOf(WS_A.path, ['a', 'b', 'c'].map((id, i) => config(id, i + 1)), [], [])
+      if (path === '/runs') {
+        if (!moved && origin !== '首读') return { ok: true, runs: [] }
+        const owner = moved ? 'b' : 'a'
+        return { ok: true, runs: [
+          record('a', 'a', moved ? 'failed-build' : 'building'),
+          record('b', 'b', moved ? 'building' : 'queued', WS_A.path, { queued: !moved, queuePosition: moved ? null : 1 }),
+          record('c', 'c', 'queued', WS_A.path, { queued: true, queuePosition: moved ? 1 : 2 }),
+        ], preparing: { runId: owner, configId: owner, workspace: WS_A.path, label: moved ? '乙' : '甲', phase: 'build', elapsedMs: 0 } }
+      }
+      return { ok: true }
+    },
+  })
+  t.after(() => plugin.dispose())
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  const global = plugin.sources.find(source => !source.url.includes('runId='))
+  const reads = () => plugin.calls.filter(call => call.path === '/runs' && call.headers['x-dsh-workspace-id'] === WS_A.workspaceId)
+  assert.equal(reads().length, 1)
+  if (origin === '在途帧') {
+    const preparing = { runId: 'a', configId: 'a', workspace: WS_A.path, label: '甲', phase: 'build', elapsedMs: 0 }
+    await plugin.emitFrame({ kind: 'state', ...record('a', 'a', 'building'), preparing })
+    await plugin.emitFrame({ kind: 'state', ...record('c', 'c', 'queued'), queued: true, queuePosition: 2 })
+  }
+  await plugin.deliverRaw(global, 'error', {})
+  moved = true
+  await plugin.deliverRaw(global, 'open', {})
+  settings.resolve({ ok: true })
+  await plugin.refresh()
+  await plugin.click(plugin.document.querySelector('.rd-row[data-run-id="c"]'))
+  assert.match(feedbackOf(plugin).textContent, /排第 1 位.*名额被「乙」/s)
+  assert.equal(reads().length, 2)
 })
 
 test('被拒原因:只显示在当前选中对象自己的反馈块;被拒对象没选中时只在列表区显示,两处同生命周期', async (t) => {

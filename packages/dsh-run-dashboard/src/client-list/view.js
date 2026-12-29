@@ -244,6 +244,16 @@ export function createListView({ React }) {
   // 点击别处(捕获阶段)、Esc 都关闭;Esc 归菜单自己处理,不让它再传给面板。
   // 键盘导航对齐 IDEA 菜单:打开即焦点在第一个可用项,↑↓/Home/End 在可用项间移动,Enter/Space 选中。
   // 项按操作类别分组,组间画分隔线:只比较相邻两项自身的 group,组内相邻项之间不插线
+  function menuAnchor(event) {
+    const button = event.currentTarget
+    // 键盘激活的 click 不携带指针位置；折叠的更多菜单只能回焦到入口。
+    const rect = event.type === 'click' && event.detail === 0 ? button.getBoundingClientRect() : null
+    return {
+      x: rect?.left ?? event.clientX,
+      y: rect?.bottom ?? event.clientY,
+      trigger: button.closest('.rd-more')?.querySelector('summary') ?? button,
+    }
+  }
   const focusItemsOf = (root) => [...(root?.querySelectorAll?.('.rd-menu__item:not(:disabled)') ?? [])]
   function groupChoices(menu, inline) {
     const current = menu.target.inGroup
@@ -303,7 +313,10 @@ export function createListView({ React }) {
         event.preventDefault()
         event.stopPropagation?.()
         if (inGroups) back()
-        else onClose()
+        else {
+          menu.trigger?.focus({ preventScroll: true })
+          onClose()
+        }
       }
       doc?.addEventListener?.('mousedown', onDocDown, true)
       doc?.addEventListener?.('keydown', onKeyDown, true)
@@ -312,7 +325,7 @@ export function createListView({ React }) {
         doc?.removeEventListener?.('keydown', onKeyDown, true)
       }
     }, [menu, onClose, inGroups])
-    React.useEffect(() => {
+    React.useLayoutEffect(() => {
       const root = rootRef.current
       if (!root) {
         setGroupMenu(null)
@@ -365,6 +378,8 @@ export function createListView({ React }) {
     const pick = item => {
       if (item.id === 'manageGroup') return showChoices()
       if (item.id === 'back') return back()
+      // 菜单项即将卸载，让后续对话框记住真正的入口。
+      menu.trigger?.focus({ preventScroll: true })
       onPick(item)
     }
     const drawItems = (items, main) => {
@@ -438,16 +453,57 @@ export function createListView({ React }) {
   // 焦点:打开即落在输入框(有)或「取消」按钮(无)——回车是最容易误触的路径,
   // 破坏性动作(删除/清理)不吃默认回车,用户必须显式 Tab 或点击确认
   function Confirm({ prompt, onCancel, onConfirm, onInput }) {
+    const dialogRef = useRef(null)
     const focusRef = useRef(null)
-    useEffect(() => {
-      if (prompt === null) return undefined
-      focusRef.current?.focus?.()
-      return undefined
+    React.useLayoutEffect(() => {
+      const dialog = dialogRef.current
+      if (!dialog) return
+      const panel = dialog.closest('.rd-float-panel')
+      const trigger = dialog.ownerDocument.activeElement
+      // 原生模态隔离整页；看板自己的程序化点击也不得在确认期间切换目标。
+      const guard = event => {
+        if (dialog.contains(event.target)) return
+        event.preventDefault()
+        event.stopPropagation()
+        if (event.type === 'focusin') focusRef.current.focus()
+      }
+      const events = ['click', 'contextmenu', 'focusin']
+      for (const type of events) panel?.addEventListener(type, guard, true)
+      focusRef.current.autofocus = true
+      dialog.showModal?.()
+      focusRef.current.focus()
+      return () => {
+        for (const type of events) panel?.removeEventListener(type, guard, true)
+        if (dialog.open) dialog.close()
+        if (trigger?.isConnected && !trigger.disabled) trigger.focus({ preventScroll: true })
+        else panel?.focus({ preventScroll: true })
+      }
     }, [prompt !== null])
     if (prompt === null) return null
+    const cancel = event => {
+      event.preventDefault()
+      event.stopPropagation()
+      onCancel()
+    }
+    const onKeyDown = event => {
+      if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return
+      if (event.key === 'Escape') return cancel(event)
+      if (event.key !== 'Tab') return
+      const controls = event.currentTarget.querySelectorAll('input:enabled, button:enabled')
+      const first = controls[0]
+      const last = controls[controls.length - 1]
+      if (event.target !== (event.shiftKey ? first : last) && event.target !== event.currentTarget) return
+      event.preventDefault()
+      ;(event.shiftKey ? last : first).focus()
+    }
     return h(
-      'div',
-      { className: 'rd-confirm', role: 'alertdialog', 'data-role': 'confirm', 'aria-labelledby': 'rd-confirm-title' },
+      'dialog',
+      {
+        ref: dialogRef, className: 'rd-confirm', role: 'alertdialog', 'data-role': 'confirm',
+        'aria-modal': true, 'aria-labelledby': 'rd-confirm-title',
+        'aria-describedby': prompt.notes?.map((_, index) => `rd-confirm-note-${index}`).join(' ') || undefined,
+        onKeyDown, onCancel: cancel,
+      },
       h('div', { className: 'rd-confirm__text', id: 'rd-confirm-title' }, prompt.text),
       prompt.input === undefined
         ? null
@@ -466,7 +522,7 @@ export function createListView({ React }) {
             onConfirm()
           },
         }),
-      ...(prompt.notes ?? []).map((note, index) => h('div', { key: `note-${index}`, className: 'rd-confirm__note' }, note)),
+      ...(prompt.notes ?? []).map((note, index) => h('div', { key: `note-${index}`, id: `rd-confirm-note-${index}`, className: 'rd-confirm__note' }, note)),
       h(
         'div',
         { className: 'rd-confirm__actions' },
@@ -476,5 +532,5 @@ export function createListView({ React }) {
     )
   }
 
-  return { MenuToggle, Row, OtherTasks, Menu, Confirm }
+  return { MenuToggle, Row, OtherTasks, Menu, Confirm, menuAnchor }
 }

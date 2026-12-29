@@ -586,6 +586,19 @@ test('P2-01 全局重放接管待发的选中流重试，重放后只留一条�
   assert.equal(timer.pending(), 0)
 })
 
+test('配置删除仅归档清理失败，不能引导用户批量删除无关的当前记录', async t => {
+  const { q, click } = await panel(t, { runs: [run], respond: ({ path, method }) => {
+    if (path === '/configs' && method === 'DELETE') return { ok: true, configId: 'a', revision: 2,
+      cleanupFailures: [{ runId: 'archive-a', code: 'internal', reason: 'log-remove-failed' }] }
+  } })
+  await click('[data-role="open-configs"]')
+  await click('[data-editor-action="delete"]')
+  await click('[data-role="editor-delete-confirm"]')
+  const text = q('.rd-editor [role="alert"]')?.textContent ?? ''
+  assert.match(text, /archive-a.*run\.clear/)
+  assert.doesNotMatch(text, /清理已删除配置/)
+})
+
 test('P2-04 配置删除成功但运行清理失败：展示记录和原因，关闭后从原菜单重试清理', async t => {
   const runs = [{ ...run, state: 'stopped' }]
   const { q, click, writes } = await panel(t, { runs, respond: ({ path, method }, configs) => {

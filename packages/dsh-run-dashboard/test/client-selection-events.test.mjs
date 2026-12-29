@@ -193,7 +193,7 @@ test('ACC-LIST-53 改选再选同一外区记录，旧归属响应不能覆盖�
 })
 
 test('ACC-LIST-53 只选了空配置，删除后有记录就切孤儿、没有记录就清除', async t => {
-  const { plugin, disk, refresh, text } = await open(t)
+  const { plugin, disk, refresh, text, q } = await open(t)
   disk.configs = []
   disk.runs = [record({ state: 'stopped' })]
   await refresh()
@@ -206,6 +206,11 @@ test('ACC-LIST-53 只选了空配置，删除后有记录就切孤儿、没有�
   disk.configs = []
   await refresh()
   assert.equal(plugin.pageSession.selectedConfigId, null)
+  assert.equal(q('.rd-log-pane'), null)
+  assert.ok(q('[data-role="empty-guide"]'))
+  disk.configs = [entry()]
+  await refresh()
+  assert.ok(q('.rd-splitter'))
   assert.match(text(), /未选中运行记录/)
 })
 
@@ -229,7 +234,7 @@ test('ACC-LIST-54 复制、改名和改命令时保留记录视图；放弃确�
 })
 
 test('ACC-LIST-55 重读同时失去配置和记录时清除选择；只删配置时仍保留已有的孤儿日志', async t => {
-  const { plugin, disk, refresh, text } = await open(t, [record({ state: 'stopped' })])
+  const { plugin, disk, refresh, text, q } = await open(t, [record({ state: 'stopped' })])
   disk.configs = []
   await refresh()
   assert.equal(plugin.pageSession.selectedRunId, 'run-site')
@@ -238,7 +243,8 @@ test('ACC-LIST-55 重读同时失去配置和记录时清除选择；只删配�
   await refresh()
   assert.equal(plugin.pageSession.selectedRunId, null)
   assert.equal(plugin.pageSession.selectedConfigId, null)
-  assert.match(text(), /未选中运行记录/)
+  assert.equal(q('.rd-log-pane'), null)
+  assert.ok(q('[data-role="empty-guide"]'))
 })
 
 test('ACC-LIST-55 同次读取配置和记录都消失，其他工作区同 ID 的运行不能抢走选择', async t => {

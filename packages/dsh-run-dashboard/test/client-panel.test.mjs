@@ -23,7 +23,7 @@ import {
   workspacesState,
 } from './helpers/panel-harness.mjs'
 
-test('外壳:内容容器为列 flex,上下两区可以分配剩余高度', async (t) => {
+test('外壳:内容容器为列 flex，纯空项目只显示创建引导，不重复显示未选中日志', async (t) => {
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A, WS_B),
     routes: ({ path }) => path === '/scan' ? scanOf('/work/a', [], [], []) : { ok: true, runs: [] },
@@ -36,7 +36,8 @@ test('外壳:内容容器为列 flex,上下两区可以分配剩余高度', asyn
   assert.equal(style.display, 'flex')
   assert.equal(style.flexDirection, 'column')
   assert.ok(body.querySelector('.rd-list-pane'))
-  assert.ok(body.querySelector('.rd-log-pane'))
+  assert.equal(body.querySelector('.rd-log-pane, .rd-splitter'), null)
+  assert.ok(body.querySelector('[data-role="empty-guide"]'))
   const bar = plugin.document.querySelector('.rd-float-bar')
   assert.ok(bar.querySelector('.rd-float-title .rd-workspace__title'))
   assert.equal(body.querySelector('.rd-listbar'), null)
@@ -64,6 +65,8 @@ test('面板:点球展开后渲染真实工作区头与配置行,读取带上工
   await plugin.click(plugin.document.querySelector('.rd-ball'))
   assert.equal(plugin.document.querySelector('.rd-ball'), null, '展开后悬浮球消失(球与面板互斥)')
   assert.notEqual(plugin.document.querySelector('.rd-float-panel'), null, '展开后面板出现')
+  assert.ok(plugin.document.querySelector('.rd-log-pane'))
+  assert.ok(plugin.document.querySelector('.rd-splitter'))
 
   const text = textOf(plugin.document)
   assert.match(text, /工作区 A/, '工作区头显示已加载工作区的显示名')
@@ -1061,6 +1064,7 @@ test('ACC-EDIT-07 编辑器拖动仅改变草稿，点击保存才发送 orders'
   const initial = rows().map(row => row.textContent)
   await drag()
   await plugin.click(buttonByText(doc, '取消'))
+  await plugin.click(doc.querySelector('[data-action="confirm-close"]'))
   await plugin.click(doc.querySelector('[data-role="open-configs"]'))
   assert.deepEqual(rows().map(row => row.textContent), initial)
   await drag()
@@ -1219,7 +1223,16 @@ test('编辑器:零配置从空态新建并保存,写盘后重读绑定工作区
     warnings.push(args.map((value) => (typeof value === 'string' ? value : '')).join(' '))
   }
   try {
-  const plugin = await loadPlugin({ sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A, WS_B), routes: editorRoutes([]) })
+  const configs = []
+  const routes = editorRoutes(configs)
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A, WS_B),
+    routes: call => {
+      const response = routes(call)
+      if (call.path === '/editor/save') configs.push(response.config)
+      return response
+    },
+  })
   t.after(() => plugin.dispose())
   await plugin.refresh()
   await plugin.click(plugin.document.querySelector('.rd-ball'))
@@ -1227,6 +1240,7 @@ test('编辑器:零配置从空态新建并保存,写盘后重读绑定工作区
   assert.equal(plugin.document.querySelector('.rd-float-actions [data-role="new-config"]'), null, '空态也不出顶部新建入口')
 
   // 空态入口
+  buttonByText(plugin.document, '手动新建').focus()
   await plugin.click(buttonByText(plugin.document, '手动新建'))
   assert.notEqual(plugin.document.querySelector('.rd-editor'), null, '遮罩里出现编辑器')
   assert.ok(plugin.document.querySelector('.rd-editor__row') !== null, '空态新建带空白草稿行')
@@ -1245,6 +1259,7 @@ test('编辑器:零配置从空态新建并保存,写盘后重读绑定工作区
   assert.equal(save.headers['x-dsh-workspace-id'], WS_A.workspaceId, '保存打给绑定的工作区')
   assert.equal(JSON.parse(String(save.body)).mode, 'create', '空态是新建')
   assert.equal(plugin.document.querySelector('.rd-editor'), null, '保存后遮罩关闭')
+  assert.ok(plugin.document.querySelector('.rd-float-panel').contains(plugin.document.activeElement), '保存后原入口已移除，焦点仍应留在看板')
   await plugin.dispose()
   } finally {
     console.error = originalError

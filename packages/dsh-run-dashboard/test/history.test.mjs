@@ -1,4 +1,4 @@
-// 历史提示:随记录落盘、只在详情区(面板)展示,不进 Agent list / 状态帧 / scan.runs
+// 历史提示:随记录落盘、只在详情区(面板)展示,不进 Agent list / scan.runs
 // (r24 §6:记录字段十八个封闭;history 是记录上多出的展示字段)。
 
 import { test } from 'node:test'

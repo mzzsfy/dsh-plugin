@@ -39,14 +39,19 @@ export function readRunsResponse(body, hint = {}) {
   const remote = new Set(Array.isArray(body.remoteLogRunIds) ? body.remoteLogRunIds : [])
   const runs = rows.filter(row => isObject(row) && text(row.runId) !== null)
   const dropped = Number.isSafeInteger(body.droppedCount) && body.droppedCount > 0 ? body.droppedCount : 0
+  const preparing = preparingOf(body.preparing)
   return {
     ok: true,
     corrupted: false,
     storePath: null,
     workspaceId: text(hint.workspaceId),
-    runs: runs.map(row => remote.has(row.runId) ? { ...row, remoteLog: true } : row),
+    runs: runs.map(row => {
+      const record = remote.has(row.runId) ? { ...row, remoteLog: true } : row
+      // 持有者随对应行一起更新，重放帧释放名额时不再回退到过期的整表快照。
+      return preparing?.runId === row.runId ? { ...record, preparing } : record
+    }),
     droppedCount: dropped + (rows.length - runs.length),
-    preparing: preparingOf(body.preparing),
+    preparing,
   }
 }
 
@@ -181,22 +186,30 @@ export function applyRunFrame(runs, frame) {
     // 记录只留订阅该给的字段:kind 是传输层的事,不进记录
     const record = { ...frame, runId, runSeq }
     delete record.kind
+    if ('preparing' in record) {
+      const holder = preparingOf(record.preparing)
+      record.preparing = holder?.runId === runId ? holder : null
+    }
     const index = runs.findIndex((row) => row.runId === runId)
+    // 先拒绝旧代，避免迟到的占位帧把新持有者挤掉。
+    if (Number.isInteger(runs[index]?.runSeq) && runs[index].runSeq > runSeq) return runs
+    // 名额互斥；即使上一项释放的帧在断线窗口丢失，也不能并列两个持有者。
+    const next = record.preparing
+      ? runs.map(row => row.preparing && row.runId !== runId ? { ...row, preparing: null } : row)
+      : [...runs]
     // 状态帧不携带持有机与日志路径，只有同一代能沿用上次 /runs 的结论。
     if (index === -1) {
       // 新实例的日志代次可从头计数；只替换同一工作区的同一配置，不继承旧实例字段。
       const remaining = record.workspace && record.configId
-        ? runs.filter(row => row.workspace !== record.workspace || row.configId !== record.configId)
-        : runs
+        ? next.filter(row => row.workspace !== record.workspace || row.configId !== record.configId)
+        : next
       return [...remaining, { ...record, logOriginUnknown: true }]
     }
-    const next = [...runs]
-    // 旧代次的晚到帧不能把新代次盖回去
-    if (Number.isInteger(runs[index].runSeq) && runs[index].runSeq > runSeq) return runs
     const prior = runs[index]
     // 失败详情只属于当次失败；换代或状态变化先清旧值，再由本次状态帧里的失败详情覆盖。
     const changed = prior.runSeq !== runSeq || (record.state !== undefined && prior.state !== record.state)
     const details = changed ? { failureStage: null, failureDetail: null, exitCode: null } : null
+    if (changed && prior.preparing && !record.preparing) record.preparing = null
     next[index] = prior.runSeq === runSeq
       ? { ...prior, ...details, ...record }
       : { ...prior, ...details, ...record, remoteLog: false, logPath: null, logOriginUnknown: true }

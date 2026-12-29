@@ -513,6 +513,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
   const frames = createFrameSource({
     records: () => logRecords,
     archiveOf: previousRuns.of,
+    preparingOf,
     capacityOf,
     windows: logWindows,
     logger,
@@ -851,12 +852,22 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     dropScriptFile: processes.dropScriptFile,
   })
 
-  // 准备阶段占位原因:runId → { phase, startedAt(单调), occupier }
+  // 占位显示名取出队复核过的配置。快照和推送都同步读，避免读账本期间名额换人。
   const preparing = new Map()
   const prepareChildren = new Map()
 
+  function preparingOf(record) {
+    if (!record || queue.activeRunId() !== record.runId || !isPreparing(record.state)) return null
+    const info = preparing.get(record.runId)
+    if (!info) return null
+    return {
+      runId: record.runId, configId: record.configId, workspace: record.workspace,
+      label: info.label ?? record.configLabel ?? record.configId,
+      phase: info.phase, elapsedMs: Math.max(0, monotonicNow() - info.startedAt),
+    }
+  }
+
   // 状态帧的唯一出口:凡是记录状态变化的地方都调它,别处不要再自己发。
-  // refreshPositions 与回灌不调:前者只改排队位置、后者按「回灌流程内部不发帧」处理
   function changed(runId) {
     const record = store.byRunId(runId)
     if (record?.cleared && isConfirmedTerminal(record.state) && record.logEndByte == null) {
@@ -1050,7 +1061,6 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       }
       const position = queue.enqueue(successor)
       store.update(successor, { queuePosition: position })
-      refreshPositions()
       changed(successor)
       await store.persist()
       void pump()
@@ -1069,20 +1079,15 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     void pump()
   }
 
-  // 历史提示:单值字段,随记录落盘(详情区第 4 项从记录里读,刷新页面也看得到)。
-  // 「合并显示」的规则在这里实现;「整体覆盖」由调用方先 setHistory 清空再写入
-  const historyOf = (runId) => store.byRunId(runId)?.history ?? null
-  function setHistory(runId, text) {
-    if (text === null || text === undefined || text === '') return
-    const parts = [historyOf(runId), text].filter((part) => typeof part === 'string' && part !== '')
-    store.update(runId, { history: parts.join(';') })
+  // 重试同一失败不累加提示；保留其他历史的顺序。
+  function noteHistory(runId, text) {
+    const record = store.byRunId(runId)
+    if (!record || !text || record.history === text || record.history?.endsWith(`;${text}`)) return
+    store.update(runId, { history: record.history ? `${record.history};${text}` : text })
   }
   function noteInterrupted(runId, interruptedFrom) {
     if (interruptedFrom === null || interruptedFrom === undefined) return
-    setHistory(runId, `中断前状态:${interruptedFrom}`)
-  }
-  function noteHistory(runId, text) {
-    setHistory(runId, text)
+    noteHistory(runId, `中断前状态:${interruptedFrom}`)
   }
 
   // 详情区第 3 项:失败类终态才写失败阶段;阶段已经由失败来源写过时不覆盖。
@@ -1161,11 +1166,8 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     const record = store.byRunId(runId)
     if (!canStart()) return
     const isRestart = record.restartTransaction === 'preparing'
-    // 轮到它时占用名额:排队标记清掉,状态仍是 restarting(全程不转 building/starting)
-    if (isRestart) {
-      store.update(runId, { queued: false, queuePosition: null })
-      changed(runId)
-    }
+    // 复核配置可能耗时，取到名额时就同步出队标记和剩余排位。
+    refreshPositions(runId)
     // 清空点之前先核对配置与目标:不通过就停,文件一个字节不动。
     // 核对读的是磁盘上此刻的账本与全局设置,不读会话开始时的快照
     const loaded = await loadWorkspaceConfig(record.workspace)
@@ -1337,11 +1339,12 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       return processes.appendOutput(runId, chunk)
     }
     const heading = text => appendPreparation(Buffer.from(`${lastByte === null || lastByte === 10 ? '' : '\n'}${text}\n`))
+    const setPreparing = phase => preparing.set(runId, { phase, startedAt: monotonicNow(), occupier: runId, label: config.label })
     if (hasPrepare) {
+      setPreparing(check.steps[0].kind === 'build' ? 'build' : 'beforeRun')
       if (isRestart === false) {
         // 普通启动:queued→building 是拉起之前的一次落盘,失败就是事务失败
         store.update(runId, { state: 'building', queued: false, queuePosition: null })
-        preparing.set(runId, { phase: 'build', startedAt: monotonicNow(), occupier: runId })
         if ((await gateWrite()) === false) {
           preparing.delete(runId)
           failTransaction(runId, { reason: WRITE_FAILED })
@@ -1349,12 +1352,8 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
           await store.persist()
           return 'done'
         }
-        changed(runId)
-      } else {
-        // 重启的准备段:全程 restarting,不转 building/starting
-        preparing.set(runId, { phase: 'build', startedAt: monotonicNow(), occupier: runId })
-        changed(runId)
       }
+      changed(runId)
       // 准备阶段的输出先开一个 writer,主进程拉起时接管同一个
       await processes.openPrepareWriter({ runId, logFile })
       const prepared = await runPrepare({
@@ -1411,8 +1410,10 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
         },
         onStep: async (phase, step, index) => {
           if (!canStart()) throw new Error('准备已中断')
-          preparing.set(runId, { phase, startedAt: monotonicNow(), occupier: runId })
-          if (isRestart === false) changed(runId)
+          if (index > 0) {
+            setPreparing(phase)
+            changed(runId)
+          }
           await heading(step.initializing ? '环境初始化' : `执行前置步骤 ${index + 1}/${check.steps.length}：${stepKinds[step.kind]} ${logLabel(step.label)}`)
           const target = environmentHeading(step.target)
           if (target && canStart()) await heading(target)
@@ -1457,10 +1458,10 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     // 容器仍需准备镜像，期间重启和普通启动都必须能取消当前步骤。
     const preparingImage = isContainerTargetType(check.target.type)
     if (!preparingImage) queue.release()
+    if (!isRestart || preparingImage) setPreparing('starting')
     // 重启准备段沿用 restarting；命令查找完成后才进入可能已执行的区间。
     if (isRestart === false) {
       store.update(runId, { state: 'starting', queued: false, queuePosition: null })
-      preparing.set(runId, { phase: 'starting', startedAt: monotonicNow(), occupier: runId })
       if ((await gateWrite()) === false) {
         preparing.delete(runId)
         await processes.closePrepareWriter(runId)
@@ -1469,8 +1470,8 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
         await store.persist()
         return 'done'
       }
-      changed(runId)
     }
+    if (!isRestart || hasPrepare || preparingImage) changed(runId)
     if (!canStart()) {
       preparing.delete(runId)
       await processes.closePrepareWriter(runId)
@@ -1504,7 +1505,10 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
         await heading(environment)
       }
       const invocation = await makeInvocation(compose(expanded.command, expanded.args), expanded.cwd, 'main')
-      if (preparingImage) queue.release()
+      if (preparingImage) {
+        queue.release()
+        changed(runId)
+      }
       started = await processes.start({
         runId, logFile, canStart, invocation, targetType: check.target.type, target: check.target,
         onLookup: lookup => prepareChildren.set(runId, lookup),
@@ -1669,12 +1673,6 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     const loaded = await loadWorkspace(workspace)
     if (loaded.ok === false) return { ok: false, reason: loaded.reason ?? 'config/corrupted', corrupted: loaded.corrupted }
     return { ...loaded, configs: loaded.configs ?? [] }
-  }
-
-  async function configOf(workspace, configId) {
-    const loaded = await loadWorkspaceConfig(workspace)
-    if (loaded.ok === false) return null
-    return loaded.configs.find((config) => config.configId === configId) ?? null
   }
 
   // 准入:配置存在、可信、可运行。命中即返回对应的业务错误码
@@ -2008,8 +2006,8 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       if (carrier === 'dirty') return { result: 'exited-carrier-dirty', code }
       if (carrier !== 'clean') return { result: 'probe-failed', reason: CONNECTION_UNCONFIRMED }
       return { result: 'exited-carrier-clean', code }
-    } catch (error) {
-      return { result: 'probe-failed', reason: String(error?.message ?? error) }
+    } catch {
+      return { result: 'probe-failed', reason: CONNECTION_UNCONFIRMED }
     }
   }
 
@@ -2024,7 +2022,10 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       const detail = reason ?? CONNECTION_UNCONFIRMED
       const message = `探测失败:${detail}`
       const entries = record.history?.split(';') ?? []
-      if (!entries.includes(detail) && !entries.includes(message)) noteHistory(runId, message)
+      if (!entries.includes(detail) && !entries.includes(message)) {
+        noteHistory(runId, message)
+        if (recovered) changed(runId)
+      }
       return
     }
     if (result === 'exited-carrier-dirty') {
@@ -2122,17 +2123,18 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     ...(config.readiness && { readiness: config.readiness }),
   })
 
-  // 重排 queuePosition:队列变化后每条排队记录的位置。queued 为假的位置固定为 null
-  function refreshPositions() {
-    let dirty = false
-    for (const record of store.all()) {
-      const pos = record.queued === true ? queue.positionOf(record.runId) : null
-      if (record.queuePosition !== pos) {
-        store.update(record.runId, { queuePosition: pos })
-        dirty = true
-      }
+  // 只更新出队者和被前移的等待者。全部就位再通知，订阅者读到的是同一份队列。
+  function refreshPositions(activeRunId) {
+    const moved = []
+    for (const { runId, queuePosition } of queue.positions({ activeRunId })) {
+      const record = store.byRunId(runId)
+      const queued = queuePosition !== null
+      if (!record || (record.queuePosition === queuePosition && record.queued === queued)) continue
+      store.update(runId, { queued, queuePosition })
+      moved.push(runId)
     }
-    if (dirty) events.emit('positions-changed')
+    for (const runId of moved) changed(runId)
+    if (moved.length) events.emit('positions-changed')
   }
 
   // 配置适配器:工作区由调用方显式给(面板请求头解出或 Agent 会话解出)
@@ -2989,7 +2991,6 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       admittedDestinations.set(record.runId, { ...ready, recheck: !queue.isIdle() || !queue.isEmpty() })
       const position = queue.enqueue(record.runId)
       const queued = store.update(record.runId, { queued: true, queuePosition: position })
-      refreshPositions()
       // §12 L801:返回的 state/queued/queuePosition/runSeq/cleared 是「受理那一刻」的现值。
       // 推进队列会把记录推进到 building/starting/终态,那些变化不影响这次受理的返回值
       const accepted = {
@@ -3093,8 +3094,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
         if (record.state === 'stop-unconfirmed-live') {
           // 立即返回 live,同时触发一次「强制停止(重试)」,不阻塞。
           // 结果回来时记录已经不在未确认态了就静默丢弃
-          const liveGeneration = generationOf(runId)
-          void retryLive(runId, liveGeneration)
+          void retryLive(runId)
           return { ok: true, outcome: STOP_OUTCOME.STOP_UNCONFIRMED_LIVE, reason: null, state: record.state }
         }
         if (record.state === 'stop-unconfirmed-cleanup') {
@@ -3304,33 +3304,8 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       return { phase: info.phase, elapsedMs: monotonicNow() - info.startedAt, occupier: info.occupier }
     },
 
-    // 名额此刻被哪个配置的哪一步占着(详情区第 7 项):可能属于另一个工作区,
-    // 显示名按那条工作区的配置单独读一次,读不到退回 configId(r24 L467)
-    async preparingSnapshot() {
-      const runId = queue.activeRunId()
-      if (runId === null) return { ok: true, preparing: null }
-      const info = preparing.get(runId) ?? null
-      if (info === null) return { ok: true, preparing: null }
-      const record = store.byRunId(runId)
-      if (record === null) return { ok: true, preparing: null }
-      let label = null
-      try {
-        const config = await configOf(record.workspace, record.configId)
-        label = config?.label ?? null
-      } catch {
-        label = null
-      }
-      return {
-        ok: true,
-        preparing: {
-          runId,
-          configId: record.configId,
-          workspace: record.workspace,
-          label: label ?? record.configLabel ?? record.configId,
-          phase: info.phase,
-          elapsedMs: Math.max(0, monotonicNow() - info.startedAt),
-        },
-      }
+    preparingSnapshot() {
+      return { ok: true, preparing: preparingOf(store.byRunId(queue.activeRunId())) }
     },
 
     // 保存一条配置:写账本 + 更新 tasks.json 的任务块。校验顺序按第 12 节那条链路
@@ -4133,7 +4108,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
   async function unconfirmedLiveNow(runId, wasRestart, message = '停止信号发送失败,无法确认退出') {
     discardAdmission(runId)
     store.update(runId, { state: 'stop-unconfirmed-live', queued: false, queuePosition: null, restartTransaction: null, stopDeadline: null, failureMark: null, failureStage: null, failureDetail: null, exitCode: null })
-    if (!store.byRunId(runId)?.history?.endsWith(message)) noteHistory(runId, message)
+    noteHistory(runId, message)
     await commit(runId)
     return { outcome: STOP_OUTCOME.STOP_UNCONFIRMED_LIVE, reason: wasRestart ? RESTART_CANCELLED : null }
   }
@@ -4152,40 +4127,53 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     return { ...verdict, state }
   }
 
+  // 手动操作废弃旧探测；刷新只更新退出证据，不撤销操作或吞掉失败提示。
+  function beginRetry({ runId, state }, binding) {
+    const generation = generationOf(runId)
+    const retry = Symbol()
+    if (binding) {
+      delete binding.probe
+      binding.retry = retry
+    }
+    return () => generationOf(runId) === generation && instances.get(runId) === binding &&
+      (!binding || binding.retry === retry) && store.byRunId(runId)?.state === state
+  }
+
   // 「强制停止(重试)」:live 记录的同一个动作。目标可达就再发一次强制停止并重新探测。
-  // 结果回来时记录已经不在发起时的状态了:静默丢弃
-  async function retryLive(runId, generation) {
+  async function retryLive(runId) {
     const record = store.byRunId(runId)
     if (record === null || record.state !== 'stop-unconfirmed-live') return
     const binding = instances.get(runId)
-    // 无句柄时 forceStop 也会让出执行权，重试入口就要废弃已在途的旧探测。
-    if (binding) delete binding.probe
+    const current = beginRetry(record, binding)
     const step = prepareChildren.get(runId)
     if (step?.child) {
       try { step.child.terminate() } catch { /* 仍按退出证据判断 */ }
-      const probe = beginProbe(record)
-      const result = await probeOne(record, PROBE_BATCH_BOUND_MS)
-      if (probe.current()) {
-        applyProbe(runId, result)
-        await store.persist()
+    } else {
+      let forced = await processes.forceStop(runId, { userStop: true })
+      if (!current()) return
+      // 客户端退出后没有本地句柄，仍需凭启动时的身份向原实例重发停止。
+      if (forced.reason === 'not-running' && binding) {
+        try { await stopForBinding(binding)?.(true, true) }
+        catch { forced = { ok: false, reason: 'signal-failed' } }
+        if (!current()) return
       }
-      return
-    }
-    let forced = await processes.forceStop(runId, { userStop: true })
-    if (generationOf(runId) !== generation || instances.get(runId) !== binding) return
-    // 客户端退出后没有本地句柄，仍需凭启动时的身份向原实例重发停止。
-    if (forced.reason === 'not-running' && binding && instances.get(runId) === binding) {
-      try { await stopForBinding(binding)?.(true, true) }
-      catch { forced = { ok: false, reason: 'signal-failed' } }
-      if (generationOf(runId) !== generation || instances.get(runId) !== binding) return
-    }
-    if (forced.ok === false && forced.reason === 'signal-failed') {
-      noteHistory(runId, '目标不可达,未能确认')
-      await store.persist()
-      return
+      if (forced.ok === false && forced.reason === 'signal-failed') {
+        noteHistory(runId, '目标不可达,未能确认')
+        await commit(runId)
+        return
+      }
     }
     const probe = beginProbe(record)
     const result = await probeOne(record, PROBE_BATCH_BOUND_MS)
+    if (!current()) return
+    if (result.result === 'running' || result.result === 'probe-failed') {
+      const reason = result.reason ?? CONNECTION_UNCONFIRMED
+      // 摘要合并同因的原文和探测提示。已有原文时沿用它，确保最新原因留在摘要末尾。
+      const raw = store.byRunId(runId).history?.split(';').includes(reason)
+      noteHistory(runId, result.result === 'running' ? '已重试强停，仍在运行' : raw ? reason : `探测失败:${reason}`)
+      await commit(runId)
+      return
+    }
     if (!probe.current()) return
     applyProbe(runId, result)
     await store.persist()
@@ -4198,25 +4186,27 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     const binding = instances.get(runId)
     if (!binding) {
       noteHistory(runId, '目标已不可用,未能清理')
-      await store.persist()
+      await commit(runId)
       return
     }
-    const probe = beginProbe(record)
-    const current = () => probe.current() && store.byRunId(runId)?.state === 'stop-unconfirmed-cleanup'
+    const current = beginRetry(record, binding)
+    let probe = beginProbe(record)
     let carrier = await processes.carrierState(binding)
     if (!current()) return
     if (carrier === 'dirty' && isContainerTargetType(binding.target.type) && binding.containerId) {
       // 普通删除只发给本次已核实的完整 ID。命令回执不能替代原实例消失的证据。
       await signalCarrier(binding, false).catch(() => false)
       if (!current()) return
+      probe = beginProbe(record)
       carrier = await processes.carrierState(binding)
       if (!current()) return
     }
     if (carrier !== 'clean') {
       noteHistory(runId, carrier === 'dirty' ? '承载仍未清理,未能确认' : CONNECTION_UNCONFIRMED)
-      await store.persist()
+      await commit(runId)
       return
     }
+    if (!probe.current()) return
     applyProbe(runId, { result: 'exited-carrier-clean', code: binding.exitCode })
     await store.persist()
   }

@@ -136,20 +136,34 @@ export const HOOKS_HELP = '启动前按顺序执行，任一步骤失败则不�
 export const ENV_EDITOR_LABEL = '环境变量'
 export const ENV_EDITOR_HELP = '只覆盖本配置的变量，其他变量继承自运行环境。'
 
-// 环境变量:独立键值编辑器。草稿里存对象,编辑器里按行首尾空白裁剪
+// 草稿保留原始行和空行，仅在生成负载时裁剪变量名。
 export const envToLines = (env) =>
   (env === null || env === undefined
     ? []
     : Object.keys(env).sort().map((key) => ({ key, value: String(env[key]) })))
 
-export const linesToEnv = (lines) => {
-  const out = {}
-  for (const line of lines ?? []) {
-    const key = typeof line?.key === 'string' ? line.key.trim() : ''
-    if (key === '') continue
-    out[key] = typeof line?.value === 'string' ? line.value : ''
+export function environmentOf(lines = []) {
+  const first = new Map()
+  const errors = new Map()
+  const entries = []
+  let bulkHint
+  for (const [index, row] of lines.entries()) {
+    const key = row.key.trim()
+    const value = row.value ?? ''
+    if (/[\r\n]/.test(value)) bulkHint ??= '值中包含换行，请逐项编辑'
+    if (/[=\r\n]/.test(row.key)) {
+      bulkHint = '变量名不能包含等号或换行，请先修改。'
+      errors.set(index, `第 ${index + 1} 行：${bulkHint}`)
+    } else if (key === '') {
+      if (value !== '') errors.set(index, `第 ${index + 1} 行：请填写变量名或清空值。`)
+    } else if (first.has(key)) {
+      errors.set(index, `第 ${index + 1} 行：变量名与第 ${first.get(key)} 行重复，请修改或删除。`)
+    } else {
+      first.set(key, index + 1)
+      entries.push([key, value])
+    }
   }
-  return out
+  return { env: errors.size ? null : Object.fromEntries(entries), errors, bulkHint }
 }
 
 // 草稿 → 提交给服务端的 configuration(第 12 节的对象形态)
@@ -198,6 +212,8 @@ const sdkFieldsOf = (draft) => {
 }
 
 export function payloadOfDraft(draft) {
+  const { env } = environmentOf(draft.envLines)
+  if (env === null) return null
   const sdkFields = sdkFieldsOf(draft)
   const payload = {
     configId: draft.configId ?? undefined,
@@ -206,7 +222,7 @@ export function payloadOfDraft(draft) {
     args: Array.isArray(draft.args) ? [...draft.args] : [],
     options: {
       cwd: draft.cwd === '' || draft.cwd === undefined || draft.cwd === null ? null : draft.cwd,
-      env: linesToEnv(draft.envLines ?? []),
+      env,
     },
     group: draft.group === '' || draft.group === undefined ? null : draft.group,
     hidden: draft.hidden === true,
@@ -265,14 +281,10 @@ export function applyEdit(draft, patch) {
     next.sdkValues = sdkValuesOf(patch.sdkValues)
   }
   if (patch.envText !== undefined) {
-    next.envLines = patch.envText
-      .split('\n')
-      .map((line) => line.trim())
-      .filter((line) => line !== '')
-      .map((line) => {
-        const at = line.indexOf('=')
-        return at < 0 ? { key: line, value: '' } : { key: line.slice(0, at).trim(), value: line.slice(at + 1) }
-      })
+    next.envLines = patch.envText === '' ? [] : patch.envText.split(/\r?\n/).map(line => {
+      const at = line.indexOf('=')
+      return at < 0 ? { key: line } : { key: line.slice(0, at), value: line.slice(at + 1) }
+    })
     delete next.envText
   }
   if (patch.argsText !== undefined) {
@@ -448,6 +460,7 @@ export const ERROR_TEXT = Object.freeze({
   'not-boolean': '只能是布尔值',
   'not-string-array': '必须是字符串数组',
   'not-string-map': '每个键与值都必须是字符串',
+  'invalid-env-lines': '请检查环境变量名，不能留空或重复。',
   invalid: '内容不合法',
   'shape': 'configId 只能是小写字母、数字与连字符',
   'duplicate-config-id': '这个 configId 已被占用，请换一个',

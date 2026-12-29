@@ -383,10 +383,16 @@ test('草稿往返:负载与草稿之间不丢字段,空命令保持为空', () 
   assert.equal(payload.group, '组一')
 })
 
-test('环境变量键值编辑器:一行一个键值,空键丢弃,值里的等号保留', () => {
-  const draft = applyEdit(draftOf({ options: { env: {} } }), { envText: 'A=1\n\nB=x=y\n =空键\n' })
+test('环境变量：空白行不提交，有名空值、值中等号和首尾空白保留', () => {
+  const draft = applyEdit(draftOf({}), { envText: ' A =1\n\nB= x=y \nEMPTY=\n' })
   assert.deepEqual(linesToArgs([]), [])
-  assert.deepEqual(payloadOfDraft(draft).options.env, { A: '1', B: 'x=y' })
+  assert.deepEqual(payloadOfDraft(draft).options.env, { A: '1', B: ' x=y ', EMPTY: '' })
+})
+
+test('环境变量：有值无名或去空白后重名不生成有损负载', () => {
+  for (const envText of ['  =值', 'A=1\n A =2', 'A=\nA=']) {
+    assert.equal(payloadOfDraft(applyEdit(draftOf({}), { envText })), null)
+  }
 })
 
 test('左栏:分组与平铺区按 order 排,隐藏的行标弱化样式', () => {

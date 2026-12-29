@@ -160,10 +160,10 @@ test('帧:状态帧字段集封闭且带失败详情,三键只在恢复帧上', 
     for (const frame of states) {
       const fields = Object.keys(frame).filter((key) => key !== 'kind')
       assert.deepEqual(fields.sort(), [...STATE_FRAME_FIELDS].sort(), '状态帧载荷就是 STATE_FRAME_FIELDS,不多不少')
-      for (const field of ['failureStage', 'failureDetail', 'exitCode']) {
+      for (const field of ['failureStage', 'failureDetail', 'exitCode', 'preparing', 'history']) {
         assert.equal(Object.hasOwn(frame, field), true, `状态帧要带 ${field}`)
       }
-      for (const key of ['logPath', 'revision', 'interruptedFrom', 'createdAt', 'configLabel', 'group', 'order', 'history']) {
+      for (const key of ['logPath', 'revision', 'interruptedFrom', 'createdAt', 'configLabel', 'group', 'order']) {
         assert.equal(Object.hasOwn(frame, key), false, `状态帧不带 ${key}`)
       }
       for (const key of RECOVERY_KEYS) {

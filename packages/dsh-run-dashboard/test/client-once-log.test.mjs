@@ -173,6 +173,7 @@ test('清理日志须明确确认，失败可重试，成功后不残留行、�
   assert.equal(q('[data-group-name="by-ai-once"]'), null)
   assert.equal(q('[data-role="row-menu"]'), null)
   assert.ok(q('.rd-log-guide'))
+  assert.ok(q('.rd-float-panel').contains(plugin.document.activeElement), '临时任务行和菜单消失后，焦点仍在看板内')
   assert.doesNotMatch(plugin.document.body.textContent, /原始日志文件删除失败/)
   assert.ok(row('saved'))
 })
@@ -263,8 +264,9 @@ for (const target of [WS_A, WS_B]) {
     assert.equal(row(), null)
     assert.equal(q('[data-group-name="by-ai-once"]'), null)
     assert.ok(row('saved'))
-    assert.deepEqual(plugin.calls.filter(onceScan).map(call => call.headers['x-dsh-workspace-id']), [target.workspaceId])
-    assert.equal(reads().length, 1, '不额外拉取常驻快照')
+    const initial = target === WS_A
+    assert.deepEqual(plugin.calls.filter(onceScan).map(call => call.headers['x-dsh-workspace-id']), initial ? [] : [target.workspaceId])
+    assert.equal(reads().length, initial ? 2 : 1, '首次重连由完整快照一并对账，切区重连不重复拉取常驻快照')
   })
 }
 

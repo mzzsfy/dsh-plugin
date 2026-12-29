@@ -316,7 +316,8 @@ for (const late of [false, true]) {
     assert.equal(q('[data-menu-item="copyConfigId"]'), null)
     assert.ok(q('[data-menu-item="stop"]:enabled'))
     await p.click(q('[data-menu-item="restart"]:enabled'))
-    assert.match(q('.rd-panel').textContent, /config\/not-found/)
+    assert.match(q('.rd-panel').textContent, /配置已不存在，现有实例不受影响。请重新加载或新建配置/)
+    assert.doesNotMatch(q('.rd-panel').textContent, /config\/not-found/)
     assert.equal(row('run-c').dataset.state, 'running')
   })
 }

@@ -61,10 +61,10 @@ export const DEFAULT_OPTIONS = Object.freeze({ caseSensitive: false, wholeWord: 
 export const SEARCH_TRUNCATED_AT = 1000
 export const SEARCH_PAGE_SIZE = 100
 
-// 浅搜索的两种文案:命中为零,与「第 i / N 处」。限定语「已加载区间内」是产品要求,不简写
+// 步进后才有当前序号；所有结果都限定在已加载区间内。
 export const hitCounterText = ({ total, index }) => {
   if (total === 0) return '已加载区间内无匹配'
-  if (index === 0) return `第 0 / ${total} 处`
+  if (index === 0) return `已加载区间内匹配 ${total} 处`
   return `第 ${index} / ${total} 处（已加载区间内）`
 }
 
@@ -189,7 +189,7 @@ export function createSearchState(initial = {}) {
   // 最近一次重算用的输入:改动之后要按同一份内容重算
   let view = { lines: [], clearedView: false }
   let suspended = false
-  // 第 7 项的锚点(内容坐标):重算时按它把当前命中找回来。null 表示「第 0 / N 处」
+  // 第 7 项的锚点(内容坐标):重算时按它把当前命中找回来。null 表示尚未定位。
   let anchor = null
 
   const settle = () => {

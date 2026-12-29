@@ -1206,20 +1206,28 @@ test('扫描面板:loading、error、空结果与 busy 禁用', async () => {
     })
     assert.equal(view.container.querySelector('[data-role="scan-progress"]'), null, 'loading 结束后移除进度行')
     const empty = view.container.querySelector('[data-role="scan-empty"]')
-    assert.match(empty.textContent, /没有识别到可运行的脚本或启动入口。可以关闭后手动新建配置。/)
+    const panel = view.container.querySelector('[data-role="editor-scan"]')
+    assert.equal(panel.textContent.match(/没有识别到可运行的脚本或启动入口/g)?.length, 1)
+    assert.doesNotMatch(panel.textContent, /关闭后|添加后/)
+    for (const role of ['scan-filter', 'scan-toggle-all', 'scan-group-options', 'scan-import', 'scan-foot-hint']) {
+      assert.equal(panel.querySelector(`[data-role="${role}"]`), null)
+    }
+    await view.React.act(async () => panel.querySelector('[data-role="scan-rescan"]').click())
+    assert.deepEqual(view.calls.at(-1), ['scan-rescan'])
     const manual = empty.querySelector('[data-role="scan-manual"]')
-    assert.ok(manual !== null, '无结果时给出手动新建入口')
+    assert.ok(manual.classList.contains('rd-button-primary'), '手动新建是唯一主操作')
+    assert.equal(panel.querySelectorAll('.rd-button-primary').length, 1)
     await view.React.act(async () => manual.click())
     assert.deepEqual(view.calls.slice(-2), [['scan-close'], ['create']], '先关面板再进入新建草稿')
 
     await view.render(buildState(), {
-      scan: idleScan({ result: { suggestions: [] }, selected: new Set(), filter: 'python' }),
+      scan: idleScan({ result: { suggestions: [], diagnostics: { unreadableDirs: 1 } }, selected: new Set(), filter: 'python' }),
     })
     const filteredEmpty = view.container.querySelector('[data-role="scan-empty"]')
     assert.match(
       filteredEmpty.textContent,
-      /没有识别到可运行的脚本或启动入口。可以关闭后手动新建配置。/,
-      '原本零结果再输入搜索词仍按无结果文案显示',
+      /没有识别到可运行的脚本或启动入口.*无法读取/,
+      '重扫后无候选时保留诊断，不受旧搜索词影响',
     )
     assert.doesNotMatch(filteredEmpty.textContent, /没有符合条件的运行方式/)
     assert.ok(filteredEmpty.querySelector('[data-role="scan-manual"]') !== null, '零结果筛选后仍保留手动新建')

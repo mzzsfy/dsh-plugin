@@ -75,6 +75,7 @@ const recordConfigOf = (record) => (typeof record?.configId === 'string' ? recor
 export function rejectOf({ configId, label, result }) {
   const code = typeof result?.code === 'string' ? result.code : 'internal'
   const reason = typeof result?.reason === 'string' && result.reason !== '' ? result.reason : null
+  if (code === 'config/not-found') return { configId, label, code, reason, text: '配置已不存在，现有实例不受影响。请重新加载或新建配置。' }
   if (reason === 'invalid-remote-directory') return { configId, label, code, reason, text: '请填写远端绝对目录或项目内相对目录，不能使用本机盘符' }
   if (reason === 'project-unavailable') return { configId, label, code, reason, text: result.detail || '项目交付失败，请检查本地文件清单和远程环境。' }
   if (code === 'target/unavailable' && reason === 'placeholder' && typeof result.detail === 'string') {

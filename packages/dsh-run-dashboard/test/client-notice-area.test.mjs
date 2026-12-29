@@ -97,6 +97,8 @@ test('同类提示超过 5 条:只显示前 5 条,其余收进「还有 N 条」
   assert.equal(kindNodes(plugin.document, 'reconcile').filter((node) => node.getAttribute('data-role') !== 'notice-more').length, 5, '只显示 5 条')
   const more = plugin.document.querySelector('[data-role="notice-more"][data-notice-kind="reconcile"]')
   assert.ok(more !== null, '收纳条出现')
+  assert.equal(more.tagName, 'BUTTON')
+  assert.equal(more.getAttribute('aria-expanded'), 'false')
   assert.equal(more.textContent, '还有 1 条')
   await plugin.click(more)
   assert.equal(kindNodes(plugin.document, 'reconcile').filter((node) => node.getAttribute('data-role') !== 'notice-more').length, 6, '展开后全部显示')

@@ -19,6 +19,7 @@ import {
   cancelEditor,
   confirmOverwriteText,
   draftOf,
+  environmentOf,
   fieldErrorOf,
   groupSections,
   linesToArgs,
@@ -202,10 +203,11 @@ const CSS = `
 .rd-editor__more-menu [data-action=delete] { color: var(--rd-err); margin-top: 4px; border-top: 1px solid var(--rd-line); }
 .rd-editor__shade { position: absolute; inset: 0; z-index: 4; display: grid; place-items: center; background: color-mix(in srgb, var(--rd-text) 20%, transparent); padding: 16px; }
 .rd-editor__delete { display: grid; gap: 12px; width: min(360px, 100%); max-height: 100%; overflow: auto; min-width: 0; padding: 20px; background: var(--rd-bg-panel); border: 1px solid var(--rd-line); border-radius: var(--dsw-radius-md); box-shadow: var(--rd-shadow-overlay); overflow-wrap: anywhere; }
-.rd-editor__delete strong { font-size: 15px; }
+.rd-editor__delete strong { font-size: 16px; }
 .rd-editor__delete.rd-editor__leave { width: min(420px, 100%); }
 .rd-editor__leave .rd-editor__discard { color: var(--rd-err); border-color: transparent; }
 .rd-editor__leave .rd-editor__discard:hover:enabled { background: var(--dsw-alias-interactive-bg-hover-danger); }
+.rd-editor__delete .rd-editor-close-confirm:enabled, .rd-editor__delete .rd-editor-close-confirm:hover:enabled { background: var(--rd-err); color: var(--dsw-alias-bg-base); border-color: transparent; }
 .rd-editor__delete #rd-delete-note { color: var(--rd-text-2); }
 .rd-editor__delete .rd-button { min-height: 32px; padding-inline: 14px; }
 .rd-editor__delete [data-role=editor-delete-confirm] { color: var(--rd-err); border-color: currentColor; }
@@ -227,13 +229,14 @@ const CSS = `
 }
 .rd-editor__textarea { resize: vertical; font-family: var(--ds-font-family-code); }
 .rd-editor__input:focus-visible, .rd-editor__textarea:focus-visible, .rd-editor__select:focus-visible {
-  outline: 2px solid var(--rd-bg-selected);
+  outline: 2px solid var(--dsw-alias-state-business-primary);
   border-color: var(--rd-accent);
 }
-.rd-editor__field--invalid .rd-editor__input,
+.rd-editor__field--invalid:not(.rd-editor__env) .rd-editor__input,
+.rd-editor__env [aria-invalid=true],
 .rd-editor__field--invalid .rd-editor__textarea,
 .rd-editor__field--invalid .rd-editor__select { border-color: var(--rd-err); }
-.rd-editor__field-error { color: var(--rd-err); font-size: 11px; }
+.rd-editor__field-error { color: var(--rd-text); font-size: 12px; line-height: 18px; border-inline-start: 2px solid var(--rd-err); padding-inline-start: 8px; }
 .rd-editor__env-head, .rd-editor__env-add { display: flex; align-items: center; gap: 4px; }
 .rd-editor__env-head { justify-content: space-between; }
 .rd-editor__env-mode, .rd-editor__env-add { padding: 0 4px; background: transparent; color: var(--rd-accent); border: 0; font: inherit; min-height: 26px; border-radius: var(--dsw-radius-sm); cursor: pointer; }
@@ -243,6 +246,10 @@ const CSS = `
 .rd-editor__env-row .rd-icon-button { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; background: transparent; color: inherit; border: 0; border-radius: var(--dsw-radius-sm); cursor: pointer; }
 .rd-editor__env-row .rd-icon-button:enabled:hover { color: var(--rd-err); }
 .rd-editor__env-row input { font-family: var(--ds-font-family-code); }
+.rd-editor__env-row .rd-editor__field-error { grid-column: 1 / -1; }
+.rd-editor__env .rd-editor__field-error { white-space: pre-line; }
+.rd-editor__scan-empty > [role=status] { flex-basis: 100%; }
+.rd-editor__scan-empty .rd-button { min-height: 32px; padding-inline: 14px; }
 .rd-editor__banner {
   padding: 8px 12px;
   background: color-mix(in srgb, var(--rd-warn) 12%, transparent);
@@ -279,6 +286,7 @@ const CSS = `
 .rd-editor__field:has(input[type=checkbox]) { flex-direction: row; align-items: center; }
 .rd-editor :is(input:not([type=checkbox]), textarea, select) { width: 100%; min-width: 0; max-width: 100%; min-height: 32px; padding: 4px 8px; font-size: 13px; }
 .rd-editor__foot { position: sticky; bottom: 0; margin-top: auto; background: var(--rd-bg-panel); z-index: 1; }
+.rd-editor__foot[hidden] { visibility: hidden; }
 .rd-editor__foot .rd-button { min-height: 32px; min-width: 76px; padding-inline: 16px; }
 .rd-editor-duplicate { order: -1; margin-inline-end: auto; }
 @media (max-width: 700px) {
@@ -376,6 +384,7 @@ export async function submitSave({ state, request, action, overwrite = false }) 
   if (draft === null) return { ok: false, failure: { kind: 'field', parameter: 'label', reason: 'empty', locked: false } }
   const mode = action === SAVE_ACTION.SAVE_AS ? 'save-as' : action === SAVE_ACTION.CREATE ? 'create' : 'update'
   const configuration = payloadOfDraft(draft)
+  if (configuration === null) return { ok: false, failure: saveFailureOf({ code: 'config/invalid', parameter: 'options.env', reason: 'invalid-env-lines' }) }
   const readiness = validateReadiness(configuration.readiness)
   if (!readiness.ok) return { ok: false, failure: saveFailureOf({ code: 'config/invalid', parameter: readiness.field, reason: readiness.reason }) }
   if (mode === 'save-as') delete configuration.configId
@@ -500,6 +509,7 @@ export function targetSuggestionsOf(state) {
 
 // 字段的建议文案:目标按状态算,其余查表;未知字段返回 null,视图就不挂 placeholder
 export function placeholderOf(field, state = null) {
+  if (field === 'order' && state?.mode === 'edit') return '留空保留当前顺序'
   if (field !== 'targetId') return FIELD_PLACEHOLDER[field] ?? null
   if (state?.settingsCorrupted === true) return TARGET_PLACEHOLDER.SETTINGS_CORRUPTED
   const selected = selectedConfigOf(state)
@@ -630,7 +640,10 @@ function updatedDrafts(state) {
 export function editDraft(state, configId, patch) {
   const draft = state.selectedId === configId ? state.drafts.get(configId) : undefined
   if (draft === undefined) return state
-  return updatedDrafts({ ...state, drafts: new Map(state.drafts).set(configId, applyEdit(draft, patch)) })
+  const edited = applyEdit(draft, patch)
+  const next = updatedDrafts({ ...state, drafts: new Map(state.drafts).set(configId, edited) })
+  if (state.saveError?.reason === 'invalid-env-lines' && !environmentOf(edited.envLines).errors.size) next.saveError = null
+  return next
 }
 
 export function orderDrafts(state, ids) {

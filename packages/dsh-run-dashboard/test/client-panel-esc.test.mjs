@@ -4,7 +4,7 @@
 //   ACC-EDIT-02:编辑器打开期间宿主切会话不改变保存目标
 //   ACC-EDIT-03:以任何方式关闭编辑器后面板重读配置且不重置日志视图
 //   ACC-EDIT-06:取消不写盘
-//   r24 L14:有未保存改动时关闭按钮与 Esc 先弹二次确认,取消按钮不弹
+//   有未保存改动时，关闭、Esc 和底栏取消都先确认
 // 用真实 DOM + 真实 React + 假宿主服务,跑的是构建产物(lib/client.js)。
 // 本文件每个用例都挂一次 296KB 产物 + jsdom + React;一起跑时 V8 堆会顶到 4GB 后被
 // 测试超时触发大量未收尾的 act 任务(表现为 Array buffer allocation failed)。
@@ -91,11 +91,7 @@ const routesOf = ({ configs = [], runs = [], logText = 'LOG', saveAnswer = null 
   return { ok: true }
 }
 
-const escape = (plugin, target = plugin.document.body) => {
-  const event = new plugin.dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
-  target.dispatchEvent(event)
-  return event
-}
+const escape = (plugin, target = plugin.document.body) => plugin.keyDown(target, 'Escape')
 
 test('Esc 层级:面板展开时 Esc 收起,菜单与搜索条开着时 Esc 只关最上层', async (t) => {
   const plugin = await loadPlugin({
@@ -118,7 +114,7 @@ test('Esc 层级:面板展开时 Esc 收起,菜单与搜索条开着时 Esc 只�
   assert.ok(searchInput !== null, '搜索条开着')
 
   // 搜索条开着:Esc 只关搜索条,面板保持展开
-  const barEvent = escape(plugin, searchInput)
+  const barEvent = await escape(plugin, searchInput)
   assert.equal(barEvent.defaultPrevented, true, '搜索条把 Esc 标成已处理(不让面板收到)')
   if (process.env.ESC_DEBUG === '1') console.log('DBG esc1')
   await plugin.refresh()
@@ -129,7 +125,7 @@ test('Esc 层级:面板展开时 Esc 收起,菜单与搜索条开着时 Esc 只�
   await plugin.contextMenu(plugin.document.querySelector('.rd-list .rd-row'))
   assert.ok(plugin.document.querySelector('[data-role="row-menu"]') !== null, '菜单开着')
   if (process.env.ESC_DEBUG === '1') console.log('DBG esc2')
-  escape(plugin)
+  await escape(plugin)
   await plugin.refresh()
   assert.equal(plugin.document.querySelector('[data-role="row-menu"]'), null, '菜单被 Esc 关掉')
   assert.ok(plugin.document.querySelector('.rd-float-panel') !== null, '面板仍展开')
@@ -143,7 +139,7 @@ test('Esc 层级:面板展开时 Esc 收起,菜单与搜索条开着时 Esc 只�
   assert.equal(plugin.calls.some(call => call.method === 'DELETE'), false)
 
   // 没有浮层时 Esc 收起面板
-  escape(plugin)
+  await escape(plugin)
   await plugin.refresh()
   assert.equal(plugin.document.querySelector('.rd-float-panel'), null, '面板被 Esc 收起')
   assert.ok(plugin.document.querySelector('.rd-ball') !== null, '回到悬浮球')
@@ -246,6 +242,7 @@ test('ACC-EDIT-03:以任何方式关闭编辑器后面板重读配置,日志视�
   // 方式一:顶部运行配置打开编辑器,再点「取消」关闭
   const editItem = plugin.document.querySelector('[data-role="open-configs"]')
   assert.ok(editItem !== undefined && editItem.disabled === false, '编辑配置入口可点')
+  editItem.focus()
   await plugin.click(editItem)
   await plugin.refresh()
   assert.ok(plugin.document.querySelector('.rd-editor') !== null, '编辑器打开')
@@ -255,6 +252,7 @@ test('ACC-EDIT-03:以任何方式关闭编辑器后面板重读配置,日志视�
   await plugin.refresh()
   assert.equal(plugin.document.querySelector('.rd-editor'), null, '取消后编辑器关闭')
   await plugin.refresh()
+  assert.ok(plugin.document.activeElement === editItem, '关闭后焦点回到运行配置')
   assert.ok(plugin.calls.filter((call) => call.path === '/scan').length > scansBefore, '关闭后重读配置(/scan)')
   assert.equal(logTextOf(plugin.document), logBefore, '日志视图内容未变')
   assert.equal(plugin.calls.filter((call) => call.path.endsWith('/log')).length, logCallsBefore, '关闭编辑器不重读日志')
@@ -290,6 +288,8 @@ test('ACC-EDIT-06:取消不写盘,不发任何保存请求', async (t) => {
   await plugin.typeInto(plugin.document.querySelector('[data-field="label"]'), '被取消的配置')
   const writesBefore = plugin.calls.length
   await plugin.click(buttonByText(plugin.document, '取消'))
+  assert.equal(plugin.document.querySelector('[data-field="label"]').value, '被取消的配置')
+  await plugin.click(plugin.document.querySelector('[data-action="confirm-close"]'))
   await plugin.refresh()
   const writes = plugin.calls.slice(writesBefore).filter((call) => ['/editor/save', '/editor/duplicate', '/tasks/rebuild', '/configs/meta', '/configs/order', '/configs/group', '/groups'].includes(call.path))
   assert.deepEqual(writes, [], '取消不发任何写请求')

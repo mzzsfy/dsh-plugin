@@ -169,6 +169,11 @@ test('恢复显示:重算浅搜索命中且不滚动视口(ACC-LOGV-63)', async 
   await plugin.typeInto(input, 'error')
   await plugin.click(plugin.document.querySelector('[data-find="next"]'))
   assert.equal(findCount(plugin.document), '第 1 / 1 处（已加载区间内）', '浅搜索命中 1 处')
+  const bar = plugin.dom.window.getComputedStyle(input.closest('.rd-find'))
+  const close = plugin.dom.window.getComputedStyle(plugin.document.querySelector('[data-find="close"]'))
+  assert.equal(bar.position, 'relative', '关闭按钮相对查找条定位')
+  assert.equal(close.position, 'absolute', '匹配提示换行不带走关闭按钮')
+  assert.ok(parseFloat(close.right) >= 0 && parseFloat(close.right) + parseFloat(close.width) <= parseFloat(bar.paddingRight), '右侧为关闭按钮留出空间')
 
   // 视口读数拦下来:scrollHeight 固定一个足够大的值,恢复显示贴底时能看出写的是它
   const box = plugin.document.querySelector('.rd-log')
@@ -199,8 +204,9 @@ test('恢复显示:重算浅搜索命中且不滚动视口(ACC-LOGV-63)', async 
   // 恢复显示:命中重算回 1 处,视口只写一次「贴底」,重算本身不写
   logFails = false
   await plugin.logMenuAction('clearDisplay')
-  assert.equal(findCount(plugin.document), '第 0 / 1 处', '恢复显示后重算浅搜索命中(第 7 项清零,新内容重算 N)')
+  assert.equal(findCount(plugin.document), '已加载区间内匹配 1 处', '恢复显示后重算浅搜索命中，不自动定位')
   assert.equal(plugin.document.querySelector('.rd-log .rd-find-hit')?.textContent ?? null, 'error', '已恢复的内容里命中被高亮出来')
+  assert.equal(plugin.document.querySelector('.rd-find-hit--current'), null, '步进前没有当前命中')
   assert.deepEqual(writes, [400], '恢复显示只贴一次新底部,重算本身不写 scrollTop')
   const before = writes.length
   await plugin.click(plugin.document.querySelector('[data-find="next"]'))

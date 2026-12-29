@@ -609,6 +609,7 @@ test('列表区:无配置只剩已删除配置记录时「更多」仍提供清�
   await plugin.refresh()
   assert.equal(plugin.document.querySelector('.rd-row[data-run-id="orphan-only"]'), null, '唯一孤儿记录被清理')
   assert.equal(plugin.document.querySelector('.rd-more'), null, '没有可显示配置和记录后菜单收起')
+  assert.ok(plugin.document.querySelector('.rd-float-panel').contains(plugin.document.activeElement), '最后一条清理完毕，焦点仍在看板内')
 })
 
 test('列表区:已删除配置的记录都未确认结束时清理入口置灰,不出确认也不发请求', async (t) => {
@@ -1163,6 +1164,50 @@ test('列表区:行的更多按钮固定在右端，选中操作出现在更多�
   assert.equal(styleOf(actions).order, '3', '运行操作位于更多之前')
 })
 
+test('列表区:浅色选中和未选中行的运行状态点和重启图标对比度至少为 3:1', async t => {
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A),
+    routes: makeRoutes({ configs: [config('c1', 1000), config('c2', 2000)], runs: [record('r-active', 'c1', 'running')] }),
+  })
+  t.after(() => plugin.dispose())
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  await plugin.click(plugin.document.querySelector('.rd-row'))
+  const row = plugin.document.querySelector('.rd-row--selected')
+  const styleOf = node => plugin.dom.window.getComputedStyle(node)
+  assert.equal(styleOf(row.querySelector('.rd-dot')).background, 'var(--rd-ok)')
+  assert.equal(styleOf(row.querySelector('[data-action="restart"]')).color, 'var(--rd-ok)')
+  // jsdom 不合成主题色，用浅色宿主上选中行、成功色和主文字的实测取样计算。
+  const tint = styleOf(row).getPropertyValue('--rd-ok').match(/color-mix\(in srgb, var\(--dsw-alias-state-success-primary\) (\d+)%, var\(--rd-text\)\)/)
+  assert.ok(tint, '选中行的成功色随亮暗主题的主文字色调整')
+  assert.equal(styleOf(plugin.document.querySelector('.rd-row:not(.rd-row--selected)')).getPropertyValue('--rd-ok'), tint[0], '未选中行悬停时沿用相同的运行色')
+  const weight = Number(tint[1]) / 100
+  const text = [15, 17, 21]
+  const green = [34, 197, 94].map((value, i) => value * weight + text[i] * (1 - weight))
+  const luminance = rgb => {
+    const [r, g, b] = rgb.map(channel => channel / 255).map(c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+  }
+  assert.ok((luminance([217, 218, 220]) + 0.05) / (luminance(green) + 0.05) >= 3)
+})
+
+test('上次运行:前置构建失败，菜单摘要与日志都说明主命令退出码未知', async t => {
+  const previous = record('r-build', 'c1', 'failed-build', WS_A.path, {
+    archived: true, failureStage: 'build', failureDetail: '退出码 1', exitCode: -1,
+  })
+  const plugin = await loadPlugin({
+    sessions: sessionsState(SESSION_A), workspaces: workspacesState(WS_A),
+    routes: makeRoutes({ configs: [config('c1', 1000)], runs: [record('r-active', 'c1', 'running', WS_A.path, { previous })] }),
+  })
+  t.after(() => plugin.dispose())
+  const q = selector => plugin.document.querySelector(selector)
+  await plugin.click(q('.rd-ball'))
+  await plugin.click(q('.rd-row'))
+  await plugin.click(q('.rd-more summary'))
+  await plugin.click(q('[data-role="previous-run"]'))
+  assert.match(q('[data-role="history"]').textContent, /退出码未知（-1）/)
+  assert.match(q('.rd-log-tail').textContent, /前置构建退出码 1.*主命令未启动，运行退出码未知（-1）/s)
+})
+
 test('列表区:启动被受理后选择跟到服务端解析出的 runId,打开日志', async (t) => {
   let started = false
   const runs = () => (started ? [record('run-new-1', 'c1', 'running')] : [])
@@ -1290,7 +1335,7 @@ test('编辑器:在命令中间录入后编辑器保持打开，字段仍是同�
   assert.equal(input.selectionStart, 17, '本夹具把值直接置为新文本，浏览器原生 setter 将光标放到文本末尾')
 })
 
-test('列表区:零配置空态用一行说明合并标题并给出自动识别主入口与手动新建次入口', async (t) => {
+test('列表区:空项目只提供一组自动识别和手动新建入口，不提示选择不存在的记录', async (t) => {
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
     workspaces: workspacesState(WS_A, WS_B),
@@ -1299,20 +1344,11 @@ test('列表区:零配置空态用一行说明合并标题并给出自动识别�
   t.after(() => plugin.dispose())
   await plugin.refresh()
   await plugin.click(plugin.document.querySelector('.rd-ball'))
-  const text = textOf(plugin.document)
-  assert.match(text, /还没有运行配置/)
-  assert.match(text, /运行配置决定运行看板启动什么命令。可以让看板自动识别当前项目，也可以手动新建。/)
+  assert.equal(plugin.document.querySelector('.rd-log-pane'), null, '空项目不显示未选中日志引导')
+  assert.equal(plugin.document.querySelector('[role="separator"]'), null, '没有日志区时不保留可聚焦的分隔条')
   const desc = plugin.document.querySelector('.rd-empty__desc')
-  assert.ok(desc !== null, '空态说明存在')
-  assert.equal(
-    desc.textContent,
-    '还没有运行配置。运行配置决定运行看板启动什么命令。可以让看板自动识别当前项目，也可以手动新建。',
-    '标题句与说明合并为同一行文案',
-  )
-  assert.equal(desc.querySelector('strong')?.textContent, '还没有运行配置。')
-  assert.equal(plugin.document.querySelector('.rd-empty__title'), null, '不再保留独立的 15px 标题块')
-  const styleText = plugin.document.getElementById('rd-style')?.textContent ?? ''
-  assert.match(styleText, /\.rd-empty__desc \{[^}]*font-size:\s*14px/, '合并说明使用 14px 字号')
+  assert.equal(desc?.textContent, '还没有运行配置。', '说明不重复按钮上的动作')
+  assert.equal(plugin.document.defaultView.getComputedStyle(desc).fontSize, '14px')
   const scan = plugin.document.querySelector('[data-role="empty-scan"]')
   const manual = plugin.document.querySelector('[data-role="empty-new"]')
   assert.ok(scan !== null, '空态有自动识别主入口')

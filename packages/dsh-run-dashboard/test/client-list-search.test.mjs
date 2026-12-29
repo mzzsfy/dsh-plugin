@@ -138,7 +138,11 @@ test('主列表搜索:清空恢复当前选中项与分组折叠,不改变选择
   assert.equal(plugin.pageSession.selectedConfigId, 'c-api', '被过滤掉的选择不丢')
   assert.equal(plugin.document.querySelector('[data-role="list-search-count"]')?.textContent, '匹配 1 / 2 项')
 
-  await plugin.click(plugin.document.querySelector('[data-role="list-search-clear"]'))
+  const source = () => plugin.document.querySelector('.rd-float-bar [data-role="log-source"]')
+  assert.match(source()?.textContent ?? '', /API 服务.*筛选/)
+  await plugin.click(source())
+  assert.equal(source(), null)
+  assert.equal(plugin.document.querySelector('[data-role="list-search-input"]').value, '')
   assert.equal(plugin.pageSession.selectedConfigId, 'c-api')
   const restored = [...plugin.document.querySelectorAll('.rd-list .rd-row')]
     .find((node) => node.getAttribute('data-config-id') === 'c-api')
@@ -156,6 +160,28 @@ test('主列表搜索:清空恢复当前选中项与分组折叠,不改变选择
   })
   await plugin.refresh()
   assert.equal(plugin.pageSession.rowDrag, null, '搜索期间不能开始拖动排序')
+  await plugin.click(plugin.document.querySelector('[data-role="list-search-clear"]'))
+  assert.equal(source(), null, '搜索框清除按钮同样移除来源提示')
+  assert.ok(plugin.document.querySelector('[data-config-id="c-api"].rd-row--selected'))
+})
+
+test('异常筛选暂时隐藏日志来源，顶栏标明原选择并能恢复先前搜索和焦点', async t => {
+  const plugin = await openPanel(t)
+  const q = s => plugin.document.querySelector(s)
+  await search(plugin, 'npm')
+  await plugin.click(q('.rd-list .rd-row'))
+  await plugin.click(q('.rd-more summary'))
+  await plugin.click(q('[data-role="only-issues"]'))
+  await plugin.click(q('.rd-more summary'))
+  assert.deepEqual(rowLabels(plugin), ['API 服务'])
+  const source = q('[data-role="log-source"]')
+  assert.match(source?.textContent ?? '', /前端开发服务.*不在异常列表/)
+  source.focus()
+  await plugin.click(source)
+  assert.equal(plugin.pageSession.selectedRunId, 'r-front')
+  assert.equal(q('[data-role="list-search-input"]').value, 'npm')
+  assert.equal(q('[data-role="log-source"]'), null)
+  assert.ok(q('.rd-float-panel').contains(plugin.document.activeElement), '关闭筛选后焦点留在面板内')
 })
 
 test('主列表搜索:Esc 先清空搜索再失焦,不收起面板', async (t) => {

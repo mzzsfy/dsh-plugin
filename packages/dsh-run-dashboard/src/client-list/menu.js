@@ -131,7 +131,7 @@ export function buttonTableOf({ state, gray, stopForce = false, cancelRestart = 
       text: stopText,
       // 停止是记录级操作:只看按钮表,「属于其他工作区」只置灰运行与重启
       enabled: stopEnabled === true,
-      title: runGray !== null ? runGray : stopEnabled === false ? '当前状态没有可停止的实例' : stopText,
+      title: stopEnabled ? stopText : '当前状态没有可停止的实例',
     },
   ]
 }
