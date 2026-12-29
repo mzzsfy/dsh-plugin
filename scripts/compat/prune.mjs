@@ -2,8 +2,9 @@
 // 默认只删可重建的宿主安装(dsh-host / host-* / nm-backup),home、日志与截图等测试证据保留;
 // --all 才删整个工位。存活工位(live.json / boot-keep.lock 的 pid)一律跳过,锁不可解析也不猜。
 // 用法:node scripts/compat/prune.mjs [--work-root DIR] [--all] [--dry-run] [--keep 名字,...]
-import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
-import { basename, join, resolve } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { COMPAT_ROOT, isProcessAlive, log } from './lib.mjs'
 
@@ -62,8 +63,49 @@ function readJsonObject(path) {
   }
 }
 
+// 使用者和回收者先各自登记、再检查对方。标记与工位同级，整目录回收时仍可见。
+function claim(dir, kind) {
+  const name = `.compat-${kind}-${process.pid}-${randomUUID()}-${basename(dir)}`
+  const path = join(dirname(dir), name)
+  writeFileSync(path, '', { flag: 'wx' })
+  return { name, release: () => rmSync(path, { force: true }) }
+}
+
+function conflict(dir, self, onlyPrune, isAlive) {
+  const key = name => process.platform === 'win32' ? name.toLowerCase() : name
+  for (const name of readdirSync(dirname(dir))) {
+    if (name === self) continue
+    const match = /^\.compat-(use|prune)-(\d+)-[a-f0-9-]{36}-(.+)$/.exec(name)
+    if (!match || key(match[3]) !== key(basename(dir)) || (onlyPrune && match[1] !== 'prune')) continue
+    if (isAlive(Number(match[2]))) return `${match[1]} pid=${match[2]} 存活`
+  }
+  return null
+}
+
+export function acquireWorkstationUse(dir, workRoot = COMPAT_ROOT) {
+  const path = relative(workRoot, dir)
+  if (!path || isAbsolute(path) || path === '..' || path.startsWith(`..${sep}`)) throw new Error('工位必须位于指定工作根目录内')
+  const locks = new DisposableStack()
+  try {
+    // 父工位可能整体退役或命中可重建目录名，必须从父到子登记。
+    let current = resolve(workRoot)
+    for (const part of path.split(sep)) {
+      current = join(current, part)
+      const owner = claim(current, 'use')
+      locks.defer(owner.release)
+      if (conflict(current, owner.name, true, isProcessAlive)) throw new Error('工位正在回收，请稍后重试')
+    }
+    return () => locks.dispose()
+  } catch (error) {
+    locks.dispose()
+    throw error
+  }
+}
+
 // 返回工位占用原因;null 表示可回收
-export function workstationBusyReason(dir, isAlive = isProcessAlive) {
+export function workstationBusyReason(dir, isAlive = isProcessAlive, self) {
+  const reason = conflict(dir, self, false, isAlive)
+  if (reason) return reason
   const livePath = join(dir, 'live.json')
   if (existsSync(livePath)) {
     const live = readJsonObject(livePath)
@@ -129,9 +171,25 @@ export function planPrune({ workRoot = COMPAT_ROOT, all = false, keep = [], isAl
   return { workRoot: root, rows, totalBytes: rows.reduce((sum, row) => sum + row.bytes, 0) }
 }
 
+export function withReclaim(dir, remove) {
+  const owner = claim(dir, 'prune')
+  try {
+    const reason = workstationBusyReason(dir, isProcessAlive, owner.name)
+    if (!reason) remove()
+    return reason
+  } finally { owner.release() }
+}
+
 export function applyPrune(plan, remove = (path) => rmSync(path, { recursive: true, force: true })) {
   for (const row of plan.rows) {
-    for (const target of row.targets) remove(target)
+    if (!row.targets.length) continue
+    const reason = withReclaim(row.dir, () => {
+      for (const target of row.targets) remove(target)
+    })
+    if (reason) {
+      plan.totalBytes -= row.bytes
+      Object.assign(row, { skipped: reason, targets: [], bytes: 0 })
+    }
   }
 }
 
@@ -150,6 +208,7 @@ function main() {
   const args = parsePruneArgs(process.argv.slice(2))
   const plan = planPrune(args)
   const verb = args.dryRun ? '将回收' : '回收'
+  if (!args.dryRun) applyPrune(plan)
   for (const row of plan.rows) {
     if (row.skipped !== null) {
       log(`prune: 跳过 ${row.dir}(${row.skipped})`)
@@ -157,7 +216,6 @@ function main() {
     }
     log(`prune: ${verb} ${row.dir} ${formatBytes(row.bytes)}`)
   }
-  if (!args.dryRun) applyPrune(plan)
   log(`prune: ${args.dryRun ? '合计可回收' : '合计回收'} ${formatBytes(plan.totalBytes)},工位 ${plan.rows.length} 个`)
 }
 

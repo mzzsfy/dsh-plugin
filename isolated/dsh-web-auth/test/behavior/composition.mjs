@@ -3,6 +3,7 @@ import { readFileSync, realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
+import { acquireWorkstationUse } from '../../../../scripts/compat/prune.mjs'
 
 const candidate = resolve(import.meta.dirname, '../..')
 const compat = resolve(candidate, '../../.compat')
@@ -17,8 +18,11 @@ function unique(rows, id) {
 }
 
 for (const [slot, version] of [['040', '0.4.0-rc.1'], ['042', '0.4.0-rc.2']]) {
-  test(`AUTH-16 ${version} 组合仅停用原生远程连接，去掉候选层恢复原生组合`, async () => {
-    const modules = join(compat, `web-auth-${slot}`, 'dsh-host', 'node_modules', '@deepseek-ai')
+  test(`AUTH-16 ${version} 组合仅停用原生远程连接，去掉候选层恢复原生组合`, async t => {
+    const station = join(compat, `web-auth-${slot}`)
+    assert.equal(realpathSync.native(compat), compat)
+    t.after(acquireWorkstationUse(station))
+    const modules = join(station, 'dsh-host', 'node_modules', '@deepseek-ai')
     function installed(name) {
       const dir = join(modules, name)
       assert.equal(realpathSync.native(dir), dir, `${name} 必须来自指定隔离工位`)

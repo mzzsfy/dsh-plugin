@@ -3,10 +3,11 @@ import { randomBytes, randomInt } from 'node:crypto'
 import { once } from 'node:events'
 import { cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, watch, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { acquireWorkstationUse } from '../../../../scripts/compat/prune.mjs'
 
 const candidate = fileURLToPath(new URL('../../', import.meta.url))
 const compat = resolve(candidate, '../../.compat')
@@ -51,11 +52,19 @@ function inside(root, target) {
   return path !== '' && path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path)
 }
 
-function hostFiles(mode, hostDir) {
+async function runStation({ mode, hostDir }, run, fault) {
   check(['A', 'B', 'C'].includes(mode), 'mode')
   check(lstatSync(compat).isDirectory(), 'compat-root')
   const dir = resolve(hostDir ?? join(compat, mode === 'A' ? 'web-auth-030' : 'web-auth-040', 'dsh-host'))
-  check(inside(compat, dir) && inside(realpathSync(compat), realpathSync(dir)), 'host-root')
+  check(inside(compat, dirname(dir)) && basename(dir) === 'dsh-host' && realpathSync.native(dir) === dir, 'host-root')
+  const release = acquireWorkstationUse(dirname(dir))
+  try {
+    const files = hostFiles(mode, dir, hostDir)
+    return await runInstance(mode, files, run, fault)
+  } finally { release() }
+}
+
+function hostFiles(mode, dir, hostDir) {
   const modules = realpathSync(join(dir, 'node_modules'))
   check(inside(realpathSync(dir), modules), 'host-modules')
   const host = join(modules, '@deepseek-ai/dsh')
@@ -222,7 +231,7 @@ function seedCorruptStore(home, fault) {
   const options = { flag: 'wx', mode: 0o600 }
   writeFileSync(marker, '1', options)
   writeFileSync(store, contents, options)
-  const original = lstatSync(store, { bigint: true })
+  const original = [store, marker].map(path => [path, lstatSync(path, { bigint: true })])
   // 仅观察此次工位中原本不存在的锁，避免将未装载插件当作故障保护生效。
   const lock = 'accounts.lock'
   const watcher = watch(directory, (_event, file) => {
@@ -232,16 +241,16 @@ function seedCorruptStore(home, fault) {
   fault.close = () => watcher.close()
   fault.released = () => fault.lockObserved && !fault.watchFailed && !lstatSync(join(directory, lock), { throwIfNoEntry: false })
   fault.unchanged = () => {
-    if (!lstatSync(directory).isDirectory() || !lstatSync(marker).isFile()) return false
-    const current = lstatSync(store, { bigint: true })
-    return current.isFile() && current.ino === original.ino && current.mtimeNs === original.mtimeNs &&
-      current.size === original.size && readFileSync(store).equals(contents) && readFileSync(marker, 'utf8') === '1'
+    return lstatSync(directory).isDirectory() && original.every(([path, before]) => {
+      const current = lstatSync(path, { bigint: true })
+      return current.isFile() && current.ino === before.ino && current.mtimeNs === before.mtimeNs && current.size === before.size
+    }) && readFileSync(store).equals(contents) && readFileSync(marker, 'utf8') === '1'
   }
 }
 
-async function runStation({ mode, hostDir }, run, fault) {
-  const files = hostFiles(mode, hostDir)
+async function runInstance(mode, files, run, fault) {
   const root = mkdtempSync(join(compat, `web-auth-${mode}-`))
+  const release = acquireWorkstationUse(root)
   let station
   let linked = false
   const abort = new AbortController()
@@ -276,10 +285,13 @@ async function runStation({ mode, hostDir }, run, fault) {
       }
       const watchdog = setTimeout(interrupt, RUN_MS)
       try {
-        return await run({ base: station.base, port, owns: station.owns, nativeToken: station.nativeToken,
+        abort.signal.throwIfAborted()
+        const result = await run({ base: station.base, port, owns: station.owns, nativeToken: station.nativeToken,
           mode, env, deadline, signal: abort.signal,
           version: files.version, plugin: files.plugin, pluginVersion: files.pluginVersion,
           setupCode: hostEnv.DSH_WEB_AUTH_SETUP_CODE })
+        abort.signal.throwIfAborted()
+        return result
       } finally { clearTimeout(watchdog) }
     }
     check(false, 'no-free-port')
@@ -295,6 +307,7 @@ async function runStation({ mode, hostDir }, run, fault) {
     } finally {
       process.off('SIGINT', interrupt)
       process.off('SIGTERM', interrupt)
+      release()
     }
   }
 }

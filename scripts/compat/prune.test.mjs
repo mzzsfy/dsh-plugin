@@ -1,11 +1,13 @@
 // prune 自身:识别两种工位布局、默认只删可重建宿主、活跃/损坏凭证不猜、--all 与 --keep 生效
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import {
+  acquireWorkstationUse,
   applyPrune,
   collectWorkstations,
   formatBytes,
@@ -143,6 +145,95 @@ test('workstationBusyReason:存活列表外的 pid 视为可回收', () => {
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('回收执行前重新核实占用，不沿用过时计划或把跳过计入已回收', t => {
+  const root = makeRoot()
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const dir = join(root, 'work')
+  makeWorkstation(dir)
+  const plan = planPrune({ workRoot: root })
+  writeFile(join(dir, 'live.json'), JSON.stringify({ pid: process.pid }))
+  applyPrune(plan)
+  assert.ok(existsSync(join(dir, 'dsh-host')))
+  assert.ok(plan.rows[0].skipped)
+  assert.equal(plan.totalBytes, 0)
+})
+
+test('并行读者独立释放，最后一个释放前不得删除闭包或整个工位', t => {
+  const root = makeRoot()
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const dir = join(root, 'work')
+  makeWorkstation(dir)
+  const old = planPrune({ workRoot: root, all: true })
+  const release = acquireWorkstationUse(dir, root)
+  const other = acquireWorkstationUse(dir, root)
+  release()
+  release()
+  assert.ok(workstationBusyReason(dir))
+  assert.equal(planPrune({ workRoot: root }).totalBytes, 0)
+  applyPrune(old)
+  assert.ok(existsSync(join(dir, 'dsh-host')))
+  other()
+  assert.equal(workstationBusyReason(dir), null)
+  applyPrune(planPrune({ workRoot: root }))
+  assert.equal(existsSync(join(dir, 'dsh-host')), false)
+})
+
+test('删除期间新读者必须退让；回收失败也不得遗留占用', t => {
+  const root = makeRoot()
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const dir = join(root, 'work')
+  makeWorkstation(dir)
+  const plan = planPrune({ workRoot: root, all: true })
+  assert.throws(() => applyPrune(plan, () => {
+    assert.throws(() => acquireWorkstationUse(dir, root), /正在回收/)
+    throw new Error('模拟删除失败')
+  }), /模拟删除失败/)
+  acquireWorkstationUse(dir, root)()
+  assert.equal(workstationBusyReason(dir), null)
+})
+
+test('父工位整目录回收与嵌套读者互斥，子工位登记失败时释放祖先', t => {
+  const root = makeRoot()
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const parent = join(root, 'parent')
+  const child = join(parent, 'host-042')
+  makeWorkstation(parent)
+  makeWorkstation(child)
+  const plan = planPrune({ workRoot: root, all: true })
+  const release = acquireWorkstationUse(child, root)
+  try {
+    applyPrune(plan)
+    assert.ok(existsSync(join(child, 'dsh-host')))
+  } finally { release() }
+  assert.equal(workstationBusyReason(parent), null)
+  applyPrune(planPrune({ workRoot: parent, all: true }), () => {
+    assert.throws(() => acquireWorkstationUse(child, root), /正在回收/)
+    assert.equal(workstationBusyReason(parent), null)
+  })
+})
+
+for (const path of ['web-auth-040', '0.4.0-rc.1', 'manual/0.4.0-rc.1', '0.4.0-rc.1/manual', '0.4.0-rc.1/host-042', 'manual/host-042']) {
+  test(`定期清理跳过在用的 ${path}，释放后可回收`, t => {
+    const root = makeRoot()
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const dir = join(root, '.compat', path)
+    makeWorkstation(dir)
+    const clean = () => {
+      utimesSync(dir, 1, 1)
+      utimesSync(join(dir, '..'), 1, 1)
+      execFileSync(process.execPath, [join(import.meta.dirname, 'cleanup.mjs')], { cwd: root })
+    }
+    const release = acquireWorkstationUse(dir, join(root, '.compat'))
+    try {
+      clean()
+      assert.ok(existsSync(join(dir, 'dsh-host')))
+      assert.ok(existsSync(join(dir, 'home')))
+    } finally { release() }
+    clean()
+    assert.equal(existsSync(join(dir, 'dsh-host')), false)
+  })
+}
 
 // 工位 home 里的 @mzzsfy 是指向仓库 packages 的 junction:删除必须只删链接,不得穿透到目标
 test('applyPrune:--all 删工位时不跟随 junction 删除目标内容', () => {

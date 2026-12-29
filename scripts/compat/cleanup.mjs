@@ -7,6 +7,7 @@
 //   - 永不动:state.json、日报与周报、scripts/compat/*
 import { readdirSync, readFileSync, existsSync, rmSync, statSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { withReclaim, workstationBusyReason } from './prune.mjs'
 
 const COMPAT_ROOT = resolve('.compat')
 const WATCH_DIR = join(COMPAT_ROOT, 'version-watch')
@@ -46,23 +47,6 @@ function writeAt(path) {
   }
 }
 
-function hasLivePid(dir) {
-  for (const name of ['live.json', 'boot-keep.lock']) {
-    const file = join(dir, name)
-    if (!existsSync(file)) continue
-    try {
-      const pid = JSON.parse(readFileSync(file, 'utf8')).pid
-      if (Number.isInteger(pid)) {
-        process.kill(pid, 0)
-        return true
-      }
-    } catch {
-      continue
-    }
-  }
-  return false
-}
-
 function remove(target, stats) {
   if (!existsSync(target)) return
   const size = statSync(target).isDirectory() ? 0 : statSync(target).size
@@ -93,6 +77,24 @@ function pruneCurrent(dir, stats, evidence) {
   }
 }
 
+function reclaim(dir, stats, action) {
+  if (dryRun) {
+    if (workstationBusyReason(dir)) stats.skipped++
+    else action()
+  } else if (withReclaim(dir, action)) stats.skipped++
+}
+
+function pruneNested(dir, stats) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || REBUILDABLE.test(entry.name)) continue
+    const path = join(dir, entry.name)
+    const targets = readdirSync(path).filter(name => REBUILDABLE.test(name))
+    if (targets.length) reclaim(path, stats, () => {
+      for (const child of targets) remove(join(path, child), stats)
+    })
+  }
+}
+
 function retireOldVersion(dir, stats, evidence) {
   for (const name of readdirSync(dir)) {
     const path = join(dir, name)
@@ -103,18 +105,11 @@ function retireOldVersion(dir, stats, evidence) {
     }
     if (/^boot.*\.log$/.test(name)) remove(path, stats)
   }
-  for (const name of readdirSync(dir)) {
-    const path = join(dir, name)
-    if (existsSync(path) && statSync(path).isDirectory() && !REBUILDABLE.test(name)) {
-      for (const child of readdirSync(path)) {
-        if (REBUILDABLE.test(child)) remove(join(path, child), stats)
-      }
-    }
-  }
+  pruneNested(dir, stats)
 }
 
 function pruneUnknown(dir, stats) {
-  if (hasLivePid(dir) || Date.now() - writeAt(dir) < RECENT_MS) {
+  if (Date.now() - writeAt(dir) < RECENT_MS) {
     stats.skipped += 1
     return
   }
@@ -123,13 +118,7 @@ function pruneUnknown(dir, stats) {
     const path = join(dir, name)
     if (existsSync(path) && statSync(path).isDirectory()) remove(path, stats)
   }
-  for (const name of readdirSync(dir)) {
-    const path = join(dir, name)
-    if (!existsSync(path) || !statSync(path).isDirectory() || REBUILDABLE.test(name)) continue
-    for (const child of readdirSync(path)) {
-      if (REBUILDABLE.test(child)) remove(join(path, child), stats)
-    }
-  }
+  pruneNested(dir, stats)
 }
 
 function main() {
@@ -141,20 +130,21 @@ function main() {
     return
   }
 
-  for (const name of readdirSync(COMPAT_ROOT)) {
+  for (const entry of readdirSync(COMPAT_ROOT, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    const name = entry.name
     const dir = join(COMPAT_ROOT, name)
-    if (!statSync(dir).isDirectory()) continue
     if (name === 'version-watch') continue
     if (versions.includes(name)) {
       pruneCurrent(dir, stats, [...evidence].filter((path) => path.includes(`/${name}/`)))
       continue
     }
     if (/^\d+\.\d+\.\d+/.test(name)) {
-      retireOldVersion(dir, stats, evidence)
+      reclaim(dir, stats, () => retireOldVersion(dir, stats, evidence))
       continue
     }
     stats.unknownDirs.push(name)
-    pruneUnknown(dir, stats)
+    reclaim(dir, stats, () => pruneUnknown(dir, stats))
   }
 
   const summary = {
