@@ -332,6 +332,36 @@ test('PERF-02 延迟注入任务与连接服务时，订阅上限、主动重连
   })
 })
 
+// Given sessions 服务在配置加载后才注入, When 装载并注入, Then 列表投影节流装上且随生命周期还原
+test('PERF-03 延迟注入 sessions 服务时，列表投影节流安装并可还原', async () => {
+  await withPatchedTimers(async () => {
+    const { window } = fakeEnv()
+    const plugin = loadPlugin({ window })
+    const ctx = makeCtx([])
+    const callbacks = {}
+    ctx.inject = ([dep], callback) => { callbacks[dep] = callback }
+    const dispose = plugin.apply(ctx)
+    await settle()
+    let handleCalls = 0
+    const notifier = { markDirty() {} }
+    const manager = {
+      notifier,
+      handleControlFrame() { handleCalls += 1 },
+    }
+    const originalHandle = manager.handleControlFrame
+    callbacks.sessions({ sessions: { manager } })
+    try {
+      assert.equal(window.__dshBugPerf.features.listProjectionQuiet.installed, true)
+      assert.notEqual(manager.handleControlFrame, originalHandle)
+      manager.handleControlFrame({ type: 'projection', sessionId: 's', seq: 1, changes: [{ key: 'title', val: 'A' }] })
+      assert.equal(handleCalls, 1)
+    } finally {
+      dispose()
+    }
+    assert.equal(manager.handleControlFrame, originalHandle)
+  })
+})
+
 // Given 已装载的客户端插件被 effect 清理, When 清理执行, Then 所有定时器归零且宿主面回到原实现
 test('生命周期_apply_effect清理还原全部补丁', async () => {
   await withPatchedTimers(async (intervals) => {

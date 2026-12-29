@@ -1,6 +1,6 @@
 # dsh-bug-perf
 
-宿主缺陷兜底与性能补丁集合。补丁大多在浏览器半区执行;宿主半区含会话列表瘦身、历史窗口收敛、终端输出合并、终端快照瘦身与终端空闲自动交还(`listSlim` / `sessionWindow` / `terminalCoalesce` / `terminalSnapshot` / `terminalAutoHandBack`;分别包装 `sessionController.list`、`sessionController.follow/page/events`、`BrowserTerminal#output`、终端序列化器与终端输入流),同时负责配置分发,并接收/落盘浏览器上报的采样。每个功能独立开关、独立失败,结构不匹配时记录原因或静默失效/静默等待,不影响页面与其它补丁。
+宿主缺陷兜底与性能补丁集合。补丁大多在浏览器半区执行;宿主半区含会话列表瘦身、历史窗口收敛、终端输出合并、终端快照瘦身与终端空闲自动交还(`listSlim` / `sessionWindow` / `terminalCoalesce` / `terminalSnapshot` / `terminalAutoHandBack`;分别包装 `sessionController.list`、`sessionController.follow/page/events`、`BrowserTerminal#output`、终端序列化器与终端输入流),浏览器半区含会话列表投影通知节流(`listProjectionQuiet`;包装官方 `SessionManager.handleControlFrame`、`manager.notifier.markDirty` 及其批量列表投影/重连入口),同时负责配置分发,并接收/落盘浏览器上报的采样。每个功能独立开关、独立失败,结构不匹配时记录原因或静默失效/静默等待,不影响页面与其它补丁。
 
 定位:官方修复落地前的运行期兜底,不是宿主行为的替代实现。升级 dsh 后应复核宿主版本是否已修复,再决定是否保留。
 
@@ -24,6 +24,7 @@
 | 任务状态流上限 | `jobStreamLimit` | 会话行、会话头、文件夹运行标记和子会话树等会订阅 `job/list`，同一会话共享流；大量会话同时推送会占用主线程 | 默认窗口先到先得，放行未归档会话前 `base` 条；当前视图及点击放行不占窗口，仍受 `max` 限制。满时优先淘汰最早的普通窗口条目，跳过当前视图。未显示标记不代表没有任务。 |
 | 会话停滞自愈 | `stuckSession` | 连接重建期间会话停在 loading 且长时间无任何进展 | 会话流无有效消息行且直接子节点是加载提示时进入停滞计时;计时期间节点数、有效行数或最后一行文本长度任一变化都视为进展并重新计时,页面不可见或定时器被挂起时作废本轮计时;持续无进展超过阈值才调用宿主 `connection.reconnect()` 主动重建连接(中止当前 generation 并立即重试,不刷新页面、不丢草稿),重建后重新计时;连续多次无效才显示提示条与刷新入口 |
 | 会话列表瘦身 | `listSlim` | 会话多时 `session/list` 枚举和投影开销大;恢复同一会话也会发布多次 `api-session/added` | 宿主半区包装 `sessionController.list`:无请求不预热,首次真实请求按需构建,并发共享;仅保留 `KEEP_PROJECTIONS` 中的列表投影。已有会话按宿主摘要更新,队列变化时撤回该行的过期提示。非 owner、关闭时直接调用宿主原方法。 |
+| 会话列表投影通知节流 | `listProjectionQuiet` | 官方 `SessionManager.handleControlFrame` 对每个非 baseline 投影帧都经 `store.apply` 触发 `subscribeAny` 并调用 `manager.notifier.markDirty()`;`buildListSnapshot()` 把整个 `projectionStore.values()` 放进每个列表项,任意投影键变化都会换新列表项与列表快照并触发 React 重算,高频统计投影也会每帧重建整张列表。baseline 播种所有会话、重连清空投影和 `refreshList` 批量应用列表投影时,每个会话的 `subscribeAny` 回调也会各触发一次整表重建 | 浏览器半区包装 `manager.handleControlFrame` 与 `manager.notifier.markDirty`:高频信息投影帧(含未知键)照常写入投影 store,当前会话 `useProjection` 保持实时,帧内及微任务传播期的 `markDirty` 被抑制并改为 trailing `windowMs` 合并,窗口结束补发一次;标题、`sessionListMetadata`、`subagentCatalog`、`forkLineage`、`inbox`、`agentPreset`、`agentPresetSelectable`、`agentTeam`、`modelSelection`、`workingDirectory`、`subagent` 等列表结构/元数据键和 baseline 帧整帧立即通知并取消待触发定时器。baseline、`handleConnected` 清空 store 与 `applyListBlock` 批量应用时,把同一操作内的逐会话通知合并为一次立即刷新;`applyListBlock`/`handleConnected` 不存在时只保留控制帧节流。关闭、形状不符或卸载时恢复宿主原方法 |
 | 历史窗口收敛 | `sessionWindow` | 宿主首屏与重连窗口固定为 500 条消息 / 至少 2 轮(`HISTORY_PAGE_OPTIONS`),工具密集的会话一轮就有上千事件:实测首屏可达 17MB(含 context-manager 的 fork 预取,当时 2000 条/页、现 100 条/页)、上万事件,客户端一次渲染 55 个条目、4176 个节点,打开与重连出现 1.3–2.1s 长任务 | 宿主半区包装 `sessionController.follow` / `page` / `events`,把 `maxMessages`、`turnWindow.minMessages`、`minTurns` 都按配置收敛(只降不升),并保证 `minMessages ≤ maxMessages`;首屏规模实际由 `minMessages` 决定,`maxMessages` 只兜上限;请求身份字段不动,关闭、形状不符或读取配置抛错时透传原请求 |
 
 这些补丁的根因仍在宿主内部(`cancellableStream` 丢弃同 tick 的 `next()` 值、terminal-controller 队列交错、终端输出逐帧 ack 与逐帧渲染、终端快照不区分历史样式与可视区渲染、assistant rebaseline 状态机、会话流心跳判死与重建成本叠加、列表投影无按需裁剪),本插件只消除用户可观察到的后果,不改变根因。
@@ -74,6 +75,9 @@
       reconnectIntervalMs: 120000
     listSlim:
       enabled: true
+    listProjectionQuiet:
+      enabled: true
+      windowMs: 1000
     sessionWindow:
       enabled: true
       maxMessages: 200
@@ -112,6 +116,8 @@
 | `stuckSession.maxReconnectAttempts` | `2` | 连续重建次数上限,用尽后才显示提示;下限 1,上限 20 |
 | `stuckSession.reconnectIntervalMs` | `120000` | 两次重建之间的最小间隔(需大于一次重建加重新加载的耗时);下限 500,上限 600000 |
 | `listSlim.enabled` | `true` | 关闭后包装保留,每次列表调用透传原方法(不裁剪、不缓存) |
+| `listProjectionQuiet.enabled` | `true` | 关闭后不安装浏览器半区通知节流;页面加载时读取配置,修改后刷新页面生效 |
+| `listProjectionQuiet.windowMs` | `1000` | 高频信息投影帧的列表通知合并窗口(毫秒);窗口内至多一次通知,窗口结束补发一次;下限 1,上限 5000 |
 | `sessionWindow.enabled` | `true` | 关闭后包装保留,每次历史调用透传原请求 |
 | `sessionWindow.maxMessages` | `200` | 单次历史页的消息预算上限;请求预算更小时保持调用方值,不再放大;下限 20,上限 500 |
 | `sessionWindow.minMessages` | `30` | 轮边界下限的覆盖值;首屏规模实际由它决定,调小直接减少首屏消息条数与渲染量;请求值更小时保持调用方值;下限 5,上限 200 |
@@ -119,7 +125,7 @@
 | `diag.enabled` | `false` | 开启后按采样次数把性能摘要写入宿主数据文件;关闭并刷新后内存采样仍运行,但无 diag 上报请求与落盘 |
 | `diag.reportEvery` | `12` | 每多少次采样上报一次(每次采样间隔固定);下限 1,上限 720 |
 
-客户端补丁的配置在页面加载时读取一次,修改保存后刷新页面生效;宿主半区提供 `GET/POST /api/dsh-bug-perf/config`:GET 返回归一化配置,POST 先按节深合并(只改一个字段不会重置同节其它字段)再归一化写回当前 profile 的行配置(经 `configEditor`)。`listSlim`、`sessionWindow`、`terminalCoalesce`、`terminalSnapshot` 与 `terminalAutoHandBack` 在宿主半区执行,开关与阈值由对应服务方法、快照调用或终端输入/周期检查每次读取行配置,设置保存即热更;`terminalCoalesce` 对已有终端会预先装好包装,无终端时由低频探测在首个终端出现时补装;`terminalSnapshot` 在终端首次 attach 时为其序列化器加包装,同样由低频探测等待首个终端;`terminalAutoHandBack` 在首个终端出现时包装输入入口并为安装时已由用户接管的 Agent 终端排定计时,周期检查按当前开关与阈值刷新空闲窗口。配置路由不设自有认证,路由首行经共享 route-gate 回问宿主 `webserver/authorize` 事件复用宿主闸门(无 cookie 401;`ctx.bail` 缺失的精简上下文放行)。
+客户端补丁的配置在页面加载时读取一次,修改保存后刷新页面生效;宿主半区提供 `GET/POST /api/dsh-bug-perf/config`:GET 返回归一化配置,POST 先按节深合并(只改一个字段不会重置同节其它字段)再归一化写回当前 profile 的行配置(经 `configEditor`)。`listProjectionQuiet` 在浏览器半区执行,安装时读取页面加载到的该节配置,修改后刷新页面生效;`listSlim`、`sessionWindow`、`terminalCoalesce`、`terminalSnapshot` 与 `terminalAutoHandBack` 在宿主半区执行,开关与阈值由对应服务方法、快照调用或终端输入/周期检查每次读取行配置,设置保存即热更;`terminalCoalesce` 对已有终端会预先装好包装,无终端时由低频探测在首个终端出现时补装;`terminalSnapshot` 在终端首次 attach 时为其序列化器加包装,同样由低频探测等待首个终端;`terminalAutoHandBack` 在首个终端出现时包装输入入口并为安装时已由用户接管的 Agent 终端排定计时,周期检查按当前开关与阈值刷新空闲窗口。配置路由不设自有认证,路由首行经共享 route-gate 回问宿主 `webserver/authorize` 事件复用宿主闸门(无 cookie 401;`ctx.bail` 缺失的精简上下文放行)。
 
 迁移说明:旧版 `dsh-session-manager` 的 `listSlimEnabled` 不再读取;开关现在是本插件配置表单中的 `listSlim.enabled`,默认 `true`(之前关闭过该功能的用户升级后会重新开启)。`dsh-session-manager` 0.10.0 及更早版本仍带丢失调用方上下文的列表包装,必须与本次发布同批升级到 0.11.0;只升级本插件不能消除旧包装的鉴权绕过。
 
@@ -132,6 +138,7 @@
 - 缺 `WebSocket` 构造器:跳过保活,记录 `reason`。补丁只包装安装之后创建的连接;页面在补丁安装前已建立的会话流连接不受保活保护,`installed: true` 只表示包装已装上,不代表该连接被覆盖。
 - 缺 `connection` 服务:有注入能力时等待其就绪,等待期间不安装停滞自愈;无注入能力且 `connection` 缺席时退化为只显示提示条,不主动重建连接。
 - 缺 `sessionController` 服务:静默等待服务就绪,期间不接管列表;服务在场但没有 `list` 方法:记录原因并跳过。
+- 缺 `sessions` 服务:有注入能力时等待其就绪,等待期间不安装通知节流;服务在场但 `sessions.manager`、`manager.handleControlFrame` 或 `manager.notifier.markDirty` 缺失,或方法不可写时:记录原因并保持宿主原方法,不崩页面。
 - 历史窗口收敛的目标方法只在类原型上查找实现;`follow` / `page` / `events` 任一缺失时只跳过该入口,全部缺失才记录原因并跳过装载。关闭装载时删除实例上的同名属性,回到原型实现。
 - 列表接口返回形状不符(`items` 不是数组):本次原样透传,不缓存。
 - 单条投影 `values` 形状不符:该条原样返回,其余条目照常裁剪并缓存。
@@ -172,6 +179,7 @@
 | `features.diag` | 上报是否启动 | `installed: true` 表示定时器已按配置启动;关闭时为 `reason: "disabled"` |
 | `features.jobStreamLimit.state` | 任务流准入计数 | `windowUsed` 占默认窗口的条数(占窗口且当前不是主视图,实时派生);`active` 本补丁持有的订阅数，不保证已收到数据;`current` / `clicked` 定向放行新建条数;`rejected` / `rejectedArchived` 被拒次数;`evicted` 到上限淘汰条数;`reclaimed` 归档回收条数;`archived` 归档集合大小(未获取权威快照为 `null`);`keys` 当前持有流的会话键(准入顺序) |
 | `features.jobStreamLimit.state.roster(sessionId)` | 按需核对单个会话 | `unwatched` 本补丁未持有订阅；`unknown` 已订阅但快照无可核对列表；`observed` 只在快照明确含数组时给出 `count`，空数组才是已知空。主测宿主空帧和断流都会移除键，缺键无法确认空。诊断不发请求。 |
+| `features.listProjectionQuiet.state` | 列表投影通知节流计数 | `quietFrames` 高频帧数;`immediateFrames` 结构/baseline 帧数;`suppressed` 被抑制的 `markDirty` 调用次数(含高频帧、baseline/结构帧、重连清空和批量应用产生的微任务回调);`delayedFlushes` 窗口后合并补发次数;`immediateFlushes` 实际放行的立即 `markDirty` 次数(已合并的 baseline/结构帧/重连/批量应用各只计一次)。计数只增不减,刷新页面清零 |
 | `diag.enabled` | 当前实际上报状态 | 默认 `false`;配置开启并刷新后为 `true` |
 | `diag.samples` | 内存采样序列 | 每项 `{t, heapMB, nodes, sockets, liveSockets, activeStreams, messages, sent}` |
 | `diag.sockets` | 连接统计 | 环形缓冲只保留最近 64 条;`closed` 标记连接已关闭 |
@@ -321,11 +329,13 @@ tail -n 3 "${DSH_HOME:-$HOME/.dsh}"/dsh-bug-perf/diag-*.jsonl
 - 缓存未按 `request` 建键:当前宿主 `session/list` 的 request 无分页参数;宿主引入分页或新增列表顶层字段时,需要改为按 request 建键或缓存完整响应。
 - 首个真实 owner 请求仍承担一次宿主列表构建,复用首个请求的调用上下文;各等待者独立取消,全部取消或插件卸载时中止构建。同一服务重复装载会跳过新实例,先装载实例卸载后需刷新页面/重载插件恢复瘦身。
 - 列表瘦身包装的是宿主 `sessionController` 服务面;宿主将该方法移入其他服务或改变返回协议时,补丁表现为不再裁剪(形状不符原样透传),不会崩页面,但需要按 `兼容性测试.md` 的 L3 重新核对。
+- 列表投影通知节流只合并宿主列表重建通知,不改 WebSocket 协议,也不裁剪宿主下发的投影;高频信息投影的列表行展示最多滞后一个 `windowMs`,当前会话详情的 `useProjection` 与投影 store 仍即时更新。结构键集合是当前官方列表消费面的快照,宿主新增列表可见投影键时需同步 `LIST_PROJECTION_STRUCTURAL_KEYS`,否则新键会按高频处理。依赖官方 `sessions.manager.handleControlFrame`、`manager.notifier.markDirty` 以及 `projectionStore.subscribeAny -> markDirty` 传播路径;`manager.applyListBlock`、`manager.handleConnected` 存在时一并包装,缺失时仅保留控制帧节流,宿主改结构时补丁 fail-open 并记录原因。
 - 主动重建复用宿主 `connection` 服务:它中止当前 generation 并立即重试,订阅由宿主重新下发,不刷新页面、不丢输入;用尽重建次数后才显示提示条,刷新按钮只是最后手段。有注入能力但 `connection` 服务未就绪时等待,等待期不安装停滞自愈;无注入能力且 `connection` 缺席时才退化为只显示提示。
 - 历史窗口收敛只下调请求预算与轮边界下限,不改变宿主的分页与补齐语义:首屏变小后向上滚动会多出几次 history 分页往返;按 `throughSeq` 跳转到旧消息时,客户端会继续向前翻页直到覆盖目标,功能正确但往返次数增加。首屏条目从 55 降到 32(默认 200/30/2)后,目标会话的长任务从 2136ms 降到 1316ms(-38%);再继续减条目不再下降,剩余开销是客户端固定渲染成本,插件层无法消除。
 - 窗口由 turn 边界主导:宿主切窗条件是"消息数达到 `minMessages` 且跨过 `minTurns` 个轮起点",两者都是下限,配置大于宿主默认值不会放大窗口。所以首屏规模由 `minMessages` 决定,`maxMessages` 只在消息特别密时才起作用;目标会话 46,314 事件的实测首屏 559 事件 / 841KB,降到 `minMessages: 30` 后为 358 事件 / 372KB。
 - 包装是宿主进程级的,对宿主内所有调用方生效:`dsh-boss-simulator` 的 session-adapter 用 `maxMessages: 100` 翻页,配置低于 100 时它的往返次数会上升(它不带预算的 `follow` 不受影响);`dsh-context-manager` 为 fork 锚点发 `maxMessages: 100` 的 follow,配置低于 100 时其翻页往返次数会上升(近轮不受影响)。
 - 依赖官方内部结构(`RemoteStream`、`webTerminals.view/views/connect`、会话流协议帧格式与 `/api/remote.mux` 路径、`[data-chat-flow]` 容器与加载提示文本、`sessionController.list` 与列表投影形状、`sessionController.follow/page/events` 的请求字段与原型方法位置、`BrowserTerminal#attach` 与序列化器/屏幕缓冲、`ctx.invocation.peer.principal` 主体判定),宿主升级后需按 `兼容性测试.md` 的 L3 重新验证。
+- `listProjectionQuiet` 依赖官方 client 的 `sessions.manager.handleControlFrame`、`manager.notifier.markDirty`、`projectionStore.subscribeAny -> markDirty` 传播路径,以及可选的 `manager.applyListBlock`、`manager.handleConnected`;宿主升级后需按 `兼容性测试.md` 的 L3 重新验证,形状不符时保持原行为并记录原因。
 - `diag` 默认关闭;开启后每 `reportEvery` 次采样发一次 JSON POST,payload 全部放在请求体;不重试、不补发,页面关闭时未发送的样本会丢失。内存采样始终运行,关闭上报不等于关闭采样。2 MB 轮转由 L1 用例覆盖;宿主重启后继续追加按实现语义描述,尚未单独实测。
 
 ## dsh 版本兼容

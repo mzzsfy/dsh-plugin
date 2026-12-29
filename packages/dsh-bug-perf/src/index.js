@@ -80,6 +80,10 @@ const SETTINGS_SCHEMA = z.object({
   listSlim: z.object({
     enabled: z.boolean().default(DEFAULT_CONFIG.listSlim.enabled).description('会话列表瘦身:按白名单裁剪 session/list 的投影并缓存,降低列表响应体积与重建耗时;响应形状不符时透传,新增列表字段需同步白名单'),
   }).description('会话列表瘦身'),
+  listProjectionQuiet: z.object({
+    enabled: z.boolean().default(DEFAULT_CONFIG.listProjectionQuiet.enabled).description('会话列表投影通知节流:高频信息投影帧照常写入投影 store,当前会话 useProjection 保持实时;列表重建通知合并为每窗口最多一次,结构帧立即通知'),
+    windowMs: z.number().default(DEFAULT_CONFIG.listProjectionQuiet.windowMs).description('高频投影帧的列表通知合并窗口(毫秒);窗口结束补发一次通知'),
+  }).description('会话列表投影通知节流'),
   diag: z.object({
     enabled: z.boolean().default(DEFAULT_CONFIG.diag.enabled).description('性能采样上报:开启后按采样次数把页面性能摘要写入宿主数据目录(DSH_HOME),供事后排查;关闭时内存采样仍运行'),
     reportEvery: z.number().default(DEFAULT_CONFIG.diag.reportEvery).description('每多少次采样上报一次;采样周期固定,修改后刷新页面生效'),
@@ -128,7 +132,7 @@ const readConfig = (ctx, config) => {
   const settings = ctx.get('settings')
   const stored = settings !== undefined && typeof settings.get === 'function' ? settings.get(NAMESPACE) : undefined
   const known = stored !== null && typeof stored === 'object'
-    && ['restartCoalesce', 'terminalWatchdog', 'terminalCoalesce', 'terminalSnapshot', 'terminalWidthMeasure', 'terminalAutoHandBack', 'socketKeepAlive', 'stuckSession', 'jobStreamLimit', 'sessionWindow', 'listSlim', 'diag']
+    && ['restartCoalesce', 'terminalWatchdog', 'terminalCoalesce', 'terminalSnapshot', 'terminalWidthMeasure', 'terminalAutoHandBack', 'socketKeepAlive', 'stuckSession', 'jobStreamLimit', 'sessionWindow', 'listSlim', 'listProjectionQuiet', 'diag']
       .some((key) => stored[key] !== null && typeof stored[key] === 'object')
   return migrateConfig(known ? stored : unwrapVolatile(config))
 }

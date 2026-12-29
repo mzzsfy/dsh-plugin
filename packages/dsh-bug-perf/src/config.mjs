@@ -25,6 +25,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   jobStreamLimit: Object.freeze({ enabled: true, base: 32, max: 48 }),
   sessionWindow: Object.freeze({ enabled: true, maxMessages: 200, minMessages: 30, minTurns: 2 }),
   listSlim: Object.freeze({ enabled: true }),
+  listProjectionQuiet: Object.freeze({ enabled: true, windowMs: 1000 }),
   diag: Object.freeze({ enabled: false, reportEvery: DIAG_DEFAULT_REPORT_EVERY }),
 })
 
@@ -52,6 +53,7 @@ export const LIMITS = Object.freeze({
     minMessages: Object.freeze({ min: 5, max: 200 }),
     minTurns: Object.freeze({ min: 1, max: 50 }),
   }),
+  listProjectionQuiet: Object.freeze({ windowMs: Object.freeze({ min: 1, max: 5000 }) }),
   diag: Object.freeze({ reportEvery: Object.freeze({ min: 1, max: DIAG_MAX_SAMPLES }) }),
 })
 
@@ -92,6 +94,7 @@ export function normalizeConfig(raw) {
   const jobLimit = sectionOf(input.jobStreamLimit)
   const sessionWindow = sectionOf(input.sessionWindow)
   const listSlim = sectionOf(input.listSlim)
+  const listProjectionQuiet = sectionOf(input.listProjectionQuiet)
   const diag = sectionOf(input.diag)
   return {
     configVersion: CONFIG_VERSION,
@@ -148,6 +151,10 @@ export function normalizeConfig(raw) {
     },
     listSlim: {
       enabled: booleanOr(listSlim.enabled, DEFAULT_CONFIG.listSlim.enabled),
+    },
+    listProjectionQuiet: {
+      enabled: booleanOr(listProjectionQuiet.enabled, DEFAULT_CONFIG.listProjectionQuiet.enabled),
+      windowMs: numberWithin(listProjectionQuiet.windowMs, LIMITS.listProjectionQuiet.windowMs, DEFAULT_CONFIG.listProjectionQuiet.windowMs),
     },
     diag: {
       enabled: booleanOr(diag.enabled, DEFAULT_CONFIG.diag.enabled),

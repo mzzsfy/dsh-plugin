@@ -36,6 +36,7 @@ window.__ModuleLoader__.load({
       jobStreamLimit: { enabled: true, base: 32, max: 48 },
       sessionWindow: { enabled: true, maxMessages: 200, minMessages: 30, minTurns: 2 },
       listSlim: { enabled: true },
+      listProjectionQuiet: { enabled: true, windowMs: 1000 },
       diag: { enabled: false, reportEvery: DIAG_DEFAULT_REPORT_EVERY },
     }
     const LIMITS = {
@@ -57,6 +58,7 @@ window.__ModuleLoader__.load({
       },
       jobStreamLimit: { base: { min: 4, max: 256 }, max: { min: 4, max: 512 } },
       sessionWindow: { maxMessages: { min: 20, max: 500 }, minMessages: { min: 5, max: 200 }, minTurns: { min: 1, max: 50 } },
+      listProjectionQuiet: { windowMs: { min: 1, max: 5000 } },
       diag: { reportEvery: { min: 1, max: DIAG_MAX_SAMPLES } },
     }
 
@@ -90,6 +92,7 @@ window.__ModuleLoader__.load({
       const jobLimit = sectionOf(input.jobStreamLimit)
       const sessionWindow = sectionOf(input.sessionWindow)
       const listSlim = sectionOf(input.listSlim)
+      const listProjectionQuiet = sectionOf(input.listProjectionQuiet)
       const diag = sectionOf(input.diag)
       return {
         configVersion: Number.isInteger(input.configVersion) && input.configVersion > 0 ? input.configVersion : DEFAULT_CONFIG.configVersion,
@@ -146,6 +149,10 @@ window.__ModuleLoader__.load({
         },
         listSlim: {
           enabled: booleanOr(listSlim.enabled, DEFAULT_CONFIG.listSlim.enabled),
+        },
+        listProjectionQuiet: {
+          enabled: booleanOr(listProjectionQuiet.enabled, DEFAULT_CONFIG.listProjectionQuiet.enabled),
+          windowMs: numberWithin(listProjectionQuiet.windowMs, LIMITS.listProjectionQuiet.windowMs, DEFAULT_CONFIG.listProjectionQuiet.windowMs),
         },
         diag: {
           enabled: booleanOr(diag.enabled, DEFAULT_CONFIG.diag.enabled),
@@ -1697,6 +1704,222 @@ window.__ModuleLoader__.load({
       return { installed: true, state, dispose }
     }
 
+    // 列表结构/用户可见元数据投影:这些键变化时列表应立即重建;
+    // 其余键(含未知键)按高频信息处理,只合并列表通知,不影响投影 store 与详情订阅。
+    const LIST_PROJECTION_QUIET_MARKER = Symbol.for('@mzzsfy/dsh-bug-perf/list-projection-quiet')
+    const LIST_PROJECTION_STRUCTURAL_KEYS = Object.freeze([
+      'title',
+      'sessionListMetadata',
+      'subagentCatalog',
+      'forkLineage',
+      'inbox',
+      'agentPreset',
+      'agentPresetSelectable',
+      'agentTeam',
+      'modelSelection',
+      'workingDirectory',
+      'subagent',
+    ])
+    const LIST_PROJECTION_STRUCTURAL_SET = new Set(LIST_PROJECTION_STRUCTURAL_KEYS)
+    const isImmediateControlFrame = (frame) => {
+      if (frame === null || typeof frame !== 'object') return true
+      if (frame.type === 'baseline') return true
+      const changes = frame.changes
+      if (!Array.isArray(changes) || changes.length === 0) return true
+      for (const change of changes) {
+        if (LIST_PROJECTION_STRUCTURAL_SET.has(change?.key)) return true
+      }
+      return false
+    }
+    // 宿主 handleControlFrame 对每帧调用 store.apply, 投影 store 的 subscribeAny 会在微任务里再次
+    // 调 manager.notifier.markDirty。baseline 播种所有会话时, 每个 store 都会各调一次;
+    // 结构帧也会同步和微任务各调一次。这里在整帧及其微任务传播期抑制通知:
+    // 高频帧改为 trailing 窗口合并, 结构帧/baseline 结束后只补一次立即刷新。
+    const installListProjectionQuiet = ({ sessions, options, timers: clock }) => {
+      if (options?.enabled === false) return { installed: false, reason: 'disabled' }
+      const manager = sessions?.manager
+      if (manager === undefined || manager === null || typeof manager !== 'object') {
+        return { installed: false, reason: 'sessions.manager unavailable' }
+      }
+      if (typeof manager.handleControlFrame !== 'function') {
+        return { installed: false, reason: 'manager.handleControlFrame missing' }
+      }
+      const notifier = manager.notifier
+      if (notifier === undefined || notifier === null || typeof notifier.markDirty !== 'function') {
+        return { installed: false, reason: 'manager.notifier.markDirty missing' }
+      }
+      if (manager[LIST_PROJECTION_QUIET_MARKER] !== undefined) return { installed: false, reason: 'already installed' }
+      const windowMs = Number.isFinite(options?.windowMs) ? options.windowMs : DEFAULT_CONFIG.listProjectionQuiet.windowMs
+      const originalHandle = manager.handleControlFrame
+      const originalMarkDirty = notifier.markDirty
+      const hadOwnHandle = Object.prototype.hasOwnProperty.call(manager, 'handleControlFrame')
+      const hadOwnMarkDirty = Object.prototype.hasOwnProperty.call(notifier, 'markDirty')
+      const originalApplyListBlock = manager.applyListBlock
+      const hadOwnApplyListBlock = Object.prototype.hasOwnProperty.call(manager, 'applyListBlock')
+      const canWrapApplyListBlock = typeof originalApplyListBlock === 'function'
+      const originalHandleConnected = manager.handleConnected
+      const hadOwnHandleConnected = Object.prototype.hasOwnProperty.call(manager, 'handleConnected')
+      const canWrapHandleConnected = typeof originalHandleConnected === 'function'
+      const state = { quietFrames: 0, immediateFrames: 0, suppressed: 0, delayedFlushes: 0, immediateFlushes: 0 }
+      let disposed = false
+      let timer
+      let pending = false
+      let suppressDepth = 0
+      let suppressGeneration = 0
+      let suppressImmediate = false
+      let batchDepth = 0
+      let batchGeneration = 0
+      let batchDirty = false
+      const scheduleMicrotask = typeof queueMicrotask === 'function'
+        ? (fn) => queueMicrotask(fn)
+        : (fn) => Promise.resolve().then(fn)
+      const cancelTimer = () => {
+        if (timer === undefined) return
+        clock.clearTimeout(timer)
+        timer = undefined
+      }
+      const flush = () => {
+        timer = undefined
+        if (disposed || !pending) return
+        pending = false
+        state.delayedFlushes += 1
+        originalMarkDirty.call(notifier)
+      }
+      const scheduleFlush = () => {
+        if (timer !== undefined) return
+        timer = clock.setTimeout(flush, windowMs)
+      }
+      const cancelPending = () => {
+        cancelTimer()
+        pending = false
+      }
+      const wrappedMarkDirty = function markDirty(...args) {
+        if (disposed) return originalMarkDirty.apply(notifier, args)
+        if (suppressDepth > 0) {
+          state.suppressed += 1
+          if (!suppressImmediate) {
+            pending = true
+            scheduleFlush()
+          }
+          return
+        }
+        if (batchDepth > 0) {
+          state.suppressed += 1
+          batchDirty = true
+          return
+        }
+        state.immediateFlushes += 1
+        return originalMarkDirty.apply(notifier, args)
+      }
+      const suppressMicrotaskTail = (immediate, action) => {
+        suppressGeneration += 1
+        suppressDepth = 1
+        suppressImmediate = immediate
+        const generation = suppressGeneration
+        try {
+          return action()
+        } finally {
+          // 微任务顺序: store 的 subscribeAny 先于本次释放执行, 其 markDirty 一并被抑制
+          scheduleMicrotask(() => {
+            if (generation !== suppressGeneration) return
+            suppressDepth = 0
+            suppressImmediate = false
+          })
+        }
+      }
+      const wrappedHandle = function handleControlFrame(frame) {
+        if (disposed) return originalHandle.call(manager, frame)
+        if (isImmediateControlFrame(frame)) {
+          state.immediateFrames += 1
+          cancelPending()
+          // 宿主在帧尾的一次调用与各 store 的微任务回调合并为一次立即通知
+          const result = suppressMicrotaskTail(true, () => originalHandle.call(manager, frame))
+          state.immediateFlushes += 1
+          originalMarkDirty.call(notifier)
+          return result
+        }
+        state.quietFrames += 1
+        if (!(windowMs > 0)) return originalHandle.call(manager, frame)
+        return suppressMicrotaskTail(false, () => originalHandle.call(manager, frame))
+      }
+      const wrappedApplyListBlock = function applyListBlock(...args) {
+        if (disposed) return originalApplyListBlock.apply(manager, args)
+        batchDepth += 1
+        const generation = batchGeneration
+        try {
+          return originalApplyListBlock.apply(manager, args)
+        } finally {
+          scheduleMicrotask(() => {
+            if (generation !== batchGeneration) return
+            batchDepth -= 1
+            if (batchDepth > 0 || !batchDirty) return
+            batchDirty = false
+            state.immediateFlushes += 1
+            originalMarkDirty.call(notifier)
+          })
+        }
+      }
+      const wrappedHandleConnected = function handleConnected(...args) {
+        if (disposed) return originalHandleConnected.apply(manager, args)
+        cancelPending()
+        const result = suppressMicrotaskTail(true, () => originalHandleConnected.apply(manager, args))
+        state.immediateFlushes += 1
+        originalMarkDirty.call(notifier)
+        return result
+      }
+      const marker = { state, dispose: undefined }
+      const restore = () => {
+        cancelPending()
+        suppressGeneration += 1
+        suppressDepth = 0
+        suppressImmediate = false
+        batchGeneration += 1
+        batchDepth = 0
+        batchDirty = false
+        if (Object.getOwnPropertyDescriptor(manager, 'handleControlFrame')?.value === wrappedHandle) {
+          if (hadOwnHandle) manager.handleControlFrame = originalHandle
+          else delete manager.handleControlFrame
+        }
+        if (Object.getOwnPropertyDescriptor(notifier, 'markDirty')?.value === wrappedMarkDirty) {
+          if (hadOwnMarkDirty) notifier.markDirty = originalMarkDirty
+          else delete notifier.markDirty
+        }
+        if (canWrapApplyListBlock && Object.getOwnPropertyDescriptor(manager, 'applyListBlock')?.value === wrappedApplyListBlock) {
+          if (hadOwnApplyListBlock) manager.applyListBlock = originalApplyListBlock
+          else delete manager.applyListBlock
+        }
+        if (canWrapHandleConnected && Object.getOwnPropertyDescriptor(manager, 'handleConnected')?.value === wrappedHandleConnected) {
+          if (hadOwnHandleConnected) manager.handleConnected = originalHandleConnected
+          else delete manager.handleConnected
+        }
+        if (manager[LIST_PROJECTION_QUIET_MARKER] === marker) delete manager[LIST_PROJECTION_QUIET_MARKER]
+      }
+      const dispose = () => {
+        if (disposed) return
+        disposed = true
+        restore()
+      }
+      marker.dispose = dispose
+      try {
+        Object.defineProperty(manager, LIST_PROJECTION_QUIET_MARKER, { value: marker, configurable: true })
+        manager.handleControlFrame = wrappedHandle
+        notifier.markDirty = wrappedMarkDirty
+        if (canWrapApplyListBlock) manager.applyListBlock = wrappedApplyListBlock
+        if (canWrapHandleConnected) manager.handleConnected = wrappedHandleConnected
+        if (manager.handleControlFrame !== wrappedHandle
+          || notifier.markDirty !== wrappedMarkDirty
+          || (canWrapApplyListBlock && manager.applyListBlock !== wrappedApplyListBlock)
+          || (canWrapHandleConnected && manager.handleConnected !== wrappedHandleConnected)) {
+          restore()
+          return { installed: false, reason: 'manager methods not writable' }
+        }
+      } catch (error) {
+        restore()
+        throw error
+      }
+      return { installed: true, state, dispose }
+    }
+
     const summarize = (result) => (result.installed === true ? { installed: true } : { installed: false, reason: result.reason })
 
     // 安装失败只进入报告, 不影响页面与其它补丁
@@ -1792,6 +2015,12 @@ window.__ModuleLoader__.load({
         title: '会话列表瘦身',
         description: '按白名单裁剪 session/list 投影并缓存;响应形状不符时透传,新增列表字段需同步白名单。',
         fields: [],
+      },
+      {
+        key: 'listProjectionQuiet',
+        title: '会话列表投影通知节流',
+        description: '高频投影帧仍即时写入当前会话的 useProjection,但列表重建通知按窗口合并;标题、会话增删、运行状态等结构变化立即通知,同一次 baseline、重连清空或批量列表投影只刷新一次。',
+        fields: [{ name: 'windowMs', label: '合并窗口', unit: '毫秒' }],
       },
       {
         key: 'diag',
@@ -2148,11 +2377,27 @@ window.__ModuleLoader__.load({
             })
             : { installed: false, reason: 'disabled' }
         }
+        const startListProjectionQuiet = (sessions) => {
+          if (lifecycle.disposed) return
+          report.features.listProjectionQuiet = config.listProjectionQuiet.enabled
+            ? safely(() => {
+              const result = lifecycle.track(installListProjectionQuiet({ sessions, options: config.listProjectionQuiet, timers }))
+              return result.installed === true ? { installed: true, state: result.state } : result
+            })
+            : { installed: false, reason: 'disabled' }
+        }
         const readyJobs = ctx.get?.('jobs')
         if (readyJobs !== undefined || ctx.inject === undefined) {
           startJobStreamLimit(readyJobs)
         } else {
           ctx.inject(['jobs'], (scope) => { startJobStreamLimit(scope.jobs) })
+        }
+        const readySessions = ctx.get?.('sessions')
+        if (readySessions !== undefined || ctx.inject === undefined) {
+          startListProjectionQuiet(readySessions)
+        } else {
+          report.features.listProjectionQuiet = { installed: false, reason: 'waiting for sessions' }
+          ctx.inject(['sessions'], (scope) => { startListProjectionQuiet(scope.sessions) })
         }
         const readyConnection = ctx.get?.('connection')
         if (readyConnection !== undefined || ctx.inject === undefined) {
@@ -2194,6 +2439,8 @@ window.__ModuleLoader__.load({
         installTerminalWidthMeasure,
         installSocketKeepAlive,
         installJobStreamLimit,
+        installListProjectionQuiet,
+        LIST_PROJECTION_STRUCTURAL_KEYS,
         installStuckSession,
         sessionStalled,
       },
