@@ -6,8 +6,15 @@ const core = new Function(`${CLIENT_BODY}\nreturn { ${DECLARATION_NAMES.join(', 
 const usage = { uncachedInputTokens: 1000, cacheReadTokens: 4000, cacheWriteTokens: 0, outputTokens: 500 }
 const on = { cachePrecision: true, tokenDetail: true, costDisplay: true, recentSpeed: true }
 const rules = [{ model: 'p/m', currency: '¥', price: { input: 2, cacheRead: 0, cacheWrite: 0, output: 0 }, conditions: [] }]
-const modelUsage = { hours: [{ time: new Date(2026, 2, 15, 10, 0).getTime(), model: 'p/m', ...usage }] }
-const streamedRequest = (streamOutputTokens, streamSpanMs) => ({ rows: [{ streamOutputTokens, streamSpanMs }] })
+const modelUsage = { models: [{ time: new Date(2026, 2, 15, 10, 0).getTime(), model: 'p/m', ...usage }] }
+const recentSummaryOfRows = (rows) => ({
+  count: rows.length,
+  open: false,
+  speed: core.summarizeRequestSpeed(rows)?.speed ?? null,
+  ttftSeconds: null,
+  updatedAt: 0,
+})
+const streamedRequest = (streamOutputTokens, streamSpanMs) => recentSummaryOfRows([{ streamOutputTokens, streamSpanMs }])
 // 遗留节点用于验证投影不可用时没有速度回退。
 const stepNode = (outputTokens, decodeMs) => ({
   kind: 'assistant',
@@ -120,6 +127,33 @@ test('Given 明细开关关闭 When 有子代理 Then 不追加子代理入口',
   assert.equal(nodes(tree).filter((n) => n.type === 'portal').length, 0)
 })
 
+test('Given 底栏订阅子代理数量 When 只更新无关会话投影 Then selector 结果不变且不返回整个列表', () => {
+  const selectors = []
+  const byId = {
+    A: { id: 'A' },
+    B: { id: 'B', origin: 'subagent', parentId: 'A' },
+    X: { id: 'X' },
+  }
+  render({
+    target: {},
+    sessionId: 'A',
+    useSessions: (selector) => { selectors.push(selector); return selector({ byId, projectionsBySession: {} }) },
+  })
+  assert.equal(selectors.length, 1)
+  const selector = selectors[0]
+  const first = selector({ byId, projectionsBySession: { B: { values: { usageDashModelUsage: { models: [] } } } } })
+  const second = selector({
+    byId: { ...byId, X: { ...byId.X }, Y: { id: 'Y' } },
+    projectionsBySession: {
+      B: { values: { usageDashModelUsage: { models: [{ time: 1, model: 'p/m', uncachedInputTokens: 1, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }] } } },
+      Y: { values: { usageDashModelUsage: { models: [] } } },
+    },
+  })
+  assert.equal(first, 1)
+  assert.equal(second, 1)
+  assert.notEqual(typeof first, 'object')
+})
+
 test('Given 英文与费用关闭 When 渲染 Then 仅向官方弹窗追加英文补充项', () => {
   const tree = render({ prefs: { ...on, costDisplay: false }, lang: 'en' })
   assert.equal(inlineText(tree), '')
@@ -159,10 +193,10 @@ test('Given 有缓存写入 When 渲染 Then 追加合计未命中量且两开�
 })
 
 test('Given 窗口内有可解码步骤 When 打开用时与速度弹窗 Then 追加最近输出速度行', () => {
-  const tree = render({ speedTarget: {}, target: null, recentSpeed: { rows: [
+  const tree = render({ speedTarget: {}, target: null, recentSpeed: recentSummaryOfRows([
     { streamOutputTokens: 500, streamSpanMs: 2000 },
     { streamOutputTokens: 300, streamSpanMs: 1000 },
-  ] } })
+  ]) })
   const portals = nodes(tree).filter((n) => n.type === 'portal')
   assert.equal(portals.length, 1)
   // 800 tok / 3s,一位小数以上取整
@@ -218,10 +252,10 @@ test('Given 统计开关关闭 When 查看偏好卡契约 Then 替换子开关�
 test('混合窗口的官方弹窗与底栏共用对数加权均速，弹窗只追加速度行', () => {
   const speedTarget = {}
   const capture = {}
-  const tree = render({ speedTarget, capture, prefs: { ...on, replaceSpeed: true }, target: null, recentSpeed: { rows: [
+  const tree = render({ speedTarget, capture, prefs: { ...on, replaceSpeed: true }, target: null, recentSpeed: recentSummaryOfRows([
     { streamOutputTokens: 300, streamSpanMs: 3000, elapsedMs: 4000, reportedOutputTokens: 350 },
     { streamOutputTokens: 100, streamSpanMs: 150, streamSampleReason: 'concentrated', elapsedMs: 500, reportedOutputTokens: 200 },
-  ] } })
+  ]) })
   const portal = nodes(tree).find((node) => node.type === 'portal' && node.props.container === speedTarget)
   assert.deepEqual(portal.children.map((node) => [node.type, text(node)]), [
     ['dt', '最近输出速度'], ['dd', '103 tok/s'],
@@ -232,7 +266,7 @@ test('混合窗口的官方弹窗与底栏共用对数加权均速，弹窗只�
 test('只有低可信读数时，弹窗和底栏沿用原格式显示兜底均速', () => {
   const capture = {}
   const tree = render({ capture, prefs: { ...on, replaceSpeed: true }, speedTarget: {}, target: null,
-    recentSpeed: { rows: [{ streamOutputTokens: 100, streamSpanMs: 500, streamSampleReason: 'concentrated' }] } })
+    recentSpeed: recentSummaryOfRows([{ streamOutputTokens: 100, streamSpanMs: 500, streamSampleReason: 'concentrated' }]) })
   assert.match(text(tree), /最近输出速度200 tok\/s$/)
   assert.equal(capture.text, '最近200 tok/s')
 })
@@ -240,7 +274,7 @@ test('只有低可信读数时，弹窗和底栏沿用原格式显示兜底均�
 test('缺输出量但有用时时，胶囊和弹窗仍显示速度占位', () => {
   const capture = {}
   const tree = render({ capture, prefs: { ...on, replaceSpeed: true }, speedTarget: {}, target: null,
-    recentSpeed: { rows: [{ elapsedMs: 2000, reportedOutputTokens: null, streamOutputTokens: null }] } })
+    recentSpeed: recentSummaryOfRows([{ elapsedMs: 2000, reportedOutputTokens: null, streamOutputTokens: null }]) })
   assert.equal(capture.text, '最近速度 —')
   assert.match(text(tree), /最近输出速度—$/)
 })

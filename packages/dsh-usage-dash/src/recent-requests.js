@@ -1,10 +1,11 @@
 // 最近请求投影:官方统计弹窗详情所需的逐 step 原始指标。
-// 只做同步折叠与窗口裁剪,不计算价格/均值;价格由客户端按当前规则派生。
+// 常驻 wire 只发底栏与注入行需要的摘要,完整行经按需路由读取。
 // state 为纯 JSON,rescan 可从事件流重建。
 
 import { z } from 'zod'
 
 import { assistantStreamFirstTokenTime, refOf } from './collector.js'
+import { recentSummaryOf } from './recent-summary.js'
 
 export const RECENT_REQUESTS_STEPS = 10
 const MIN_STREAM_OUTPUT_TOKENS = 16
@@ -38,10 +39,6 @@ const openSchema = z.object({
   model: z.string().nullable(),
   usage: bucketSchema.nullable(),
 }).strict()
-const openWireSchema = openSchema.omit({ failedAttempts: true, retryStarts: true }).extend({
-  attempts: z.number().int().positive(),
-}).nullable()
-
 // 内置压缩重试只留下失败 attempt，普通重试还会发启动标记。
 const attemptCount = (open) => 1 + Math.max(open.failedAttempts, open.retryStarts)
 
@@ -70,9 +67,15 @@ const stateSchema = z.object({
 }).strict()
 
 const wireSchema = z.object({
-  open: openWireSchema,
-  rows: z.array(rowSchema),
+  count: z.number().int().nonnegative(),
+  open: z.boolean(),
+  speed: z.number().nonnegative().nullable(),
+  ttftSeconds: z.number().nonnegative().nullable(),
+  updatedAt: z.number().nonnegative(),
 }).strict()
+
+const sameBuckets = (left, right) => left === right
+  || (left !== null && right !== null && Object.keys(left).every((key) => left[key] === right[key]))
 
 const sameStep = (open, event) => open !== null
   && open.turn === event.data?.turn
@@ -221,7 +224,9 @@ const applyRecentRequestsEvent = (state, event) => {
   if (event.type === 'assistant/chunk') {
     if (!sameStep(state.open, event)) return state
     const usage = bucketsOf(usageOf(event))
-    return usage === null ? state : { ...state, open: { ...state.open, usage } }
+    return usage === null || sameBuckets(state.open.usage, usage)
+      ? state
+      : { ...state, open: { ...state.open, usage } }
   }
   if (event.type === 'step/end' || (event.type === 'assistant/message' && event.data?.interrupted === true)) {
     return sameStep(state.open, event) ? { ...state, open: null } : state
@@ -259,9 +264,21 @@ const applyRecentRequestsEvent = (state, event) => {
       model,
       usage,
     }
+    if (open === null && JSON.stringify(row) === JSON.stringify(previous)) return state
     return { ...state, open: null, rows: appendRow(state.rows, row) }
   }
   return state
+}
+
+let lastWireKey = ''
+let lastWireValue = null
+// wire 视图按内容复用引用,状态变化但摘要不变时不制造新帧。
+const stableWire = (value) => {
+  const key = JSON.stringify(value)
+  if (key === lastWireKey) return lastWireValue
+  lastWireKey = key
+  lastWireValue = value
+  return value
 }
 
 export const recentRequestsProjectionDefinition = {
@@ -272,11 +289,7 @@ export const recentRequestsProjectionDefinition = {
   apply: applyRecentRequestsEvent,
   wire: {
     viewSchema: wireSchema,
-    view: ({ open, rows }) => {
-      if (open === null) return { open: null, rows }
-      const { failedAttempts, retryStarts, ...details } = open
-      return { open: { ...details, attempts: attemptCount(open) }, rows }
-    },
+    view: (state) => stableWire(recentSummaryOf(state)),
     summary: false,
   },
 }

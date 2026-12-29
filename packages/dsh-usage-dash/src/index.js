@@ -21,6 +21,7 @@ import { installGuard } from './guard.js'
 import { sharedPricingStore } from './pricing-store.js'
 import { DEFAULT_SENTINEL_CONFIG, installSentinel, normalizeSentinelConfig } from './sentinel.js'
 import { modelUsageProjectionDefinition } from './session-models.js'
+import { createProjectionUnits } from './projection-units.js'
 import { recentRequestsProjectionDefinition } from './recent-requests.js'
 import { HOST_TIME_ZONE, registerUsageRoutes } from './routes.js'
 import { DEFAULT_MINUTE_RETENTION_DAYS, MINUTE_RETENTION_MAX_DAYS, WORKSPACE_UNKNOWN, sharedStore } from './store.js'
@@ -28,9 +29,10 @@ import { readSpent } from './summary.js'
 // 顶层 inject 仅声明 web profile 必然存在的服务;settings 在 apply 内
 // 嵌套 inject(通道级静默不激活),构成干净禁用。
 // storage 是存储服务本身,只用于绕开域层的 name 独占读取老单文件库(一次性迁移)
-export const inject = ['webServer', 'sessionPersistence', 'sessions', 'storageDomain', 'storage']
+export const inject = ['webServer', 'sessionPersistence', 'sessions', 'sessionQuery', 'storageDomain', 'storage']
 
 export const name = 'dsh-usage-dash'
+const SETTINGS_NAMESPACE = 'usage-dash'
 
 const BUDGET_SCOPE_SCHEMA = schemastery.object({
   limit: schemastery.number().min(0).default(0),
@@ -97,6 +99,16 @@ const SETTINGS_SCHEMA = schemastery.object({
     sentinel: schemastery.boolean().default(false).description('异常哨兵:按基线检测费用异常'),
   }).description('成本控制两模块开关,默认全关'),
 })
+
+// 只有存在消费方时才注册/发布投影:费用底栏与子代理明细读模型投影,
+// 速度与最近请求详情读最近请求投影。
+const projectionNeedsOf = (current) => {
+  const prefs = { ...STATS_LINE_DEFAULTS, ...(current?.statsLine ?? {}) }
+  return {
+    usageDashModelUsage: prefs.costDisplay !== false || prefs.tokenDetail !== false,
+    usageDashRecentRequests: prefs.recentSpeed !== false || prefs.requestDetails === true,
+  }
+}
 
 // 宿主以静态 Config 导出生成设置节表单;根级 volatile 包装:整节 live 表单,
 // 节写经 loader 原地热更
@@ -226,22 +238,31 @@ export function apply(ctx, config) {
     },
   }
   // 服务缺席时，客户端对模型归属与最近输出速度显示占位。
+  let projectionUnits = null
   ctx.inject(['sessionProjections'], (projectionCtx) => {
     const projections = projectionCtx.sessionProjections
     if (!projections) return
-    for (const [label, definition] of [
-      ['用量模型投影', modelUsageProjectionDefinition],
-      ['最近请求投影', recentRequestsProjectionDefinition],
-    ]) {
-      try {
-        void projections.register(definition).catch((error) => {
-          ctx.logger?.warn(`usage-dash: ${label}注册失败 ${error instanceof Error ? error.message : String(error)}`)
-        })
-      } catch (error) {
-        ctx.logger?.warn(`usage-dash: ${label}注册失败 ${error instanceof Error ? error.message : String(error)}`)
-      }
+    projectionUnits = createProjectionUnits({
+      ctx,
+      projections,
+      config,
+      definitions: {
+        usageDashModelUsage: modelUsageProjectionDefinition,
+        usageDashRecentRequests: recentRequestsProjectionDefinition,
+      },
+      needsOf: projectionNeedsOf,
+      logger: ctx.logger,
+    })
+    projectionUnits.sync()
+    if (typeof projectionCtx.effect === 'function') {
+      projectionCtx.effect(() => () => projectionUnits?.dispose(), 'usage-dash: projection units')
     }
   })
+  // 配置节原地热更不重跑 apply:偏好变化后对账投影注册
+  ctx.effect(() => {
+    const off = ctx.on?.('loader/volatile-update', () => projectionUnits?.sync())
+    return () => off?.()
+  }, 'usage-dash: projection prefs sync')
   ctx.inject(['settings'], (settingsCtx) => {
     const settings = settingsCtx.settings
     // 静态 Config 导出生成节表单。关闭原生自动页,读经 apply 入参 config 整节
@@ -249,6 +270,15 @@ export function apply(ctx, config) {
     // 定价规则不在本形态内,读写走 usage_pricing 域
     if (typeof settings.configure === 'function') {
       settingsCtx.effect(() => settings.configure({ auto: false }, ctx.fiber))
+    }
+    // 部分宿主只发 settings 文档事件而不发 volatile-update,两条路都接
+    if (typeof settingsCtx.on === 'function') {
+      settingsCtx.effect(() => {
+        const off = settingsCtx.on('settings/document-updated', (namespace) => {
+          if (namespace === SETTINGS_NAMESPACE) projectionUnits?.sync()
+        })
+        return () => off?.()
+      }, 'usage-dash: projection prefs settings sync')
     }
     store.retentionDays = () => config.get()?.minuteRetentionDays ?? DEFAULT_MINUTE_RETENTION_DAYS
     budget.active = true
@@ -357,5 +387,17 @@ export function apply(ctx, config) {
     guard: () => guard.current?.status?.() ?? null,
     concurrency: installConcurrency(ctx),
     workspaces: () => workspaceSnapshot().list,
+    projectionDetail: (key, sessionId, signal) => {
+      if (!projectionUnits) return Promise.reject(Object.assign(new Error('projection unavailable'), { code: 'usage_projection_unavailable' }))
+      return projectionUnits.read(key, sessionId, signal)
+    },
+    sessionHeaderOf: async (sessionId, signal) => {
+      const live = ctx.sessions?.get?.(sessionId)
+      if (live?.header) return live.header
+      const persistence = ctx.sessionPersistence ?? ctx.get?.('sessionPersistence')
+      if (typeof persistence?.stat !== 'function') return undefined
+      const snapshot = await persistence.stat(sessionId, { signal })
+      return snapshot?.header
+    },
   })
 }

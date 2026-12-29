@@ -25,6 +25,8 @@ const EXPECTED_PATHS = [
   `${ROUTE_PREFIX}/sentinel`,
   `${ROUTE_PREFIX}/sentinel/ack`,
   `${ROUTE_PREFIX}/features`,
+  `${ROUTE_PREFIX}/session-recent`,
+  `${ROUTE_PREFIX}/session-models`,
 ]
 
 function makeCtx() {

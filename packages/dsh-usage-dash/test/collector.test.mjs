@@ -6,7 +6,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { DEFAULT_BACKFILL_CONCURRENCY, UsageCollector, isSyntheticWorkspaceId, workspaceIdForPath, workspaceIdForSession, workspacePathKey } from '../src/collector.js'
-import { modelUsageProjectionDefinition } from '../src/session-models.js'
+import { modelHoursOf, modelUsageProjectionDefinition } from '../src/session-models.js'
 
 const local = (y, mo, d, h = 0, mi = 0) => new Date(y, mo - 1, d, h, mi).getTime()
 
@@ -399,7 +399,7 @@ for (const mode of ['实时', '回放', '投影']) {
     if (mode === '投影') {
       const projection = modelUsageProjectionDefinition
       const state = events.reduce((state, event) => projection.apply(state, event), projection.init())
-      assert.deepEqual(projection.wire.view(state).hours, [{ time: end, model: 'p/new', uncachedInputTokens: 10, outputTokens: 20, cacheReadTokens: 3, cacheWriteTokens: 4 }])
+      assert.deepEqual(modelHoursOf(state), [{ time: end, model: 'p/new', uncachedInputTokens: 10, outputTokens: 20, cacheReadTokens: 3, cacheWriteTokens: 4 }])
       return
     }
     const { ctx, store, collector } = liveCollector()
@@ -465,7 +465,7 @@ test('D2 retry 保留失败 attempt,成功 attempt 叠加为 400/40 并与 sessi
 
   let state = modelUsageProjectionDefinition.init({}, 0)
   for (const event of events) state = modelUsageProjectionDefinition.apply(state, event)
-  const wireTotals = modelUsageProjectionDefinition.wire.view(state).hours.reduce((sum, entry) => ({
+  const wireTotals = modelHoursOf(state).reduce((sum, entry) => ({
     inputTokens: sum.inputTokens + entry.uncachedInputTokens,
     outputTokens: sum.outputTokens + entry.outputTokens,
   }), { inputTokens: 0, outputTokens: 0 })

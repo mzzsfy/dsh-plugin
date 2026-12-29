@@ -387,3 +387,31 @@ test('Given 小时投影 When 生成底栏条目 Then 按模型聚合金额且�
 test('Given 未配置规则 When 生成底栏条目 Then 不渲染', () => {
   assert.equal(buildSessionCostItem({ routes: [{ provider: 'a', model: 'b' }] }, null, [], prefs, zhT), null)
 })
+
+test('Given 轻量 models wire When 计费 Then 与等价小时桶同额且不依赖 rows', () => {
+  const hours = [
+    { time: at(9), model: 'a/b', ...bucket({ uncachedInputTokens: 1000 }) },
+    { time: at(10), model: 'a/b', ...bucket({ uncachedInputTokens: 2000 }) },
+  ]
+  const models = [{ time: at(10), model: 'a/b', ...bucket({ uncachedInputTokens: 3000 }) }]
+  const fromHours = selfCostBreakdownOf(null, { hours }, rules, new Date(at(11)))
+  const fromModels = selfCostBreakdownOf(null, { models }, rules, new Date(at(11)))
+  assert.deepEqual(fromModels, fromHours)
+  assert.equal(fromModels.total, 0.003)
+})
+
+test('Given 子代理投影只有 models 聚合 When 展开明细 Then 仍按模型计价并标出缺失', () => {
+  const byId = {
+    A: { id: 'A' },
+    B: {
+      id: 'B', origin: 'subagent', parentId: 'A', displayTitle: '子',
+      projectionValues: { usageDashModelUsage: { models: [{ time: at(9), model: 'a/b', ...bucket({ uncachedInputTokens: 1000 }) }] } },
+    },
+    C: { id: 'C', origin: 'subagent', parentId: 'A', displayTitle: '空' },
+  }
+  const detail = core.subagentDetailOf(byId, 'A', {}, rules)
+  assert.equal(detail.rows.length, 2)
+  assert.equal(detail.rows[0].cost, 0.001)
+  assert.equal(detail.rows[0].summaryOnly, false)
+  assert.equal(detail.missing, 1)
+})

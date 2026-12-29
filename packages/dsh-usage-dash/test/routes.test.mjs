@@ -36,6 +36,8 @@ const PATH_RESET = `${ROUTE_PREFIX}/reset`
 const PATH_RESTORE = `${ROUTE_PREFIX}/restore`
 const PATH_PRICING = `${ROUTE_PREFIX}/pricing`
 const PATH_UNKNOWN = `${ROUTE_PREFIX}/unknown`
+const PATH_SESSION_RECENT = `${ROUTE_PREFIX}/session-recent`
+const PATH_SESSION_MODELS = `${ROUTE_PREFIX}/session-models`
 const LOCAL_HOST = '127.0.0.1:3080'
 // 固定"当前时刻",分钟保留窗口断言以此换算,消除真实时钟不确定性
 const FIXED_NOW = Date.UTC(2026, 1, 10, 12, 0, 0)
@@ -163,7 +165,7 @@ function makePricing({ active = true, rules = [] } = {}) {
   }
 }
 
-function mount({ store, collector, retentionDays, now, pricing, workspaces, timeZone } = {}) {
+function mount({ store, collector, retentionDays, now, pricing, workspaces, projectionDetail, sessionHeaderOf, timeZone } = {}) {
   const ctx = makeCtx()
   ctx.webServer = makeWebServer()
   const dispose = registerUsageRoutes(ctx, {
@@ -173,6 +175,8 @@ function mount({ store, collector, retentionDays, now, pricing, workspaces, time
     now: now ?? (() => FIXED_NOW),
     pricing,
     workspaces,
+    projectionDetail,
+    sessionHeaderOf,
     timeZone,
   })
   return { routes: ctx.webServer.routes, dispose, ctx }
@@ -220,6 +224,38 @@ const invokeJson = (routes, path, { headers, payload, ...rest } = {}) =>
 
 // 值经 JSON 线协议传输,undefined 键不出现,按线形态对比
 const wireOf = (value) => JSON.parse(JSON.stringify(value))
+
+const header = (id, extra = {}) => ({ id, ...extra })
+const subagentHeaders = new Map([
+  ['A', header('A')],
+  ['B', header('B', { origin: 'subagent', parentSession: 'A', delegationDepth: 1 })],
+  ['C', header('C', { origin: 'subagent', parentSession: 'B', delegationDepth: 2 })],
+  ['F', header('F', { parentSession: 'A', delegationDepth: 0 })],
+  ['LOOP1', header('LOOP1', { origin: 'subagent', parentSession: 'LOOP2' })],
+  ['LOOP2', header('LOOP2', { origin: 'subagent', parentSession: 'LOOP1' })],
+])
+const headersOf = (id) => subagentHeaders.get(id)
+const sessionDetailMount = (options = {}) => mount({
+  sessionHeaderOf: options.sessionHeaderOf ?? (async (id) => headersOf(id)),
+  projectionDetail: options.projectionDetail ?? (async (key, sessionId) => {
+    if (key === 'usageDashRecentRequests') {
+      return {
+        route: 'p/m',
+        open: null,
+        rows: [{ turn: 1, step: 1, model: 'p/m', completedAt: 5000, ttftMs: 1000 }],
+        sessionId,
+      }
+    }
+    return {
+      hours: {
+        [String(new Date(2026, 1, 10, 10).getTime())]: { 'p/m': { uncachedInputTokens: 1, outputTokens: 2, cacheReadTokens: 3, cacheWriteTokens: 4 } },
+      },
+      last: null,
+      route: 'p/m',
+    }
+  }),
+  ...options,
+})
 
 test('平均 RPM：只按所选工作区逐桶计算，含空闲、当前小时只算到现在', async () => {
   const hour = '2026-02-10T10'
@@ -1034,4 +1070,115 @@ test('会话索引读取失败时 500 不回显内部文本', async () => {
   assert.equal(res.statusCode, 500)
   assert.equal(parsed.ok, false)
   assert.doesNotMatch(res.body, /secret path/)
+})
+
+// —— 按需会话明细路由:鉴权经共享闸门,会话归属按 origin/parentSession 校验 ——
+
+test('session-recent:GET 返回完整最近请求,常驻 wire 不带的行在这里按需取', async () => {
+  const { routes } = sessionDetailMount()
+  const res = await invoke(routes, PATH_SESSION_RECENT, {
+    method: 'GET',
+    url: `${PATH_SESSION_RECENT}?sessionId=A`,
+  })
+  const parsed = JSON.parse(res.body)
+  assert.equal(res.statusCode, 200)
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.value.open, null)
+  assert.equal(parsed.value.rows.length, 1)
+  assert.equal(parsed.value.rows[0].model, 'p/m')
+  assert.equal(Object.hasOwn(parsed.value, 'route'), false)
+})
+
+test('session-models:GET 返回完整小时桶,并要求 rootSessionId', async () => {
+  const { routes } = sessionDetailMount()
+  const missing = await invoke(routes, PATH_SESSION_MODELS, {
+    method: 'GET',
+    url: `${PATH_SESSION_MODELS}?sessionId=A`,
+  })
+  assert.equal(missing.statusCode, 400)
+  assert.equal(JSON.parse(missing.body).error.code, 'usage_session_required')
+  const res = await invoke(routes, PATH_SESSION_MODELS, {
+    method: 'GET',
+    url: `${PATH_SESSION_MODELS}?sessionId=A&rootSessionId=A`,
+  })
+  const parsed = JSON.parse(res.body)
+  assert.equal(res.statusCode, 200)
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.value.hours.length, 1)
+  assert.equal(parsed.value.hours[0].model, 'p/m')
+  assert.equal(Object.hasOwn(parsed.value, 'models'), false)
+})
+
+test('session 明细:非 GET 方法拒绝 405', async () => {
+  const { routes } = sessionDetailMount()
+  const res = await invoke(routes, PATH_SESSION_RECENT, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    url: `${PATH_SESSION_RECENT}?sessionId=A`,
+  })
+  assert.equal(res.statusCode, 405)
+  assert.equal(JSON.parse(res.body).error.code, 'usage_api_error')
+})
+
+test('session 明细:缺少或非法 sessionId 拒绝 400', async () => {
+  const { routes } = sessionDetailMount()
+  const missing = await invoke(routes, PATH_SESSION_RECENT, { method: 'GET', url: PATH_SESSION_RECENT })
+  assert.equal(missing.statusCode, 400)
+  assert.equal(JSON.parse(missing.body).error.code, 'usage_session_required')
+  const blank = await invoke(routes, PATH_SESSION_RECENT, { method: 'GET', url: `${PATH_SESSION_RECENT}?sessionId=%20` })
+  assert.equal(blank.statusCode, 400)
+})
+
+test('session 明细:未知会话返回 404', async () => {
+  const { routes } = sessionDetailMount()
+  const res = await invoke(routes, PATH_SESSION_RECENT, { method: 'GET', url: `${PATH_SESSION_RECENT}?sessionId=UNKNOWN` })
+  assert.equal(res.statusCode, 404)
+  assert.equal(JSON.parse(res.body).error.code, 'usage_session_not_found')
+})
+
+test('session 明细:子代理后代可跨会话读取,普通 fork 与孤儿/环拒绝 403', async () => {
+  const { routes } = sessionDetailMount()
+  const read = async (id, root) => {
+    const res = await invoke(routes, PATH_SESSION_MODELS, {
+      method: 'GET',
+      url: `${PATH_SESSION_MODELS}?sessionId=${id}&rootSessionId=${root}`,
+    })
+    return res.statusCode
+  }
+  assert.equal(await read('B', 'A'), 200)
+  assert.equal(await read('C', 'A'), 200)
+  assert.equal(await read('C', 'B'), 200)
+  assert.equal(await read('F', 'A'), 403)
+  assert.equal(await read('LOOP1', 'A'), 403)
+  assert.equal(await read('B', 'UNKNOWN'), 404)
+  assert.equal(await read('UNKNOWN', 'A'), 404)
+})
+
+test('session 明细:投影不可用返回 503,读取错误不回显内部文本', async () => {
+  const disabled = sessionDetailMount({
+    projectionDetail: async () => {
+      const error = new Error('projection disabled')
+      error.code = 'usage_projection_disabled'
+      throw error
+    },
+  })
+  const unavailable = await invoke(disabled.routes, PATH_SESSION_RECENT, { method: 'GET', url: `${PATH_SESSION_RECENT}?sessionId=A` })
+  assert.equal(unavailable.statusCode, 503)
+  assert.equal(JSON.parse(unavailable.body).error.code, 'usage_detail_unavailable')
+  const broken = sessionDetailMount({ projectionDetail: async () => { throw new Error('secret stack') } })
+  const failed = await invoke(broken.routes, PATH_SESSION_RECENT, { method: 'GET', url: `${PATH_SESSION_RECENT}?sessionId=A` })
+  assert.equal(failed.statusCode, 500)
+  assert.equal(JSON.parse(failed.body).error.message, 'internal error')
+})
+
+test('session 明细:经宿主闸门拒绝的请求不进业务读取', async () => {
+  let reads = 0
+  const { routes, ctx } = sessionDetailMount({
+    projectionDetail: async () => { reads += 1; return { open: null, rows: [] } },
+  })
+  ctx.get = (name) => (name === 'webServer' ? {} : undefined)
+  ctx.bail = () => ({ kind: 'deny', status: 401 })
+  const res = await invoke(routes, PATH_SESSION_RECENT, { method: 'GET', url: `${PATH_SESSION_RECENT}?sessionId=A` })
+  assert.equal(res.statusCode, 401)
+  assert.equal(reads, 0)
 })

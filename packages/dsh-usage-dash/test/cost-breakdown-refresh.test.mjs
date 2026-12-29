@@ -3,10 +3,10 @@ import assert from 'node:assert/strict'
 
 import { CLIENT_BODY, DECLARATION_NAMES } from './client-eval.mjs'
 
-// 展开面板的子代理取数在组件区,这里抽出源码挂载,锁住「经服务对象调用」这一真实崩点:
-// 解构 refreshProjections 会丢 this.manager,宿主直接抛 TypeError 把整个槽打掉
+// 子代理明细打开时才挂载,仍需经服务对象调用 refreshProjections:
+// 解构调用会丢 this.manager,宿主直接抛 TypeError 把整个槽打掉
 const core = new Function(`${CLIENT_BODY}\nreturn { ${DECLARATION_NAMES.join(', ')} }`)()
-const SOURCE = CLIENT_BODY.match(/function CostBreakdownWithSessions\(\{[\s\S]*?\n    \}\n/)[0]
+const SOURCE = CLIENT_BODY.match(/function SubagentUsageModalLive\(\{[\s\S]*?\n    \}\n/)[0]
 
 const byIdFixture = {
   A: { id: 'A', displayTitle: 'Root' },
@@ -20,22 +20,23 @@ function mount({ byId = byIdFixture, projections = {}, service = null, clientCtx
   const effects = []
   const h = (type, props) => ({ type, props })
   const component = new Function(
-    'useRef', 'useEffect', 'h', 'sessionsClient', 'clientCtx', 'subagentHoursOf', 'subagentDescendantIds', 'costPanelModelOf', 'CostBreakdownSections', 'browserTimeZone',
+    'useMemo', 'useEffect', 'h', 'sessionsClient', 'clientCtx', 'subagentProjectionSnapshotOf', 'parseSubagentSnapshot', 'subagentViewDataOf', 'subagentDetailOf', 'aggregateCurrencyOf', 'SubagentUsageModal',
     `return (${SOURCE})`,
   )(
-    (value) => ({ current: value }),
+    (fn) => fn(),
     (fn) => effects.push(fn),
     h,
     service,
     clientCtx,
-    core.subagentHoursOf,
-    core.subagentDescendantIds,
-    core.costPanelModelOf,
-    (props) => ({ type: 'sections', props }),
-    () => 'UTC',
+    core.subagentProjectionSnapshotOf,
+    core.parseSubagentSnapshot,
+    core.subagentViewDataOf,
+    core.subagentDetailOf,
+    core.aggregateCurrencyOf,
+    (props) => ({ type: 'modal', props }),
   )
   const render = () => {
-    const tree = component({ usage: null, modelUsage: null, rules: [], t: (key) => key, sessionId: 'A', useSessions })
+    const tree = component({ sessionId: 'A', rules: [], t: (key) => key, onClose: () => {}, useSessions })
     effects.splice(0).forEach((fn) => fn())
     return tree
   }
@@ -56,23 +57,22 @@ const recordingService = () => {
   return service
 }
 
-test('Given 展开面板 When 首帧渲染 Then 当前会话与每个后代子代理各刷新一次且经服务对象调用', () => {
+test('Given 子代理明细打开 When 首帧渲染 Then 每个后代子代理各刷新一次且经服务对象调用', () => {
   const service = recordingService()
   mount({ service }).render()
-  assert.deepEqual(service.calls, ['A', 'B', 'C'])
+  assert.deepEqual(service.calls, ['B', 'C'])
 })
 
-test('Given 无子代理 When 首帧渲染 Then 只刷新当前会话', () => {
+test('Given 无子代理 When 渲染 Then 不发起刷新', () => {
   const service = recordingService()
   mount({ service, byId: { A: { id: 'A' } } }).render()
-  assert.deepEqual(service.calls, ['A'])
+  assert.deepEqual(service.calls, [])
 })
 
-test('Given 宿主服务同步抛错 When 首帧渲染 Then 面板照常渲染不去崩槽', () => {
+test('Given 宿主服务同步抛错 When 渲染 Then 面板照常渲染不去崩槽', () => {
   const service = { refreshProjections() { throw new TypeError('boom') } }
   const tree = mount({ service }).render()
   assert.equal(typeof tree.type, 'function')
-  assert.equal(tree.props.subagentsAvailable, true)
 })
 
 test('Given 无 sessions 服务 When 渲染 Then 不调用也不抛错', () => {
@@ -84,5 +84,5 @@ test('Given apply 时服务尚缺 When 首帧渲染 Then 经容器回填后仍�
   const service = recordingService()
   const clientCtx = { get: (name) => (name === 'sessions' ? service : undefined) }
   mount({ service: null, clientCtx }).render()
-  assert.deepEqual(service.calls, ['A', 'B', 'C'])
+  assert.deepEqual(service.calls, ['B', 'C'])
 })

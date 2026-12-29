@@ -28,6 +28,8 @@ import {
   SUBAGENT_INDEX_VERSION,
 } from './store.js'
 import { isSyntheticWorkspaceId, syntheticWorkspacePath, syntheticWorkspaceTitle } from './workspace-id.js'
+import { isDerivedSessionHeader } from './session-kind.js'
+import { modelHoursOf } from './session-models.js'
 
 const ROUTE_PREFIX = '/api/usage-dash'
 const MS_PER_DAY = 24 * 60 * 60 * 1000
@@ -73,9 +75,22 @@ const MESSAGE_BUDGET_UNAVAILABLE = `${ERROR_PREFIX}budget settings unavailable`
 const MESSAGE_INVALID_BUDGET = `${ERROR_PREFIX}invalid budget settings`
 const MESSAGE_INVALID_JSON = 'invalid json body'
 const MESSAGE_INTERNAL_ERROR = 'internal error'
+const MESSAGE_SESSION_REQUIRED = `${ERROR_PREFIX}sessionId is required`
+const MESSAGE_SESSION_NOT_FOUND = `${ERROR_PREFIX}session not found`
+const MESSAGE_SESSION_FORBIDDEN = `${ERROR_PREFIX}session out of lineage`
+const MESSAGE_DETAIL_UNAVAILABLE = `${ERROR_PREFIX}session detail unavailable`
 
 const CODE_USAGE_API_ERROR = 'usage_api_error'
 const CODE_NOT_FOUND = 'not_found'
+const CODE_SESSION_REQUIRED = 'usage_session_required'
+const CODE_SESSION_NOT_FOUND = 'usage_session_not_found'
+const CODE_SESSION_FORBIDDEN = 'usage_session_forbidden'
+const CODE_DETAIL_UNAVAILABLE = 'usage_detail_unavailable'
+
+const MAX_SESSION_ID_LENGTH = 512
+const MAX_LINEAGE_DEPTH = 64
+const PROJECTION_KEY_MODEL_USAGE = 'usageDashModelUsage'
+const PROJECTION_KEY_RECENT_REQUESTS = 'usageDashRecentRequests'
 
 const METHOD_GET = 'GET'
 const METHOD_POST = 'POST'
@@ -362,6 +377,104 @@ const STANDARD_GUARDS = [rejectWrongMethod]
 const WRITABLE_GUARDS = [rejectWritableMethod]
 const READ_GUARDS = [rejectReadMethod]
 
+// —— 按需会话明细:完整最近请求行与模型小时桶不进常驻 wire ——
+
+function requireSessionParam(raw, label = 'sessionId') {
+  if (typeof raw !== 'string') throw usageError(HTTP_STATUS_BAD_REQUEST, MESSAGE_SESSION_REQUIRED, CODE_SESSION_REQUIRED)
+  const value = raw.trim()
+  if (value === '' || value.length > MAX_SESSION_ID_LENGTH) {
+    throw usageError(HTTP_STATUS_BAD_REQUEST, MESSAGE_SESSION_REQUIRED, CODE_SESSION_REQUIRED)
+  }
+  return value
+}
+
+async function readSessionHeader(deps, sessionId, signal) {
+  if (typeof deps.sessionHeaderOf !== 'function') {
+    throw usageError(HTTP_STATUS_UNAVAILABLE, MESSAGE_DETAIL_UNAVAILABLE, CODE_DETAIL_UNAVAILABLE)
+  }
+  return deps.sessionHeaderOf(sessionId, signal)
+}
+
+// 目标会话须存在;跨会话读取只允许当前会话的派生子代理后代(origin/parentSession 口径)
+async function requireSessionOwnership(deps, targetId, rootId, signal) {
+  const targetHeader = await readSessionHeader(deps, targetId, signal)
+  if (!targetHeader) throw usageError(HTTP_STATUS_NOT_FOUND, MESSAGE_SESSION_NOT_FOUND, CODE_SESSION_NOT_FOUND)
+  if (targetId === rootId) return targetHeader
+  const rootHeader = await readSessionHeader(deps, rootId, signal)
+  if (!rootHeader) throw usageError(HTTP_STATUS_NOT_FOUND, MESSAGE_SESSION_NOT_FOUND, CODE_SESSION_NOT_FOUND)
+  let currentId = targetId
+  let currentHeader = targetHeader
+  const visited = new Set([targetId])
+  for (let depth = 0; depth < MAX_LINEAGE_DEPTH; depth += 1) {
+    if (currentId === rootId) return targetHeader
+    if (!isDerivedSessionHeader(currentHeader)) {
+      throw usageError(HTTP_STATUS_FORBIDDEN, MESSAGE_SESSION_FORBIDDEN, CODE_SESSION_FORBIDDEN)
+    }
+    const parentId = typeof currentHeader.parentSession === 'string' ? currentHeader.parentSession.trim() : ''
+    if (parentId === '' || visited.has(parentId)) {
+      throw usageError(HTTP_STATUS_FORBIDDEN, MESSAGE_SESSION_FORBIDDEN, CODE_SESSION_FORBIDDEN)
+    }
+    visited.add(parentId)
+    const parentHeader = await readSessionHeader(deps, parentId, signal)
+    if (!parentHeader || parentHeader.id !== parentId) {
+      throw usageError(HTTP_STATUS_FORBIDDEN, MESSAGE_SESSION_FORBIDDEN, CODE_SESSION_FORBIDDEN)
+    }
+    currentId = parentId
+    currentHeader = parentHeader
+  }
+  throw usageError(HTTP_STATUS_FORBIDDEN, MESSAGE_SESSION_FORBIDDEN, CODE_SESSION_FORBIDDEN)
+}
+
+async function readProjectionState(deps, key, sessionId, signal) {
+  if (typeof deps.projectionDetail !== 'function') {
+    throw usageError(HTTP_STATUS_UNAVAILABLE, MESSAGE_DETAIL_UNAVAILABLE, CODE_DETAIL_UNAVAILABLE)
+  }
+  try {
+    return await deps.projectionDetail(key, sessionId, signal)
+  } catch (error) {
+    const code = error?.code
+    if (code === 'usage_projection_disabled' || code === 'usage_projection_unavailable'
+      || code === 'SESSION_QUERY_PERSISTENCE_FAILED' || code === 'SESSION_QUERY_ABORTED') {
+      throw usageError(HTTP_STATUS_UNAVAILABLE, MESSAGE_DETAIL_UNAVAILABLE, CODE_DETAIL_UNAVAILABLE)
+    }
+    if (code === 'SESSION_QUERY_SESSION_NOT_FOUND' || code === 'session/not-found') {
+      throw usageError(HTTP_STATUS_NOT_FOUND, MESSAGE_SESSION_NOT_FOUND, CODE_SESSION_NOT_FOUND)
+    }
+    throw error
+  }
+}
+
+const sessionDetailHandler = (deps, { key, map, requireRoot }) => async (req, res) => {
+  const params = new URL(req.url ?? '/', 'http://dsh.invalid').searchParams
+  const sessionId = requireSessionParam(params.get('sessionId'))
+  const rawRoot = params.get('rootSessionId')
+  if (requireRoot && (rawRoot === null || rawRoot.trim() === '')) {
+    throw usageError(HTTP_STATUS_BAD_REQUEST, MESSAGE_SESSION_REQUIRED, CODE_SESSION_REQUIRED)
+  }
+  const rootId = rawRoot === null || rawRoot.trim() === ''
+    ? sessionId
+    : requireSessionParam(rawRoot, 'rootSessionId')
+  const signal = req.signal
+  await requireSessionOwnership(deps, sessionId, rootId, signal)
+  const state = await readProjectionState(deps, key, sessionId, signal)
+  writeJson(res, { ok: true, value: map(state) })
+}
+
+const sessionRecentHandler = (deps) => sessionDetailHandler(deps, {
+  key: PROJECTION_KEY_RECENT_REQUESTS,
+  requireRoot: false,
+  map: (state) => ({
+    open: state?.open ?? null,
+    rows: Array.isArray(state?.rows) ? state.rows : [],
+  }),
+})
+
+const sessionModelsHandler = (deps) => sessionDetailHandler(deps, {
+  key: PROJECTION_KEY_MODEL_USAGE,
+  requireRoot: true,
+  map: (state) => ({ hours: modelHoursOf({ hours: state?.hours ?? {} }) }),
+})
+
 // —— 成本控制端点:摘要、预算(读 + 写)、异常哨兵 ——
 
 const INACTIVE_BUDGET = {
@@ -496,6 +609,8 @@ const ENDPOINTS = [
   { path: `${ROUTE_PREFIX}/reset`, mount: resetHandler },
   { path: `${ROUTE_PREFIX}/restore`, mount: restoreHandler },
   { path: `${ROUTE_PREFIX}/pricing`, mount: pricingHandler, guards: WRITABLE_GUARDS },
+  { path: `${ROUTE_PREFIX}/session-recent`, mount: sessionRecentHandler, guards: READ_GUARDS },
+  { path: `${ROUTE_PREFIX}/session-models`, mount: sessionModelsHandler, guards: READ_GUARDS },
   ...COST_ENDPOINTS,
 ]
 
@@ -505,10 +620,11 @@ export const HOST_TIME_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone
 
 export function registerUsageRoutes(
   ctx,
-  { store, collector, retentionDays, now = Date.now, pricing, budget, cycle, sentinel, features, guard, concurrency, workspaces, timeZone = HOST_TIME_ZONE },
+  { store, collector, retentionDays, now = Date.now, pricing, budget, cycle, sentinel, features, guard, concurrency, workspaces, projectionDetail, sessionHeaderOf, timeZone = HOST_TIME_ZONE },
 ) {
   const deps = {
-    store, collector, retentionDays, now, pricing, budget, cycle, sentinel, features, guard, concurrency, workspaces, timeZone,
+    store, collector, retentionDays, now, pricing, budget, cycle, sentinel, features, guard, concurrency, workspaces,
+    projectionDetail, sessionHeaderOf, timeZone,
     // 摘要与预算只需要配置只读面,门面对象留给 /cycle 自己用(isActive/replace)
     cycleConfig: () => cycle?.config?.() ?? CYCLE_DEFAULT,
   }

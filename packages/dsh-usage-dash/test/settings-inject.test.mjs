@@ -114,10 +114,24 @@ const invokeJson = (routes, path, { headers, payload, ...rest } = {}) =>
 
 // Config 形态桩:settings 只有 configure/describe,configRef 为整节
 // 单 ref 桩,configEditor 桩按 entry.options.config 的当前原文整节替换写回
-function makeRc17({ configStore = {}, configEditorAvailable = true } = {}) {
+function makeRc17({ configStore = {}, configEditorAvailable = true, withProjections = false } = {}) {
   const routes = new Map()
   const editCalls = []
   const facility = makeFacility()
+  const listeners = new Map()
+  const projectionRegistered = []
+  const projectionDisposed = []
+  const projectionService = withProjections
+    ? {
+        register(definition) {
+          projectionRegistered.push(definition.key)
+          return Promise.resolve({
+            stateOf: () => undefined,
+            dispose: async () => { projectionDisposed.push(definition.key) },
+          })
+        },
+      }
+    : undefined
   let revision = 0
   const configRef = { get: () => ({ ...configStore }) }
   const settingsService = {
@@ -143,7 +157,11 @@ function makeRc17({ configStore = {}, configEditorAvailable = true } = {}) {
   }
   const pendingInjects = []
   const ctx = {
-    on() {},
+    sessionProjections: projectionService,
+    on(event, listener) {
+      listeners.set(event, listener)
+      return () => { if (listeners.get(event) === listener) listeners.delete(event) }
+    },
     logger: { warn() {} },
     fiber: { entry },
     storageDomain: facility,
@@ -153,7 +171,16 @@ function makeRc17({ configStore = {}, configEditorAvailable = true } = {}) {
       return undefined
     },
     effect(fn) { fn() },
-    inject(_deps, fn) { pendingInjects.push(fn) },
+    inject(deps, fn) {
+      if (projectionService && deps.includes('sessionProjections')) {
+        fn({
+          sessionProjections: projectionService,
+          effect(stubEffect) { stubEffect() },
+        })
+        return
+      }
+      pendingInjects.push(fn)
+    },
     webServer: {
       register(route) {
         routes.set(route.path, route)
@@ -168,6 +195,9 @@ function makeRc17({ configStore = {}, configEditorAvailable = true } = {}) {
     configStore,
     editCalls,
     facility,
+    projectionRegistered,
+    projectionDisposed,
+    triggerVolatile: () => listeners.get('loader/volatile-update')?.(),
     activateSettings: () => {
       for (const fn of pendingInjects.splice(0)) {
         fn({
@@ -598,4 +628,38 @@ test('Config 形态:configEditor 缺失时计费周期 POST 拒绝而 GET 可用
   assert.equal(JSON.parse(res.body).ok, false)
   const read = await invoke(rc.routes, '/api/usage-dash/cycle', { method: 'GET' })
   assert.equal(read.statusCode, 200)
+})
+
+// —— 投影注册随 statsLine 偏好启停:无消费方就不常驻发布 ——
+test('投影注册:偏好关闭时不注册,热更开启/关闭按需注册并注销', async () => {
+  const rc = makeRc17({
+    withProjections: true,
+    configStore: { statsLine: { costDisplay: false, tokenDetail: false, recentSpeed: false, requestDetails: false } },
+  })
+  apply(rc.ctx, rc.configRef)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(rc.projectionRegistered, [])
+
+  rc.configStore.statsLine = { costDisplay: true, tokenDetail: false, recentSpeed: false, requestDetails: false }
+  rc.triggerVolatile()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(rc.projectionRegistered, ['usageDashModelUsage'])
+
+  rc.configStore.statsLine = { costDisplay: false, tokenDetail: false, recentSpeed: true, requestDetails: false }
+  rc.triggerVolatile()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(rc.projectionRegistered.slice().sort(), ['usageDashModelUsage', 'usageDashRecentRequests'])
+  assert.deepEqual(rc.projectionDisposed, ['usageDashModelUsage'])
+
+  rc.configStore.statsLine = { costDisplay: false, tokenDetail: false, recentSpeed: false, requestDetails: false }
+  rc.triggerVolatile()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(rc.projectionDisposed.slice().sort(), ['usageDashModelUsage', 'usageDashRecentRequests'])
+
+  // requestDetails 单独开启也会重新注册最近请求投影
+  rc.configStore.statsLine = { costDisplay: false, tokenDetail: false, recentSpeed: false, requestDetails: true }
+  rc.triggerVolatile()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(rc.projectionRegistered.length, 3)
+  assert.equal(rc.projectionRegistered[2], 'usageDashRecentRequests')
 })

@@ -20,7 +20,7 @@ const DEFAULT_MINUTE_PRESET = '3h'
 // 天视图渲染上限,与后端跨度硬上限同源:天级数据永久保留,自定义挡可取到该上限
 const DAY_MAX_SLOTS = 720
 const API_PREFIX = '/api/usage-dash/'
-const ENDPOINTS = { range: 'range', hours: 'hours', minutes: 'minutes', workspaces: 'workspaces', status: 'status', rescan: 'rescan', reset: 'reset', restore: 'restore', pricing: 'pricing' }
+const ENDPOINTS = { range: 'range', hours: 'hours', minutes: 'minutes', workspaces: 'workspaces', status: 'status', rescan: 'rescan', reset: 'reset', restore: 'restore', pricing: 'pricing', sessionRecent: 'session-recent', sessionModels: 'session-models' }
 // 成本控制端点名:各模块共用一张表,只取自己需要的键,避免并行改动同一常量
 const COST_ENDPOINTS = {
   summary: 'summary',
@@ -804,6 +804,8 @@ const MESSAGES_ZH = {
   requestTurnStep: '轮次 / 步骤',
   requestAttemptsCount: '尝试次数',
   requestEmpty: '还没有完成的请求',
+  detailLoading: '明细加载中…',
+  detailLoadFailed: '明细加载失败,请关闭后重试',
   requestAttempts: '第 {turn} 轮 / 第 {step} 步 · 尝试 {attempts} 次',
   requestStartedAt: '开始',
   requestFirstAt: '首字时刻',
@@ -1213,6 +1215,8 @@ const MESSAGES_EN = {
   requestTurnStep: 'Turn / step',
   requestAttemptsCount: 'Attempts',
   requestEmpty: 'No completed requests yet',
+  detailLoading: 'Loading details…',
+  detailLoadFailed: 'Failed to load details',
   requestAttempts: 'Turn {turn} / step {step} · {attempts} attempts',
   requestStartedAt: 'Started',
   requestFirstAt: 'First token at',
@@ -3294,9 +3298,9 @@ const PROJECTION_TOKEN_KEYS = [
   { from: 'cacheWriteTokens', to: 'cacheWriteTokens' },
 ]
 
-function aggregateHoursOf(hours) {
+function aggregateProjectionEntriesOf(entries) {
   const byModel = new Map()
-  for (const entry of Array.isArray(hours) ? hours : []) {
+  for (const entry of Array.isArray(entries) ? entries : []) {
     if (!entry || !Number.isFinite(entry.time) || typeof entry.model !== 'string') continue
     if (!usageBucketsUsed(entry)) continue
     let acc = byModel.get(entry.model)
@@ -3314,6 +3318,14 @@ function aggregateHoursOf(hours) {
   return [...byModel.values()].sort((left, right) => left.model.localeCompare(right.model))
 }
 
+const aggregateHoursOf = (hours) => aggregateProjectionEntriesOf(hours)
+
+// 常驻 wire 是模型聚合;旧形状小时桶仅在测试/历史数据回退时使用
+function modelEntriesOf(modelUsage) {
+  if (Array.isArray(modelUsage?.[MODEL_USAGE_MODELS])) return aggregateProjectionEntriesOf(modelUsage[MODEL_USAGE_MODELS])
+  return aggregateHoursOf(modelUsage?.[MODEL_USAGE_HOURS])
+}
+
 function sumBucketsOf(models) {
   const total = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
   for (const { buckets } of models) for (const tokens of TOKEN_BUCKET_KEYS) total[tokens] += toFiniteNumber(buckets[tokens])
@@ -3323,11 +3335,11 @@ function sumBucketsOf(models) {
 const bucketTotalOf = (buckets) =>
   TOKEN_BUCKET_KEYS.reduce((sum, tokens) => sum + toFiniteNumber(buckets?.[tokens]), 0)
 
-function modelCostBreakdownOf(hours, rules) {
+function modelCostBreakdownOfEntries(entries, rules) {
   const rows = []
   const unpricedModels = []
   let total = 0
-  for (const acc of aggregateHoursOf(hours)) {
+  for (const acc of entries) {
     const matched = matchPriceRule(rules, acc.model, new Date(acc.time))
     if (!matched) {
       unpricedModels.push(acc.model)
@@ -3340,11 +3352,15 @@ function modelCostBreakdownOf(hours, rules) {
   return { rows, total, unpricedModels }
 }
 
+function modelCostBreakdownOf(hours, rules) {
+  return modelCostBreakdownOfEntries(aggregateHoursOf(hours), rules)
+}
+
 // 当期会话:有小时投影按模型聚合,否则单路由兜底。决策只在这里,底栏文本与展开面板同源
 function selfCostBreakdownOf(usage, modelUsage, rules, now) {
-  const hours = Array.isArray(modelUsage?.hours) ? modelUsage.hours : []
-  if (hours.length > 0) {
-    const aggregated = modelCostBreakdownOf(hours, rules)
+  const entries = modelEntriesOf(modelUsage)
+  if (entries.length > 0) {
+    const aggregated = modelCostBreakdownOfEntries(entries, rules)
     if (aggregated.rows.length > 0 || aggregated.unpricedModels.length > 0) {
       return { ...aggregated, unpricedSession: false, fallback: false }
     }
@@ -3378,6 +3394,7 @@ function buildSessionCostItem(usage, modelUsage, rules, prefs, t, now = new Date
 // 单独出现不判子会话。遍历按 visited 防环,孤儿(父行不在表内)自然不可达。
 const SUBAGENT_ORIGIN = 'subagent'
 const MODEL_USAGE_HOURS = 'hours'
+const MODEL_USAGE_MODELS = 'models'
 
 function subagentDescendantIds(byId, rootId) {
   if (!byId || typeof byId !== 'object' || typeof rootId !== 'string') return []
@@ -3462,18 +3479,18 @@ function subagentDetailOf(byId, rootId, projectionsBySession, rules) {
   for (const id of subagentDescendantIds(byId, rootId)) {
     const entry = byId[id] ?? {}
     const values = { ...(entry.projectionValues ?? {}), ...(projectionsBySession?.[id]?.values ?? {}) }
-    const hours = values[MODEL_USAGE_PROJECTION]?.[MODEL_USAGE_HOURS]
+    const modelUsage = values[MODEL_USAGE_PROJECTION]
     const usage = values.tokenUsage ?? null
-    const models = Array.isArray(hours) ? aggregateHoursOf(hours) : []
-    const hasHours = models.length > 0
-    const priced = hasHours ? modelCostBreakdownOf(hours, rules) : null
+    const models = modelEntriesOf(modelUsage)
+    const hasModels = models.length > 0
+    const priced = hasModels ? modelCostBreakdownOfEntries(models, rules) : null
     const title = typeof entry.displayTitle === 'string' && entry.displayTitle !== '' ? entry.displayTitle : id
-    if (!hasHours && !usageBucketsUsed(usage)) {
+    if (!hasModels && !usageBucketsUsed(usage)) {
       missing += 1
       rows.push({ key: id, title, model: null, buckets: null, tokens: null, cost: null, unpricedModels: 0, summaryOnly: false, missing: true })
       continue
     }
-    const buckets = hasHours ? sumBucketsOf(models) : pricingBucketsOf(usage)
+    const buckets = hasModels ? sumBucketsOf(models) : pricingBucketsOf(usage)
     const tokens = bucketTotalOf(buckets)
     totalTokens += tokens
     if (priced !== null) {
@@ -3483,16 +3500,65 @@ function subagentDetailOf(byId, rootId, projectionsBySession, rules) {
     rows.push({
       key: id,
       title,
-      model: hasHours ? models.map((model) => model.model).join(' + ') : null,
+      model: hasModels ? models.map((model) => model.model).join(' + ') : null,
       buckets,
       tokens,
       cost: priced?.rows.length ? priced.total : null,
       unpricedModels: priced === null ? 0 : priced.unpricedModels.length,
-      summaryOnly: !hasHours,
+      summaryOnly: !hasModels,
       missing: false,
     })
   }
   return { rows, totalTokens, total, unpriced, missing }
+}
+
+// 子代理切片按后代范围序列化,selector 只在真实数据变化时返回新字符串,
+// 无关会话的投影更新不会让订阅组件重渲染。
+function subagentProjectionSnapshotOf(byId, projectionsBySession, rootId) {
+  const list = subagentDescendantIds(byId, rootId)
+  return JSON.stringify(list.map((id) => {
+    const entry = byId?.[id] ?? {}
+    const values = { ...(entry.projectionValues ?? {}), ...(projectionsBySession?.[id]?.values ?? {}) }
+    return {
+      id,
+      title: typeof entry.displayTitle === 'string' ? entry.displayTitle : '',
+      parentId: typeof entry.parentId === 'string' ? entry.parentId : '',
+      origin: typeof entry.origin === 'string' ? entry.origin : '',
+      modelUsage: values[MODEL_USAGE_PROJECTION] ?? null,
+      tokenUsage: values.tokenUsage ?? null,
+    }
+  }))
+}
+
+function parseSubagentSnapshot(text) {
+  if (typeof text !== 'string' || text === '') return []
+  try {
+    const value = JSON.parse(text)
+    return Array.isArray(value) ? value.filter((item) => item && typeof item.id === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+// 重建子代理视图输入;hoursBySession 非空时以按需取到的小时桶定价(费用浮层),
+// 否则用列表投影里的模型聚合(子代理明细)
+function subagentViewDataOf(items, rootId, hoursBySession = null) {
+  const byId = { [rootId]: { id: rootId } }
+  const projections = {}
+  for (const item of items) {
+    byId[item.id] = {
+      id: item.id,
+      displayTitle: item.title || item.id,
+      parentId: item.parentId || undefined,
+      origin: item.origin || undefined,
+      ...(item.tokenUsage ? { projectionValues: { tokenUsage: item.tokenUsage } } : {}),
+    }
+    const values = hoursBySession !== null
+      ? { [MODEL_USAGE_PROJECTION]: { [MODEL_USAGE_HOURS]: hoursBySession[item.id] ?? [] } }
+      : (item.modelUsage ? { [MODEL_USAGE_PROJECTION]: item.modelUsage } : {})
+    projections[item.id] = { values }
+  }
+  return { byId, projections }
 }
 
 // 子代理明细视图:列宽与文案在数据层定稿,组件只做 DOM 映射
@@ -4212,6 +4278,94 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         return () => pricingListeners.delete(listener)
       }, [])
       return { rules: value?.rules ?? null, tick }
+    }
+
+    const sessionDetailQueryOf = (params) => {
+      const query = new URLSearchParams()
+      for (const [key, value] of Object.entries(params)) {
+        if (typeof value === 'string' && value !== '') query.set(key, value)
+      }
+      return query.toString()
+    }
+
+    // 按需会话明细:打开弹窗/面板才发请求;取消与过期响应按请求键隔离,不污染当前会话。
+    function useSessionDetail(endpoint, params, revision) {
+      const targetKey = `${endpoint}?${sessionDetailQueryOf(params)}`
+      const requestKey = `${targetKey}#${revision ?? ''}`
+      const [state, setState] = useState(() => ({ targetKey, requestKey, status: 'loading', data: null, error: '' }))
+      useEffect(() => {
+        const controller = new AbortController()
+        let active = true
+        setState((previous) => ({
+          targetKey,
+          requestKey,
+          status: previous.targetKey === targetKey && previous.data !== null ? 'refreshing' : 'loading',
+          data: previous.targetKey === targetKey ? previous.data : null,
+          error: '',
+        }))
+        requestGet(targetKey, { signal: controller.signal }).then((result) => {
+          if (!active || controller.signal.aborted) return
+          if (!result.ok) {
+            setState((previous) => previous.requestKey === requestKey
+              ? { ...previous, status: 'error', error: result.message ?? '' }
+              : previous)
+            return
+          }
+          setState({ targetKey, requestKey, status: 'ready', data: result.value, error: '' })
+        })
+        return () => {
+          active = false
+          controller.abort()
+        }
+      }, [requestKey, targetKey])
+      return state.targetKey === targetKey ? state : { targetKey, requestKey, status: 'loading', data: null, error: '' }
+    }
+
+    function useSessionModelsDetail(rootId, ids, revision) {
+      const idsKey = ids.join(',')
+      const targetKey = `${rootId}|${idsKey}`
+      const requestKey = `${targetKey}#${revision ?? ''}`
+      const [state, setState] = useState(() => ({ targetKey, requestKey, status: 'loading', hours: {}, failed: [], error: '' }))
+      useEffect(() => {
+        const controller = new AbortController()
+        let active = true
+        const unique = [...new Set([rootId, ...ids])]
+        setState((previous) => ({
+          targetKey,
+          requestKey,
+          status: previous.targetKey === targetKey ? 'refreshing' : 'loading',
+          hours: previous.targetKey === targetKey ? previous.hours : {},
+          failed: previous.targetKey === targetKey ? previous.failed : [],
+          error: '',
+        }))
+        Promise.all(unique.map((id) => requestGet(
+          `${ENDPOINTS.sessionModels}?${sessionDetailQueryOf({ sessionId: id, rootSessionId: rootId })}`,
+          { signal: controller.signal },
+        ))).then((results) => {
+          if (!active || controller.signal.aborted) return
+          const hours = {}
+          const failed = []
+          results.forEach((result, index) => {
+            const id = unique[index]
+            if (result.ok) hours[id] = Array.isArray(result.value?.hours) ? result.value.hours : []
+            else failed.push(id)
+          })
+          if (failed.includes(rootId)) {
+            setState((previous) => previous.requestKey === requestKey
+              ? { ...previous, status: 'error', error: results[unique.indexOf(rootId)]?.message ?? '' }
+              : previous)
+            return
+          }
+          setState({ targetKey, requestKey, status: 'ready', hours, failed, error: '' })
+        })
+        return () => {
+          active = false
+          controller.abort()
+        }
+      }, [requestKey, targetKey])
+      return state.targetKey === targetKey
+        ? state
+        : { targetKey, requestKey, status: 'loading', hours: {}, failed: [], error: '' }
     }
 
     // 交互与尺寸常量
@@ -5799,7 +5953,7 @@ ${HUD_CSS}
         lines)
     }
 
-    function RequestDetailsModal({ view, rules, t = defaultT, onClose }) {
+    function RequestDetailsModal({ view, rules, t = defaultT, onClose, loading = false, error = '' }) {
       const rows = Array.isArray(view?.rows) ? view.rows : []
       const current = view?.open ?? null
       const [expanded, setExpanded] = useState(null)
@@ -6016,8 +6170,13 @@ ${HUD_CSS}
                 .map((label, index) => h('th', { key: index, scope: 'col' }, label)))),
             h('tbody', null,
               liveRow,
-              bodyRows.length > 0 ? bodyRows : h('tr', null,
-                h('td', { colSpan: REQUEST_TABLE_COLUMNS.length, className: 'ud-request-empty' }, t('requestEmpty')))))),
+              bodyRows.length > 0
+                ? bodyRows
+                : loading
+                  ? h('tr', null, h('td', { colSpan: REQUEST_TABLE_COLUMNS.length, className: 'ud-request-empty' }, t('detailLoading')))
+                  : error !== ''
+                    ? h('tr', null, h('td', { colSpan: REQUEST_TABLE_COLUMNS.length, className: 'ud-request-empty' }, t('detailLoadFailed')))
+                    : h('tr', null, h('td', { colSpan: REQUEST_TABLE_COLUMNS.length, className: 'ud-request-empty' }, t('requestEmpty')))))),
         h('div', { className: 'ud-request-foot' },
           h('span', null, `${t('requestMean', { n: summary.count })}${summary.unpricedCount > 0 ? ` · ${t('requestPartialUnpriced', { n: summary.unpricedCount })}` : ''}`),
           h('span', { title: t('requestCostHint') }, `${t('requestCost')} ${requestCostText(summary.cost, currency, summary.unpricedCount > 0)}`))))
@@ -6117,8 +6276,22 @@ ${HUD_CSS}
           h('span', null, `${t('subagentTotal')} ${view.totals.tokens} tok${view.totals.amount === COST_PLACEHOLDER ? '' : ` · ${view.totals.amount}`}`))))
     }
 
+    function RequestDetailsDialog({ sessionId, summary, rules, t, onClose }) {
+      const revision = `${summary?.count ?? 0}:${summary?.open === true}:${summary?.updatedAt ?? 0}`
+      const detail = useSessionDetail(ENDPOINTS.sessionRecent, { sessionId }, revision)
+      const view = detail.data ?? { open: null, rows: [] }
+      return h(RequestDetailsModal, {
+        view,
+        rules,
+        t,
+        onClose,
+        loading: detail.data === null && (detail.status === 'loading' || detail.status === 'refreshing'),
+        error: detail.data === null && detail.status === 'error' ? detail.error : '',
+      })
+    }
+
     // 详情入口不占 dock 布局:只在官方弹窗打开时注入按钮与最近首 token 平均行,弹窗关闭即清理
-    const RequestDetailsAppended = React.memo(function RequestDetailsAppended({ useProjection, t = defaultT }) {
+    const RequestDetailsAppended = React.memo(function RequestDetailsAppended({ useProjection, sessionId, t = defaultT }) {
       if (typeof useProjection !== 'function') return null
       const view = useProjection(RECENT_REQUESTS_PROJECTION)
       const [prefs, setPrefs] = useState(() => statsLineState.get())
@@ -6132,13 +6305,12 @@ ${HUD_CSS}
       const requestOpen = useRef(() => {})
       requestOpen.current = () => setOpen(true)
       const target = useRecentRequestsDialog(featureEnabled, anchorRef)
-      const rows = Array.isArray(view?.rows) ? view.rows : []
-      const ttftAverage = requestTtftAverageSeconds(rows)
+      const ttftAverage = Number.isFinite(view?.ttftSeconds) ? view.ttftSeconds : null
       const ttftKey = ttftAverage === null ? '' : String(ttftAverage)
       const ttftLabel = t('recentTtft')
       const entryLabel = t('requestDetailsEntry')
       const unit = t('secondsUnit')
-      const hasData = rows.length > 0 || (view?.open ?? null) !== null
+      const hasData = (Number.isFinite(view?.count) && view.count > 0) || view?.open === true
 
       useEffect(() => {
         if (!featureEnabled && open) setOpen(false)
@@ -6160,8 +6332,9 @@ ${HUD_CSS}
       return h(React.Fragment, null,
         h('span', { ref: anchorRef, className: 'ud-request-anchor', 'aria-hidden': 'true' }),
         featureEnabled && open && createPortal
-          ? createPortal(h(RequestDetailsModal, {
-              view,
+          ? createPortal(h(RequestDetailsDialog, {
+              sessionId,
+              summary: view,
               rules,
               t,
               onClose: () => setOpen(false),
@@ -6246,56 +6419,61 @@ ${HUD_CSS}
         : box
     }
 
-    // 数据面分流:宿主提供 useSessions 时挂带订阅的分支,旧宿主直接以「无子代理数据面」渲染,
-    // 组件自身不条件调用 hook
+    const CostBreakdownNote = ({ text, t }) =>
+      h('div', { className: 'ud-cost-inner' }, h('div', { className: 'ud-cost-empty' }, text ?? t('detailLoading')))
+
+    // 展开面板只在用户打开后挂载:当期与子代理的小时明细按会话向宿主按需取,
+    // 常驻 wire 只保留模型聚合供底栏计价。
+    function CostBreakdownPlain({ sessionId, usage, modelUsage, rules, t = defaultT }) {
+      const revision = JSON.stringify(modelUsage ?? null)
+      const detail = useSessionModelsDetail(sessionId, [], revision)
+      if (detail.status === 'loading') return h(CostBreakdownNote, { t })
+      if (detail.status === 'error' && !Array.isArray(detail.hours[sessionId])) {
+        return h(CostBreakdownNote, { text: t('detailLoadFailed'), t })
+      }
+      const model = costPanelModelOf({
+        usage,
+        modelUsage: { hours: detail.hours[sessionId] ?? [] },
+        rules,
+        subagentHours: [],
+        subagentMissing: 0,
+        now: new Date(),
+        timeZone: browserTimeZone(),
+      })
+      return h(CostBreakdownSections, { model, t, subagentsAvailable: false })
+    }
+
+    function CostBreakdownWithSessions({ usage, modelUsage, rules, t = defaultT, sessionId, useSessions }) {
+      // 打开时只订阅后代切片;selector 返回稳定快照串,无关会话投影更新不触发重渲染
+      const snapshot = useSessions((state) => subagentProjectionSnapshotOf(state?.byId, state?.projectionsBySession, sessionId))
+      const items = useMemo(() => parseSubagentSnapshot(snapshot), [snapshot])
+      const ids = useMemo(() => items.map((item) => item.id), [items])
+      const revision = `${JSON.stringify(modelUsage ?? null)}\u0000${snapshot}`
+      const detail = useSessionModelsDetail(sessionId, ids, revision)
+      if (detail.status === 'loading') return h(CostBreakdownNote, { t })
+      if (detail.status === 'error' && !Array.isArray(detail.hours[sessionId])) {
+        return h(CostBreakdownNote, { text: t('detailLoadFailed'), t })
+      }
+      const { byId, projections } = subagentViewDataOf(items, sessionId, detail.hours)
+      const subagents = subagentHoursOf(byId, sessionId, projections)
+      const model = costPanelModelOf({
+        usage,
+        modelUsage: { hours: detail.hours[sessionId] ?? [] },
+        rules,
+        subagentHours: subagents.hours,
+        subagentMissing: subagents.missing,
+        now: new Date(),
+        timeZone: browserTimeZone(),
+      })
+      return h(CostBreakdownSections, { model, t, subagentsAvailable: true })
+    }
+
+    // 数据面分流:宿主提供 useSessions 时挂带子代理订阅的分支,旧宿主直接无子代理数据面
     function CostBreakdownBody(props) {
       if (typeof props.useSessions === 'function' && typeof props.sessionId === 'string') {
         return h(CostBreakdownWithSessions, props)
       }
-      const model = costPanelModelOf({
-        usage: props.usage,
-        modelUsage: props.modelUsage,
-        rules: props.rules,
-        subagentRows: [],
-        now: new Date(),
-        timeZone: browserTimeZone(),
-      })
-      return h(CostBreakdownSections, { model, t: props.t, subagentsAvailable: false })
-    }
-
-    function CostBreakdownWithSessions({ usage, modelUsage, rules, t = defaultT, sessionId, useSessions }) {
-      // 官方会话列表行自带 origin/parentId;小时投影不在行 summary 里(插件声明了 summary: false),
-      // 与官方子代理面板一样在展开时按会话拉取投影再读 projectionsBySession
-      const byId = useSessions((state) => state?.byId)
-      const projections = useSessions((state) => state?.projectionsBySession)
-      const subagents = subagentHoursOf(byId, sessionId, projections)
-      const nowRef = useRef(null)
-      if (nowRef.current === null) nowRef.current = new Date()
-      const model = costPanelModelOf({
-        usage, modelUsage, rules,
-        subagentHours: subagents.hours,
-        subagentMissing: subagents.missing,
-        now: nowRef.current,
-        timeZone: browserTimeZone(),
-      })
-      // 拉取失败的会话由 refreshProjections 自己记 error 状态;这里只保证不产生未处理拒绝。
-      // 必须经服务对象调用(方法依赖 this.manager),同步拒绝时降级为已有投影而不是崩槽
-      const refreshKey = subagentDescendantIds(byId, sessionId).join(',')
-      useEffect(() => {
-        if (sessionsClient === null && typeof clientCtx?.get === 'function') sessionsClient = clientCtx.get('sessions') ?? null
-        const sessions = sessionsClient
-        if (typeof sessions?.refreshProjections !== 'function') return
-        const refresh = (id) => {
-          try {
-            Promise.resolve(sessions.refreshProjections(id)).catch(() => {})
-          } catch {
-            // 宿主服务拒绝时保持已有投影,面板按缺失计数
-          }
-        }
-        refresh(sessionId)
-        for (const id of refreshKey === '' ? [] : refreshKey.split(',')) refresh(id)
-      }, [refreshKey, sessionId])
-      return h(CostBreakdownSections, { model, t, subagentsAvailable: true })
+      return h(CostBreakdownPlain, props)
     }
 
     function CostBreakdownSections({ model, t = defaultT, subagentsAvailable = true }) {
@@ -6325,6 +6503,32 @@ ${HUD_CSS}
         h('div', { className: 'ud-cost-foot' }, view.footnotes.map((line, index) => h('div', { key: `n${index}` }, line))))
     }
 
+    // 子代理明细只在弹窗打开时订阅切片;selector 返回串行化快照,
+    // 无关会话的投影更新保持同一字符串,不触发重渲染。
+    function SubagentUsageModalLive({ sessionId, rules, t, onClose, useSessions }) {
+      const snapshot = useSessions((state) => subagentProjectionSnapshotOf(state?.byId, state?.projectionsBySession, sessionId))
+      const items = useMemo(() => parseSubagentSnapshot(snapshot), [snapshot])
+      const detail = useMemo(() => {
+        const { byId, projections } = subagentViewDataOf(items, sessionId, null)
+        return subagentDetailOf(byId, sessionId, projections, Array.isArray(rules) ? rules : [])
+      }, [items, sessionId, rules])
+      const idsKey = items.map((item) => item.id).join(',')
+      useEffect(() => {
+        if (sessionsClient === null && typeof clientCtx?.get === 'function') sessionsClient = clientCtx.get('sessions') ?? null
+        const sessions = sessionsClient
+        if (typeof sessions?.refreshProjections !== 'function') return
+        for (const id of idsKey === '' ? [] : idsKey.split(',')) {
+          try { Promise.resolve(sessions.refreshProjections(id)).catch(() => {}) } catch { /* 宿主拒绝时保留已有投影 */ }
+        }
+      }, [idsKey])
+      return h(SubagentUsageModal, {
+        detail,
+        currency: aggregateCurrencyOf(rules),
+        t,
+        onClose,
+      })
+    }
+
     // 最近输出速度与请求明细共用当前会话的投影。
     const StatsLineAppended = React.memo(function StatsLineAppended({ useProjection, useSessions, sessionId, t = defaultT }) {
       if (typeof useProjection !== 'function') return null
@@ -6336,25 +6540,13 @@ ${HUD_CSS}
       useEffect(() => statsLineState.subscribe(() => setPrefs(statsLineState.get())), [])
       const { rules: pricingRules } = usePricing()
       // 子代理明细入口随 Token 明细开关出现;非 subagent 会话(普通 fork)不显示
-      const byId = typeof useSessions === 'function' ? useSessions((state) => state?.byId) : null
-      const projectionsBySession = typeof useSessions === 'function' ? useSessions((state) => state?.projectionsBySession) : null
-      const subagentIds = subagentDescendantIds(byId, sessionId)
-      const subagentKey = subagentIds.join(',')
+      const subagentCount = typeof useSessions === 'function'
+        ? useSessions((state) => subagentDescendantIds(state?.byId, sessionId).length)
+        : 0
       const [subagentOpen, setSubagentOpen] = useState(false)
-      const subagentDetail = subagentDetailOf(byId, sessionId, projectionsBySession, Array.isArray(pricingRules) ? pricingRules : [])
       useEffect(() => {
-        if (!subagentOpen) return undefined
-        if (sessionsClient === null && typeof clientCtx?.get === 'function') sessionsClient = clientCtx.get('sessions') ?? null
-        const sessions = sessionsClient
-        if (typeof sessions?.refreshProjections !== 'function') return undefined
-        for (const id of subagentKey === '' ? [] : subagentKey.split(',')) {
-          try { Promise.resolve(sessions.refreshProjections(id)).catch(() => {}) } catch { /* 宿主拒绝时保留已有投影 */ }
-        }
-        return undefined
-      }, [subagentOpen, subagentKey])
-      useEffect(() => {
-        if (subagentIds.length === 0) setSubagentOpen(false)
-      }, [subagentKey])
+        if (subagentCount === 0) setSubagentOpen(false)
+      }, [subagentCount])
       const [costOpen, setCostOpen] = useState(false)
       const anchorRef = useRef(null)
       const costRef = useRef(null)
@@ -6365,19 +6557,17 @@ ${HUD_CSS}
       const percent = prefs.cachePrecision && usage ? cacheHitPercentPrecise(usage) : null
       const target = useUsageDialogTarget(anchorRef, percent)
       const speedTarget = useSpeedDialogTarget(speedAnchorRef, prefs.recentSpeed)
-      const recentRows = Array.isArray(recentRequests?.rows) ? recentRequests.rows : null
       const speedWanted = prefs.recentSpeed && (speedTarget !== null || prefs.replaceSpeed)
-      const recent = speedWanted && recentRows ? summarizeRequestSpeed(recentRows) : null
-      const recentSpeed = recent?.speed ?? null
+      const recentSpeed = speedWanted && Number.isFinite(recentRequests?.speed) ? recentRequests.speed : null
       const recentSpeedReading = requestSpeedText(recentSpeed)
       const replacementSpeedText = recentSpeed === null
         ? t('replaceSpeedUnavailable')
         : t('replaceSpeedReading', { speed: recentSpeedReading })
       useSpeedCapsulePatch(speedAnchorRef, prefs.recentSpeed && prefs.replaceSpeed ? replacementSpeedText : null)
       const rows = buildUsageDialogRows(usage, prefs, t)
-      const costItem = usage && (billedInputTokens(usage) > 0 || usage.outputTokens > 0)
+      const costItem = useMemo(() => usage && (billedInputTokens(usage) > 0 || usage.outputTokens > 0)
         ? buildSessionCostItem(usage, modelUsage, pricingRules, prefs, t)
-        : null
+        : null, [usage, modelUsage, pricingRules, prefs, t])
       // 条目消失(切会话、关开关、规则清空)时收起面板,避免下次出现时凭空展开
       useEffect(() => {
         if (costItem === null) setCostOpen(false)
@@ -6386,7 +6576,7 @@ ${HUD_CSS}
         h('dt', { 'data-ud-usage-detail': row.key }, row.label),
         h('dd', { 'data-ud-usage-detail': row.key }, row.value)))
       const details = target && createPortal && detailRows.length > 0 ? createPortal(detailRows, target) : null
-      const subagentEntry = target && createPortal && prefs.tokenDetail && subagentIds.length > 0
+      const subagentEntry = target && createPortal && prefs.tokenDetail && subagentCount > 0
         ? createPortal([
             h('dt', { key: 'subagent', 'data-ud-usage-detail': 'subagent' }, t('subagentUsage')),
             h('dd', { key: 'subagent', 'data-ud-usage-detail': 'subagent' },
@@ -6394,7 +6584,7 @@ ${HUD_CSS}
                 type: 'button',
                 className: 'ud-subagent-entry',
                 onClick: () => setSubagentOpen(true),
-              }, t('subagentUsageEntry', { n: subagentIds.length }))),
+              }, t('subagentUsageEntry', { n: subagentCount }))),
           ], target)
         : null
       const speedDetails = prefs.recentSpeed && speedTarget && createPortal
@@ -6426,11 +6616,12 @@ ${HUD_CSS}
         }, h(CostBreakdownBody, { usage, modelUsage, rules: pricingRules, t, sessionId, useSessions })),
         details,
         subagentEntry,
-        subagentOpen && createPortal
-          ? createPortal(h(SubagentUsageModal, {
-              detail: subagentDetail,
-              currency: aggregateCurrencyOf(pricingRules),
+        subagentOpen && subagentCount > 0 && createPortal
+          ? createPortal(h(SubagentUsageModalLive, {
+              sessionId,
+              rules: pricingRules,
               t,
+              useSessions,
               onClose: () => setSubagentOpen(false),
             }), document.body)
           : null,

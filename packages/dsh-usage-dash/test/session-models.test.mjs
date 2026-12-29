@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { modelUsageProjectionDefinition } from '../src/session-models.js'
+import { modelHoursOf, modelUsageProjectionDefinition } from '../src/session-models.js'
 
 const at = (hour, minute = 0) => new Date(2026, 10, 12, hour, minute).getTime()
 const hourStart = (time) => {
@@ -42,18 +42,23 @@ const usageChunk = (value) => [{ type: 'chunk', chunk: { type: 'usage', usage: v
 const apply = (state, event) => modelUsageProjectionDefinition.apply(state, event)
 const initial = () => modelUsageProjectionDefinition.init({}, 0)
 const wire = (state) => modelUsageProjectionDefinition.wire.view(state)
+const hours = (state) => modelHoursOf(state)
 
 test('Given request/context 路由与 message usage When 折叠 Then 按小时/模型写入四桶', () => {
   // Given 路由 newapi/auto-free 与一条 100/20/5/2 的 message
   // When 依次折叠路由和 message
-  // Then wire 只有一个小时条目,模型带 provider,四桶与官方 tokenUsage 同口径
+  // Then 小时桶与模型聚合各有一条,模型带 provider,四桶与官方 tokenUsage 同口径
   let state = initial()
   const time = at(9, 20)
   state = apply(state, requestContext('newapi', 'auto-free', time))
   state = apply(state, message(1, 1, time, { usage: usage() }))
+  assert.deepEqual(hours(state), [
+    { time: hourStart(time), model: 'newapi/auto-free', ...buckets() },
+  ])
   assert.deepEqual(wire(state), {
-    hours: [{ time: hourStart(time), model: 'newapi/auto-free', ...buckets() }],
+    models: [{ time: hourStart(time), model: 'newapi/auto-free', ...buckets() }],
   })
+  assert.equal(Object.hasOwn(wire(state), 'hours'), false)
 })
 
 test('Given 供应商+多级模型名 When 折叠 Then 保留完整三段键供底层匹配', () => {
@@ -67,7 +72,7 @@ test('Given 供应商+多级模型名 When 折叠 Then 保留完整三段键供�
     usage: usage(),
     message: { source: { provider: 'oc', model: 'xx/xx' } },
   }))
-  assert.deepEqual(wire(state).hours.map((entry) => [entry.model, entry.uncachedInputTokens]), [['oc/xx/xx', 100]])
+  assert.deepEqual(hours(state).map((entry) => [entry.model, entry.uncachedInputTokens]), [['oc/xx/xx', 100]])
 })
 
 test('Given message.source 与 request/context 不同 When 折叠 Then message.source 权威并刷新后续路由', () => {
@@ -82,7 +87,7 @@ test('Given message.source 与 request/context 不同 When 折叠 Then message.s
   }))
   state = apply(state, attempt(1, 2, at(10), usageChunk(usage({ inputTokens: 30 }))))
   assert.deepEqual(
-    wire(state).hours.map((entry) => [entry.model, entry.uncachedInputTokens]),
+    hours(state).map((entry) => [entry.model, entry.uncachedInputTokens]),
     [['new/model', 10], ['new/model', 30]],
   )
 })
@@ -99,7 +104,7 @@ test('Given 同 turn/step 换路由与小时 When 折叠 Then 旧小时/模型�
     usage: usage({ inputTokens: 30 }),
     message: { source: { provider: 'new', model: 'model' } },
   }))
-  assert.deepEqual(wire(state).hours.map((entry) => [entry.time, entry.model, entry.uncachedInputTokens]), [
+  assert.deepEqual(hours(state).map((entry) => [entry.time, entry.model, entry.uncachedInputTokens]), [
     [hourStart(at(10)), 'new/model', 30],
   ])
 })
@@ -113,7 +118,7 @@ test('Given 同 turn/step 的 usage 被替换 When 折叠 Then 减旧值加新�
   state = apply(state, message(1, 1, at(9), { usage: usage({ inputTokens: 100 }) }))
   state = apply(state, message(1, 1, at(10), { usage: usage({ inputTokens: 150 }) }))
   assert.deepEqual(
-    wire(state).hours.map((entry) => [entry.time, entry.uncachedInputTokens]),
+    hours(state).map((entry) => [entry.time, entry.uncachedInputTokens]),
     [[hourStart(at(10)), 150]],
   )
 })
@@ -132,7 +137,7 @@ test('Given llm/retry-started 关闭替换槽 When 重试成功 Then 失败尝�
   })
   state = apply(state, message(1, 1, at(10), { usage: usage({ inputTokens: 50 }) }))
   assert.deepEqual(
-    wire(state).hours.map((entry) => [entry.time, entry.uncachedInputTokens]),
+    hours(state).map((entry) => [entry.time, entry.uncachedInputTokens]),
     [[hourStart(at(9)), 100], [hourStart(at(10)), 50]],
   )
 })
@@ -147,7 +152,7 @@ test('Given attempt 的 stream 携带 usage When 折叠 Then 取最后一个 usa
     { type: 'chunk', chunk: { type: 'usage', usage: usage({ inputTokens: 10 }) } },
     { type: 'chunk', chunk: { type: 'usage', usage: usage({ inputTokens: 40 }) } },
   ]))
-  assert.equal(wire(state).hours[0].uncachedInputTokens, 40)
+  assert.equal(hours(state)[0].uncachedInputTokens, 40)
 })
 
 test('Given 全无路由 When 折叠 message Then 归入 */* 兜底键', () => {
@@ -160,7 +165,7 @@ test('Given 全无路由 When 折叠 message Then 归入 */* 兜底键', () => {
     time: at(9),
     data: { turn: 1, step: 1, message: {}, usage: usage({ inputTokens: 10 }) },
   })
-  assert.equal(wire(state).hours[0].model, '*/*')
+  assert.equal(hours(state)[0].model, '*/*')
 })
 
 test('Given 无关事件 When 折叠 Then 返回同一状态引用', () => {
@@ -171,8 +176,8 @@ test('Given 无关事件 When 折叠 Then 返回同一状态引用', () => {
   assert.equal(apply(state, { type: 'turn/start', time: at(9), data: { turn: 1 } }), state)
 })
 
-test('Given 空日志 When 初始化 Then wire 为空小时表', () => {
-  assert.deepEqual(wire(initial()), { hours: [] })
+test('Given 空日志 When 初始化 Then wire 为空模型聚合', () => {
+  assert.deepEqual(wire(initial()), { models: [] })
 })
 
 test('Given 状态被持久化 When 用 stateSchema 解析 Then 结构通过', () => {
@@ -184,5 +189,39 @@ test('Given 状态被持久化 When 用 stateSchema 解析 Then 结构通过', (
   state = apply(state, message(1, 1, at(9), { usage: usage() }))
   state = apply(state, { type: 'llm/retry-started', time: at(9, 5), data: { turn: 1, step: 1, retry: 1 } })
   assert.doesNotThrow(() => modelUsageProjectionDefinition.stateSchema.parse(state))
-  assert.equal(wire(state).hours.length, 1)
+  assert.equal(hours(state).length, 1)
+  assert.deepEqual(wire(state).models.map((entry) => entry.model), ['newapi/auto-free'])
+})
+
+test('Given 同一模型跨小时 When 生成 wire Then 聚合四桶并保留最新时刻', () => {
+  let state = initial()
+  state = apply(state, requestContext('newapi', 'auto-free', at(9)))
+  state = apply(state, message(1, 1, at(9), { usage: usage({ inputTokens: 100 }) }))
+  state = apply(state, message(2, 1, at(10), { usage: usage({ inputTokens: 50 }) }))
+  assert.deepEqual(wire(state), {
+    models: [{
+      time: hourStart(at(10)),
+      model: 'newapi/auto-free',
+      uncachedInputTokens: 150,
+      outputTokens: 40,
+      cacheReadTokens: 10,
+      cacheWriteTokens: 4,
+    }],
+  })
+})
+
+test('Given 路由变化而模型聚合不变 When 生成 wire Then 复用同一引用', () => {
+  let state = initial()
+  state = apply(state, requestContext('newapi', 'auto-free', at(9)))
+  state = apply(state, message(1, 1, at(9), { usage: usage() }))
+  const first = wire(state)
+  const next = apply(state, requestContext('other', 'model', at(10)))
+  assert.notEqual(next, state)
+  assert.equal(wire(next), first)
+})
+
+test('Given 无替换槽 When 收到 retry-started Then 返回同一状态引用', () => {
+  const state = initial()
+  assert.equal(apply(state, { type: 'llm/retry-started', time: at(9), data: { turn: 1, step: 1 } }), state)
+  assert.equal(apply(state, { type: 'llm/retry-started', time: at(9), data: {} }), state)
 })

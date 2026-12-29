@@ -1,6 +1,6 @@
 // 会话用量投影:官方 tokenUsage 只有四桶总量,底栏拿不到 routes,只能按 */* 猜价。
 // 本单元复刻官方 tokenUsage 的替换/重试口径,额外记录路由与小时,供底栏按模型计量。
-// 纯同步折叠,状态可 JSON 持久化;wire 只暴露小时/模型汇总,不暴露内部替换槽。
+// 纯同步折叠,状态可 JSON 持久化;wire 只暴露按模型聚合的四桶,小时明细经按需路由读取。
 
 import { z } from 'zod'
 
@@ -34,7 +34,7 @@ const stateSchema = z.object({
 }).strict()
 
 const wireSchema = z.object({
-  hours: z.array(z.object({
+  models: z.array(z.object({
     time: z.number().int().nonnegative(),
     model: z.string(),
     ...bucketShape,
@@ -116,7 +116,7 @@ const sampleOf = (state, event, usage, route) => {
 
 const applyModelUsageEvent = (state, event) => {
   if (event.type === 'llm/retry-started') {
-    return state.last?.turn === event.data?.turn && state.last?.step === event.data?.step
+    return state.last !== null && state.last.turn === event.data?.turn && state.last.step === event.data?.step
       ? { ...state, last: null }
       : state
   }
@@ -152,6 +152,31 @@ const viewHoursOf = (state) => {
   return hours
 }
 
+const aggregateModelsOf = (state) => {
+  const byModel = new Map()
+  for (const entry of viewHoursOf(state)) {
+    const current = byModel.get(entry.model)
+    if (current === undefined) {
+      byModel.set(entry.model, { ...entry })
+      continue
+    }
+    for (const key of BUCKET_KEYS) current[key] += entry[key]
+    if (entry.time > current.time) current.time = entry.time
+  }
+  return [...byModel.values()].sort((left, right) => left.model.localeCompare(right.model))
+}
+
+let lastWireKey = ''
+let lastWireValue = null
+// 状态变化但模型聚合不变时复用 wire 引用,避免制造无谓发布。
+const stableWire = (value) => {
+  const key = JSON.stringify(value)
+  if (key === lastWireKey) return lastWireValue
+  lastWireKey = key
+  lastWireValue = value
+  return value
+}
+
 export const modelUsageProjectionDefinition = {
   key: MODEL_USAGE_PROJECTION_KEY,
   stateVersion: 1,
@@ -160,7 +185,11 @@ export const modelUsageProjectionDefinition = {
   apply: applyModelUsageEvent,
   wire: {
     viewSchema: wireSchema,
-    view: (state) => ({ hours: viewHoursOf(state) }),
+    view: (state) => stableWire({ models: aggregateModelsOf(state) }),
     summary: false,
   },
 }
+
+export const modelHoursOf = viewHoursOf
+
+export const __test = { viewHoursOf, aggregateModelsOf }

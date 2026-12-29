@@ -4,6 +4,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { recentRequestsProjectionDefinition as definition, __test } from '../src/recent-requests.js'
+import { recentSummaryOf } from '../src/recent-summary.js'
 
 const ev = (type, time, data = {}) => ({ type, time, data })
 const usage = (extra = {}) => ({
@@ -50,11 +51,13 @@ test('Given step 启动、首 token 与完成 When 折叠 Then 行内保留完�
 
 const textRun = (time0, dt, texts = ['a', 'b']) => ({ type: 'text-chunks', time0, dt, texts })
 const chunk = (time, value) => ({ type: 'chunk', time, chunk: value })
-const completed = (stream, extra = {}, preceding = []) => definition.wire.view(run([
+const completed = (stream, extra = {}, preceding = []) => run([
   start(1000),
   ...preceding,
   message(5000, 0, 0, { stream, usage: usage({ outputTokens: 300 }), ...extra }),
-])).rows[0]
+]).rows[0]
+
+const summary = (events) => definition.wire.view(run(events))
 
 function uniformRun(span) {
   const times = Array.from({ length: 20 }, (_, index) => Math.round(index * span / 19))
@@ -144,13 +147,13 @@ for (const [raw, reported, reason] of [[undefined, null, 'usage'], [0, 0, 'small
 test('Given 中断的流留下部分消息 When 步骤结束 Then 不占已完成窗口', () => {
   const key = { turn: 0, step: 0 }
   const events = [start(), message(5000, 0, 0, { interrupted: true, stream: [textRun(2000, [1000])] }), ev('step/end', 5001, key)]
-  assert.deepEqual(definition.wire.view(run(events)), { open: null, rows: [] })
+  assert.deepEqual(summary(events), { count: 0, open: false, speed: null, ttftSeconds: null, updatedAt: 0 })
 })
 
 test('Given 失败或取消且没有完成消息 When 步骤结束 Then 不残留生成行', () => {
   const key = { turn: 0, step: 0 }
   const events = [start(), attempt(1200, 0, 0, 1100), ev('step/end', 1201, key)]
-  assert.deepEqual(definition.wire.view(run(events)), { open: null, rows: [] })
+  assert.deepEqual(summary(events), { count: 0, open: false, speed: null, ttftSeconds: null, updatedAt: 0 })
 })
 
 test('Given 同一 step 重报 When 折叠 Then 原位替换而不重复计数', () => {
@@ -213,7 +216,9 @@ test('Given 流式 usage chunk When 生成中 Then open 暴露部分 token 供�
     }),
   ])
   assert.equal(state.open.usage.outputTokens, 12)
-  assert.equal(definition.wire.view(state).open.usage.outputTokens, 12)
+  assert.deepEqual(Object.keys(definition.wire.view(state)).sort(), ['count', 'open', 'speed', 'ttftSeconds', 'updatedAt'])
+  assert.equal(definition.wire.view(state).open, true)
+  assert.equal(Object.hasOwn(definition.wire.view(state), 'rows'), false)
 })
 
 test('Given assistant/message 缺 turn/step When 完成 Then 忽略且不产生坏行', () => {
@@ -239,4 +244,51 @@ test('Given 无关事件或缺 turn/step When 折叠 Then 状态不变', () => {
   assert.equal(definition.apply(initial, ev('tool/result', 1, {})), initial)
   assert.equal(definition.apply(initial, ev('step/start', 1, {})), initial)
   assert.equal(__test.usageOf(ev('assistant/message', 1, {})), undefined)
+})
+
+test('Given 重复的 usage chunk When 折叠 Then 状态与摘要引用都不变', () => {
+  const state = run([
+    start(),
+    ev('assistant/chunk', 1500, {
+      turn: 0,
+      step: 0,
+      chunk: { type: 'usage', usage: usage({ outputTokens: 12 }) },
+    }),
+  ])
+  const next = definition.apply(state, ev('assistant/chunk', 1600, {
+    turn: 0,
+    step: 0,
+    chunk: { type: 'usage', usage: usage({ outputTokens: 12 }) },
+  }))
+  assert.equal(next, state)
+  assert.equal(definition.wire.view(next), definition.wire.view(state))
+})
+
+test('Given 完成行后重报相同内容 When 折叠 Then 状态不变', () => {
+  const state = run([start(), message(5000, 0, 0)])
+  assert.equal(definition.apply(state, message(5000, 0, 0)), state)
+})
+
+test('Given 摘要不变的状态变化 When 生成 wire Then 复用同一引用', () => {
+  const state = run([start()])
+  const next = definition.apply(state, ev('assistant/chunk', 1500, {
+    turn: 0,
+    step: 0,
+    chunk: { type: 'usage', usage: usage({ outputTokens: 12 }) },
+  }))
+  assert.notEqual(next, state)
+  assert.equal(definition.wire.view(next), definition.wire.view(state))
+})
+
+test('Given 完成请求 When 生成摘要 Then 与 host 汇总口径一致且不含完整行', () => {
+  const state = run([
+    start(1000),
+    message(5000, 0, 0, { stream: uniformRun(500), usage: usage({ outputTokens: 300 }) }),
+  ])
+  const view = definition.wire.view(state)
+  assert.deepEqual(view, recentSummaryOf(state))
+  assert.equal(view.count, 1)
+  assert.equal(view.updatedAt, 5000)
+  assert.equal(Object.hasOwn(view, 'rows'), false)
+  assert.equal(typeof view.speed, 'number')
 })
