@@ -24,7 +24,7 @@ function fixture(mode = 'C') {
 }
 
 function muxFixture(t) {
-  const { station, tools, abort } = fixture()
+  const { station, tools, abort, results } = fixture()
   const sockets = []
   const mux = sessionMux(station, tools, () => {
     const socket = Object.assign(new EventEmitter(), {
@@ -60,7 +60,27 @@ function muxFixture(t) {
       assert.deepEqual(socket.eventNames(), [])
     }
   })
-  return { mux, sockets, abort }
+  return { mux, sockets, abort, results }
+}
+
+for (const [name, indices] of [['空列表', []], ['缺一条', [0]], ['重复', [0, 0]], ['多一条', [0, 1, 2]]]) {
+  test(`AUTH-06 操作前连接${name}，不能证明两条不同连接均存活`, async t => {
+    const { mux, sockets } = muxFixture(t)
+    for (const index of new Set(indices)) await mux.open(`socket-${index}`, 'fixture')
+    assert.throws(() => mux.before('rotate', ...indices.map(i => sockets[i])), /:before/)
+  })
+}
+
+for (const [action, name, indices] of [
+  ['revoke', '无目标', []], ['revoke', '重复目标', [0, 0]], ['revoke', '多传目标', [0, 1]],
+  ['rotate', '无目标', []], ['rotate', '缺一条', [0]], ['rotate', '重复目标', [0, 0]],
+]) {
+  test(`AUTH-06 ${action} 关闭证据${name}，即使传入连接均已关闭也不能通过`, async t => {
+    const { mux, sockets, results } = muxFixture(t)
+    for (const index of new Set(indices)) (await mux.open(`socket-${index}`, 'fixture')).terminate()
+    await assert.rejects(mux.closed(action, ...indices.map(i => sockets[i])), /:closed/)
+    assert.equal(results.at(-1).data.closed, sockets.length)
+  })
 }
 
 test('AUTH-06 定向撤销时已在关闭中的连接不能作为撤销证据', async t => {
@@ -72,7 +92,7 @@ test('AUTH-06 定向撤销时已在关闭中的连接不能作为撤销证据', 
 })
 
 test('AUTH-06 定向撤销后原连接另开事件流，改密须观察两条连接各自关闭', async t => {
-  const { mux, sockets } = muxFixture(t)
+  const { mux, sockets, results } = muxFixture(t)
   const first = await mux.open('first', 'first')
   const second = await mux.open('second', 'second')
   mux.before('revoke', first, second)
@@ -87,6 +107,11 @@ test('AUTH-06 定向撤销后原连接另开事件流，改密须观察两条连
   const closed = mux.closed('rotate', second, third)
   queueMicrotask(() => third.terminate())
   await closed
+  assert.equal(results.length, 8)
+  assert.deepEqual(results.filter(row => row.phase.endsWith(':closed')), [
+    { phase: 'AUTH-06:first-revoked:closed', data: { closed: 1 }, pass: true },
+    { phase: 'AUTH-06:rotated:closed', data: { closed: 2 }, pass: true },
+  ])
 })
 
 test('AUTH-06 改密后只有一条原连接关闭，观察到期必须判失败', async t => {
@@ -99,7 +124,7 @@ test('AUTH-06 改密后只有一条原连接关闭，观察到期必须判失败
   t.mock.method(AbortSignal, 'timeout', () => timeout.signal)
   const pending = mux.closed('rotate', first, second)
   timeout.abort()
-  await assert.rejects(pending, /rotate:closed/)
+  await assert.rejects(pending, /rotated:closed/)
   assert.equal(second.readyState, WebSocket.OPEN)
 })
 

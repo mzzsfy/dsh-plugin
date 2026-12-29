@@ -99,7 +99,7 @@ export async function verifySessions(station, credentials, tools) {
     stage('AUTH-15:revoke-first')
     const revoke = await http(station, API + 'revoke', { cookie: second, data: { id: firstId } })
     record({ status: revoke.status }, ok(revoke))
-    await mux.closed('first-revoked', firstSocket)
+    await mux.closed('revoke', firstSocket)
     await mux.ready('second-retained', secondSocket)
     await observe(station, 'AUTH-03:first-revoked', first, false)
     await observe(station, 'AUTH-03:second-retained', second, true)
@@ -113,7 +113,7 @@ export async function verifySessions(station, credentials, tools) {
     mux.before('rotate', secondSocket, thirdSocket)
     restoreNeeded = true
     await change('rotate', second, credentials, temporary)
-    await mux.closed('rotated', secondSocket, thirdSocket)
+    await mux.closed('rotate', secondSocket, thirdSocket)
     await observe(station, 'AUTH-03:rotated-current', second, false)
     await observe(station, 'AUTH-03:rotated-other', third, false)
     const rotated = await login('rotated', temporary)

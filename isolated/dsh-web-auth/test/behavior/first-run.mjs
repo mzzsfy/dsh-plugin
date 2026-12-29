@@ -25,7 +25,7 @@ export async function firstRun({ hostDir, launch, runStation = withStation, chec
     }
     signal.throwIfAborted()
     phase = 'browser'
-    const browser = await launch(env)
+    const browser = await launch(env, signal)
     let settings
     let closing
     let routing = true

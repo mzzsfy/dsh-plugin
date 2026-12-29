@@ -18,10 +18,11 @@ async function verify(station) {
     await delay(250, undefined, { signal })
   }
   phase = 'browser'
-  const browser = await launch(env)
+  const browser = await launch(env, signal)
   const close = () => { void browser.close().catch(() => {}) }
   signal.addEventListener('abort', close, { once: true })
   try {
+    signal.throwIfAborted()
     result.browser = browser.version()
     const context = await browser.newContext({ serviceWorkers: 'block', locale: 'zh-CN' })
     context.setDefaultTimeout(timeout)

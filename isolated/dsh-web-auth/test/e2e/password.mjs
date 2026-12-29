@@ -23,14 +23,25 @@ export async function setupCandidate(station, credentials, { stage, http, record
   await observe(station, 'AUTH-03:revoked-setup', setup.cookie, false)
 }
 
-export async function launch(env) {
+export async function launch(env, signal) {
   for (const channel of [undefined, 'chrome', 'msedge']) {
+    signal.throwIfAborted()
+    let browser
     try {
-      return await chromium.launch({
+      browser = await chromium.launch({
         channel, headless: true, env, handleSIGINT: false, handleSIGTERM: false,
         args: ['--no-proxy-server', '--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND,EXCLUDE 127.0.0.1'],
       })
-    } catch { /* 系统浏览器使用独立临时上下文，不读取用户浏览器配置 */ }
+    } catch {
+      signal.throwIfAborted()
+      continue
+    }
+    // 启动不能中途打断；取消后返回的实例由这里收回，不交给调用方。
+    if (signal.aborted) {
+      await browser.close()
+      signal.throwIfAborted()
+    }
+    return browser
   }
   check(false, 'browser-unavailable')
 }
@@ -82,12 +93,12 @@ export async function passwordBrowser(station, credentials, tools) {
   const api = mode === 'A' ? '/api/auth' : API
   const wsBase = base.replace('http:', 'ws:')
   stage('AUTH-15:browser')
-  const browser = await launch(station.env)
-  tools.browser(browser.version())
+  const browser = await launch(station.env, signal)
   const stop = () => { void browser.close().catch(() => {}) }
   signal.addEventListener('abort', stop, { once: true })
   try {
     requireHost(station)
+    tools.browser(browser.version())
     const context = await browser.newContext({ serviceWorkers: 'block' })
     context.setDefaultTimeout(IO_MS)
     await context.route('**/*', route => {

@@ -3,6 +3,10 @@ import { on, once } from 'node:events'
 import WebSocket from 'ws'
 
 const connect = (url, options) => new WebSocket(url, options)
+const closeCases = {
+  revoke: { label: 'first-revoked', expected: 1 },
+  rotate: { label: 'rotated', expected: 2 },
+}
 
 export function sessionMux(station, { MUX, IO_MS, requireHost, stage, record }, dial = connect) {
   const sockets = []
@@ -55,19 +59,24 @@ export function sessionMux(station, { MUX, IO_MS, requireHost, stage, record }, 
   function before(label, ...pair) {
     stage(`AUTH-06:${label}:before`)
     requireHost(station)
-    const both = pair[0] !== pair[1] && pair.every(live)
+    const both = pair.length === 2 && pair[0] !== pair[1] && pair.every(live)
     record({ both }, both)
   }
 
-  async function closed(label, ...targets) {
+  async function closed(action, ...targets) {
+    const { label, expected } = closeCases[action]
     stage(`AUTH-06:${label}:closed`)
     requireHost(station)
-    const signal = deadline()
+    const distinct = [...new Set(targets)]
+    const exact = targets.length === expected && distinct.length === expected
     const isClosed = socket => socket.readyState === WebSocket.CLOSED
-    await Promise.allSettled(targets.filter(socket => !isClosed(socket)).map(socket => once(socket, 'close', { signal })))
-    requireHost(station)
-    const count = targets.filter(isClosed).length
-    record({ closed: count }, count === targets.length)
+    if (exact) {
+      const signal = deadline()
+      await Promise.allSettled(distinct.filter(socket => !isClosed(socket)).map(socket => once(socket, 'close', { signal })))
+      requireHost(station)
+    }
+    const count = distinct.filter(isClosed).length
+    record({ closed: count }, exact && count === expected)
   }
 
   async function dispose() {
