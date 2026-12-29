@@ -1811,8 +1811,9 @@ export const L3_CHECKS = {
   await sleep(2500);
   const detail = document.querySelector('[data-plugin-detail="@mzzsfy/dsh-keep-working"]');
   if (!detail) return { ok: false, stage: 'detail-missing' };
-  for (let i = 0; i < 15; i += 1) {
-    if (detail.querySelector('.kw-card')) break;
+  // 加载骨架同样含 .kw-card,必须等骨架消失(配置回包后渲染表单或失败态)再采样
+  for (let i = 0; i < 40; i += 1) {
+    if (detail.querySelector('.kw-panel') && !detail.querySelector('.kw-panel .kw-skeleton')) break;
     await sleep(200);
   }
   const panel = detail.querySelector('.kw-panel');
@@ -2099,6 +2100,25 @@ const panelScan = (cfg) => `(() => {
   return { panel: cfg.panelSel ? !!document.querySelector(cfg.panelSel) : null, counts, textHits, failBanner: body.includes('Failed to load plugins'), textLen: body.length, sample: body.slice(0, 240) };
 })()`
 
+// 配置面板异步加载:入口点击完成后控件要等宿主 settings 回包才挂载,
+// 立即扫描会读到加载骨架(控件计数全 0)。按声明的计数选择器轮询到满足或超时再扫描。
+const panelWait = (cfg) => `(async () => {
+  const cfg = ${JSON.stringify(cfg)};
+  const entries = Object.entries(cfg.counts || {});
+  if (entries.length === 0) return {};
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const deadline = Date.now() + 8000;
+  for (;;) {
+    const ready = entries.every(([sel, expect]) => {
+      const value = document.querySelectorAll(sel).length;
+      return expect === null || expect === undefined ? value > 0 : value === expect;
+    });
+    if (ready || Date.now() >= deadline) break;
+    await sleep(200);
+  }
+  return {};
+})()`
+
 // 激活面采集:页面内只读宿主 Loader 清单(pluginInventory/list 的 /api 共享通道,
 // 与 activation-source.mjs 的 plugin-inventory 源同面同信封),回传原始 entries,
 // 判定(live 投影/findings 可得性/源降级)在 Node 侧用同一 readActivation 口径完成;
@@ -2136,6 +2156,7 @@ export function buildSteps(pkg, { workDir }) {
   const scanCfg = { panelSel: cfg.panelSel ?? null, counts: cfg.counts ?? {}, textHits: cfg.textHits ?? [] }
   return [
     { name: 'open-entry', eval: openEntry(cfg.open ?? null) },
+    { name: 'panel-wait', eval: panelWait(scanCfg) },
     { name: 'panel-scan', eval: panelScan(scanCfg) },
     { name: 'activation', eval: activationEval },
     ...(cfg.apis ?? []).map((api) => ({

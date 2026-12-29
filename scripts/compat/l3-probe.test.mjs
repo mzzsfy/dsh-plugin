@@ -510,3 +510,26 @@ test('buildSteps:context-manager open-entry 走插件页 bundle 详情流程', (
   assert.equal(text.includes('@mzzsfy/dsh-context-manager'), true)
   assert.equal(text.includes('内置插件'), false)
 })
+
+// 配置面板挂载在宿主 settings 回包之后:入口点完立即扫描会读到加载骨架(控件计数为 0)。
+// Given 声明了计数选择器的包 When buildSteps Then 在 panel-scan 前插入按计数条件轮询的 panel-wait。
+test('buildSteps:panel-wait 在 panel-scan 前等待计数选择器就绪', () => {
+  const steps = buildSteps('dsh-context-manager', { workDir: '.compat/0.3.0-rc.4' })
+  const waitIndex = steps.findIndex((entry) => entry.name === 'panel-wait')
+  const scanIndex = steps.findIndex((entry) => entry.name === 'panel-scan')
+  assert.equal(waitIndex >= 0, true)
+  assert.equal(waitIndex < scanIndex, true)
+  const text = String(steps[waitIndex].eval)
+  assert.equal(text.includes('.cx-switch'), true)
+  assert.equal(text.includes('document.querySelectorAll(sel).length'), true)
+})
+
+// keep-working 的加载骨架也渲染 .kw-card:只等 .kw-card 会在配置回包前采样到 0 个控件。
+// Given S2-S7 检查 When buildSteps Then 其导航步骤等骨架消失后再采样。
+test('buildSteps:keep-working S2-S7 等加载骨架消失再采样', () => {
+  const steps = buildSteps('dsh-keep-working', { workDir: '.compat/0.4.0-rc.1' })
+  const step = steps.find((entry) => entry.name === 'ckw-nav')
+  assert.notEqual(step, undefined)
+  const text = String(step.eval)
+  assert.equal(text.includes('kw-skeleton'), true)
+})
