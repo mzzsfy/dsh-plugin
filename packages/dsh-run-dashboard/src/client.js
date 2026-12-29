@@ -60,8 +60,8 @@ import { beginListDrag } from './client-list/drag.js'
 import { applyOrderBatch } from './lib/order.mjs'
 import { applyRunFrame, readRunsResponse, readScanResponse } from './model/readout.js'
 import { issueRowsOf, readinessLabel } from './client-run-status.js'
-import { ballBadgeOf, countsMatch, readPanelSnapshot, subscribeRunCounts } from './client-run-counts.js'
-import { HEARTBEAT_INTERVAL_MS } from './shared/run-counts.js'
+import { ballBadgeOf, countsMatch, isRunCounts, readPanelSnapshot } from './client-run-counts.js'
+import { countedRun, countSnapshot, RUN_COUNTS_INTERVAL_MS } from './shared/run-counts.js'
 import { applyOnceFrame, createOnceReads, findOnce, isOnceRunId } from './model/once.js'
 import { configSearchTextOf, createListSearch, recordSearchTextOf } from './model/list-search.js'
 import {
@@ -203,9 +203,9 @@ window.__ModuleLoader__.load({
     const LOG_RECOVER_MAX_PAGES = 64
     // 由帧触发的自动恢复连续失败到这个次数就停手,等用户重新打开日志;连接事件触发的恢复不计数
     const LOG_RECOVER_MAX_FAILURES = 3
-    const SELECTED_RETRY_MIN_MS = 1000
+    const FRAME_RETRY_MIN_MS = 1000
+    const FRAME_RETRY_MAX_MS = 30 * FRAME_RETRY_MIN_MS
     const ONCE_REFRESH_MIN_MS = 1000
-    const SELECTED_RETRY_MAX_MS = 30 * SELECTED_RETRY_MIN_MS
     // 一跳时补读定位某一行行首的扫描块大小
     const LINE_SCAN_CHUNK = 64 * 1024
 
@@ -1864,7 +1864,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
     }
 
     // 帧通道地址。
-    //   runId 为空:全局运行记录订阅。状态帧、终结帧和计数心跳共用，日志正文一概不进这条连接
+    //   runId 为空:面板展开时订阅全局状态与终结帧，日志正文和计数通知不进这条连接
     //   runId 非空:选中记录的日志订阅,带订阅位置(代次与已显示内容末尾字节)与面板标识
     // EventSource 重连时按地址重发,所以每次断开后重建它,位置才是这一刻的
     function frameStreamUrl({ runId = null, runSeq = null, atByte = null, workspaceId = null }) {
@@ -1923,38 +1923,51 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       return { notices: recordEndNotice(notices, notice), shown: nextShown }
     }
 
-    // 订阅帧流,返回断开函数。宿主没有 EventSource(测试、非浏览器宿主)时返回空实现
-    function openFrameStream(url, handlers) {
+    // 面板状态流优先用原生重连，永久关闭时与选中日志流共用恢复逻辑。日志续传需重算游标。
+    function openFrameStream(urlOf, handlers, selected = false) {
       const Factory = globalThis.EventSource
       if (typeof Factory !== 'function') return () => {}
-      let source
-      try {
-        source = new Factory(url)
-      } catch {
-        return () => {}
+      let active, timer, disposed = false
+      let delay = FRAME_RETRY_MIN_MS
+      const reconnect = () => {
+        active?.close()
+        active = null
+        timer = setTimeout(() => connect(true), delay)
+        delay = Math.min(FRAME_RETRY_MAX_MS, delay * 2)
       }
-      const listen = (name, handler) => {
-        if (typeof handler !== 'function') return
-        source.addEventListener(name, (event) => handler(event))
-      }
-      // 帧就是一行 data:JSON,一行 id 只是旁证,续发位置始终由订阅参数决定
-      listen('message', (event) => {
-        let frame
-        try {
-          frame = JSON.parse(String(event.data))
-        } catch {
+      const connect = reconnecting => {
+        if (disposed) return
+        const url = urlOf()
+        if (!url) return
+        let source
+        try { source = new Factory(url) } catch {
+          handlers.error()
+          if (!disposed) reconnect()
           return
         }
-        handlers.frame(frame)
-      })
-      listen('error', () => handlers.error())
-      listen('open', () => handlers.open())
+        active = source
+        source.addEventListener('message', event => {
+          if (active !== source) return
+          let frame
+          try { frame = JSON.parse(String(event.data)) } catch { return }
+          if (!selected || frame?.kind === 'output') delay = FRAME_RETRY_MIN_MS
+          handlers.frame(frame)
+        })
+        source.addEventListener('error', () => {
+          if (active !== source) return
+          handlers.error()
+          if (!disposed && (selected || source.readyState === 2)) reconnect()
+        })
+        source.addEventListener('open', () => {
+          if (active === source) handlers.open(reconnecting)
+        })
+      }
+      connect(false)
       return () => {
-        try {
-          source.close()
-        } catch {
-          // 已经关闭
-        }
+        disposed = true
+        clearTimeout(timer)
+        active?.close()
+        active = null
       }
     }
 
@@ -3384,43 +3397,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const gate = pageSession.replayGate
       useEffect(() => {
         if (archived || pageSession.replayPending || noRecord) return undefined
-        let disposed = false
-        let timer = null
-        let delay = SELECTED_RETRY_MIN_MS
-        let close = null
-        const drop = () => {
-          disposed = true
-          if (timer !== null) clearTimeout(timer)
-          close?.()
-        }
-        const connect = reconnecting => {
-          timer = null
-          if (disposed || pageSession.replayPending || gate !== pageSession.replayGate || goneRef.current) return
-          const url = frameStreamUrl({ runId, runSeq: seqForStream, atByte: cursor.current, workspaceId })
-          const current = () => !disposed && close === disconnect
-          const disconnect = openFrameStream(url, {
-            frame: frame => {
-              if (!current()) return
-              if (frame?.kind === 'output') delay = SELECTED_RETRY_MIN_MS
-              handleFrameRef.current(frame)
-            },
-            open: () => {
-              if (current() && reconnecting) scheduleRecoveryRef.current('connection', true)
-            },
-            error: () => {
-              if (!current()) return
-              close = null
-              disconnect()
-              if (pageSession.replayPending || goneRef.current) return
-              flowRef.current = null
-              timer = setTimeout(() => connect(true), delay)
-              delay = Math.min(SELECTED_RETRY_MAX_MS, delay * 2)
-            },
-          })
-          close = disconnect
-        }
+        const drop = openFrameStream(() => {
+          if (pageSession.replayPending || gate !== pageSession.replayGate || goneRef.current) return null
+          return frameStreamUrl({ runId, runSeq: seqForStream, atByte: cursor.current, workspaceId })
+        }, {
+          frame: frame => handleFrameRef.current(frame),
+          open: reconnecting => { if (reconnecting) scheduleRecoveryRef.current('connection', true) },
+          error: () => { flowRef.current = null },
+        }, true)
         pageSession.dropSelected = drop
-        connect(false)
         return () => {
           drop()
           if (pageSession.dropSelected === drop) pageSession.dropSelected = null
@@ -3753,7 +3738,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       return { target: { ...workspace, workspaceId: workspace.id }, hint: { workspaceId: workspace.id, title: workspace.title } }
     }
     const { MenuToggle, OtherTasks, Row, Menu, Confirm } = createListView({ React })
-    const Panel = ({ barProps, dragTitle, closePanel, width, height, globalHandlers, badgeRuns }) => {
+    const Panel = ({ barProps, dragTitle, closePanel, width, height, onCounts, badgeRuns }) => {
       const [version, bump] = useReducer((value) => value + 1, 0)
       const [logActions, setLogActions] = useState(null)
       const logActionsRef = useRef(null)
@@ -3827,7 +3812,42 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       // 重载、行回读和受理请求可重叠，各自只重放在途的状态与终结帧。
       const pendingRunReads = useMemo(() => new Map(), [])
       const replayRequest = useRef(null)
-      // 面板可沿用上次的行；角标只接受最新心跳、已确认的整份读取，以及其后的增量。
+      const queuedCounts = useRef(false)
+      const beforeTerminal = useMemo(() => new Map(), [])
+      function reconcileBufferedFrames(snapshot) {
+        // 只消除通知到达前与它冲突的暂存帧，后续增量仍按到达顺序重放。
+        const active = new Map(snapshot.runs.map(run => [run.runId, run]))
+        const reconcile = frames => {
+          let keep = 0
+          for (const frame of frames) {
+            const row = active.get(frame.runId)
+            if (row ? row.runSeq === frame.runSeq && row.state === frame.state : !countedRun(frame)) frames[keep++] = frame
+          }
+          frames.length = keep
+        }
+        reconcile(pageSession.replayResidue)
+        for (const [frames, readingSnapshot] of pendingRunReads) if (readingSnapshot) reconcile(frames)
+      }
+      function checkedRuns(body, hint, frames) {
+        const read = readRunsResponse(body, hint)
+        if (!queuedCounts.current || !read.ok) return read
+        // 在途读与更新的计数冲突时，只拒收运行列表。配置、一次性任务和日志恢复仍正常结算。
+        const latest = badgeRuns.current
+        const runs = frames.reduce(applyRunFrame, read.runs)
+        if (latest && countsMatch({ runsLoaded: true, runs }, countSnapshot({ ok: true, runs: latest }))) return read
+        return { ok: false, corrupted: latest === null, superseded: true }
+      }
+      function finishRunRead(frames) {
+        pendingRunReads.delete(frames)
+        if (!queuedCounts.current) return
+        // 读期间只留最后一次通知，列表落地后连同其后收到的状态帧再核对一次。
+        queueMicrotask(() => {
+          if (!onceRefresh.active || !queuedCounts.current) return
+          const runs = badgeRuns.current
+          onCounts.current?.(countSnapshot({ ok: runs !== null, runs }))
+        })
+      }
+      // 面板可沿用上次的行；角标只接受最新通知、已确认的整份读取，以及其后的增量。
       const badgeRead = useRef(null)
       function confirmBadge(source, result) {
         if (!onceRefresh.active || source !== badgeRead.current) return
@@ -3952,6 +3972,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         bump()
       }, [])
       const reload = useCallback(async (boundWorkspace = null, { clearFeedback = true, probe = false, rejectToken = pageSession.rejectToken } = {}) => {
+        beforeTerminal.clear()
         pageSession.rowDrag?.cancel()
         pageSession.menu = null
         if (pageSession.editorScan !== null && pageSession.editorScan !== undefined) {
@@ -3978,7 +3999,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             const body = pageSession.state.loaded === null ? await panelRead('/runs') : null
             if (current()) {
               if (channelUnavailable(body)) return
-              const globalRuns = body === null && pageSession.state.loaded ? null : readRunsResponse(body, probed.hint)
+              const globalRuns = body === null && pageSession.state.loaded ? null : checkedRuns(body, probed.hint, readFrames)
               pageSession.state = applyReadResult(pageSession.state, { target: probed.target, scan: null, runs: globalRuns })
               if (globalRuns?.ok) {
                 pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) }
@@ -4006,7 +4027,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             ? settingsBody.path
             : null
           const readSettings = settingsBody?.ok === true || settingsCorrupted
-          const runs = readRunsResponse(runsBody, { workspaceId: readId, title: target?.title ?? null })
+          const runs = checkedRuns(runsBody, { workspaceId: readId, title: target?.title ?? null }, readFrames)
           const next = applyReadResult(pageSession.state, {
             target,
             scan: { ...readScanResponse(scanBody, { workspaceId: readId, title: target?.title ?? null }), ...(readSettings ? { settingsCorrupted, settingsPath } : {}) },
@@ -4034,17 +4055,19 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         } finally {
           if (onceRefresh.loading === onceRead) onceRefresh.loading = null
           onceReads.cancel(onceRead)
-          pendingRunReads.delete(readFrames)
+          finishRunRead(readFrames)
           if (current()) setBusy(false)
         }
       }, [])
       useEffect(() => {
         let disconnected = false
         let retryAfter = 0
-        let backoff = HEARTBEAT_INTERVAL_MS
+        let backoff = RUN_COUNTS_INTERVAL_MS
         // 帧处理时维护结束提示:需要当前异常态、开关与配置,所以从页面会话现值取
         const noteEndNotice = (frame, before, next) => {
           const state = pageSession.state
+          const prior = beforeTerminal.get(frame.runId)
+          if (prior && frame.runSeq >= prior.runSeq) beforeTerminal.delete(frame.runId)
           const anomaly = anomalyOf({
             storeCorrupted: state.storeCorrupted,
             loadFailure: state.loadFailure,
@@ -4053,7 +4076,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           })
           const step = endNoticeStep({
             frame,
-            before,
+            before: prior?.runSeq === frame.runSeq && CONFIRMED_TERMINAL.has(frame.state) ? [prior] : before,
             next,
             configOf: (configId) => state.configs.find((config) => config.configId === configId)
               ?? next.map((run) => pageSession.displayRows?.get(run.runId))
@@ -4068,35 +4091,36 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           pageSession.endNotices = step.notices
           pageSession.endShown = step.shown
         }
-        globalHandlers.current = {
-          counts: async snapshot => {
-            badgeRead.current = null
-            badgeRuns.current = snapshot.ok ? snapshot.runs : null
-            if (pageSession.replayPending || replayRequest.current || pageSession.state.staleError === 'subprocess-unavailable') return
-            for (const readingSnapshot of pendingRunReads.values()) if (readingSnapshot) return
-            const state = pageSession.state
-            if (!snapshot.ok) {
-              if (!state.storeCorrupted) {
-                pageSession.state = applyRunsResult(state, { corrupted: true })
-                bump()
-              }
-              return
+        onCounts.current = async snapshot => {
+          badgeRead.current = null
+          badgeRuns.current = snapshot.ok ? snapshot.runs : null
+          queuedCounts.current = !!replayRequest.current || [...pendingRunReads.values()].includes(true)
+          if (snapshot.ok && queuedCounts.current) reconcileBufferedFrames(snapshot)
+          if (queuedCounts.current || pageSession.state.staleError === 'subprocess-unavailable') return
+          const state = pageSession.state
+          if (!snapshot.ok) {
+            if (!state.storeCorrupted) {
+              pageSession.state = applyRunsResult(state, { corrupted: true })
+              bump()
             }
-            if (countsMatch(state, snapshot)) {
-              retryAfter = 0
-              backoff = HEARTBEAT_INTERVAL_MS
-              return
-            }
-            if (Date.now() < retryAfter) return
-            // 只有发现计数差异或快照不可信才补读；补读失败也只等后续心跳，不启动轮询。
-            const read = await replayRuns(++pageSession.replayToken, true)
-            if (read?.ok === false) {
-              backoff = Math.min(backoff * 2, 8 * HEARTBEAT_INTERVAL_MS)
-              retryAfter = Date.now() + backoff
-            }
-          },
+            return
+          }
+          if (countsMatch(state, snapshot)) {
+            retryAfter = 0
+            backoff = RUN_COUNTS_INTERVAL_MS
+            return
+          }
+          if (Date.now() < retryAfter) return
+          // 公共通知不依赖状态流是否连通。只有列表确有差异或不可信时才补读。
+          const read = await replayRuns(++pageSession.replayToken, true)
+          if (read?.ok === false) {
+            backoff = Math.min(backoff * 2, 8 * RUN_COUNTS_INTERVAL_MS)
+            retryAfter = Date.now() + backoff
+          }
+        }
+        const close = openFrameStream(() => frameStreamUrl({}), {
           frame: (frame) => {
-            if (acceptsOnGlobal(frame) === false) return
+            if (!acceptsOnGlobal(frame)) return
             if (isOnceRunId(frame.runId)) return receiveOnce(frame)
             noteRunFrame(frame)
             if (pageSession.replayPending === true) {
@@ -4128,6 +4152,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           },
           error: () => {
             disconnected = true
+            beforeTerminal.clear()
             replayRequest.current?.abort()
             pageSession.replayPending = pageSession.runsReady === true
             pageSession.replayToken += 1
@@ -4144,13 +4169,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             }
             disconnected = false
             retryAfter = 0
-            backoff = HEARTBEAT_INTERVAL_MS
+            backoff = RUN_COUNTS_INTERVAL_MS
             if (reconnecting === false) return
             void replayRuns(++pageSession.replayToken)
           }
-        }
+        })
         return () => {
-          globalHandlers.current = null
+          close()
+          onCounts.current = null
           badgeRead.current = null
           replayRequest.current?.abort()
           pageSession.replayToken += 1
@@ -4179,20 +4205,30 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         badgeRead.current = request
         const body = await panelRead('/runs', loaded?.id, request)
         if (replayRequest.current === request) replayRequest.current = null
-        if (calibrating) pendingRunReads.delete(readFrames)
+        // 本轮校准失败时继续遵守补读退避，不用在途重复通知立刻重试。
+        if (calibrating && current() && !body?.ok && badgeRuns.current) queuedCounts.current = false
+        finishRunRead(readFrames)
         if (!current() || (calibrating && (readToken !== pageSession.readToken || !sameLoaded(loaded)))) return onceReads.cancel(onceRead)
-        const read = readRunsResponse(body, { workspaceId: loaded?.id, title: loaded?.title })
         if (!calibrating) {
           pageSession.replayPending = false
           pageSession.replayGate = {}
         }
         const residue = readFrames ?? pageSession.replayResidue.splice(0)
+        const read = checkedRuns(body, { workspaceId: loaded?.id, title: loaded?.title }, residue)
         if (onceRead) mergeOnce(onceRead, pageSession.state, body)
         if (read.ok === true) {
           pageSession.runsReady = true
           const older = new Map(pageSession.state.runs.map(run => [run.runId, run]))
+          const pendingEnds = new Map(beforeTerminal)
+          beforeTerminal.clear()
           pageSession.state = applyRunsResult(pageSession.state, { ...read, runs: read.runs.map(record => {
             const live = older.get(record.runId)
+            // 校准可能先于在线终态帧。只保留同一代次的前态供该帧判断，补读本身不发提示。
+            const prior = pendingEnds.get(record.runId) ?? live
+            if (calibrating && !pageSession.replayPending && prior && prior.runSeq === record.runSeq
+                && !CONFIRMED_TERMINAL.has(prior.state) && CONFIRMED_TERMINAL.has(record.state)) {
+              beforeTerminal.set(record.runId, prior)
+            }
             return Number.isInteger(live?.runSeq) && live.runSeq > (record.runSeq ?? 0) ? live : record
           }) })
           // 重放也算一种重新读取:只丢弃已经不成立的结束提示,不补发
@@ -4207,7 +4243,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         confirmBadge(request, read)
         if (read.ok || residue.length) correctSelection()
         bump()
-        return read
+        if (!read.superseded) return read
       }, [])
       replayRef.current = replayRuns
       useEffect(() => {
@@ -4911,10 +4947,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const onceRead = before && onceReads.begin(before.id)
         const readFrames = beginRunRead()
         const [runsBody, scanBody] = await fetchBoth(before)
-        pendingRunReads.delete(readFrames)
+        finishRunRead(readFrames)
         if (generation !== pageGeneration || !sameLoaded(before)) return onceReads.cancel(onceRead)
         const hint = { workspaceId: before?.id, title: before?.title }
-        const runs = readRunsResponse(runsBody, hint)
+        const runs = checkedRuns(runsBody, hint, readFrames)
         const scan = before && readScanResponse(scanBody, hint)
         const next = applyRunsResult(pageSession.state, runs)
         if (runs.ok === true) {
@@ -6779,7 +6815,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const ballPhaseRef = useRef(ballBoot.placed ? BALL_PHASE.PLACED : BALL_PHASE.INITIAL)
       const ballSideRef = useRef(ballBoot.side)
       const suppressClickRef = useRef(0)
-      const globalHandlers = useRef(null)
+      const onCounts = useRef(null)
+      const shake = useRef(null)
       const [runningCount, setRunningCount] = useState()
       const badgeRuns = useRef(null)
       const ballButton = useRef(null)
@@ -6788,53 +6825,35 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       // 面板内 Panel 挂上来的重新加载入口:标题栏按钮经它调用
       ballRef.current = ball
       panelRef.current = panelRect
-      useEffect(() => {
-        if (expanded || !bus) return
-        let shake
-        const unsubscribe = bus.subscribe(payload => {
-          if (payload?.type !== AI_RUN_NOTIFY_TYPE) return
-          shake?.cancel()
-          if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
-          shake = ballButton.current?.animate(BALL_SHAKE_FRAMES, { duration: BALL_SHAKE_MS })
-        })
-        return () => {
-          unsubscribe()
-          shake?.cancel()
-        }
-      }, [bus, expanded])
-      useEffect(() => subscribeRunCounts(frameStreamUrl({}), globalHandlers), [])
+      useEffect(() => bus?.subscribe(payload => {
+        if (isRunCounts(payload)) return onCounts.current?.(payload)
+        if (payload?.type !== AI_RUN_NOTIFY_TYPE || !ballButton.current) return
+        shake.current?.cancel()
+        if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
+        shake.current = ballButton.current.animate?.(BALL_SHAKE_FRAMES, { duration: BALL_SHAKE_MS })
+      }), [bus])
       useEffect(() => {
         if (expanded === true) return undefined
         const request = new AbortController()
-        const pending = []
         const show = runs => {
           badgeRuns.current = runs
           setRunningCount(runs === null ? null : ballBadgeOf({ ok: true, runs }).count)
         }
         show(badgeRuns.current)
-        globalHandlers.current = {
-          counts(snapshot) {
-            // 整份心跳比在途首读新；旧响应不能把角标盖回去。
-            request.abort()
-            pending.length = 0
-            show(snapshot.ok ? snapshot.runs : null)
-          },
-          frame(frame) {
-            if (!acceptsOnGlobal(frame) || isOnceRunId(frame.runId)) return
-            if (!request.signal.aborted) pending.push(frame)
-            if (badgeRuns.current) show(applyRunFrame(badgeRuns.current, frame))
-          }
+        onCounts.current = snapshot => {
+          request.abort()
+          show(snapshot.ok ? snapshot.runs : null)
         }
         void fetchJson('/runs', { signal: request.signal }).catch(() => null).then(data => {
           if (request.signal.aborted) return
-          if (data?.ok === true && Array.isArray(data.runs)) show(pending.reduce(applyRunFrame, data.runs))
+          if (data?.ok === true && Array.isArray(data.runs)) show(data.runs)
           else if (data?.code === 'store/corrupted' || !badgeRuns.current) show(null)
-          pending.length = 0
-          request.abort()
         })
         return () => {
           request.abort()
-          globalHandlers.current = null
+          onCounts.current = null
+          shake.current?.cancel()
+          shake.current = null
         }
       }, [expanded])
       useEffect(() => {
@@ -7020,7 +7039,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         return h(
           'div',
           { className: 'rd-float-panel', tabIndex: -1, style: { left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px` } },
-          h(Panel, { width: rect.width, height: rect.height, closePanel, dragTitle: onPanelBarDown, globalHandlers, badgeRuns,
+          h(Panel, { width: rect.width, height: rect.height, closePanel, dragTitle: onPanelBarDown, onCounts, badgeRuns,
             barProps: { className: 'rd-float-bar', onPointerMove: onPanelPointerMove, onPointerUp: onPanelPointerUp, onPointerCancel: onPanelPointerCancel, onLostPointerCapture: onPanelPointerCancel },
           }),
           h('div', {

@@ -65,6 +65,20 @@ test('结束提示:隐藏配置的记录落终态时那一行消失并给提示,
   assert.equal(noticeTexts(plugin.document).length, 1, '同一条记录一轮只提示一次')
 })
 
+test('结束提示:计数通知先触发校准，随后到达的在线终态帧仍提示一次', async t => {
+  const runs = [record('r1', 'c1', 'running')]
+  const plugin = await openHidden(runs)
+  t.after(() => plugin.dispose())
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  runs[0] = record('r1', 'c1', 'exited')
+  await plugin.emitBus({ type: 'run-counts', ok: true, runs: [] })
+  assert.equal(rowOf(plugin.document, 'r1'), null)
+  assert.deepEqual(noticeTexts(plugin.document), [], '校准本身不补播提示')
+  await plugin.emitFrame(stateFrame('r1', 1, 'exited'))
+  await plugin.emitFrame(stateFrame('r1', 1, 'exited'))
+  assert.equal(noticeTexts(plugin.document).length, 1)
+})
+
 test('结束提示:记录离开已确认终态时提示消失,再落终态照给', async (t) => {
   const plugin = await openHidden([record('r1', 'c1', 'running')])
   t.after(() => plugin.dispose())

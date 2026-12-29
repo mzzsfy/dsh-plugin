@@ -416,14 +416,39 @@ const getJson = async (url, init) => {
   return { status: response.status, body: await response.json() }
 }
 
+test('首次订阅时执行通道不可用，恢复后同一个公共订阅收到计数', async t => {
+  await withHarness(async ({ base, host }) => {
+    const subprocess = host.ctx.get('subprocess')
+    const { spawn } = subprocess
+    subprocess.spawn = undefined
+    const ws = new WebSocket(new URL('/api/bus/ws', base.replace('http:', 'ws:')))
+    const messages = []
+    ws.addEventListener('message', ({ data }) => messages.push(JSON.parse(data)))
+    try {
+      await once(ws, 'open', { signal: AbortSignal.timeout(WAIT_EXIT_MS) })
+      ws.send(JSON.stringify({ type: 'subscribe', plugins: [name], revision: 1 }))
+      await t.waitFor(() => assert.equal(messages[0]?.type, 'ready'))
+      assert.equal((await getJson(`${base}/runs`)).body.reason, 'subprocess-unavailable')
+      subprocess.spawn = spawn
+      assert.equal((await getJson(`${base}/runs`)).body.ok, true)
+      await t.waitFor(() => assert.deepEqual(messages[1]?.payload, { type: 'run-counts', ok: true, runs: [] }), { timeout: 3000 })
+    } finally {
+      subprocess.spawn = spawn
+      ws.close()
+    }
+  }, { withBus: true })
+})
+
 test('AI 运行提示：仅运行工具受理时广播，手动启动、只读操作和拒绝的命令不广播', { timeout: 2 * WAIT_EXIT_MS }, async t => {
   await withHarness(async ({ base, host, workspace }) => {
     const ws = new WebSocket(new URL('/api/bus/ws', base.replace('http:', 'ws:')))
     const notices = []
+    const counts = []
     const ready = new EventTarget()
     ws.addEventListener('message', ({ data }) => {
       const frame = JSON.parse(data)
-      if (frame.type === 'message') notices.push([frame.plugin, frame.payload])
+      if (frame.type === 'message' && frame.payload.type === 'run-counts') counts.push([frame.plugin, frame.payload])
+      else if (frame.type === 'message') notices.push([frame.plugin, frame.payload])
       if (frame.type === 'ready') ready.dispatchEvent(new Event(String(frame.revision)))
     })
     // 用同一连接上的订阅回执划分消息批次，不靠定时等待判断漏报或多报。
@@ -452,6 +477,9 @@ test('AI 运行提示：仅运行工具受理时广播，手动启动、只读�
     try {
       await once(ws, 'open', { signal: AbortSignal.timeout(WAIT_EXIT_MS) })
       await flush(1)
+      await t.waitFor(() => {
+        assert.deepEqual(counts[0], [name, { type: 'run-counts', ok: true, runs: [] }], '没有 HTTP 首读也能从总线取得初始计数')
+      }, { timeout: 3000 })
       assert.equal((await save('manual')).ok, true)
       assert.equal((await save('agent', ['hold-before-run'])).ok, true)
       const manual = await getJson(`${base}/runs`, {
@@ -503,6 +531,10 @@ test('AI 运行提示：仅运行工具受理时广播，手动启动、只读�
       assert.deepEqual(await flush(6), [])
       assert.equal((await run(command('accept'), child(workspace))).exitCode, 0)
       assert.deepEqual(await flush(7), [notice])
+      await t.waitFor(() => {
+        assert.ok(counts.at(-1)[1].runs.some(row => row.runId === started.runId && row.state === 'running'))
+      }, { timeout: WAIT_EXIT_MS })
+      assert.ok(counts.every(([plugin, data]) => plugin === name && data.runs.every(row => Object.keys(row).sort().join() === 'runId,runSeq,state')))
     } finally {
       ws.close()
     }

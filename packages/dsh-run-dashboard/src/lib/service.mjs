@@ -508,7 +508,6 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
   const frameHub = createFrameHub({
     logger,
     recordOf: logRecords.byRunId,
-    runsState: () => store.runsState(),
     // 面板连接断开时回收它名下的深搜快照:页面刷新、插件重载之后是另一条连接
     onConnectionClosed: (clientId) => deepSearch?.releasePanel(clientId),
   }).attach(frames)

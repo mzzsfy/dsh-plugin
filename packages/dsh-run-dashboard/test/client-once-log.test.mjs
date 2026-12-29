@@ -94,7 +94,7 @@ test('点击临时任务：绑定已加载工作区，连续帧只追加一次�
   assert.match(logTextOf(plugin.document), /onetwo(?!two)/)
   assert.equal(plugin.calls.length, count)
   assert.equal(plugin.selectedSources().length, 1)
-  assert.equal(plugin.busListenerCount(), 0)
+  assert.equal(plugin.busListenerCount(), 1, '仅看板公共通知，临时日志不另订阅总线')
 })
 
 test('一次性任务可深搜，删除帧卸载搜索、菜单、选中流和日志', async t => {

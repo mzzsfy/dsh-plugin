@@ -2,63 +2,68 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { test } from 'node:test'
 
-import { subscribeRunCounts } from '../src/client-run-counts.js'
-import { createFrameHub, createFrameSource, HEARTBEAT_INTERVAL_MS } from '../src/lib/frames.mjs'
-import { config, eventSourceStub, loadPlugin, scanOf, sessionsState, workspacesState, SESSION_A, WS_A, WS_B } from './helpers/panel-harness.mjs'
+import { RUN_COUNTS_INTERVAL_MS } from '../src/shared/run-counts.js'
+import { publishRunCounts } from '../src/lib/run-counts.mjs'
+import { config, loadPlugin, scanOf, sessionsState, workspacesState, SESSION_A, WS_A, WS_B } from './helpers/panel-harness.mjs'
 
 const local = { runId: 'web-a', runSeq: 1, configId: 'web', workspace: WS_A.path, state: 'running' }
 const remote = { ...local, runId: 'web-b', workspace: WS_B.path }
 const pending = { ...remote, configId: 'db', runId: 'db-b', state: 'stop-unconfirmed-live' }
 const snapshot = (...runs) => ({ ok: true, runs: runs.map(({ runId, runSeq, state }) => ({ runId, runSeq, state })) })
 
-test('全局心跳按拍共享计数快照，慢连接跳过，日志连接只保活，无订阅时不读库', async t => {
-  t.mock.timers.enable({ apis: ['setInterval'] })
+test('公共通知：有订阅才推送，按周期校准、在场变化补发，卸载停止', t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'] })
   let reads = 0
   let state = { ok: true, runs: [local, pending, { ...remote, environmentPending: true },
     { ...remote, runId: 'closing', state: 'stopping' }, { ...remote, runId: 'done', state: 'exited' }] }
-  const hub = createFrameHub({ recordOf: () => null, runsState: () => { reads++; return state } }).attach(createFrameSource())
-  t.after(() => {
-    clearInterval(hub.heartbeat)
-    for (const stream of hub.connections) hub.closeConnection(stream)
-  })
-  const connect = async (clientId, query = '') => {
-    const chunks = []
-    const res = Object.assign(new EventEmitter(), { writeHead() {}, write(chunk) { chunks.push(chunk); return true }, end() {} })
-    await hub.subscribe({ res, url: new URL(`http://host/events?clientId=${clientId}${query}`) })
-    return { res, chunks }
+  const events = new EventEmitter()
+  const messages = []
+  const listen = (event, fn) => {
+    events.on(event, fn)
+    return () => events.off(event, fn)
   }
-  const beat = () => t.mock.timers.tick(HEARTBEAT_INTERVAL_MS)
-  const log = await connect('a', '&runId=web-a')
+  const bus = { onPresence: fn => listen('presence', fn), publish: data => messages.push(data) }
+  const store = { on: listen, runsState() { reads++; return state } }
+  const stop = publishRunCounts(bus, store)
+  const beat = () => t.mock.timers.tick(RUN_COUNTS_INTERVAL_MS)
+  events.emit('presence', 0)
+  events.emit('record', null, local)
   beat()
   assert.equal(reads, 0)
-  const a = await connect('a')
-  const b = await connect('b')
-  const events = stream => [...stream.chunks.join('').matchAll(/^event: run-counts\ndata: (.+)$/gm)].map(match => JSON.parse(match[1]))
+  events.emit('presence', 1)
+  const expected = { type: 'run-counts', ...snapshot(local, pending) }
+  assert.deepEqual(messages, [expected])
   beat()
-  assert.deepEqual(events(a), [snapshot(local, pending)])
-  assert.deepEqual(events(b), events(a))
-  assert.equal(reads, 1)
-  state.runs[2].environmentPending = false
-  beat()
-  assert.deepEqual(events(a).at(-1), snapshot(local, pending, remote))
+  assert.deepEqual(messages, [expected, expected], '相同快照仍按周期发送，漏一条也能校正')
+  events.emit('presence', 2)
+  t.mock.timers.tick(1000)
+  assert.equal(messages.length, 3)
+  const preparing = state.runs[2]
+  state.runs[2] = remote
+  events.emit('record', preparing, remote)
+  t.mock.timers.tick(1000)
+  assert.deepEqual(messages.at(-1), { type: 'run-counts', ...snapshot(local, pending, remote) })
+  events.emit('record', remote, { ...remote, history: 'ignored' })
+  t.mock.timers.tick(1000)
+  assert.equal(messages.length, 4)
   state = { ok: false, reason: 'store/corrupted', detail: 'private' }
-  b.res.write = chunk => { b.chunks.push(chunk); return false }
   beat()
-  assert.deepEqual(events(a).at(-1), { ok: false })
+  assert.deepEqual(messages.at(-1), { type: 'run-counts', ok: false })
   state = { ok: true, runs: [] }
+  events.emit('removed', local.runId, 'cleared', local)
+  t.mock.timers.tick(1000)
+  assert.deepEqual(messages.at(-1), { type: 'run-counts', ...snapshot() })
+  events.emit('record', null, remote)
+  events.emit('presence', 0)
+  const before = reads
   beat()
-  assert.deepEqual(events(a).at(-1), snapshot())
-  assert.equal(events(b).length, 3)
-  b.res.emit('drain')
+  assert.equal(reads, before)
+  events.emit('presence', 1)
+  assert.equal(reads, before + 1)
+  stop()
   beat()
-  assert.deepEqual(events(b).at(-1), snapshot())
-  assert.equal(events(a).length, 5, '相同快照仍按拍发送，漏一帧也能校正')
-  assert.deepEqual(events(log), [])
-  assert.match(log.chunks.join(''), /: ping/)
-  a.res.emit('close')
-  b.res.emit('close')
-  beat()
-  assert.equal(reads, 5)
+  assert.equal(reads, before + 1)
+  assert.deepEqual(events.eventNames(), [])
 })
 
 async function mount(t, getRuns) {
@@ -76,29 +81,27 @@ async function mount(t, getRuns) {
   const stream = () => p.sources.findLast(source => !source.url.includes('runId='))
   return {
     p, q, stream,
-    push: data => p.deliverRaw(stream(), 'run-counts', { data: JSON.stringify(data) }),
+    push: data => p.emitBus({ type: 'run-counts', ...data }),
     badge: () => q('.rd-ball-badge')?.textContent ?? null,
     other: () => q('[data-role="other-header"]')?.textContent ?? null,
     runs: () => p.calls.filter(call => call.path === '/runs').length,
   }
 }
 
-test('悬浮球首读失败后由全局心跳恢复，增量即时更新，损坏不算零，归零不轮询', async t => {
-  const { p, stream, push, badge } = await mount(t, () => { throw new Error('offline') })
+test('悬浮球首读失败后由公共通知恢复，损坏不算零，归零不轮询，收起不订阅 SSE', async t => {
+  const { p, push, badge } = await mount(t, () => { throw new Error('offline') })
   assert.equal(badge(), '未知')
-  assert.ok(stream(), '收起时也应有全局订阅')
+  assert.equal(p.busListenerCount(), 1)
+  assert.equal(p.sources.length, 0)
   const before = p.calls.length
   await push(snapshot(local, pending))
   assert.equal(badge(), '1')
-  await p.emitFrame({ kind: 'state', ...remote })
-  await p.emitFrame({ kind: 'state', ...remote })
-  await p.emitFrame({ kind: 'state', ...remote, runId: 'ai-once:x', ephemeral: true })
+  await push(snapshot(local, remote))
+  await push(snapshot({ ...remote, runId: 'ai-once:x' }))
   assert.equal(badge(), '2')
-  await p.emitFrame({ kind: 'end', runId: local.runId, runSeq: 1, reason: 'cleared' })
+  await push(snapshot(remote))
   assert.equal(badge(), '1')
-  await p.deliverRaw(stream(), 'error')
-  assert.equal(badge(), '1', '网络中断不应抹掉已知数')
-  await p.deliverRaw(stream(), 'open')
+  await p.emitBus({ type: 'ai-task-run' })
   await push({ ok: true, runs: [null] })
   assert.equal(badge(), '1')
   await push({ ok: false })
@@ -108,20 +111,26 @@ test('悬浮球首读失败后由全局心跳恢复，增量即时更新，损�
   await push(snapshot())
   assert.equal(badge(), null)
   assert.equal(p.calls.length, before)
-  assert.equal(p.sources.length, 1)
+  assert.equal(p.sources.length, 0)
+  const { busListenerCount } = p
+  await p.dispose()
+  assert.equal(busListenerCount(), 0)
 })
 
-test('收起后迟到的旧快照不能撤销新心跳和实时帧，切换面板只用一条全局流', async t => {
+test('收起后迟到的旧快照不能撤销新通知，切换面板复用总线订阅且关闭状态流', async t => {
   const { p, q, badge, push } = await mount(t, () => ({ ok: true, runs: [] }))
   await p.click(q('.rd-ball'))
+  assert.equal(p.busListenerCount(), 1)
+  assert.equal(p.sources.length, 1)
   const release = p.hold('/runs')
   await p.click(q('.rd-float-close'))
   await push(snapshot(remote))
-  await p.emitFrame({ kind: 'state', ...local })
+  await push(snapshot(remote, local))
   release()
   await p.refresh()
   assert.equal(badge(), '2')
-  assert.equal(p.sources.length, 1)
+  assert.equal(p.sources[0].readyState, 2)
+  assert.equal(p.busListenerCount(), 1)
 })
 
 test('面板重新展开读取失败，无关增量不能把上次面板的旧数字写回球', async t => {
@@ -133,7 +142,7 @@ test('面板重新展开读取失败，无关增量不能把上次面板的旧�
   assert.equal(badge(), '1')
   data = { ok: false, code: 'network' }
   await p.click(q('.rd-ball'))
-  await p.emitFrame({ kind: 'state', ...local, state: 'stopped' })
+  await p.deliverRaw(p.sources.at(-1), 'message', { data: JSON.stringify({ kind: 'state', ...local, state: 'stopped' }) })
   await p.click(q('.rd-float-close'))
   assert.equal(badge(), '1')
   await p.click(q('.rd-ball'))
@@ -157,7 +166,7 @@ test('启动受理悬挂不拦截其他工作区的计数恢复，不重复提�
   assert.equal(p.calls.filter(call => call.path === '/runs' && call.method === 'POST').length, 1)
 })
 
-test('收起后启动回执才抵达，旧面板的行回读不得撤销球收到的心跳', async t => {
+test('收起后启动回执才抵达，旧面板的行回读不得撤销球收到的公共通知', async t => {
   const gate = Promise.withResolvers()
   const { p, q, push, badge } = await mount(t, method => method === 'POST' ? gate.promise : { ok: true, runs: [] })
   await p.click(q('.rd-ball'))
@@ -173,8 +182,12 @@ test('收起后启动回执才抵达，旧面板的行回读不得撤销球收�
   pending.release(0)
   pending.stop()
   await p.refresh()
-  await p.emitFrame({ kind: 'state', ...local, state: 'stopped' })
+  const releaseFailed = p.hold('/runs')
+  await p.click(q('.rd-ball'))
+  await p.click(q('.rd-float-close'))
   assert.equal(badge(), '1')
+  releaseFailed()
+  await p.refresh()
 })
 
 test('重放与收起读取连续失败，沿用面板最新已知计数，不退回展开前的值', async t => {
@@ -214,7 +227,7 @@ test('面板漏帧且总数相同：按身份补读外区行和待确认数；�
   assert.equal(p.selectedSources().length, 1, '列表校准不重建选中流')
 })
 
-test('面板首读失败：重复心跳只补一次，保留在途实时变化，不重读配置', async t => {
+test('面板首读失败：重复通知只补一次，保留在途实时变化，不重读配置', async t => {
   let response = { ok: false, code: 'network' }
   const { p, q, push, other, runs } = await mount(t, () => response)
   await p.click(q('.rd-ball'))
@@ -235,7 +248,80 @@ test('面板首读失败：重复心跳只补一次，保留在途实时变化�
   assert.equal(p.calls.filter(call => call.path === '/scan').length, 1)
 })
 
-test('面板补读仍失败：等后续心跳退避重试，恢复一致后不再读', async t => {
+test('校准期间又收到更新的通知：按最后一条核对，不让迟到的列表撤销归零', async t => {
+  let response = { ok: true, runs: [] }
+  const { p, q, push, other, runs } = await mount(t, () => response)
+  await p.click(q('.rd-ball'))
+  const before = runs()
+  const gate = Promise.withResolvers()
+  response = gate.promise
+  await push(snapshot(remote))
+  await push(snapshot(local))
+  await push(snapshot())
+  assert.equal(runs(), before + 1)
+  response = { ok: false, code: 'network' }
+  gate.resolve({ ok: true, runs: [remote] })
+  await p.refresh()
+  assert.equal(other(), null)
+  assert.ok(runs() <= before + 2)
+})
+
+for (const phase of ['首次读取', '断线重放', '操作回读']) {
+  test(`${phase}收到更新的计数后，迟到的运行行在后续补读结束前也不能显示`, async t => {
+    let response = { ok: true, runs: [] }
+    const { p, q, stream, push, other, runs } = await mount(t, method => method === 'POST'
+      ? { ok: true, ...local, state: 'queued' } : response)
+    if (phase !== '首次读取') await p.click(q('.rd-ball'))
+    const before = runs()
+    const old = Promise.withResolvers(), fresh = Promise.withResolvers()
+    response = old.promise
+    if (phase === '首次读取') await p.click(q('.rd-ball'))
+    else if (phase === '断线重放') {
+      await p.deliverRaw(stream(), 'error')
+      await p.deliverRaw(stream(), 'open')
+    } else {
+      await p.contextMenu(q('[data-config-id="web"]'))
+      await p.click(q('[data-menu-item="run"]'))
+    }
+    assert.ok(runs() > before)
+    await push(snapshot())
+    response = fresh.promise
+    old.resolve({ ok: true, runs: [remote] })
+    await p.refresh()
+    assert.equal(other(), null)
+    assert.equal(p.pageSession.replayPending, false)
+    assert.ok(q('[data-config-id="web"]'))
+    fresh.resolve({ ok: false, code: 'network' })
+    await p.refresh()
+    assert.equal(other(), null)
+  })
+}
+
+test('重放尚未落地时公共通知已归零：丢弃冲突的暂存状态，保留通知之后的新帧及选中日志', async t => {
+  let response = { ok: true, runs: [local] }
+  const { p, q, stream, push, other } = await mount(t, () => response)
+  await p.click(q('.rd-ball'))
+  await p.click(q('[data-run-id="web-a"]'))
+  const old = Promise.withResolvers(), fresh = Promise.withResolvers()
+  response = old.promise
+  await p.deliverRaw(stream(), 'error')
+  await p.deliverRaw(stream(), 'open')
+  await p.emitFrame({ kind: 'state', ...remote })
+  await push(snapshot())
+  await p.emitFrame({ kind: 'state', ...local, runSeq: 2 })
+  response = fresh.promise
+  old.resolve({ ok: true, runs: [remote] })
+  await p.refresh()
+  assert.equal(other(), null)
+  assert.equal(p.pageSession.state.runs.find(row => row.runId === local.runId)?.runSeq, 2)
+  assert.equal(p.pageSession.replayPending, false)
+  assert.equal(p.selectedSources().filter(s => s.readyState !== 2).length, 1)
+  fresh.resolve({ ok: false, code: 'network' })
+  await p.refresh()
+  assert.equal(other(), null)
+})
+
+test('面板补读仍失败：等后续通知退避重试，恢复一致后不再读', async t => {
   let response = { ok: false, code: 'network' }
   const { p, q, push, other, runs } = await mount(t, () => response)
   await p.click(q('.rd-ball'))
@@ -243,16 +329,16 @@ test('面板补读仍失败：等后续心跳退避重试，恢复一致后不�
   t.mock.method(Date, 'now', () => now)
   const before = runs()
   await push(snapshot(remote))
-  now += HEARTBEAT_INTERVAL_MS
+  now += RUN_COUNTS_INTERVAL_MS
   await push(snapshot(remote))
   await push(snapshot(remote))
   assert.equal(runs(), before + 1)
   assert.ok(q('[data-role="retry-runs"]'))
   response = { ok: true, runs: [remote] }
-  now += HEARTBEAT_INTERVAL_MS
+  now += RUN_COUNTS_INTERVAL_MS
   await push(snapshot(remote))
   assert.match(other(), /其他工作区\(1\)/)
-  now += HEARTBEAT_INTERVAL_MS * 10
+  now += RUN_COUNTS_INTERVAL_MS * 10
   await push(snapshot(remote))
   assert.equal(runs(), before + 2)
 })
@@ -270,7 +356,7 @@ function delayedTimers(t) {
   return timers
 }
 
-test('校准请求悬挂后续心跳仍能恢复，超时的旧响应不会抹掉新记录', async t => {
+test('校准请求悬挂后续通知仍能恢复，超时的旧响应不会抹掉新记录', async t => {
   let rows = []
   const { p, q, push, other, runs } = await mount(t, () => ({ ok: true, runs: rows }))
   await p.click(q('.rd-ball'))
@@ -283,15 +369,15 @@ test('校准请求悬挂后续心跳仍能恢复，超时的旧响应不会抹�
   await gate.waitFor(1)
   gate.stop()
   await p.React.act(async () => {
-    now += 2 * HEARTBEAT_INTERVAL_MS
+    now += 2 * RUN_COUNTS_INTERVAL_MS
     for (const [id, { delay, fn }] of timers) {
-      if (delay > 2 * HEARTBEAT_INTERVAL_MS) continue
+      if (delay > 2 * RUN_COUNTS_INTERVAL_MS) continue
       timers.delete(id)
       fn()
     }
   })
   rows = [remote]
-  now += 2 * HEARTBEAT_INTERVAL_MS
+  now += 2 * RUN_COUNTS_INTERVAL_MS
   await push(snapshot(remote))
   assert.equal(runs(), before + 2)
   assert.match(other() ?? '', /其他工作区\(1\)/)
@@ -320,60 +406,45 @@ test('校准跨断线时释放悬挂读取，重连后可继续校准，旧响�
   assert.match(other(), /其他工作区\(1\)/)
 })
 
-test('全局连接永久关闭后退避重建，旧连接回调无效，卸载取消重试', async t => {
-  const { p, q, stream, badge } = await mount(t, () => ({ ok: true, runs: [local] }))
+test('仅面板状态流被永久关闭，重建后恢复选中日志，收起不再重建', async t => {
+  const { p, q, stream, push } = await mount(t, () => ({ ok: true, runs: [local] }))
   await p.click(q('.rd-ball'))
+  await p.click(q('[data-run-id="web-a"]'))
   const old = stream()
   const timers = delayedTimers(t)
   const fail = async source => {
     source.readyState = 2
-    await p.React.act(async () => {
-      for (const fn of source.listeners.get('error')) fn({})
-    })
-    assert.equal(timers.size, 1)
-    return [...timers.values()][0].delay
+    await p.React.act(async () => { for (const fn of source.listeners.get('error')) fn({}) })
   }
-  const delay = await fail(old)
-  assert.ok(delay >= 1000)
+  await fail(old)
+  await push(snapshot(local))
+  assert.equal(p.selectedSources()[0].readyState, 2)
+  assert.equal(timers.size, 1)
   const [[id, { fn }]] = timers
   timers.delete(id)
   fn()
   assert.notEqual(stream(), old)
+  await p.deliverRaw(stream(), 'open')
+  assert.equal(p.pageSession.replayPending, false)
+  assert.equal(p.selectedSources().filter(s => s.readyState !== 2).length, 1)
+  await fail(old)
+  assert.equal(p.pageSession.replayPending, false, '不再接收旧连接的事件')
+  await fail(stream())
+  assert.equal(timers.size, 1)
   await p.click(q('.rd-float-close'))
-  await p.React.act(async () => {
-    for (const listener of old.listeners.get('run-counts')) listener({ data: JSON.stringify(snapshot()) })
-  })
-  assert.equal(badge(), '1')
-  assert.ok(await fail(stream()) > delay)
-  await p.dispose()
   assert.equal(timers.size, 0)
 })
 
-test('全局流心跳不断时不重连；静默断流后仅重建一次，恢复收帧后再次等待', t => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
-  const original = Object.getOwnPropertyDescriptor(globalThis, 'EventSource')
-  const sources = []
-  globalThis.EventSource = eventSourceStub([], sources)
-  t.after(() => {
-    if (original) Object.defineProperty(globalThis, 'EventSource', original)
-    else delete globalThis.EventSource
-  })
-  const snapshots = []
-  const close = subscribeRunCounts('/events', { current: { counts: snapshot => snapshots.push(snapshot) } })
-  const heartbeat = () => sources.at(-1).deliver('run-counts', { data: JSON.stringify(snapshot()) })
-  const tick = () => t.mock.timers.tick(HEARTBEAT_INTERVAL_MS)
-  for (let i = 0; i < 5; i++) {
-    tick()
-    heartbeat()
-  }
-  assert.equal(sources.length, 1)
-  for (let i = 0; i < 4; i++) tick()
-  assert.equal(sources[0].readyState, 2)
-  assert.equal(sources.length, 2)
-  heartbeat()
-  assert.equal(snapshots.length, 6)
-  close()
-  for (let i = 0; i < 4; i++) tick()
-  assert.equal(sources[1].readyState, 2)
-  assert.equal(sources.length, 2)
+test('展开时原状态流断开也不阻塞公共通知校准，选中日志仍等状态流恢复', async t => {
+  let rows = []
+  const { p, q, stream, push, other } = await mount(t, () => ({ ok: true, runs: rows }))
+  await p.click(q('.rd-ball'))
+  await p.deliverRaw(stream(), 'error')
+  rows = [remote]
+  await push(snapshot(remote))
+  assert.match(other() ?? '', /其他工作区\(1\)/)
+  assert.equal(p.pageSession.replayPending, true)
+  await p.deliverRaw(stream(), 'open')
+  assert.equal(p.pageSession.replayPending, false)
+  assert.equal(p.sources.length, 1)
 })

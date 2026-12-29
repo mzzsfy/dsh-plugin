@@ -10665,15 +10665,17 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   }
 
   // src/shared/run-counts.js
-  var HEARTBEAT_INTERVAL_MS = 15 * 1e3;
-  var RUN_COUNTS_EVENT = "run-counts";
+  var RUN_COUNTS_INTERVAL_MS = 15 * 1e3;
+  var RUN_COUNTS_TYPE = "run-counts";
   var countedRun = (run) => countsAsRunning(displayRunState(run)) || countsAsPendingConfirmation(run.state);
+  function countSnapshot({ ok, runs }) {
+    if (!ok) return { type: RUN_COUNTS_TYPE, ok: false };
+    return { type: RUN_COUNTS_TYPE, ok: true, runs: runs.filter(countedRun).map(({ runId, runSeq, state }) => ({ runId, runSeq, state })) };
+  }
 
   // src/client-run-counts.js
-  var STREAM_TIMEOUT_MS = 3 * HEARTBEAT_INTERVAL_MS;
-  var RETRY_MIN_MS = 1e3;
-  var RETRY_MAX_MS = 30 * RETRY_MIN_MS;
-  function validCounts(data) {
+  function isRunCounts(data) {
+    if (data?.type !== RUN_COUNTS_TYPE) return false;
     if (data?.ok === false) return true;
     if (data?.ok !== true || !Array.isArray(data.runs)) return false;
     const ids = /* @__PURE__ */ new Set();
@@ -10694,7 +10696,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   var ballBadgeOf = (data) => data?.ok !== true || !Array.isArray(data.runs) ? { unknown: true, count: 0 } : { unknown: false, count: data.runs.filter((run) => countsAsRunning(run.state)).length };
   async function readPanelSnapshot(fetchJson, path, workspaceId, request = new AbortController()) {
     const { signal } = request;
-    const deadline = setTimeout(() => request.abort(), 2 * HEARTBEAT_INTERVAL_MS);
+    const deadline = setTimeout(() => request.abort(), 2 * RUN_COUNTS_INTERVAL_MS);
     const stopped = new Promise((resolve) => signal.addEventListener("abort", () => resolve({ ok: false, code: "network" }), { once: true }));
     try {
       return await Promise.race([fetchJson(path, { signal }, workspaceId), stopped]);
@@ -10703,74 +10705,6 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     } finally {
       clearTimeout(deadline);
     }
-  }
-  function subscribeRunCounts(url, handlers) {
-    const Factory = globalThis.EventSource;
-    if (typeof Factory !== "function") return () => {
-    };
-    let active = null;
-    let retry = RETRY_MIN_MS;
-    let timer;
-    let disposed = false;
-    const drop = () => {
-      clearTimeout(timer);
-      active?.close();
-      active = null;
-    };
-    const reconnect = () => {
-      drop();
-      timer = setTimeout(connect, retry);
-      retry = Math.min(retry * 2, RETRY_MAX_MS);
-    };
-    function connect() {
-      if (disposed) return;
-      let source;
-      try {
-        source = new Factory(url);
-      } catch {
-        handlers.current?.error?.();
-        reconnect();
-        return;
-      }
-      active = source;
-      const listen = (name, fn) => source.addEventListener(name, (event) => {
-        if (source === active) fn(event);
-      });
-      const watch = () => {
-        clearTimeout(timer);
-        timer = setTimeout(() => {
-          handlers.current?.error?.();
-          reconnect();
-        }, STREAM_TIMEOUT_MS);
-      };
-      watch();
-      listen("open", () => handlers.current?.open?.());
-      listen("error", () => {
-        handlers.current?.error?.();
-        if (source.readyState === 2) reconnect();
-      });
-      const receive = (name, fn) => listen(name, (event) => {
-        let data;
-        try {
-          data = JSON.parse(event.data);
-        } catch {
-          return;
-        }
-        fn(data);
-      });
-      receive("message", (frame) => handlers.current?.frame(frame));
-      receive(RUN_COUNTS_EVENT, (data) => {
-        if (!validCounts(data)) return;
-        retry = RETRY_MIN_MS;
-        watch();
-        handlers.current?.counts(data);
-      });
-    }
-    connect();
-    return () => {
-      disposed = true;
-      drop();
-    };
   }
 
   // src/model/session.js
@@ -11021,9 +10955,9 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const LOG_RECOVER_PAGE_LINES = 200;
       const LOG_RECOVER_MAX_PAGES = 64;
       const LOG_RECOVER_MAX_FAILURES = 3;
-      const SELECTED_RETRY_MIN_MS = 1e3;
+      const FRAME_RETRY_MIN_MS = 1e3;
+      const FRAME_RETRY_MAX_MS = 30 * FRAME_RETRY_MIN_MS;
       const ONCE_REFRESH_MIN_MS = 1e3;
-      const SELECTED_RETRY_MAX_MS = 30 * SELECTED_RETRY_MIN_MS;
       const LINE_SCAN_CHUNK = 64 * 1024;
       const STATE_LABEL = {
         queued: "排队中",
@@ -12689,37 +12623,57 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         nextShown.add(runId);
         return { notices: recordEndNotice(notices, notice), shown: nextShown };
       }
-      function openFrameStream(url, handlers) {
+      function openFrameStream(urlOf, handlers, selected = false) {
         const Factory = globalThis.EventSource;
         if (typeof Factory !== "function") return () => {
         };
-        let source;
-        try {
-          source = new Factory(url);
-        } catch {
-          return () => {
-          };
-        }
-        const listen = (name, handler) => {
-          if (typeof handler !== "function") return;
-          source.addEventListener(name, (event) => handler(event));
+        let active, timer, disposed = false;
+        let delay = FRAME_RETRY_MIN_MS;
+        const reconnect = () => {
+          active?.close();
+          active = null;
+          timer = setTimeout(() => connect(true), delay);
+          delay = Math.min(FRAME_RETRY_MAX_MS, delay * 2);
         };
-        listen("message", (event) => {
-          let frame;
+        const connect = (reconnecting) => {
+          if (disposed) return;
+          const url = urlOf();
+          if (!url) return;
+          let source;
           try {
-            frame = JSON.parse(String(event.data));
+            source = new Factory(url);
           } catch {
+            handlers.error();
+            if (!disposed) reconnect();
             return;
           }
-          handlers.frame(frame);
-        });
-        listen("error", () => handlers.error());
-        listen("open", () => handlers.open());
+          active = source;
+          source.addEventListener("message", (event) => {
+            if (active !== source) return;
+            let frame;
+            try {
+              frame = JSON.parse(String(event.data));
+            } catch {
+              return;
+            }
+            if (!selected || frame?.kind === "output") delay = FRAME_RETRY_MIN_MS;
+            handlers.frame(frame);
+          });
+          source.addEventListener("error", () => {
+            if (active !== source) return;
+            handlers.error();
+            if (!disposed && (selected || source.readyState === 2)) reconnect();
+          });
+          source.addEventListener("open", () => {
+            if (active === source) handlers.open(reconnecting);
+          });
+        };
+        connect(false);
         return () => {
-          try {
-            source.close();
-          } catch {
-          }
+          disposed = true;
+          clearTimeout(timer);
+          active?.close();
+          active = null;
         };
       }
       const utf8BytesOf = (text3) => new TextEncoder().encode(String(text3 ?? "")).length;
@@ -13856,43 +13810,19 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const gate = pageSession.replayGate;
         useEffect(() => {
           if (archived || pageSession.replayPending || noRecord) return void 0;
-          let disposed = false;
-          let timer = null;
-          let delay = SELECTED_RETRY_MIN_MS;
-          let close = null;
-          const drop = () => {
-            disposed = true;
-            if (timer !== null) clearTimeout(timer);
-            close?.();
-          };
-          const connect = (reconnecting) => {
-            timer = null;
-            if (disposed || pageSession.replayPending || gate !== pageSession.replayGate || goneRef.current) return;
-            const url = frameStreamUrl({ runId, runSeq: seqForStream, atByte: cursor.current, workspaceId });
-            const current = () => !disposed && close === disconnect;
-            const disconnect = openFrameStream(url, {
-              frame: (frame) => {
-                if (!current()) return;
-                if (frame?.kind === "output") delay = SELECTED_RETRY_MIN_MS;
-                handleFrameRef.current(frame);
-              },
-              open: () => {
-                if (current() && reconnecting) scheduleRecoveryRef.current("connection", true);
-              },
-              error: () => {
-                if (!current()) return;
-                close = null;
-                disconnect();
-                if (pageSession.replayPending || goneRef.current) return;
-                flowRef.current = null;
-                timer = setTimeout(() => connect(true), delay);
-                delay = Math.min(SELECTED_RETRY_MAX_MS, delay * 2);
-              }
-            });
-            close = disconnect;
-          };
+          const drop = openFrameStream(() => {
+            if (pageSession.replayPending || gate !== pageSession.replayGate || goneRef.current) return null;
+            return frameStreamUrl({ runId, runSeq: seqForStream, atByte: cursor.current, workspaceId });
+          }, {
+            frame: (frame) => handleFrameRef.current(frame),
+            open: (reconnecting) => {
+              if (reconnecting) scheduleRecoveryRef.current("connection", true);
+            },
+            error: () => {
+              flowRef.current = null;
+            }
+          }, true);
           pageSession.dropSelected = drop;
-          connect(false);
           return () => {
             drop();
             if (pageSession.dropSelected === drop) pageSession.dropSelected = null;
@@ -14188,7 +14118,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         return { target: { ...workspace, workspaceId: workspace.id }, hint: { workspaceId: workspace.id, title: workspace.title } };
       }
       const { MenuToggle, OtherTasks, Row, Menu, Confirm } = createListView({ React });
-      const Panel = ({ barProps, dragTitle, closePanel, width, height, globalHandlers, badgeRuns }) => {
+      const Panel = ({ barProps, dragTitle, closePanel, width, height, onCounts, badgeRuns }) => {
         const [version, bump] = useReducer((value) => value + 1, 0);
         const [logActions, setLogActions] = useState(null);
         const logActionsRef = useRef(null);
@@ -14256,6 +14186,38 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         useEffect(() => () => pageSession.rowDrag?.cancel(), []);
         const pendingRunReads = useMemo(() => /* @__PURE__ */ new Map(), []);
         const replayRequest = useRef(null);
+        const queuedCounts = useRef(false);
+        const beforeTerminal = useMemo(() => /* @__PURE__ */ new Map(), []);
+        function reconcileBufferedFrames(snapshot) {
+          const active = new Map(snapshot.runs.map((run) => [run.runId, run]));
+          const reconcile = (frames) => {
+            let keep = 0;
+            for (const frame of frames) {
+              const row = active.get(frame.runId);
+              if (row ? row.runSeq === frame.runSeq && row.state === frame.state : !countedRun(frame)) frames[keep++] = frame;
+            }
+            frames.length = keep;
+          };
+          reconcile(pageSession.replayResidue);
+          for (const [frames, readingSnapshot] of pendingRunReads) if (readingSnapshot) reconcile(frames);
+        }
+        function checkedRuns(body, hint, frames) {
+          const read = readRunsResponse(body, hint);
+          if (!queuedCounts.current || !read.ok) return read;
+          const latest = badgeRuns.current;
+          const runs = frames.reduce(applyRunFrame, read.runs);
+          if (latest && countsMatch({ runsLoaded: true, runs }, countSnapshot({ ok: true, runs: latest }))) return read;
+          return { ok: false, corrupted: latest === null, superseded: true };
+        }
+        function finishRunRead(frames) {
+          pendingRunReads.delete(frames);
+          if (!queuedCounts.current) return;
+          queueMicrotask(() => {
+            if (!onceRefresh.active || !queuedCounts.current) return;
+            const runs = badgeRuns.current;
+            onCounts.current?.(countSnapshot({ ok: runs !== null, runs }));
+          });
+        }
         const badgeRead = useRef(null);
         function confirmBadge(source, result) {
           if (!onceRefresh.active || source !== badgeRead.current) return;
@@ -14378,6 +14340,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           bump();
         }, []);
         const reload = useCallback(async (boundWorkspace = null, { clearFeedback = true, probe = false, rejectToken = pageSession.rejectToken } = {}) => {
+          beforeTerminal.clear();
           pageSession.rowDrag?.cancel();
           pageSession.menu = null;
           if (pageSession.editorScan !== null && pageSession.editorScan !== void 0) {
@@ -14402,7 +14365,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               const body = pageSession.state.loaded === null ? await panelRead("/runs") : null;
               if (current()) {
                 if (channelUnavailable(body)) return;
-                const globalRuns = body === null && pageSession.state.loaded ? null : readRunsResponse(body, probed.hint);
+                const globalRuns = body === null && pageSession.state.loaded ? null : checkedRuns(body, probed.hint, readFrames);
                 pageSession.state = applyReadResult(pageSession.state, { target: probed.target, scan: null, runs: globalRuns });
                 if (globalRuns?.ok) {
                   pageSession.state = { ...pageSession.state, runs: readFrames.reduce(applyRunFrame, pageSession.state.runs) };
@@ -14427,7 +14390,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             const settingsCorrupted = settingsBody?.code === "store/corrupted" && settingsBody.store === "settings";
             const settingsPath = settingsCorrupted && typeof settingsBody.path === "string" && settingsBody.path !== "" ? settingsBody.path : null;
             const readSettings = settingsBody?.ok === true || settingsCorrupted;
-            const runs = readRunsResponse(runsBody, { workspaceId: readId, title: target?.title ?? null });
+            const runs = checkedRuns(runsBody, { workspaceId: readId, title: target?.title ?? null }, readFrames);
             const next = applyReadResult(pageSession.state, {
               target,
               scan: { ...readScanResponse(scanBody, { workspaceId: readId, title: target?.title ?? null }), ...readSettings ? { settingsCorrupted, settingsPath } : {} },
@@ -14453,16 +14416,18 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           } finally {
             if (onceRefresh.loading === onceRead) onceRefresh.loading = null;
             onceReads.cancel(onceRead);
-            pendingRunReads.delete(readFrames);
+            finishRunRead(readFrames);
             if (current()) setBusy(false);
           }
         }, []);
         useEffect(() => {
           let disconnected = false;
           let retryAfter = 0;
-          let backoff = HEARTBEAT_INTERVAL_MS;
+          let backoff = RUN_COUNTS_INTERVAL_MS;
           const noteEndNotice = (frame, before, next) => {
             const state2 = pageSession.state;
+            const prior = beforeTerminal.get(frame.runId);
+            if (prior && frame.runSeq >= prior.runSeq) beforeTerminal.delete(frame.runId);
             const anomaly2 = anomalyOf({
               storeCorrupted: state2.storeCorrupted,
               loadFailure: state2.loadFailure,
@@ -14471,7 +14436,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             });
             const step = endNoticeStep({
               frame,
-              before,
+              before: prior?.runSeq === frame.runSeq && CONFIRMED_TERMINAL.has(frame.state) ? [prior] : before,
               next,
               configOf: (configId) => state2.configs.find((config) => config.configId === configId) ?? next.map((run) => pageSession.displayRows?.get(run.runId)).find((config) => config?.configId === configId) ?? null,
               showHidden: pageSession.list.showHidden === true,
@@ -14484,34 +14449,35 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             pageSession.endNotices = step.notices;
             pageSession.endShown = step.shown;
           };
-          globalHandlers.current = {
-            counts: async (snapshot) => {
-              badgeRead.current = null;
-              badgeRuns.current = snapshot.ok ? snapshot.runs : null;
-              if (pageSession.replayPending || replayRequest.current || pageSession.state.staleError === "subprocess-unavailable") return;
-              for (const readingSnapshot of pendingRunReads.values()) if (readingSnapshot) return;
-              const state2 = pageSession.state;
-              if (!snapshot.ok) {
-                if (!state2.storeCorrupted) {
-                  pageSession.state = applyRunsResult(state2, { corrupted: true });
-                  bump();
-                }
-                return;
+          onCounts.current = async (snapshot) => {
+            badgeRead.current = null;
+            badgeRuns.current = snapshot.ok ? snapshot.runs : null;
+            queuedCounts.current = !!replayRequest.current || [...pendingRunReads.values()].includes(true);
+            if (snapshot.ok && queuedCounts.current) reconcileBufferedFrames(snapshot);
+            if (queuedCounts.current || pageSession.state.staleError === "subprocess-unavailable") return;
+            const state2 = pageSession.state;
+            if (!snapshot.ok) {
+              if (!state2.storeCorrupted) {
+                pageSession.state = applyRunsResult(state2, { corrupted: true });
+                bump();
               }
-              if (countsMatch(state2, snapshot)) {
-                retryAfter = 0;
-                backoff = HEARTBEAT_INTERVAL_MS;
-                return;
-              }
-              if (Date.now() < retryAfter) return;
-              const read = await replayRuns(++pageSession.replayToken, true);
-              if (read?.ok === false) {
-                backoff = Math.min(backoff * 2, 8 * HEARTBEAT_INTERVAL_MS);
-                retryAfter = Date.now() + backoff;
-              }
-            },
+              return;
+            }
+            if (countsMatch(state2, snapshot)) {
+              retryAfter = 0;
+              backoff = RUN_COUNTS_INTERVAL_MS;
+              return;
+            }
+            if (Date.now() < retryAfter) return;
+            const read = await replayRuns(++pageSession.replayToken, true);
+            if (read?.ok === false) {
+              backoff = Math.min(backoff * 2, 8 * RUN_COUNTS_INTERVAL_MS);
+              retryAfter = Date.now() + backoff;
+            }
+          };
+          const close = openFrameStream(() => frameStreamUrl({}), {
             frame: (frame) => {
-              if (acceptsOnGlobal(frame) === false) return;
+              if (!acceptsOnGlobal(frame)) return;
               if (isOnceRunId(frame.runId)) return receiveOnce(frame);
               noteRunFrame(frame);
               if (pageSession.replayPending === true) {
@@ -14543,6 +14509,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             },
             error: () => {
               disconnected = true;
+              beforeTerminal.clear();
               replayRequest.current?.abort();
               pageSession.replayPending = pageSession.runsReady === true;
               pageSession.replayToken += 1;
@@ -14558,13 +14525,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               }
               disconnected = false;
               retryAfter = 0;
-              backoff = HEARTBEAT_INTERVAL_MS;
+              backoff = RUN_COUNTS_INTERVAL_MS;
               if (reconnecting === false) return;
               void replayRuns(++pageSession.replayToken);
             }
-          };
+          });
           return () => {
-            globalHandlers.current = null;
+            close();
+            onCounts.current = null;
             badgeRead.current = null;
             replayRequest.current?.abort();
             pageSession.replayToken += 1;
@@ -14593,20 +14561,27 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           badgeRead.current = request;
           const body = await panelRead("/runs", loaded?.id, request);
           if (replayRequest.current === request) replayRequest.current = null;
-          if (calibrating) pendingRunReads.delete(readFrames);
+          if (calibrating && current() && !body?.ok && badgeRuns.current) queuedCounts.current = false;
+          finishRunRead(readFrames);
           if (!current() || calibrating && (readToken !== pageSession.readToken || !sameLoaded(loaded))) return onceReads.cancel(onceRead);
-          const read = readRunsResponse(body, { workspaceId: loaded?.id, title: loaded?.title });
           if (!calibrating) {
             pageSession.replayPending = false;
             pageSession.replayGate = {};
           }
           const residue = readFrames ?? pageSession.replayResidue.splice(0);
+          const read = checkedRuns(body, { workspaceId: loaded?.id, title: loaded?.title }, residue);
           if (onceRead) mergeOnce(onceRead, pageSession.state, body);
           if (read.ok === true) {
             pageSession.runsReady = true;
             const older = new Map(pageSession.state.runs.map((run) => [run.runId, run]));
+            const pendingEnds = new Map(beforeTerminal);
+            beforeTerminal.clear();
             pageSession.state = applyRunsResult(pageSession.state, { ...read, runs: read.runs.map((record) => {
               const live = older.get(record.runId);
+              const prior = pendingEnds.get(record.runId) ?? live;
+              if (calibrating && !pageSession.replayPending && prior && prior.runSeq === record.runSeq && !CONFIRMED_TERMINAL.has(prior.state) && CONFIRMED_TERMINAL.has(record.state)) {
+                beforeTerminal.set(record.runId, prior);
+              }
               return Number.isInteger(live?.runSeq) && live.runSeq > (record.runSeq ?? 0) ? live : record;
             }) });
             pageSession.endNotices = pruneEndNotices(pageSession.endNotices, {
@@ -14620,7 +14595,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           confirmBadge(request, read);
           if (read.ok || residue.length) correctSelection();
           bump();
-          return read;
+          if (!read.superseded) return read;
         }, []);
         replayRef.current = replayRuns;
         useEffect(() => {
@@ -15313,10 +15288,10 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const onceRead = before && onceReads.begin(before.id);
           const readFrames = beginRunRead();
           const [runsBody, scanBody] = await fetchBoth(before);
-          pendingRunReads.delete(readFrames);
+          finishRunRead(readFrames);
           if (generation !== pageGeneration || !sameLoaded(before)) return onceReads.cancel(onceRead);
           const hint = { workspaceId: before?.id, title: before?.title };
-          const runs = readRunsResponse(runsBody, hint);
+          const runs = checkedRuns(runsBody, hint, readFrames);
           const scan = before && readScanResponse(scanBody, hint);
           const next = applyRunsResult(pageSession.state, runs);
           if (runs.ok === true) {
@@ -17129,7 +17104,8 @@ ${state.loaded.path ?? ""}`;
         const ballPhaseRef = useRef(ballBoot.placed ? BALL_PHASE.PLACED : BALL_PHASE.INITIAL);
         const ballSideRef = useRef(ballBoot.side);
         const suppressClickRef = useRef(0);
-        const globalHandlers = useRef(null);
+        const onCounts = useRef(null);
+        const shake = useRef(null);
         const [runningCount, setRunningCount] = useState();
         const badgeRuns = useRef(null);
         const ballButton = useRef(null);
@@ -17137,52 +17113,35 @@ ${state.loaded.path ?? ""}`;
         const panelDragRef = useRef(null);
         ballRef.current = ball;
         panelRef.current = panelRect;
-        useEffect(() => {
-          if (expanded || !bus) return;
-          let shake;
-          const unsubscribe = bus.subscribe((payload) => {
-            if (payload?.type !== AI_RUN_NOTIFY_TYPE) return;
-            shake?.cancel();
-            if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
-            shake = ballButton.current?.animate(BALL_SHAKE_FRAMES, { duration: BALL_SHAKE_MS });
-          });
-          return () => {
-            unsubscribe();
-            shake?.cancel();
-          };
-        }, [bus, expanded]);
-        useEffect(() => subscribeRunCounts(frameStreamUrl({}), globalHandlers), []);
+        useEffect(() => bus?.subscribe((payload) => {
+          if (isRunCounts(payload)) return onCounts.current?.(payload);
+          if (payload?.type !== AI_RUN_NOTIFY_TYPE || !ballButton.current) return;
+          shake.current?.cancel();
+          if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+          shake.current = ballButton.current.animate?.(BALL_SHAKE_FRAMES, { duration: BALL_SHAKE_MS });
+        }), [bus]);
         useEffect(() => {
           if (expanded === true) return void 0;
           const request = new AbortController();
-          const pending = [];
           const show = (runs) => {
             badgeRuns.current = runs;
             setRunningCount(runs === null ? null : ballBadgeOf({ ok: true, runs }).count);
           };
           show(badgeRuns.current);
-          globalHandlers.current = {
-            counts(snapshot) {
-              request.abort();
-              pending.length = 0;
-              show(snapshot.ok ? snapshot.runs : null);
-            },
-            frame(frame) {
-              if (!acceptsOnGlobal(frame) || isOnceRunId(frame.runId)) return;
-              if (!request.signal.aborted) pending.push(frame);
-              if (badgeRuns.current) show(applyRunFrame(badgeRuns.current, frame));
-            }
+          onCounts.current = (snapshot) => {
+            request.abort();
+            show(snapshot.ok ? snapshot.runs : null);
           };
           void fetchJson("/runs", { signal: request.signal }).catch(() => null).then((data) => {
             if (request.signal.aborted) return;
-            if (data?.ok === true && Array.isArray(data.runs)) show(pending.reduce(applyRunFrame, data.runs));
+            if (data?.ok === true && Array.isArray(data.runs)) show(data.runs);
             else if (data?.code === "store/corrupted" || !badgeRuns.current) show(null);
-            pending.length = 0;
-            request.abort();
           });
           return () => {
             request.abort();
-            globalHandlers.current = null;
+            onCounts.current = null;
+            shake.current?.cancel();
+            shake.current = null;
           };
         }, [expanded]);
         useEffect(() => {
@@ -17369,7 +17328,7 @@ ${state.loaded.path ?? ""}`;
               height: rect.height,
               closePanel,
               dragTitle: onPanelBarDown,
-              globalHandlers,
+              onCounts,
               badgeRuns,
               barProps: { className: "rd-float-bar", onPointerMove: onPanelPointerMove, onPointerUp: onPanelPointerUp, onPointerCancel: onPanelPointerCancel, onLostPointerCapture: onPanelPointerCancel }
             }),

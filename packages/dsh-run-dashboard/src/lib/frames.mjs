@@ -17,8 +17,7 @@
 //     期间错过的输出由断线恢复流程补读,不靠帧流补。
 //   - 每帧后给一行 `id: <全局序号>`,浏览器重连时回传 Last-Event-ID;它只是旁证,
 //     续发位置始终由 seq 与 at 决定。
-//   - 不带 runId 的全局连接只订阅状态与终结，不补发日志；心跳用独立的 SSE 事件校准计数，
-//     不进入记录帧序列，也不推进日志游标。
+//   - 不带 runId 的全局连接只订阅状态与终结，不补发日志。
 //   - 连接按前端标识 clientId 分组,断开即回收;同一标识订阅同一条记录的新连接顶掉旧连接。
 
 import { randomUUID } from 'node:crypto'
@@ -28,9 +27,8 @@ import { FRAME_MAX_BYTES, alignToCodePoint, readWindowBytes, splitFrameRanges } 
 import { createLogWindows } from './log-windows.mjs'
 import { decodeBytes } from './log-reader.mjs'
 import { isConfirmedTerminal } from './state.mjs'
-import { countSnapshot, HEARTBEAT_INTERVAL_MS, RUN_COUNTS_EVENT } from '../shared/run-counts.js'
 
-export { HEARTBEAT_INTERVAL_MS }
+export const HEARTBEAT_INTERVAL_MS = 15 * 1000
 // 待发队列中单独给尾帧留出两帧 UTF-16 正文及其坐标的空间。
 const PENDING_BYTES = 1024 * 1024
 const RANGE_BYTES = 3 * Float64Array.BYTES_PER_ELEMENT
@@ -62,7 +60,7 @@ const positionOf = (raw) => {
 // 帧里的文本与 `log` 读到的行、深搜的匹配口径完全一致
 const decodeText = (bytes) => decodeBytes(bytes)
 
-export function createFrameHub({ logger = console, heartbeatMs = HEARTBEAT_INTERVAL_MS, recordOf, runsState, onConnectionClosed } = {}) {
+export function createFrameHub({ logger = console, heartbeatMs = HEARTBEAT_INTERVAL_MS, recordOf, onConnectionClosed } = {}) {
   let frames = null
   const connections = new Set()
   let eventId = 0
@@ -397,15 +395,8 @@ export function createFrameHub({ logger = console, heartbeatMs = HEARTBEAT_INTER
   }
 
   hub.heartbeat = setInterval(() => {
-    let counts
     for (const connection of connections) {
-      if (connection.closed || connection.drain || connection.replaying) continue
-      if (connection.runId !== null || !runsState) {
-        writeRaw(connection, ': ping\n\n')
-        continue
-      }
-      counts ??= `event: ${RUN_COUNTS_EVENT}\ndata: ${JSON.stringify(countSnapshot(runsState()))}\n\n`
-      writeRaw(connection, counts)
+      if (!connection.closed && !connection.drain && !connection.replaying) writeRaw(connection, ': ping\n\n')
     }
   }, heartbeatMs)
   hub.heartbeat.unref?.()

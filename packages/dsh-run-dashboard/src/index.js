@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { setupCommonTools } from '@mzzsfy/dsh-common-tools/host'
 
 import { AI_RUN_NOTIFY_TYPE } from './shared/run-events.js'
+import { publishRunCounts } from './lib/run-counts.mjs'
 import { createService, subprocessUnavailable } from './lib/service.mjs'
 import { createOnceFiles } from './lib/once-files.mjs'
 import { createDeepSearch } from './lib/deep-search.mjs'
@@ -74,7 +75,7 @@ export async function apply(ctx, options = {}) {
     console.warn(`${LOG_TAG}宿主缺执行通道(subprocess),运行看板只保留健康面`)
   }
 
-  // 只广播提示，不带会话、工作区或命令信息。总线随插件卸载，不能影响在途任务。
+  // AI 运行提示与计数快照共用本插件的公共通知渠道。
   const bus = typeof webServer.registerUpgrade === 'function' ? setupCommonTools(ctx) : null
   const notifyRun = () => {
     try {
@@ -176,6 +177,10 @@ export async function apply(ctx, options = {}) {
     }
     // 记录一消失(清理、取消、准备中断),它的全部深搜快照同时失效
     service.store.on('removed', runId => deepSearch.invalidateRun(runId))
+    if (bus && !disposed) {
+      stopCounts()
+      stopCounts = publishRunCounts(bus, service.store)
+    }
     return service
   }
 
@@ -231,8 +236,14 @@ export async function apply(ctx, options = {}) {
     },
   })
 
+  // 首读可能没到宿主。订阅也能唤醒服务；无论谁完成初始化，之后都由推送器接管在线人数。
+  let stopCounts = bus?.onPresence(count => {
+    if (count && !initializing && canSpawn()) return ensureService()
+  })
+
   async function close() {
     disposed = true
+    stopCounts?.()
     try {
       try { disposeTool?.() } finally { disposeApi?.() }
     } finally {
