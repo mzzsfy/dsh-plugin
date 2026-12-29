@@ -93,6 +93,37 @@ test('AUTH-01 用户名去首尾空格，口令按 Unicode 码点检查，保留
   assert.deepEqual(await requests[1].json(), { username, password: '𠮷'.repeat(128), setupCode: 'test-code' })
 })
 
+for (const initialized of [false, true]) {
+  test(`AUTH-01 首注冲突不推断结果，重试读取状态后显示${initialized ? '登录' : '首注'}表单`, async t => {
+    const { document, fields, form, requests, redirects, submit } = await openLogin(t,
+      Response.json({ initialized: false }), Response.json({}, { status: 409 }), Response.json({ initialized }))
+    fields.username.value = username
+    fields.password.value = password
+    fields.setupCode.value = 'test-code'
+    submit.click()
+    await setImmediate()
+    const retry = document.querySelector('#retry')
+    const alert = document.querySelector('[role="alert"]').textContent
+    assert.doesNotMatch(alert, /已创建|已初始化|进入登录/)
+    assert.match(alert, /重试.*状态/)
+    assert.equal(form.hidden, true)
+    assert.equal(retry.hidden, false)
+    assert.equal(document.activeElement, retry)
+    assert.equal(fields.password.value, '')
+    assert.equal(fields.setupCode.value, '')
+    assert.deepEqual(redirects, [])
+    assert.equal(requests.length, 2)
+    retry.click()
+    await setImmediate()
+    assert.equal(requests.length, 3)
+    assert.equal(requests[2].method, 'GET')
+    assert.equal(requests[2].url, 'https://example.invalid/api/web-auth/status')
+    assert.equal(form.hidden, false)
+    assert.equal(fields.setupCode.disabled, initialized)
+    assert.equal(fields.password.autocomplete, initialized ? 'current-password' : 'new-password')
+  })
+}
+
 test('AUTH-13 状态无效时不推断可初始化，只在主动重试后开放登录', async t => {
   const { document, requests, form, fields } = await openLogin(t, Response.json({}), Response.json({ initialized: true }))
   assert.equal(form.hidden, true)

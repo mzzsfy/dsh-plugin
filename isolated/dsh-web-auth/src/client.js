@@ -95,18 +95,34 @@ window.__ModuleLoader__.load({
         hosts.length > 0 && h('details', null, h('summary', null, '查看已登记入口'), entries))
     }
 
-    function Policy({ data, busy, run }) {
+    const policyFields = { sessionDays: 'valueAsNumber', maxHosts: 'valueAsNumber', autoTrust: 'checked' }
+
+    function policyChanges(fields, baseline) {
+      const changes = {}
+      for (const [name, property] of Object.entries(policyFields)) {
+        const value = fields[name][property]
+        if (value !== baseline[name]) changes[name] = value
+      }
+      return changes
+    }
+
+    function syncPolicy(fields, result, baseline) {
+      // 仅在其他操作触发刷新时，以旧快照识别并保留未提交的草稿。
+      const draft = baseline ? policyChanges(fields, baseline) : {}
+      for (const [name, property] of Object.entries(policyFields)) {
+        if (!(name in draft)) fields[name][property] = result[name]
+      }
+    }
+
+    function Policy({ data, busy, run, formRef }) {
       const { trust } = data
       function save(event) {
         event.preventDefault()
         const fields = event.currentTarget.elements
-        run('settings', {
-          currentPassword: fields.currentPassword.value, sessionDays: fields.sessionDays.valueAsNumber,
-          maxHosts: fields.maxHosts.valueAsNumber, autoTrust: fields.autoTrust.checked,
-        })
+        run('settings', { currentPassword: fields.currentPassword.value, ...policyChanges(fields, data) })
         fields.currentPassword.value = ''
       }
-      return h('form', { method: 'post', className: 'dwa-card', onSubmit: save },
+      return h('form', { ref: formRef, method: 'post', className: 'dwa-card', onSubmit: save },
         h('h3', null, '登录与访问'),
         h('fieldset', { disabled: busy },
           h('label', { className: 'dwa-row' }, '会话有效期（天）', h('input', { type: 'number', name: 'sessionDays', defaultValue: data.sessionDays, min: 1, max: 180, required: true })),
@@ -164,22 +180,38 @@ window.__ModuleLoader__.load({
       return h('time', { dateTime: new Date(ms).toISOString() }, dateFormat.format(ms))
     }
 
+    function deviceTag(id, sessions) {
+      // 仅取公开撤销编号；前缀重复时按完整编号排序，避免依赖列表顺序。
+      const prefixLength = 8
+      const prefix = id.slice(0, prefixLength)
+      const peers = sessions.filter(device => device.id.startsWith(prefix))
+      if (peers.length === 1) return `#${prefix}`
+      const rank = peers.filter(device => device.id < id).length + 1
+      return `#${prefix}-${rank}`
+    }
+
     function Devices({ data, run, busy }) {
       const [confirm, setConfirm] = useState(null)
       const { sessions, currentId } = data
-      const button = (label, onClick, className) => h('button', { type: 'button', disabled: busy, onClick, className }, label)
+      const button = (text, target, onClick, className) => h('button', {
+        type: 'button', disabled: busy, onClick, className, 'aria-label': `${text} ${target}`,
+      }, text)
       return h('div', { className: 'dwa-card' },
         h('h3', null, '登录设备'),
         sessions.length === 0 && h('p', null, '暂无有效登录。'),
-        h('ul', null, sessions.map(({ id, label, createdAt, expiresAt }) =>
-          h('li', { className: 'dwa-row', key: id },
+        h('ul', null, sessions.map(({ id, label, createdAt, expiresAt }) => {
+          const tag = deviceTag(id, sessions)
+          const name = label || '未知设备'
+          const target = `${tag} ${name}`
+          return h('li', { className: 'dwa-row', key: id },
             h('div', { className: 'dwa-device' },
-              label || '未知设备', ' ', id === currentId && h('span', { className: 'dwa-badge' }, '当前设备'),
+              h('span', { className: 'dwa-badge' }, tag), ' ', name, ' ', id === currentId && h('span', { className: 'dwa-badge' }, '当前设备'),
               h('p', null, '登录于 ', time(createdAt)), h('p', null, '到期于 ', time(expiresAt))),
             id !== currentId && (confirm === id
-              ? h(React.Fragment, null, button('确认撤销', () => { setConfirm(null); run('revoke', { id }) }, 'dwa-confirm'), button('取消', () => setConfirm(null)))
-              : button('撤销', () => setConfirm(id), 'dwa-danger'))))),
-        button('退出登录', () => run('logout', {})))
+              ? h(React.Fragment, null, button('确认撤销', target, () => { setConfirm(null); run('revoke', { id }) }, 'dwa-confirm'), button('取消', target, () => setConfirm(null)))
+              : button('撤销', target, () => setConfirm(id), 'dwa-danger')))
+        })),
+        button('退出登录', '当前设备', () => run('logout', {})))
     }
 
     function Settings() {
@@ -187,7 +219,9 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState('')
       const [notice, setNotice] = useState('')
       const [busy, setBusy] = useState(false)
+      const [readback, setReadback] = useState(null)
       const pending = useRef(null)
+      const policy = useRef(null)
 
       async function run(action, body) {
         if (pending.current) return
@@ -196,7 +230,7 @@ window.__ModuleLoader__.load({
         setBusy(true)
         setError('')
         setNotice('')
-        let saved = false
+        let saved = readback
         try {
           if (action) {
             await api(action, request.signal, body)
@@ -205,17 +239,24 @@ window.__ModuleLoader__.load({
               location.replace('/login')
               return
             }
-            saved = true
+            // 重试只回读；只保留待核对的公开设置，不保留口令和请求体。
+            const changes = Object.entries(body).filter(([name]) => Object.hasOwn(policyFields, name))
+            saved = { action, changes }
           }
           const result = await api('settings', request.signal)
           if (request.signal.aborted) return
+          if (policy.current) syncPolicy(policy.current.elements, result, saved?.action === 'settings' ? null : data)
           setData(result)
-          if (saved) setNotice(action === 'revoke' ? '已撤销该设备的登录。' : '设置已保存。')
+          setReadback(null)
+          if (saved?.changes.some(([name, value]) => result[name] !== value)) {
+            setError('服务器设置与本次提交不一致。已显示最新设置，请核对后重试。')
+          } else if (saved) setNotice(saved.action === 'revoke' ? '已撤销该设备的登录。' : '设置已保存。')
         } catch (err) {
           if (request.signal.aborted) return
           if (saved || !action) {
-            setData(null)
-            setError(saved ? '操作已成功，但重新读取设置失败。' : '无法加载认证设置，请检查连接或重新登录。')
+            setReadback(saved)
+            if (saved?.action !== 'revoke') setData(null)
+            setError(saved ? '已提交操作，但重新读取设置失败。请重试以核对结果。' : '无法加载认证设置，请检查连接或重新登录。')
           } else {
             setError(err.cause === 401 ? '请检查当前密码，或重新登录后重试。' : err.cause === 429 ? '尝试次数过多，请稍后再试。' : '操作失败，请检查连接后重试。')
           }
@@ -234,14 +275,15 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      const formBusy = busy || readback !== null
       return h('section', { className: 'dwa-section' },
         React.createElement('style', { 'data-plugin': '@mzzsfy/dsh-web-auth' }, CSS),
         h('header', null, h('h2', null, 'Web 认证'), h('p', null, data ? `当前账号：${data.username}` : '管理账号、登录设备与访问入口。')),
-        error && h('div', { className: 'dwa-row' }, h('p', { role: 'alert' }, error), !data && h('button', { type: 'button', onClick: () => run() }, '重试')),
+        error && h('div', { className: 'dwa-row' }, h('p', { role: 'alert' }, error), (!data || readback) && h('button', { type: 'button', onClick: () => run() }, '重试')),
         !error && (!data || busy || notice) && h('p', { role: 'status' }, !data ? '加载中…' : busy ? '正在处理…' : notice),
-        data && h(Policy, { key: `${data.sessionDays}/${data.maxHosts}/${data.autoTrust}`, data, busy, run }),
-        data && h(Account, { data, busy, run }),
-        data && h(Devices, { data, busy, run }))
+        data && h(Policy, { formRef: policy, data, busy: formBusy, run }),
+        data && h(Account, { data, busy: formBusy, run }),
+        data && !readback && h(Devices, { data, busy, run }))
     }
 
     return {

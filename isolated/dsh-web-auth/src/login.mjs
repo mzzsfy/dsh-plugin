@@ -141,7 +141,8 @@ function startLogin() {
       if (response.status === 409 && initializing) {
         form.hidden = true
         retry.hidden = false
-        message.textContent = '管理员账号已创建，请重试以进入登录页。'
+        message.textContent = '当前无法创建账号，请点击“重试”重新获取账号状态。'
+        retry.focus()
       } else if (response.status === 429) {
         message.textContent = '尝试次数过多，请稍后再试。'
       } else if (response.status === 503) {

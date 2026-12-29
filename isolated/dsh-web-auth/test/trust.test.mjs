@@ -168,6 +168,98 @@ test('AUTH-10 数组重建后只清原数组，本代不认领新数组中已存
   assert.deepEqual(connection.trustedHosts, ['a.invalid'])
 })
 
+test('AUTH-12 读取状态即发现换表，清理旧表且不认领新表的同名项', () => {
+  const { trust, connection, visit } = fixture()
+  const old = connection.trustedHosts
+  trust.configure({ autoTrust: true })
+  visit('a.invalid')
+  connection.trustedHosts = ['a.invalid']
+  assert.deepEqual(trust.status(), { active: true, reason: '', hosts: [] })
+  assert.deepEqual(old, ['static.invalid'])
+  trust.close()
+  assert.deepEqual(connection.trustedHosts, ['a.invalid'])
+})
+
+test('AUTH-12 原数组纯删除后读取状态即放弃归属，不撤回后来加入的同名项', () => {
+  const { trust, connection, visit } = fixture()
+  trust.configure({ autoTrust: true })
+  visit('a.invalid')
+  visit('b.invalid')
+  connection.trustedHosts.splice(1, 1)
+  assert.deepEqual(trust.status(), { active: true, reason: '', hosts: ['b.invalid'] })
+  connection.trustedHosts.push('a.invalid')
+  visit('a.invalid')
+  trust.close()
+  assert.deepEqual(connection.trustedHosts, ['static.invalid', 'a.invalid'])
+})
+
+test('AUTH-10 读取时原表冻结，失去归属的条目不在未撤回清单中', () => {
+  const { trust, connection, visit, listeners } = fixture()
+  trust.configure({ autoTrust: true })
+  visit('a.invalid')
+  visit('b.invalid')
+  connection.trustedHosts.pop()
+  Object.freeze(connection.trustedHosts)
+  const state = trust.status()
+  assert.equal(state.active, false)
+  assert.match(state.reason, /撤回/)
+  assert.deepEqual(state.hosts, ['a.invalid'])
+  assert.equal(listeners.size, 0)
+  assert.deepEqual(trust.status(), state)
+})
+
+test('AUTH-10 冻结后切换入口表，不把旧表残留计入新表，重新启用不认领同名项', () => {
+  for (const readBefore of [false, true]) {
+    const { trust, connection, visit } = fixture()
+    trust.configure({ autoTrust: true })
+    visit('a.invalid')
+    Object.freeze(connection.trustedHosts)
+    if (readBefore) assert.deepEqual(trust.status().hosts, ['a.invalid'])
+    connection.trustedHosts = ['a.invalid']
+    const state = trust.status()
+    assert.deepEqual(state.hosts, [])
+    if (readBefore) assert.equal(state.active, false)
+    trust.configure({ autoTrust: true })
+    visit('b.invalid')
+    assert.deepEqual(trust.status().hosts, ['b.invalid'])
+    trust.close()
+    assert.deepEqual(connection.trustedHosts, ['a.invalid'])
+  }
+})
+
+test('AUTH-10 入口撤回失败后宿主自行移除，状态不再误报残留也不重新启用', () => {
+  const { trust, connection, visit } = fixture()
+  trust.configure({ autoTrust: true })
+  visit('a.invalid')
+  const hosts = connection.trustedHosts
+  hosts.splice = () => { throw new Error('sensitive information') }
+  trust.configure({ autoTrust: false })
+  assert.match(trust.status().reason, /撤回/)
+  hosts.pop()
+  const state = trust.status()
+  assert.equal(state.active, false)
+  assert.deepEqual(state.hosts, [])
+  assert.doesNotMatch(state.reason, /撤回|sensitive/)
+})
+
+test('AUTH-10 读取状态时入口表已移除或服务异常，撤回原表且不泄露异常', () => {
+  for (const removed of [true, false]) {
+    const { trust, ctx, connection, visit, listeners } = fixture()
+    const old = connection.trustedHosts
+    trust.configure({ autoTrust: true })
+    visit('a.invalid')
+    if (removed) delete connection.trustedHosts
+    else ctx.get = () => { throw new Error('sensitive information') }
+    const state = trust.status()
+    assert.equal(state.active, false)
+    assert.match(state.reason, /不可用/)
+    assert.doesNotMatch(state.reason, /sensitive/)
+    assert.deepEqual(state.hosts, [])
+    assert.deepEqual(old, ['static.invalid'])
+    assert.equal(listeners.size, 0)
+  }
+})
+
 test('AUTH-10 宿主运行中冻结数组时不抛错、不谎报已撤回', () => {
   const { trust, connection, visit } = fixture()
   trust.configure({ autoTrust: true })

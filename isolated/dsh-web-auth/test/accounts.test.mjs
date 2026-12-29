@@ -60,6 +60,62 @@ test('AUTH-01 两个独立句柄并发首注只有一个成功，账号与首个
   })
 })
 
+test('AUTH-01 同实例首注在途冲突不代表已提交，失败后仍能创建管理员', async t => {
+  const { accounts } = fixture(t)
+  const [first, other] = await Promise.allSettled([
+    accounts.setup({ ...client, audience: '' }), accounts.setup(client),
+  ])
+  assert.equal(first.reason.status, 400)
+  assert.equal(other.reason.status, 409)
+  assert.doesNotMatch(other.reason.message, /已初始化|已创建/)
+  assert.equal(accounts.initialized(), false)
+  const session = await accounts.setup(client)
+  await assert.rejects(accounts.setup({ ...client, username: '另一位' }), { status: 409 })
+  assert.equal(accounts.settings(session).username, client.username)
+})
+
+test('AUTH-01 首会话写入失败时回滚账号，重开后能重新首注且只有一个会话', async t => {
+  const { accounts, directory, faults, open } = fixture(t)
+  const store = new DatabaseSync(join(directory, 'accounts.sqlite'))
+  try {
+    store.exec(`CREATE TRIGGER reject_first_session BEFORE INSERT ON sessions
+      BEGIN SELECT RAISE(ABORT, 'session write failed'); END`)
+    await assert.rejects(accounts.setup(client), { status: 503 })
+    assert.equal(faults.length, 1)
+    assert.throws(() => accounts.initialized(), { status: 503 })
+    assert.equal(store.prepare('SELECT count(*) AS n FROM sessions').get().n, 0)
+    store.exec('DROP TRIGGER reject_first_session')
+  } finally { store.close() }
+  const restored = open()
+  assert.equal(restored.initialized(), false)
+  const first = await restored.setup({ ...client, username: '重新首注' })
+  assert.deepEqual(restored.settings(first).sessions.map(session => session.id), [first.id])
+})
+
+test('AUTH-01 首注拒绝含回车或换行的口令，不落盘也不占用首注资格', async t => {
+  const { accounts, open } = fixture(t)
+  for (const password of ['\r' + client.password, client.password + '\n']) {
+    await assert.rejects(accounts.setup({ ...client, password }), { status: 400 })
+  }
+  accounts.close()
+  const restored = open()
+  assert.equal(restored.initialized(), false)
+  await restored.setup(client)
+})
+
+test('AUTH-03 改密拒绝含回车或换行的口令，保留原账号及会话', async t => {
+  const { accounts, revoked } = fixture(t)
+  const first = await accounts.setup(client)
+  for (const separator of ['\r', '\n']) {
+    await assert.rejects(accounts.change({
+      id: first.id, currentPassword: client.password, username: '另一位', password: `新密码${separator}${client.password}`,
+    }), { status: 400 })
+  }
+  assert.deepEqual(revoked, [])
+  assert.equal(accounts.settings(first).username, client.username)
+  await accounts.login(client)
+})
+
 test('AUTH-02 密码长度按码点计，不截断空白；错误账号与错误密码均不建会话', async t => {
   const { accounts } = fixture(t)
   const password = '𠮷'.repeat(11) + ' '

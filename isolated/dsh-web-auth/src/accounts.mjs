@@ -34,6 +34,13 @@ function validPassword(value) {
   return length >= 12 && length <= 128
 }
 
+export function checkNewPassword(password) {
+  // 浏览器的密码框会移除回车和换行，不能创建无法原样输入的口令。
+  if (!validPassword(password) || /[\r\n]/.test(password)) {
+    throw failure(400, '密码须为 12 至 128 个字符，不能包含回车或换行')
+  }
+}
+
 function checkPolicy({ sessionDays, autoTrust, maxHosts }) {
   if (sessionDays !== undefined && (!Number.isInteger(sessionDays) || sessionDays < 1 || sessionDays > 180)) {
     throw failure(400, '会话有效期须为 1 至 180 天')
@@ -57,7 +64,7 @@ async function derive(password, salt) {
 
 async function credentials(username, password) {
   const name = usernameOf(username)
-  if (!validPassword(password)) throw failure(400, '密码须为 12 至 128 个字符')
+  checkNewPassword(password)
   const salt = randomBytes(SALT_BYTES)
   return { name, salt, verifier: await derive(password, salt) }
 }
@@ -229,7 +236,7 @@ export function openAccounts({ directory, onRevoke = () => {}, onFault = () => {
 
   const initialized = () => access(admin).initialized === 1
   async function setup(input) {
-    const conflict = () => failure(409, '账号已初始化')
+    const conflict = () => failure(409, '当前无法初始化，请重新获取账号状态')
     if (initialized() || settingUp) throw conflict()
     settingUp = true
     try {

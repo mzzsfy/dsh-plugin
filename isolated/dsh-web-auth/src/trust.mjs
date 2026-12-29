@@ -46,19 +46,18 @@ export function createTrust(ctx) {
       trim(0)
       hosts = undefined
     } catch {
-      // 保留未撤回的归属及原数组，允许后续清理，不能误报成功。
-      reason += '，部分入口未能撤回'
+      // 保留原表以便重试，未撤回项以读取时的实际归属为准。
     }
   }
 
   function refresh() {
     const current = ctx.get('connection')?.trustedHosts
-    if (!Array.isArray(current) || !Object.isExtensible(current)) return false
     if (current !== hosts) {
-      trim(0)
+      // 已经脱离宿主的原表即使不能清理，也不能把归属带到下一张表。
+      try { trim(0) } catch { owned.clear() }
       hosts = current
     }
-    return true
+    return Array.isArray(current) && Object.isExtensible(current)
   }
 
   function configure(config) {
@@ -106,10 +105,27 @@ export function createTrust(ctx) {
     }
   }
 
+  function status() {
+    try {
+      // 先对原表核减归属，换表或撤回失败时也不把缺失项记成残留。
+      if (owned.size) {
+        const present = new Set(hosts)
+        for (const host of owned) if (!present.has(host)) owned.delete(host)
+      }
+      if (!reason) {
+        if (!refresh()) stop(UNAVAILABLE)
+      } else if (owned.size) refresh()
+    } catch {
+      stop(UNAVAILABLE)
+    }
+    const message = reason && owned.size ? `${reason}，部分入口未能撤回` : reason
+    return { active: !reason, reason: message, hosts: [...owned] }
+  }
+
   return {
     configure,
     observe,
-    status: () => ({ active: !reason, reason, hosts: [...owned] }),
+    status,
     close() {
       closed = true
       stop('已关闭')

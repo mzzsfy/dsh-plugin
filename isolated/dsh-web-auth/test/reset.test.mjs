@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { randomInt } from 'node:crypto'
 import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { openAccounts } from '../src/accounts.mjs'
 import { acquireLock } from '../src/reset.mjs'
@@ -11,7 +12,7 @@ const compat = resolve(import.meta.dirname, '../../../.compat')
 const cli = resolve(import.meta.dirname, '../src/reset.mjs')
 const confirm = '--confirm-stopped'
 const client = { username: '原测试用户', password: '旧的密码是测试用而非真实密码', audience: 'lab.invalid' }
-const replacement = { username: '新测试用户', password: '新的密码仅用于隔离单元测试' }
+const replacement = { username: '新测试用户', password: '\t新的密码仅用于隔离单元测试 ' }
 const payload = JSON.stringify(replacement)
 
 function station(t) {
@@ -25,8 +26,9 @@ function station(t) {
   }
   for (const path of Object.values(dirs)) mkdirSync(path)
   const directory = join(dirs.DSH_HOME, 'web-auth-lab')
-  function run({ args = [confirm], env, input = payload, stdin = 'pipe' } = {}) {
-    const result = spawnSync(process.execPath, [cli, ...args], {
+  function run({ args = [confirm], env, input = payload, stdin = 'pipe', preload } = {}) {
+    const options = preload ? ['--import', 'data:text/javascript,' + encodeURIComponent(preload)] : []
+    const result = spawnSync(process.execPath, [...options, cli, ...args], {
       cwd: root, encoding: 'utf8', timeout: 15 * 1000, windowsHide: true,
       stdio: [stdin, 'pipe', 'pipe'], input: stdin === 'pipe' ? input : undefined,
       env: { ...dirs, DSH_WEB_AUTH_LAB: '1', DSH_WEB_AUTH_LAB_PORT: String(randomInt(9296, 9311)), ...env },
@@ -65,7 +67,7 @@ test('AUTH-13 工位锁独占且重复释放不能撤掉后继持有者，离线
 test('AUTH-13 已停机的健康工位只从管道完成改密，旧会话与旧口令都失效', async t => {
   const { directory, run } = station(t)
   const first = await setup(directory)
-  const result = run()
+  const result = run({ input: payload + '\r\n' })
   assert.equal(result.status, 0, result.stderr)
   assert.match(result.stdout, /重置成功/)
   assert.equal(result.stderr, '')
@@ -74,10 +76,61 @@ test('AUTH-13 已停机的健康工位只从管道完成改密，旧会话与旧
   try {
     assert.equal(accounts.lookup({ token: first.token, audience: client.audience }), undefined)
     await assert.rejects(accounts.login(client), { status: 401 })
+    await assert.rejects(accounts.login({ ...client, ...replacement, password: replacement.password.trim() }), { status: 401 })
     const second = await accounts.login({ ...client, ...replacement })
     assert.equal(accounts.settings(second).username, replacement.username)
   } finally { accounts.close(); release() }
 })
+
+test('AUTH-13 重置拒绝含回车或换行的口令，校验失败不写入账号库或清理会话', async t => {
+  const { directory, run } = station(t)
+  const first = await setup(directory)
+  const store = new DatabaseSync(join(directory, 'accounts.sqlite'))
+  try {
+    store.exec('UPDATE sessions SET expires=0')
+    for (const separator of ['\r', '\n']) {
+      const result = run({ input: JSON.stringify({ ...replacement, password: replacement.password + separator }) })
+      assert.equal(result.status, 1)
+      assert.equal(result.stdout, '')
+      assert.match(result.stderr, /重置失败/)
+      assert.equal(store.prepare('SELECT id FROM sessions').get()?.id, first.id)
+    }
+  } finally { store.close() }
+  const accounts = openAccounts({ directory })
+  try { await accounts.login(client) } finally { accounts.close() }
+})
+
+for (const [stage, lockRemains, preload] of [
+  ['关闭账号库', false, `
+    import { DatabaseSync } from 'node:sqlite'
+    const close = DatabaseSync.prototype.close
+    DatabaseSync.prototype.close = function () { close.call(this); throw new Error('fixture-close') }
+  `],
+  ['释放工位锁', true, `
+    import fs from 'node:fs'
+    import { syncBuiltinESMExports } from 'node:module'
+    fs.unlinkSync = () => { throw new Error('fixture-unlink') }
+    syncBuiltinESMExports()
+  `],
+]) {
+  test(`AUTH-13 重置提交后${stage}失败，非零退出并说明账号已更新、旧会话已撤销`, async t => {
+    const { directory, run } = station(t)
+    const first = await setup(directory)
+    const result = run({ preload })
+    assert.equal(result.status, 1)
+    assert.equal(result.stdout, '')
+    assert.doesNotMatch(result.stderr, /重置失败|fixture-/)
+    assert.match(result.stderr, /已重置.*旧会话已撤销.*清理失败/)
+    assert.equal(existsSync(join(directory, 'accounts.lock')), lockRemains)
+    const accounts = openAccounts({ directory })
+    try {
+      assert.equal(accounts.lookup({ token: first.token, audience: client.audience }), undefined)
+      await assert.rejects(accounts.login(client), { status: 401 })
+      const second = await accounts.login({ ...client, ...replacement })
+      assert.equal(accounts.settings(second).username, replacement.username)
+    } finally { accounts.close() }
+  })
+}
 
 test('AUTH-13 缺失、未初始化、损坏的库不允许离线重置，不建库或覆盖旧内容', t => {
   const { directory, run } = station(t)

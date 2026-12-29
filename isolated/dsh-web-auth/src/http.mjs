@@ -54,20 +54,21 @@ async function readBody(req, origin) {
 
 const errors = {
   400: '请求参数无效', 401: '登录凭据无效', 403: '请求未获授权', 405: '请求方法不支持',
-  409: '账号已初始化', 413: '请求内容过大', 415: '仅接受 JSON', 429: '尝试次数过多，请稍后再试',
+  409: '初始化冲突，请刷新后重试', 413: '请求内容过大', 415: '仅接受 JSON', 429: '尝试次数过多，请稍后再试',
   503: '认证服务暂不可用',
 }
 
-export function installRoutes(ctx, { accounts, gate, trust, setupCode }) {
+export function installRoutes(ctx, { accounts, gate, trust, setupCode, routes }) {
   const { protocol } = ctx.webServer
   const page = loginDocument()
   const setupHash = typeof setupCode === 'string' && setupCode.length >= 32 ? sha256(setupCode) : undefined
 
   function route(path, auth, methods, run) {
-    ctx.effect(() => ctx.webServer.register({
+    routes.defer(ctx.webServer.register({
       kind: 'exact', path, auth,
       async handler(req, res, peer) {
         try {
+          if (routes.disposed) fail(503)
           if (!methods.includes(req.method)) fail(405)
           const origin = audience(req, protocol)
           const body = req.method === 'POST' ? await readBody(req, origin) : undefined
@@ -80,7 +81,7 @@ export function installRoutes(ctx, { accounts, gate, trust, setupCode }) {
           json(res, status, { error: errors[status] })
         }
       },
-    }), `web-auth: ${path}`)
+    }))
   }
 
   route('/login', 'anonymous', ['GET', 'HEAD'], ({ req, res }) => {
@@ -123,7 +124,8 @@ export function installRoutes(ctx, { accounts, gate, trust, setupCode }) {
     })
   }
 
-  ctx.on('webserver/request', async (req, res, next) => {
+  routes.defer(ctx.on('webserver/request', async (req, res, next) => {
+    if (routes.disposed) return next()
     let redirect
     try {
       trust.observe(req)
@@ -143,5 +145,5 @@ export function installRoutes(ctx, { accounts, gate, trust, setupCode }) {
     if (!redirect) return next()
     res.writeHead(303, { ...HEADERS, location: '/login' })
     res.end()
-  }, { prepend: true })
+  }, { prepend: true }))
 }

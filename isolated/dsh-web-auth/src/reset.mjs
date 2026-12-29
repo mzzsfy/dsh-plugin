@@ -1,7 +1,7 @@
 import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, unlinkSync } from 'node:fs'
 import { Socket } from 'node:net'
 import { join } from 'node:path'
-import { openAccounts } from './accounts.mjs'
+import { checkNewPassword, openAccounts } from './accounts.mjs'
 import { isolationDirectory } from './isolation.mjs'
 
 const MAX_INPUT = 4 * 1024
@@ -52,28 +52,33 @@ async function readCredentials() {
   return input
 }
 
-async function reset(env, args) {
+async function prepareReset(env, args) {
   if (args.length !== 1 || args[0] !== '--confirm-stopped') throw new Error()
   const directory = isolationDirectory(env, { host: '127.0.0.1', port: Number(env.DSH_WEB_AUTH_LAB_PORT) })
   requireStore(directory)
   const input = await readCredentials()
-  const release = acquireLock(directory)
-  try {
-    requireStore(directory)
-    const accounts = openAccounts({ directory })
-    try {
-      if (!accounts.initialized()) throw new Error()
-      await accounts.reset(input)
-    } finally { accounts.close() }
-  } finally { release() }
+  checkNewPassword(input.password)
+  return { directory, input }
 }
 
 if (import.meta.main) {
+  let committed = false
   try {
-    await reset(process.env, process.argv.slice(2))
+    const { directory, input } = await prepareReset(process.env, process.argv.slice(2))
+    const release = acquireLock(directory)
+    try {
+      requireStore(directory)
+      const accounts = openAccounts({ directory })
+      try {
+        await accounts.reset(input)
+        committed = true
+      } finally { accounts.close() }
+    } finally { release() }
     process.stdout.write('账号重置成功，旧会话已撤销。\n')
   } catch {
-    process.stderr.write('重置失败。请核实工位已停机、隔离配置、存储及管道输入。\n')
+    process.stderr.write(committed
+      ? '账号已重置，旧会话已撤销，但清理失败。请保持停机，检查账号库和工位锁。\n'
+      : '重置失败。请核实工位已停机、隔离配置、存储及管道输入。\n')
     process.exitCode = 1
   }
 }
