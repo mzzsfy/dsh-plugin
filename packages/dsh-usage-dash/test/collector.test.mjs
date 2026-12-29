@@ -36,7 +36,7 @@ function fakeStore({ failRecord = false, failMarkLive = false, hasBuckets = fals
   const sessionIndex = []
   const liveSessionIndex = []
   const state = { backfilledSessions: new Set(), liveFirstSeq: new Map(), hasBuckets, hasSessions, orphanResetPending, subagentIndexVersion: 0 }
-  const stats = { markLiveCalls: 0, markSeenCalls: 0, resets: 0, lastBoundaries: null, orphanClears: 0, order: [] }
+  const stats = { markLiveCalls: 0, markSeenCalls: 0, resets: 0, lastBoundaries: null, order: [] }
   return {
     samples,
     liveSamples,
@@ -47,17 +47,6 @@ function fakeStore({ failRecord = false, failMarkLive = false, hasBuckets = fals
     stats,
     get orphanResetPending() {
       return state.orphanResetPending
-    },
-    async clearOrphanRows() {
-      stats.orphanClears += 1
-      if (!state.orphanResetPending) return false
-      state.orphanResetPending = false
-      // 与真实 store 同契约:清库后回填本 boot 实时增量
-      samples.length = 0
-      sessionIndex.length = 0
-      samples.push(...liveSamples)
-      sessionIndex.push(...liveSessionIndex)
-      return true
     },
     async record(sample, options = {}) {
       if (failRecord) throw new Error('simulated record failure')
@@ -110,6 +99,7 @@ function fakeStore({ failRecord = false, failMarkLive = false, hasBuckets = fals
       stats.lastBoundaries = boundaries
       state.backfilledSessions.clear()
       state.liveFirstSeq = new Map(boundaries)
+      state.orphanResetPending = false
       samples.length = 0
       sessionIndex.length = 0
     },
@@ -1274,17 +1264,7 @@ test('abort:扫描中中断停止处理且不写游标', async () => {
   assert.equal(collector.status().done, 1)
 })
 
-test('回扫:游标空+旧行且全部会话拒读时不清库,保留历史等下次可读再重建', async () => {
-  const store = fakeStore({ orphanResetPending: true })
-  const persistence = fakePersistence([{ id: 'a', fail: 'stored log is corrupt' }])
-  const collector = new UsageCollector(fakeCtx({ persistence }), store)
-  await collector.backfill(persistence, fakeSessions())
-  assert.equal(store.stats.orphanClears, 0, '没有成功读完任何会话不得清库')
-  assert.equal(store.state.orphanResetPending, true)
-  assert.equal(store.samples.length, 0)
-})
-
-test('回扫:游标空+旧行且至少一个会话可读时先清库再重建', async () => {
+test('回扫:游标空+旧行时自动回扫跳过,不清库也不重放', async () => {
   const t = local(2026, 8, 2, 14, 0)
   const store = fakeStore({ orphanResetPending: true })
   const persistence = fakePersistence([
@@ -1293,14 +1273,12 @@ test('回扫:游标空+旧行且至少一个会话可读时先清库再重建', 
   ])
   const collector = new UsageCollector(fakeCtx({ persistence }), store)
   await collector.backfill(persistence, fakeSessions())
-  assert.equal(store.stats.orphanClears, 1, '成功读完首个会话后清一次孤儿行')
-  assert.equal(store.state.orphanResetPending, false)
-  assert.equal(store.samples.length, 1)
+  assert.equal(store.state.orphanResetPending, true)
+  assert.equal(store.samples.length, 0)
+  assert.equal(store.state.backfilledSessions.size, 0)
 })
 
-// U3:孤儿态清库发生在本轮实时样本已落盘之后,回扫又按 liveFirstSeq 跳过实时拥区间;
-// 实时样本与会话索引必须由 store 回填,否则面板上刚发生的用量凭空消失
-test('U3 孤儿态+实时样本:清库后本 boot 实时行仍在,且回扫历史一并重建', async () => {
+test('孤儿态+实时样本:自动回扫跳过时保留本 boot 实时行', async () => {
   const t = local(2026, 8, 2, 14, 0)
   const store = fakeStore({ orphanResetPending: true })
   const persistence = fakePersistence([{ id: 'hist', events: [ev('turn/end', 1, t)] }])
@@ -1313,11 +1291,10 @@ test('U3 孤儿态+实时样本:清库后本 boot 实时行仍在,且回扫历�
   assert.equal(store.samples.length, 1)
   assert.equal(store.liveSamples.length, 1, '实时写入必须带 live 标记(回填依据)')
   assert.deepEqual(store.sessionIndex, [['live', t, 'session']])
-  // 本轮回扫成功读完首个会话:孤儿行清库;实时行必须原样回填
   await collector.backfill(persistence, ctx.sessions)
-  assert.equal(store.stats.orphanClears, 1)
-  assert.equal(store.samples.length, 2, '实时样本 + 回扫样本都在')
-  assert.deepEqual(store.sessionIndex.map(([id]) => id).sort(), ['hist', 'live'])
+  assert.equal(store.samples.length, 1, '自动回扫不重放历史也不清本 boot 实时行')
+  assert.deepEqual(store.sessionIndex.map(([id]) => id), ['live'])
+  assert.equal(store.state.orphanResetPending, true)
 })
 
 test('rescan 串行化:旧扫描未退出时新 rescan 排队执行而非静默空转', async () => {
@@ -1427,6 +1404,20 @@ test('rescanForBoot:存在旧版恢复标记时仍只做增量回扫,不整库�
   assert.deepEqual([...store.state.backfilledSessions], ['s1'])
 })
 
+test('rescanForBoot:游标空且已有行时跳过自动回扫,不重建也不动历史行', async () => {
+  const t = local(2026, 8, 2, 9, 0)
+  const persistence = fakeHostPersistence([{
+    id: 's1',
+    events: [ev('assistant/message', 0, t, { turn: 0, step: 0, usage: usage({ inputTokens: 1 }), message: {} })],
+  }])
+  const store = fakeStore({ orphanResetPending: true })
+  const collector = new UsageCollector(fakeCtx({ persistence, sessions: fakeSessions() }), store)
+  await collector.rescanForBoot()
+  assert.equal(store.stats.resets, 0)
+  assert.equal(store.samples.length, 0)
+  assert.equal(store.state.orphanResetPending, true)
+})
+
 test('rescanForBoot:正常启动只走增量回扫,不重建', async () => {
   const t = local(2026, 8, 2, 9, 0)
   const persistence = fakeHostPersistence([{
@@ -1448,6 +1439,21 @@ test('并发 resetAndRescan 合并为一次重建', async () => {
   const second = collector.resetAndRescan()
   await Promise.all([first, second])
   assert.equal(store.stats.resets, 1)
+})
+
+test('resetAndRescan 清掉游标空孤儿态并重放全部历史,是唯一全量重建入口', async () => {
+  const t = local(2026, 8, 2, 9, 0)
+  const persistence = fakeHostPersistence([{
+    id: 's1',
+    events: [ev('assistant/message', 0, t, { turn: 0, step: 0, usage: usage({ inputTokens: 1 }), message: {} })],
+  }])
+  const store = fakeStore({ orphanResetPending: true })
+  const collector = new UsageCollector(fakeCtx({ persistence, sessions: fakeSessions() }), store)
+  await collector.resetAndRescan()
+  assert.equal(store.stats.resets, 1)
+  assert.equal(store.state.orphanResetPending, false)
+  assert.equal(store.samples.length, 1)
+  assert.deepEqual([...store.state.backfilledSessions], ['s1'])
 })
 
 test('status() 返回快照,外部修改不影响内部状态', async () => {

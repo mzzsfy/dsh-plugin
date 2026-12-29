@@ -20,7 +20,7 @@ const DEFAULT_MINUTE_PRESET = '3h'
 // 天视图渲染上限,与后端跨度硬上限同源:天级数据永久保留,自定义挡可取到该上限
 const DAY_MAX_SLOTS = 720
 const API_PREFIX = '/api/usage-dash/'
-const ENDPOINTS = { range: 'range', hours: 'hours', minutes: 'minutes', workspaces: 'workspaces', status: 'status', reset: 'reset', restore: 'restore', pricing: 'pricing' }
+const ENDPOINTS = { range: 'range', hours: 'hours', minutes: 'minutes', workspaces: 'workspaces', status: 'status', rescan: 'rescan', reset: 'reset', restore: 'restore', pricing: 'pricing' }
 // 成本控制端点名:各模块共用一张表,只取自己需要的键,避免并行改动同一常量
 const COST_ENDPOINTS = {
   summary: 'summary',
@@ -733,12 +733,20 @@ const MESSAGES_ZH = {
   viewMinute: '分钟',
   viewGroup: '统计粒度',
   'status.running': '回扫中 {done}/{total}',
-  dataOutdated: '数据版本过旧，工作区统计可能不完整。点击重建后重新统计。',
-  rebuild: '重建',
-  rebuildConfirm: '确认重建',
+  dataOutdated: '数据版本过旧，工作区统计可能不完整。需要强制全量重扫；已删除会话的统计会丢失（会先备份，可用回退数据恢复）。',
+  rebuild: '强制全量重扫',
+  rebuildConfirm: '确认强制全量重扫',
+  rescan: '回扫',
+  rescanIncremental: '增量回扫',
+  rescanCancel: '取消',
+  rescanIncrementalHint: '只补扫宿主新增且尚未记录的会话，不动已有统计（默认）',
+  rescanFullHint: '清空后按宿主现有会话重建；已删除会话的统计会丢失',
+  rescanFullWarning: '强制全量重扫会先备份当前统计，再清空并按宿主当前仍存在的会话重建；已从宿主删除的会话不会进入新统计，缺失的历史只能用“回退数据”找回。',
+  rescanOrphan: '回扫游标为空但已有统计，自动增量回扫已跳过。增量回扫可能重复计数，请使用强制全量重扫；已删除会话的统计会丢失（会先备份，可用回退恢复）。',
+  rescanIncrementalUnavailable: '回扫游标为空，需先强制全量重扫',
   restore: '回退数据',
   restoreConfirm: '确认回退',
-  restoreMissing: '无可用回退点(重建时自动生成)',
+  restoreMissing: '无可用回退点（强制全量重扫前自动生成）',
   hourTrend: '按小时 Token 趋势',
   minuteTrend: '按分钟 Token 趋势',
   'hourPreset.24h': '24 小时',
@@ -1134,12 +1142,20 @@ const MESSAGES_EN = {
   viewMinute: 'Minute',
   viewGroup: 'Granularity',
   'status.running': 'Rescanning {done}/{total}',
-  dataOutdated: 'Usage data is outdated; workspace stats may be incomplete. Rebuild to rescan.',
-  rebuild: 'Rebuild',
-  rebuildConfirm: 'Confirm rebuild',
+  dataOutdated: 'Usage data is outdated; workspace stats may be incomplete. Use Force full rescan; history for sessions deleted from the host will be lost (a backup is created first and can be restored).',
+  rebuild: 'Force full rescan',
+  rebuildConfirm: 'Confirm force full rescan',
+  rescan: 'Rescan',
+  rescanIncremental: 'Incremental rescan',
+  rescanCancel: 'Cancel',
+  rescanIncrementalHint: 'Scan only sessions not recorded yet; existing stats stay untouched (default)',
+  rescanFullHint: 'Clear and rebuild from sessions the host still has; stats for deleted sessions will be lost',
+  rescanFullWarning: 'Force full rescan backs up current usage first, then clears and rebuilds from sessions the host still has. Sessions deleted from the host will be missing from the new stats; only Restore data can bring back the backup.',
+  rescanOrphan: 'The rescan cursor is empty but usage data exists, so automatic incremental rescan was skipped. Incremental rescan may double count; use Force full rescan. History for sessions deleted from the host will be lost (a backup is created first and can be restored).',
+  rescanIncrementalUnavailable: 'Rescan cursor is empty; force full rescan is required',
   restore: 'Restore data',
   restoreConfirm: 'Confirm restore',
-  restoreMissing: 'No restore point (created automatically on rebuild)',
+  restoreMissing: 'No restore point (created automatically before a force full rescan)',
   hourTrend: 'Hourly token trend',
   minuteTrend: 'Per-minute token trend',
   'hourPreset.24h': '24 hours',
@@ -7956,6 +7972,16 @@ ${HUD_CSS}
         }))
     }
 
+    // 游标丢失时增量回扫无法判断哪些会话已统计:自动跳过,只给显式的强制全量入口
+    function FullRescanPrompt({ status, machineRef, onError, t = defaultT }) {
+      if (!status?.needsFullRescan) return null
+      return h('div', { className: 'ud-rebuild-prompt', role: 'alert' },
+        h('span', { className: 'ud-rebuild-prompt-text' }, t('rescanOrphan')),
+        h(RebuildButton, {
+          machineRef, busy: status.running === true, onError, t, danger: true,
+        }))
+    }
+
     // 回退按钮:仅当存在重建快照(status.backup.available)时可点;
     // 恢复动作本身也会被重新快照覆盖,回退链不断
     function RestoreButton({ machineRef, busy, backup, onError, t = defaultT }) {
@@ -7988,6 +8014,67 @@ ${HUD_CSS}
 
       return h('button', { className: 'ud-btn ud-btn--text', disabled: busy, onClick: restore },
         armed ? t('restoreConfirm') : t('restore'))
+    }
+
+    // 手动回扫先选方式:默认增量只补未记录会话;强制全量必须再确认,并说明已删除会话会丢
+    function RescanControl({ machineRef, busy, backup, onError, t = defaultT, needsFullRescan = false }) {
+      const [mode, setMode] = useState(null)
+      const [sending, setSending] = useState(false)
+      const send = async (endpoint) => {
+        if (sending) return
+        setSending(true)
+        const result = await requestPost(endpoint)
+        setSending(false)
+        if (!result.ok) {
+          onError(result.message)
+          return
+        }
+        setMode(null)
+        machineRef.current?.restart()
+      }
+      return h(React.Fragment, null,
+        h('div', { className: 'ud-detail-foot' },
+          h('button', {
+            className: 'ud-btn ud-btn--text',
+            disabled: busy || sending,
+            onClick: () => setMode(mode === null ? 'choice' : null),
+          }, t('rescan')),
+          h(RestoreButton, { machineRef, busy: busy || sending, backup, onError, t })),
+        mode === 'choice'
+          ? h('div', { className: 'ud-rebuild-prompt', role: 'group' },
+              h('span', { className: 'ud-rebuild-prompt-text' },
+                h('div', null, t('rescanIncrementalHint')),
+                h('div', null, t('rescanFullHint'))),
+              h('button', {
+                className: 'ud-btn ud-btn--text',
+                disabled: busy || sending || needsFullRescan,
+                title: needsFullRescan ? t('rescanIncrementalUnavailable') : undefined,
+                onClick: () => send(ENDPOINTS.rescan),
+              }, t('rescanIncremental')),
+              h('button', {
+                className: 'ud-btn ud-btn--text ud-btn--danger-text',
+                disabled: busy || sending,
+                onClick: () => setMode('force'),
+              }, t('rebuild')),
+              h('button', {
+                className: 'ud-btn ud-btn--text',
+                disabled: sending,
+                onClick: () => setMode(null),
+              }, t('rescanCancel')))
+          : mode === 'force'
+            ? h('div', { className: 'ud-rebuild-prompt', role: 'alert' },
+                h('span', { className: 'ud-rebuild-prompt-text' }, t('rescanFullWarning')),
+                h('button', {
+                  className: 'ud-btn ud-btn--text ud-btn--danger-text',
+                  disabled: busy || sending,
+                  onClick: () => send(ENDPOINTS.reset),
+                }, t('rebuildConfirm')),
+                h('button', {
+                  className: 'ud-btn ud-btn--text',
+                  disabled: sending,
+                  onClick: () => setMode(null),
+                }, t('rescanCancel')))
+            : null)
     }
 
     const viewLabel = (t, id) => (id === 'day' ? t('viewDay') : id === 'hour' ? t('viewHour') : t('viewMinute'))
@@ -8416,12 +8503,18 @@ ${HUD_CSS}
             }, h('span', { className: 'ud-icon', dangerouslySetInnerHTML: { __html: REFRESH_ICON_SVG } })))),
         h(StatusRow, { status, t }),
         h(RebuildPrompt, { status, machineRef: statusMachineRef, onError: setError, t }),
+        h(FullRescanPrompt, { status, machineRef: statusMachineRef, onError: setError, t }),
         detailsOpen
           ? h('div', { className: 'ud-detail' },
               h(AnomalyLog, { status, t }),
-              h('div', { className: 'ud-detail-foot' },
-                h(RebuildButton, { machineRef: statusMachineRef, busy: status?.running === true, onError: setError, t }),
-                h(RestoreButton, { machineRef: statusMachineRef, busy: status?.running === true, backup: status?.backup, onError: setError, t })))
+              h(RescanControl, {
+                machineRef: statusMachineRef,
+                busy: status?.running === true,
+                backup: status?.backup,
+                onError: setError,
+                t,
+                needsFullRescan: status?.needsFullRescan === true,
+              }))
           : null,
         error ? h('div', { className: 'ud-error' }, error) : null,
         loadingVisible ? h('div', { className: 'ud-loading', role: 'status', 'aria-busy': 'true', 'aria-label': t('loading') }) : null,

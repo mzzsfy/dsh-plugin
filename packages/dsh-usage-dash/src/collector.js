@@ -741,6 +741,8 @@ export class UsageCollector {
   async backfill(reader, sessions, signal) {
     if (this.#state.running) return
     if (signal?.aborted) return
+    // 游标为空但已有行:增量无法判定哪些会话已统计,自动回扫不猜也不清库
+    if (this.store.orphanResetPending === true) return
     this.#state.running = true
     this.#state.error = undefined
     try {
@@ -761,10 +763,7 @@ export class UsageCollector {
       this.#state.skippedTotal = 0
       this.#state.recordTotal = 0
       this.#state.skipCounts = emptySkipCounts()
-      // 半写孤儿行:等首个会话读取成功后再清库;未成功前串行扫描,防并发写入新旧混账
-      const orphanResetPending = this.store.orphanResetPending === true
-      const workerCount = orphanResetPending ? 1 : Math.min(DEFAULT_BACKFILL_CONCURRENCY, Math.max(1, targets.length))
-      let orphanResetDone = !orphanResetPending
+      const workerCount = Math.min(DEFAULT_BACKFILL_CONCURRENCY, Math.max(1, targets.length))
       // 本轮实际重放过的派生会话数:只有真的写过子会话列才能标记索引就绪
       let scannedSubagents = 0
       let next = 0
@@ -803,11 +802,6 @@ export class UsageCollector {
             const inspection = await reader.readLog(header.id, signal)
             // 列表透出的 header 覆盖历史多级子会话,readLog.header 优先校正当前会话
             const workspaceId = this.workspaceOf(header.id, inspection.header ?? headersById.get(header.id), headersById)
-            // 回扫已成功读完第一个会话:半写孤儿行可以安全清理,随后按本轮结果重建
-            if (!orphanResetDone) {
-              await this.store.clearOrphanRows()
-              orphanResetDone = true
-            }
             const inheritedCut = inspection.inheritedEventCount
             const derived = inspection.derived === true
             if (derived) scannedSubagents += 1

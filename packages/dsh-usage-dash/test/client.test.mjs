@@ -440,7 +440,9 @@ test('translateWith zh/en 占位替换与缺键回退键名', () => {
   assert.equal(translateWith(MESSAGES_ZH, 'no.such.key'), 'no.such.key')
   assert.equal(translateWith(MESSAGES_EN, 'skippedSessions', { n: 2 }), '2 unreadable sessions skipped')
   assert.equal(translateWith(MESSAGES_EN, 'trendLimited', { n: 45 }), 'Showing only the last 45 days')
-  assert.equal(translateWith(MESSAGES_EN, 'rebuild'), 'Rebuild')
+  assert.equal(translateWith(MESSAGES_EN, 'rebuild'), 'Force full rescan')
+  assert.equal(translateWith(MESSAGES_ZH, 'rescan'), '回扫')
+  assert.equal(translateWith(MESSAGES_EN, 'rescanIncremental'), 'Incremental rescan')
   assert.equal(translateWith(MESSAGES_EN, 'no.such.key'), 'no.such.key')
 })
 

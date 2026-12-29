@@ -179,6 +179,40 @@ test('启动只做增量回扫:未落盘实时数据由日志恢复,宿主日志
   clearTimeout(restarted.flushTimer)
 })
 
+test('自动与手动增量回扫都不清除宿主已删除会话的历史数据', async () => {
+  const root = freshRoot()
+  const store = makeStore(root)
+  await store.readyPromise()
+  const first = new UsageCollector(
+    fakeCtx(fakeHostPersistence([{ id: 'session-old', events: [messageEvent(0, 1, 100, T)] }])),
+    store,
+  )
+  await first.rescanForBoot()
+  assert.equal(await dayInput(store), 100)
+
+  // 宿主已删除旧会话:仅剩新会话;自动增量回扫只补新会话
+  const second = new UsageCollector(
+    fakeCtx(fakeHostPersistence([{ id: 'session-new', events: [messageEvent(0, 1, 7, T + 1000)] }])),
+    store,
+  )
+  await second.rescanForBoot()
+  assert.equal(await dayInput(store), 107, '旧会话数据保留,新会话只补一次')
+  assert.deepEqual([...(await store.seenSessions())].sort(), ['session-new', 'session-old'])
+
+  // 手动增量回扫同样只补未记录会话,不重放已见会话
+  const third = new UsageCollector(
+    fakeCtx(fakeHostPersistence([
+      { id: 'session-old', events: [messageEvent(0, 1, 100, T)] },
+      { id: 'session-new', events: [messageEvent(0, 1, 7, T + 1000)] },
+      { id: 'session-latest', events: [messageEvent(0, 1, 3, T + 2000)] },
+    ])),
+    store,
+  )
+  await third.rescan()
+  assert.equal(await dayInput(store), 110, '已记录会话不重复计入,只补新会话')
+  clearTimeout(store.flushTimer)
+})
+
 test('日志恢复的实时边界使空 seen 状态不再判孤儿,重启后实时行保留', async () => {
   const root = freshRoot()
   const crashed = makeStore(root)
@@ -194,7 +228,6 @@ test('日志恢复的实时边界使空 seen 状态不再判孤儿,重启后实�
   const sessions = await restarted.sessionRangeRows('D', DAY, DAY)
   assert.deepEqual(sessions[0].sessions, ['session-live'], '实时会话索引一并保留')
   assert.deepEqual(restarted.readCursor().liveFirstSeq, { 'session-live': 5 }, '实时边界保留')
-  assert.equal(await restarted.clearOrphanRows(), false, '有实时边界时不触发孤儿清库')
   assert.equal(await dayInput(restarted), 10)
 
   await restarted.flushNow()

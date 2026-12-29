@@ -26,14 +26,14 @@ const legacyRow = (bucket, provider = 'newapi', model = 'newapi/auto-free') => (
 
 const legacySession = (bucket) => ({ bucket, workspaceId: '(workspace-unknown)', sessions: ['s1'], subagents: [] })
 
-function seedLegacy(root) {
+function seedLegacy(root, { backfilledSessions = ['s1', 's2'], liveFirstSeq = { s1: 3 } } = {}) {
   writeFileSync(
     join(root, 'usage_stats.json'),
     JSON.stringify({
       unit: { name: 'usage_stats', version: 1 },
       global: {
-        backfilledSessions: ['s1', 's2'],
-        liveFirstSeq: { s1: 3 },
+        backfilledSessions,
+        liveFirstSeq,
         subagentIndexVersion: 1,
         sessionIdFormatVersion: 1,
       },
@@ -97,6 +97,22 @@ test('升级:真实宿主下老单文件库的全部行、会话索引与游标�
     assert.equal((await restarted.store.rangeRows('D', '2026-01-01', '2026-12-31')).length, 1)
     assert.equal((await restarted.store.seenSessions()).size, 2)
     await restarted.facility.closeAll()
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('升级:迁移完成但游标为空且已有行时要求强制全量重扫', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'usage-upgrade-'))
+  try {
+    seedLegacy(root, { backfilledSessions: [], liveFirstSeq: {} })
+    const { store, facility } = makeStore(root)
+    await store.startMigration()
+    assert.equal(store.legacyMigration.state, 'migrated', JSON.stringify(store.legacyMigration))
+    assert.equal(store.hasBucketRows(), true)
+    assert.deepEqual([...(await store.seenSessions())], [])
+    assert.equal(store.orphanResetPending, true, '迁移不再处于半途且游标为空时必须要求强制全量')
+    await facility.closeAll()
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

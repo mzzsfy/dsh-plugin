@@ -31,6 +31,7 @@ const PATH_HOURS = `${ROUTE_PREFIX}/hours`
 const PATH_MINUTES = `${ROUTE_PREFIX}/minutes`
 const PATH_WORKSPACES = `${ROUTE_PREFIX}/workspaces`
 const PATH_STATUS = `${ROUTE_PREFIX}/status`
+const PATH_RESCAN = `${ROUTE_PREFIX}/rescan`
 const PATH_RESET = `${ROUTE_PREFIX}/reset`
 const PATH_RESTORE = `${ROUTE_PREFIX}/restore`
 const PATH_PRICING = `${ROUTE_PREFIX}/pricing`
@@ -82,10 +83,11 @@ function makeWebServer() {
   }
 }
 
-function makeStore({ rows = [], sessionRows = [], fail, failSessionRows, backupAvailable = false, legacyRows = 0, subagentIndexVersion = 0 } = {}) {
+function makeStore({ rows = [], sessionRows = [], fail, failSessionRows, backupAvailable = false, legacyRows = 0, subagentIndexVersion = 0, orphanResetPending = false } = {}) {
   const calls = { rangeRows: 0, sessionRangeRows: [] }
   return {
     calls,
+    orphanResetPending,
     subagentIndexVersion() {
       return subagentIndexVersion
     },
@@ -123,7 +125,7 @@ function makeCollector({ stateOverrides = {}, rebuilding = false } = {}) {
     recordFailures: 0,
     ...stateOverrides,
   }
-  const calls = { resetAndRescan: 0 }
+  const calls = { rescan: 0, resetAndRescan: 0 }
   return {
     calls,
     get running() {
@@ -134,6 +136,9 @@ function makeCollector({ stateOverrides = {}, rebuilding = false } = {}) {
     },
     status() {
       return { ...state }
+    },
+    async rescan() {
+      calls.rescan += 1
     },
     async resetAndRescan() {
       calls.resetAndRescan += 1
@@ -603,7 +608,7 @@ test('status 回采集快照并附带回退点元信息与宿主时区', async (
   assert.equal(parsed.ok, true)
   // 面板用该 IANA 时区生成日/时/分范围,与宿主桶键日历对齐
   assert.deepEqual(parsed.value, {
-    ...collector.status(), backup: { available: false }, legacyRows: 0, needsRebuild: false, timeZone: 'UTC',
+    ...collector.status(), backup: { available: false }, legacyRows: 0, needsRebuild: false, needsFullRescan: false, timeZone: 'UTC',
   })
 })
 
@@ -614,6 +619,46 @@ test('status 发现旧版行键时提示重建', async () => {
   assert.equal(res.statusCode, 200)
   assert.equal(parsed.value.legacyRows, 3)
   assert.equal(parsed.value.needsRebuild, true)
+})
+
+test('status 发现游标空且已有行时要求强制全量重扫', async () => {
+  const { routes } = mount({ store: makeStore({ orphanResetPending: true }) })
+  const res = await invokeJson(routes, PATH_STATUS)
+  const parsed = JSON.parse(res.body)
+  assert.equal(parsed.value.needsFullRescan, true)
+})
+
+test('手动增量回扫只调用 rescan 并回状态快照', async () => {
+  const collector = makeCollector()
+  const { routes } = mount({ collector })
+  const res = await invokeJson(routes, PATH_RESCAN)
+  const parsed = JSON.parse(res.body)
+  assert.equal(res.statusCode, 200)
+  assert.equal(parsed.ok, true)
+  assert.equal(collector.calls.rescan, 1)
+  assert.deepEqual(parsed.value, wireOf(collector.status()))
+})
+
+test('回扫进行中手动增量回扫冲突 409', async () => {
+  const collector = makeCollector({ stateOverrides: { running: true } })
+  const { routes } = mount({ collector })
+  const res = await invokeJson(routes, PATH_RESCAN)
+  const parsed = JSON.parse(res.body)
+  assert.equal(res.statusCode, 409)
+  assert.equal(parsed.ok, false)
+  assert.equal(collector.calls.rescan, 0)
+})
+
+test('游标空且已有行时手动增量回扫 409,不重复计数', async () => {
+  const store = makeStore({ orphanResetPending: true })
+  const collector = makeCollector()
+  const { routes } = mount({ store, collector })
+  const res = await invokeJson(routes, PATH_RESCAN)
+  const parsed = JSON.parse(res.body)
+  assert.equal(res.statusCode, 409)
+  assert.equal(parsed.ok, false)
+  assert.equal(parsed.error.message, 'usage stats: full rescan required')
+  assert.equal(collector.calls.rescan, 0)
 })
 
 test('minutes 超出保留窗口标注 coveredFrom/coveredTo', async () => {

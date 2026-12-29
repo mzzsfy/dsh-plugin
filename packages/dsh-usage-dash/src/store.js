@@ -539,8 +539,8 @@ export class UsageStore {
     this.cursorDocument = undefined
     this.backupDocument = undefined
     this.openError = undefined
-    // 游标 seen 与 liveFirstSeq 都空而已有行:启动时只标记,待本轮回扫成功读完
-    // 任一会话后再清,防宿主全面拒读时每次启动清空历史;有实时边界则实时行由日志持有
+    // 游标 seen 与 liveFirstSeq 都空而已有行:增量回扫无法判断哪些会话已统计,
+    // 自动回扫必须跳过,只能由用户显式强制全量重扫
     this.orphanResetPending = false
     // 旧版行键没有工作区段,按工作区过滤会整体漏掉;启动时记录,重建后归零
     this.legacyRows = 0
@@ -551,7 +551,7 @@ export class UsageStore {
     // 备份回退期间到达的样本等回退结束后再写入,避免清表窗口丢样本
     this.writeGate = undefined
     this.pending = new Map()
-    // 本 boot 实时增量累积器:清表(孤儿清理/重建)会删掉本 boot 实时行,而回扫
+    // 本 boot 实时增量累积器:清表(强制全量重建/回退)会删掉本 boot 实时行,而回扫
     // 按 liveFirstSeq 跳过实时拥区间不再重放,只能由此整体重建;全程保留不清,
     // 任一步失败或清表期间新到的实时写入都留在累积器里,重试即可恢复
     this.bootLive = { buckets: new Map(), sessions: new Map() }
@@ -636,15 +636,19 @@ export class UsageStore {
       : { ...this.legacySnapshot, minute: minuteLegacy.state }
     this.legacyRows = legacyEmpty ? 0 : countLegacyRows(this.table) + countLegacyRows(this.sessionTable)
     const cursor = this.readCursor()
-    // 老库还没搬完时「行有、游标空」是半搬的正常形态,不能判成孤儿清掉
+    this.orphanResetPending = this.#computeOrphanResetPending(cursor)
+    if (this.legacySnapshot?.state === 'read') this.migrationTask = this.scheduleLegacyMigration()
+  }
+
+  // 行在而 seen 与 liveFirstSeq 都无:无法判断哪些会话已统计,只能强制全量
+  #computeOrphanResetPending(cursor) {
+    // 老库还没搬完时「行有、游标空」是半搬的正常形态,不能判成孤儿
     const halfMigrated = ['pending', 'pending-write', 'blocked', 'failed'].includes(this.legacyMigration?.state)
-    // liveFirstSeq 非空说明日志已恢复实时边界:实时区间由日志持有,不能再判成旧孤儿清掉
-    this.orphanResetPending = !halfMigrated
+    return !halfMigrated
       && (cursor?.backfilledSessions?.length ?? 0) === 0
       && Object.keys(cursor?.liveFirstSeq ?? {}).length === 0 && (
         !this.table.keys().next().done || !this.minuteTable?.keys().next().done
       )
-    if (this.legacySnapshot?.state === 'read') this.migrationTask = this.scheduleLegacyMigration()
   }
 
   // 游标整值归一:游标文件缺失/字段不全都按空游标处理
@@ -797,6 +801,7 @@ export class UsageStore {
       this.legacyMigration = cleared
         ? { state: 'migrated', rows: total, minute: snapshot.minuteState }
         : { state: 'migrated-unswept', rows: total, minute: snapshot.minuteState, detail: 'legacy unit could not be cleared; it is re-read on next start' }
+      this.orphanResetPending = this.#computeOrphanResetPending(this.readCursor())
     } catch (err) {
       // 不清老库:下次启动重读重来,已写入的行按落盘键覆盖,幂等
       this.legacyMigration = { state: 'failed', rows: total, detail: err instanceof Error ? err.message : String(err) }
@@ -1484,24 +1489,6 @@ export class UsageStore {
     this.legacyRows = 0
   }
 
-  // 清理启动时发现的半写孤儿行:仅当本轮回扫已成功读完至少一个会话才调用。
-  // 清理与游标写同链串行,保留 liveFirstSeq 边界。
-  // 清表会连本 boot 实时行一起删掉,而回扫对实时拥区间跳过重放:清完按累积器
-  // 整体重建;累积器不清,writeGlobal/落盘任一步失败后重试仍能恢复
-  async clearOrphanRows() {
-    if (!this.orphanResetPending) return false
-    await this.enqueueGlobalWrite(() => this.enqueueFlush(async () => {
-      await this.#flushBatchNow()
-      const cursor = this.cursorState()
-      // 清表连带删掉子会话索引:版本归零,由后续回扫重建后再标记
-      const ops = [...this.wipeOps(), ...this.bootLiveOps()]
-      this.settleWipe(ops, { ...cursor, backfilledSessions: [], subagentIndexVersion: 0, sessionIdFormatVersion: 0 })
-      await this.#flushBatchNow()
-    }))
-    this.orphanResetPending = false
-    return true
-  }
-
   reset(boundaries) {
     return this.enqueueGlobalWrite(() => this.enqueueFlush(async () => {
       await this.#flushBatchNow()
@@ -1585,7 +1572,7 @@ export class UsageStore {
       this.legacyRows = countLegacyRows(this.requireTable()) + countLegacyRows(this.requireSessionTable())
       this.sessionSeen.clear()
       // 恢复只写主域与游标域,不能再动备份域:takenAt 是回退点,被清掉等于丢失回退能力
-      this.orphanResetPending = false
+      this.orphanResetPending = this.#computeOrphanResetPending(cursorNext)
       await this.#flushBatchNow()
       return { takenAt: saved?.takenAt, rows: savedMain.length + savedMinute.length }
         } finally {

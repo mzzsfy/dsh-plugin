@@ -1,4 +1,4 @@
-// store 行为测试:桶键生成、三粒度落桶、写入重试、清理窗口、游标链、孤儿清理。
+// store 行为测试:桶键生成、三粒度落桶、写入重试、清理窗口、游标链、强制全量重建。
 //
 // 存储已改为本地按天分文件(src/usage-storage.js),故测试直接用真实目录,
 // 不再用假域句柄。断言外部可观察的行为:落盘文件内容、rangeRows 结果、游标值。
@@ -468,6 +468,20 @@ test('reset 前自动快照,restore 整体回退到快照态', async () => {
   assert.equal(restored.rows > 0, true)
   assert.equal(store.hasBucketRows(), true)
   assert.equal(store.hasSessionRows(), true)
+})
+
+test('restore 回到游标空但已有行的快照后,重新要求强制全量重扫', async () => {
+  const root = freshRoot()
+  const store = makeStore({ root })
+  await store.readyPromise()
+  await store.record(tokenSample(local(2026, 8, 2, 14, 37)))
+  await store.flushNow()
+  // 快照与游标都保持 seen/liveFirstSeq 为空,只有行
+  await store.reset()
+  await store.restoreFromBackup()
+  assert.equal(store.orphanResetPending, true)
+  assert.deepEqual([...(await store.seenSessions())], [])
+  assert.equal(store.hasBucketRows(), true)
 })
 
 test('无备份快照时 restore 拒绝:不清空现态', async () => {

@@ -15,6 +15,7 @@ const EXPECTED_PATHS = [
   `${ROUTE_PREFIX}/workspaces`,
   `${ROUTE_PREFIX}/status`,
   `${ROUTE_PREFIX}/concurrency`,
+  `${ROUTE_PREFIX}/rescan`,
   `${ROUTE_PREFIX}/reset`,
   `${ROUTE_PREFIX}/restore`,
   `${ROUTE_PREFIX}/pricing`,

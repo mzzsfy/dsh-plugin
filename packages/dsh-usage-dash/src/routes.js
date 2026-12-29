@@ -60,6 +60,7 @@ const HTTP_STATUS_INTERNAL_ERROR = 500
 const ERROR_PREFIX = 'usage stats: '
 const MESSAGE_BACKFILL_RUNNING = `${ERROR_PREFIX}backfill already running`
 const MESSAGE_BACKUP_UNAVAILABLE = `${ERROR_PREFIX}backup snapshot unavailable`
+const MESSAGE_FULL_RESCAN_REQUIRED = `${ERROR_PREFIX}full rescan required`
 const MESSAGE_METHOD_NOT_ALLOWED = `${ERROR_PREFIX}method not allowed`
 const MESSAGE_RANGE_REQUIRED = `${ERROR_PREFIX}from and to are required`
 const MESSAGE_INVALID_PRICING = `${ERROR_PREFIX}invalid pricing rules`
@@ -309,6 +310,7 @@ const statusHandler = (deps) => async (req, res) => {
       backup: deps.store.backupInfo(),
       legacyRows: data.legacyRows ?? 0,
       needsRebuild: (data.legacyRows ?? 0) > 0,
+      needsFullRescan: deps.store.orphanResetPending === true,
       // 老单文件库的迁移结论:迁移失败时面板行数是空的,不给出口就无从判断
       legacyMigration: data.legacyMigration,
       // 桶键按宿主本地日历聚合;面板必须用同一 IANA 时区生成 from/to,
@@ -327,6 +329,19 @@ const resetHandler = (deps) => async (req, res) => {
     throw usageError(HTTP_STATUS_CONFLICT, MESSAGE_BACKFILL_RUNNING)
   }
   await deps.collector.resetAndRescan()
+  writeJson(res, { ok: true, value: deps.collector.status() })
+}
+
+// 手动增量回扫:只补扫宿主尚未进游标的会话;游标丢失时不能增量(会重复计数),
+// 必须由用户显式走强制全量重扫
+const rescanHandler = (deps) => async (req, res) => {
+  if (deps.collector.running || deps.collector.rebuilding) {
+    throw usageError(HTTP_STATUS_CONFLICT, MESSAGE_BACKFILL_RUNNING)
+  }
+  if (deps.store.orphanResetPending === true) {
+    throw usageError(HTTP_STATUS_CONFLICT, MESSAGE_FULL_RESCAN_REQUIRED)
+  }
+  await deps.collector.rescan()
   writeJson(res, { ok: true, value: deps.collector.status() })
 }
 
@@ -477,6 +492,7 @@ const ENDPOINTS = [
   { path: `${ROUTE_PREFIX}/workspaces`, mount: workspacesHandler, guards: READ_GUARDS },
   { path: `${ROUTE_PREFIX}/status`, mount: statusHandler },
   { path: `${ROUTE_PREFIX}/concurrency`, mount: concurrencyHandler, guards: READ_GUARDS },
+  { path: `${ROUTE_PREFIX}/rescan`, mount: rescanHandler },
   { path: `${ROUTE_PREFIX}/reset`, mount: resetHandler },
   { path: `${ROUTE_PREFIX}/restore`, mount: restoreHandler },
   { path: `${ROUTE_PREFIX}/pricing`, mount: pricingHandler, guards: WRITABLE_GUARDS },
