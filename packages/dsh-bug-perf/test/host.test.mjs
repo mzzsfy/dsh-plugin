@@ -526,6 +526,43 @@ test('宿主_列表瘦身_热切换开关即时生效', async () => {
   assert.equal(built, 3)
 })
 
+// Given 旧版默认上限 200 的落盘配置, When 运行期读取历史窗口, Then 迁移后的默认上限立即生效并保留显式轮下限
+test('宿主_历史窗口_运行期按版本迁移旧默认上限并保留显式轮下限', async () => {
+  const calls = []
+  class SessionController {
+    list() { return Promise.resolve({ items: [] }) }
+    follow() { return (async function* () {})() }
+    page(request) {
+      calls.push(request)
+      return Promise.resolve({ records: [], hasMore: false })
+    }
+    events(request) {
+      calls.push(request)
+      return Promise.resolve({ records: [], hasMore: false })
+    }
+  }
+  const legacy = new SessionController()
+  const legacyCtx = makeCtx({ server: {}, sessionController: legacy })
+  apply(legacyCtx, { configVersion: 2, sessionWindow: { enabled: true, maxMessages: 200, minMessages: 30, minTurns: 2 } })
+  await legacy.page({ maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } })
+  assert.equal(calls[0].maxMessages, 30)
+  assert.deepEqual(calls[0].turnWindow, { minMessages: 30, minTurns: 2 })
+
+  const explicitFloor = new SessionController()
+  const explicitFloorCtx = makeCtx({ server: {}, sessionController: explicitFloor })
+  apply(explicitFloorCtx, { configVersion: 2, sessionWindow: { enabled: true, maxMessages: 200, minMessages: 80, minTurns: 2 } })
+  await explicitFloor.page({ maxMessages: 500, turnWindow: { minMessages: 100, minTurns: 2 } })
+  assert.equal(calls[1].maxMessages, 80)
+  assert.deepEqual(calls[1].turnWindow, { minMessages: 80, minTurns: 2 })
+
+  const current = new SessionController()
+  const currentCtx = makeCtx({ server: {}, sessionController: current })
+  apply(currentCtx, { configVersion: 3, sessionWindow: { enabled: true, maxMessages: 200, minMessages: 30, minTurns: 2 } })
+  await current.page({ maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } })
+  assert.equal(calls[2].maxMessages, 200)
+  assert.deepEqual(calls[2].turnWindow, { minMessages: 30, minTurns: 2 })
+})
+
 // Given diag 开关默认关闭, When 浏览器经真实 socket POST 合法载荷, Then 宿主不按开关拒绝, 返回 ok 并落盘
 test('宿主_采样上报_接受合法载荷', async () => {
   const ctx = makeCtx({ server: {} })

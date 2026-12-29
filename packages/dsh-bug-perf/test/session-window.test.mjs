@@ -2,6 +2,7 @@
 // 包装的是宿主 sessionController 的历史入口(follow/page/events),不改地址等身份字段。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { DEFAULT_CONFIG } from '../src/config.mjs'
 import { HISTORY_METHODS, installSessionWindow, limitHistoryRequest } from '../src/session-window.mjs'
 
 const WINDOW = { maxMessages: 200, minMessages: 30, minTurns: 2 }
@@ -13,6 +14,12 @@ const hostRequest = () => ({
   assistantStream: true,
   maxMessages: 500,
   turnWindow: { minMessages: 50, minTurns: 2 },
+})
+
+test('历史窗口_默认配置_超长单轮也不能突破消息硬上限', () => {
+  const limited = limitHistoryRequest(hostRequest(), DEFAULT_CONFIG.sessionWindow)
+  assert.equal(limited.maxMessages, 30)
+  assert.deepEqual(limited.turnWindow, { minMessages: 30, minTurns: 2 })
 })
 
 /** 造一个只实现本模块用到表面的上下文(缺服务时不回调,模拟 cordis inject 门控)。 */

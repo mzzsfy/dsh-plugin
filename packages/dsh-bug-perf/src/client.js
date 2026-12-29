@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
 
     // 与 src/config.mjs 同源;客户端不能 import 共享模块,内联副本由测试对表
     const DEFAULT_CONFIG = {
-      configVersion: 2,
+      configVersion: 3,
       restartCoalesce: { enabled: true, windowMs: 100 },
       terminalWatchdog: { enabled: true, checkMs: 2000, stallMs: 8000, cooldownMs: 60000 },
       terminalCoalesce: { enabled: true, windowMs: 8 },
@@ -34,7 +34,7 @@ window.__ModuleLoader__.load({
       socketKeepAlive: { enabled: true, intervalMs: 1500 },
       stuckSession: { enabled: true, checkMs: 3000, stallMs: 60000, reconnect: true, maxReconnectAttempts: 2, reconnectIntervalMs: 120000 },
       jobStreamLimit: { enabled: true, base: 32, max: 48 },
-      sessionWindow: { enabled: true, maxMessages: 200, minMessages: 30, minTurns: 2 },
+      sessionWindow: { enabled: true, maxMessages: 30, minMessages: 30, minTurns: 2 },
       listSlim: { enabled: true },
       listProjectionQuiet: { enabled: true, windowMs: 1000 },
       diag: { enabled: false, reportEvery: DIAG_DEFAULT_REPORT_EVERY },
@@ -2003,7 +2003,7 @@ window.__ModuleLoader__.load({
       {
         key: 'sessionWindow',
         title: '历史窗口收敛',
-        description: '打开/重连会话时按消息预算下发历史页,工具密集的会话不再一次下发数千事件;首屏规模由轮边界下限决定,宿主默认 50 条消息、至少 2 轮。',
+        description: `打开/重连会话时按消息预算下发历史页,工具密集的会话不再一次下发数千事件。历史请求带消息预算时,消息上限是硬上限,超长单轮也在此截断;默认消息上限 ${DEFAULT_CONFIG.sessionWindow.maxMessages} 条、轮下限 ${DEFAULT_CONFIG.sessionWindow.minMessages} 条。`,
         fields: [
           { name: 'maxMessages', label: '消息上限', unit: '条' },
           { name: 'minMessages', label: '轮下限消息', unit: '条' },

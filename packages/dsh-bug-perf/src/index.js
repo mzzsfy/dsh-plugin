@@ -28,7 +28,7 @@ const BODY_DRAIN_TIMEOUT_MS = 5 * 1000
 
 const SETTINGS_SCHEMA = z.object({
   // 无默认值:缺省即"旧版落盘",由读取时迁移并补写当前版本;给默认值会把旧配置误判为已迁移
-  configVersion: z.number().description('配置版本:升级时按它把旧版落盘里仍等于旧默认值的字段复写为当前默认值;缺省视为旧版,保存后由插件写入当前版本'),
+  configVersion: z.number().description('配置版本:升级时按它把旧版落盘里字段值仍等于旧默认值的字段复写为当前默认值;缺省视为旧版,保存后由插件写入当前版本'),
   restartCoalesce: z.object({
     enabled: z.boolean().default(DEFAULT_CONFIG.restartCoalesce.enabled).description('合并 session/follow 重建:同一 Remote stream 在窗口内的多次重启只保留一次尾随执行'),
     windowMs: z.number().default(DEFAULT_CONFIG.restartCoalesce.windowMs).description('合并窗口(毫秒);0 表示关闭合并,每次重启都立即执行'),
@@ -73,8 +73,8 @@ const SETTINGS_SCHEMA = z.object({
   }).description('任务状态流上限'),
   sessionWindow: z.object({
     enabled: z.boolean().default(DEFAULT_CONFIG.sessionWindow.enabled).description('历史窗口收敛:打开/重连会话时按消息预算下发历史页,工具密集的会话不会一次下发数千事件'),
-    maxMessages: z.number().default(DEFAULT_CONFIG.sessionWindow.maxMessages).description('单次历史页的消息预算上限;请求预算更小时保持调用方值,不再放大'),
-    minMessages: z.number().default(DEFAULT_CONFIG.sessionWindow.minMessages).description('轮边界下限的覆盖值:首屏规模实际由它决定,调小会减少首屏消息条数与渲染量;请求值更小时保持调用方值'),
+    maxMessages: z.number().default(DEFAULT_CONFIG.sessionWindow.maxMessages).description('单次历史页的硬上限;超过即按消息截断,单个超长轮也不能越过;请求预算更小时保持调用方值'),
+    minMessages: z.number().default(DEFAULT_CONFIG.sessionWindow.minMessages).description('轮边界下限;达到该消息数后再按轮起点收口;首屏由它与 maxMessages 中先触发者决定,请求值更小时保持调用方值'),
     minTurns: z.number().default(DEFAULT_CONFIG.sessionWindow.minTurns).description('宿主轮边界下限的覆盖值:只向下调整(配置大于 2 不生效),仅在轮边界主导切窗时减少带回的轮数'),
   }).description('历史窗口收敛'),
   listSlim: z.object({
@@ -309,12 +309,14 @@ const diagHandler = async (diagStore, req, res) => {
 }
 
 export function apply(ctx, config) {
+  // 行配置按版本迁移后再提供给运行期,避免旧默认值只在配置路由生效、补丁仍读旧值
+  const live = () => migrateConfig(unwrapVolatile(config))
   // 列表瘦身与历史窗口收敛本身不使用 webServer;但本行以 webServer 为注入前提,缺它时 apply 不会执行
-  installListSlim(ctx, { isEnabled: () => normalizeConfig(unwrapVolatile(config)).listSlim.enabled })
+  installListSlim(ctx, { isEnabled: () => live().listSlim.enabled })
   installSessionWindow(ctx, {
-    isEnabled: () => normalizeConfig(unwrapVolatile(config)).sessionWindow.enabled,
+    isEnabled: () => live().sessionWindow.enabled,
     readWindow: () => {
-      const window = normalizeConfig(unwrapVolatile(config)).sessionWindow
+      const window = live().sessionWindow
       return { maxMessages: window.maxMessages, minMessages: window.minMessages, minTurns: window.minTurns }
     },
   })
@@ -327,15 +329,15 @@ export function apply(ctx, config) {
   const terminalCoalesce = () => unwrapVolatile(config)?.terminalCoalesce
   installTerminalCoalesce(ctx, {
     isEnabled: () => terminalCoalesce()?.enabled !== false,
-    readWindow: () => normalizeConfig(unwrapVolatile(config)).terminalCoalesce.windowMs,
+    readWindow: () => live().terminalCoalesce.windowMs,
   })
   installTerminalSnapshot(ctx, {
-    isEnabled: () => normalizeConfig(unwrapVolatile(config)).terminalSnapshot.enabled,
-    readBudgetBytes: () => normalizeConfig(unwrapVolatile(config)).terminalSnapshot.budgetKiB * 1024,
+    isEnabled: () => live().terminalSnapshot.enabled,
+    readBudgetBytes: () => live().terminalSnapshot.budgetKiB * 1024,
   })
   installTerminalIdleHandBack(ctx, {
-    isEnabled: () => normalizeConfig(unwrapVolatile(config)).terminalAutoHandBack.enabled,
-    readIdleMs: () => normalizeConfig(unwrapVolatile(config)).terminalAutoHandBack.idleMs,
+    isEnabled: () => live().terminalAutoHandBack.enabled,
+    readIdleMs: () => live().terminalAutoHandBack.idleMs,
   })
 
   // 设置页持久化双形:legacy settings 命名空间 / 0.1.7 行配置编辑器

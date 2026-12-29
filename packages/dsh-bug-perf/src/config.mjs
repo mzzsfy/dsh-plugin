@@ -2,13 +2,16 @@
 export const DIAG_MAX_SAMPLES = 720
 const DIAG_DEFAULT_REPORT_EVERY = 12
 
-// 配置版本:默认值语义变更时递增,读取旧版落盘配置时按它复写仍等于旧默认值的字段
-export const CONFIG_VERSION = 2
+// 配置版本:默认值语义变更时递增,读取旧版配置时按它复写仍等于旧默认值的字段
+export const CONFIG_VERSION = 3
 
-// 历史版本默认值:仅用于版本迁移,字段命中才复写,用户显式改过的值保持不变
+// 历史版本默认值:仅用于版本迁移,字段值仍等于旧默认时复写;显式写成旧默认值无法区分,会一起迁移
 const LEGACY_DEFAULTS = Object.freeze({
   1: Object.freeze({
     stuckSession: Object.freeze({ enabled: true, checkMs: 2000, stallMs: 8000, reconnect: true, maxReconnectAttempts: 5, reconnectIntervalMs: 15000 }),
+  }),
+  2: Object.freeze({
+    sessionWindow: Object.freeze({ maxMessages: 200 }),
   }),
 })
 
@@ -23,7 +26,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   socketKeepAlive: Object.freeze({ enabled: true, intervalMs: 1500 }),
   stuckSession: Object.freeze({ enabled: true, checkMs: 3000, stallMs: 60000, reconnect: true, maxReconnectAttempts: 2, reconnectIntervalMs: 120000 }),
   jobStreamLimit: Object.freeze({ enabled: true, base: 32, max: 48 }),
-  sessionWindow: Object.freeze({ enabled: true, maxMessages: 200, minMessages: 30, minTurns: 2 }),
+  sessionWindow: Object.freeze({ enabled: true, maxMessages: 30, minMessages: 30, minTurns: 2 }),
   listSlim: Object.freeze({ enabled: true }),
   listProjectionQuiet: Object.freeze({ enabled: true, windowMs: 1000 }),
   diag: Object.freeze({ enabled: false, reportEvery: DIAG_DEFAULT_REPORT_EVERY }),
@@ -185,5 +188,18 @@ export function migrateConfig(raw) {
       migrated[section] = upgradeSection(migrated[section], values, DEFAULT_CONFIG[section])
     }
   }
-  return normalizeConfig(migrated)
+  const normalized = normalizeConfig(migrated)
+  // 旧版消息上限随默认收缩时,保留用户显式调高的轮下限
+  const previousWindow = sectionOf(input.sessionWindow)
+  if (
+    version < 3
+    && (previousWindow.maxMessages === undefined
+      || previousWindow.maxMessages === LEGACY_DEFAULTS[2].sessionWindow.maxMessages)
+  ) {
+    normalized.sessionWindow.maxMessages = Math.max(
+      normalized.sessionWindow.maxMessages,
+      normalized.sessionWindow.minMessages,
+    )
+  }
+  return normalized
 }

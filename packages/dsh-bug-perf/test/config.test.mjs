@@ -124,9 +124,9 @@ test('配置_列表瘦身_开关与回退', () => {
   assert.equal(normalizeConfig({ listSlim: { enabled: 'off' } }).listSlim.enabled, true)
 })
 
-// Given 历史窗口缺省, When 归一化, Then 默认开启且上限为 200 条 / 2 轮
+// Given 历史窗口缺省, When 归一化, Then 默认开启且消息硬上限与轮下限同为 30 条
 test('配置_历史窗口_默认值', () => {
-  assert.deepEqual(normalizeConfig(undefined).sessionWindow, { enabled: true, maxMessages: 200, minMessages: 30, minTurns: 2 })
+  assert.deepEqual(normalizeConfig(undefined).sessionWindow, { enabled: true, maxMessages: 30, minMessages: 30, minTurns: 2 })
 })
 
 // Given 历史窗口显式开关、非法值与越界值, When 归一化, Then 开关保留、非法值回退、越界收敛
@@ -136,7 +136,7 @@ test('配置_历史窗口_开关与边界', () => {
   assert.equal(off.sessionWindow.maxMessages, 60)
   const bad = normalizeConfig({ sessionWindow: { enabled: 'on', maxMessages: 0, minTurns: 'two' } })
   assert.equal(bad.sessionWindow.enabled, true)
-  assert.equal(bad.sessionWindow.maxMessages, 200)
+  assert.equal(bad.sessionWindow.maxMessages, 30)
   assert.equal(bad.sessionWindow.minTurns, 2)
   const capped = normalizeConfig({ sessionWindow: { maxMessages: 9999, minMessages: 9999, minTurns: 9999 } })
   assert.equal(capped.sessionWindow.maxMessages, 500)
@@ -153,8 +153,8 @@ test('配置_历史窗口_非整数取整', () => {
   assert.equal(config.sessionWindow.maxMessages, 200)
   assert.equal(config.sessionWindow.minTurns, 1)
   assert.equal(normalizeConfig({ sessionWindow: { maxMessages: 20.4 } }).sessionWindow.maxMessages, 20)
-  assert.equal(normalizeConfig({ sessionWindow: { maxMessages: '150' } }).sessionWindow.maxMessages, 200)
-  assert.equal(normalizeConfig({ sessionWindow: { maxMessages: 19.9 } }).sessionWindow.maxMessages, 200)
+  assert.equal(normalizeConfig({ sessionWindow: { maxMessages: '150' } }).sessionWindow.maxMessages, 30)
+  assert.equal(normalizeConfig({ sessionWindow: { maxMessages: 19.9 } }).sessionWindow.maxMessages, 30)
 })
 
 // Given 诊断上报缺省, When 归一化, Then 默认关闭且上报间隔取默认
@@ -217,16 +217,19 @@ test('配置_终端空闲自动交还_默认与边界', () => {
 test('配置_版本迁移_旧默认值复写', () => {
   const legacy = {
     stuckSession: { enabled: true, checkMs: 2000, stallMs: 8000, reconnect: true, maxReconnectAttempts: 5, reconnectIntervalMs: 15000 },
+    sessionWindow: { enabled: true, maxMessages: 200, minMessages: 30, minTurns: 2 },
   }
   const config = migrateConfig(legacy)
   assert.equal(config.configVersion, CONFIG_VERSION)
   assert.deepEqual(config.stuckSession, DEFAULT_CONFIG.stuckSession)
+  assert.equal(config.sessionWindow.maxMessages, DEFAULT_CONFIG.sessionWindow.maxMessages)
 })
 
 // Given 旧版配置里用户显式改过若干字段, When 迁移, Then 只复写仍等于旧默认值的字段
 test('配置_版本迁移_保留用户值', () => {
   const legacy = {
     stuckSession: { enabled: true, checkMs: 2000, stallMs: 30000, reconnect: false, maxReconnectAttempts: 5, reconnectIntervalMs: 15000 },
+    sessionWindow: { enabled: true, maxMessages: 100, minMessages: 30, minTurns: 2 },
   }
   const config = migrateConfig(legacy)
   assert.equal(config.stuckSession.stallMs, 30000)
@@ -234,12 +237,14 @@ test('配置_版本迁移_保留用户值', () => {
   assert.equal(config.stuckSession.checkMs, DEFAULT_CONFIG.stuckSession.checkMs)
   assert.equal(config.stuckSession.maxReconnectAttempts, DEFAULT_CONFIG.stuckSession.maxReconnectAttempts)
   assert.equal(config.stuckSession.reconnectIntervalMs, DEFAULT_CONFIG.stuckSession.reconnectIntervalMs)
+  assert.equal(config.sessionWindow.maxMessages, 100)
 })
 
 // Given 已是当前版本的配置, When 迁移, Then 原样归一化, 不把用户选的值当成旧默认值复写
 test('配置_版本迁移_当前版本不迁移', () => {
-  const current = { configVersion: CONFIG_VERSION, stuckSession: { stallMs: 8000 } }
+  const current = { configVersion: CONFIG_VERSION, stuckSession: { stallMs: 8000 }, sessionWindow: { maxMessages: 200 } }
   assert.equal(migrateConfig(current).stuckSession.stallMs, 8000)
+  assert.equal(migrateConfig(current).sessionWindow.maxMessages, 200)
 })
 
 // Given 配置缺少版本号, When 迁移, Then 按最低版本处理并补上当前版本号
@@ -247,4 +252,33 @@ test('配置_版本迁移_缺版本号补版本', () => {
   const config = migrateConfig({})
   assert.equal(config.configVersion, CONFIG_VERSION)
   assert.deepEqual(config.stuckSession, DEFAULT_CONFIG.stuckSession)
+})
+
+// Given 旧版上限仍是旧默认且轮下限被显式调高, When 迁移, Then 上限抬到该下限以保住显式设置
+test('配置_版本迁移_显式轮下限高于新上限', () => {
+  const withOldMax = migrateConfig({ configVersion: 2, sessionWindow: { enabled: true, maxMessages: 200, minMessages: 80, minTurns: 2 } })
+  assert.equal(withOldMax.sessionWindow.maxMessages, 80)
+  assert.equal(withOldMax.sessionWindow.minMessages, 80)
+  const withoutMax = migrateConfig({ configVersion: 2, sessionWindow: { minMessages: 80 } })
+  assert.equal(withoutMax.sessionWindow.maxMessages, 80)
+  assert.equal(withoutMax.sessionWindow.minMessages, 80)
+})
+
+// Given 旧版配置, When 重复迁移, Then 结果保持不变
+test('配置_版本迁移_重复迁移幂等', () => {
+  const legacy = { configVersion: 2, sessionWindow: { maxMessages: 200, minMessages: 80, minTurns: 2 } }
+  const once = migrateConfig(legacy)
+  assert.deepEqual(migrateConfig(once), once)
+})
+
+// Given 旧版配置, When 迁移, Then 不修改传入对象
+test('配置_版本迁移_不修改输入', () => {
+  const legacy = {
+    configVersion: 2,
+    sessionWindow: { maxMessages: 200, minMessages: 80, minTurns: 2 },
+    stuckSession: { stallMs: 8000 },
+  }
+  const snapshot = JSON.parse(JSON.stringify(legacy))
+  migrateConfig(legacy)
+  assert.deepEqual(legacy, snapshot)
 })

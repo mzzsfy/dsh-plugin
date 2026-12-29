@@ -2,7 +2,7 @@
 // 工具密集的会话会放大到数千事件、数 MB,打开与重连时一次性传输并渲染。
 // 本模块在宿主半区包装 sessionController 的三个历史入口(follow / page / events),
 // 把消息预算与轮边界下限压到配置值,并按宿主校验规则保证 minMessages <= maxMessages。
-// 首屏规模实际由 minMessages 决定(turn 边界先停),maxMessages 只兜上限。
+// 首屏规模由消息硬上限与 turn 边界中先触发者决定;默认 maxMessages 与 minMessages 同值。
 // 任何失败路径都透传原参数:开关关闭、形状不符、包装抛错都不改变宿主行为。
 
 const LOG_PREFIX = '[dsh-bug-perf] 历史窗口'
