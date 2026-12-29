@@ -1,0 +1,54 @@
+import { openAccounts } from './accounts.mjs'
+import { createGate } from './gate.mjs'
+import { installRoutes } from './http.mjs'
+import { isolationDirectory } from './isolation.mjs'
+import { acquireLock } from './reset.mjs'
+import { createTrust } from './trust.mjs'
+
+export const name = 'dsh-web-auth'
+export const inject = ['webServer', 'connection', 'connection:authentication']
+
+export function apply(ctx) {
+  let directory
+  try { directory = isolationDirectory(process.env, ctx.webServer) } catch {
+    ctx.logger.warn('Web 认证未启用：只允许专用隔离工位')
+    return
+  }
+  if (typeof ctx.connection?.authentication?.register !== 'function' ||
+      typeof ctx.connection.createPeer !== 'function' || typeof ctx.webServer.register !== 'function') {
+    ctx.logger.warn('Web 认证未启用：宿主接口不满足实验契约')
+    return
+  }
+
+  const trust = createTrust(ctx)
+  let release
+  let withdraw
+  let gate
+  let accounts
+  let finished
+  function stop() {
+    if (finished) return finished
+    // 在 abort 同一拍依次停接、撤下依赖、解锁；单个清理异常不能阻断其余步骤。
+    const cleanup = [() => gate?.close(), withdraw, () => trust.close(), () => accounts?.close(), release]
+    finished = Promise.allSettled(cleanup.map(async fn => fn?.())).then(results => {
+      if (results.some(result => result.status === 'rejected')) ctx.logger.warn('Web 认证清理未完全成功，请检查隔离工位')
+    })
+    return finished
+  }
+  ctx.effect(() => stop, 'web-auth: session lifetime')
+  try {
+    ctx.fiber.signal.addEventListener('abort', stop, { once: true })
+    release = acquireLock(directory)
+    accounts = openAccounts({ directory, onRevoke: id => gate?.revoke(id), onFault: stop })
+    gate = createGate(ctx, accounts)
+    installRoutes(ctx, { accounts, gate, trust, setupCode: process.env.DSH_WEB_AUTH_SETUP_CODE })
+    const policy = accounts.policy()
+    gate.ready()
+    trust.configure(policy)
+    // 必须最后发布。原生验证器只能在账号准入之后加入并联注册表。
+    withdraw = ctx.provide('webAuthReady', {})
+  } catch {
+    void stop()
+    ctx.logger.warn('Web 认证未就绪：检查隔离存储与宿主版本，禁止切换')
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "name": "@mzzsfy/dsh-web-auth",
+  "version": "0.1.0-lab.1",
+  "private": true,
+  "description": "Web 账号登录、设备会话与可选入口登记，仅限隔离宿主验证",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./client": "./src/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": ["src", "locale", "icon.svg", "cordis.patch.yml", "README.md"],
+  "engines": { "node": "^24.22.3 || >=26.13.1", "dsh": ">=0.4.0-rc.1" },
+  "peerDependencies": { "@deepseek-ai/dsh": ">=0.4.0-rc.1" },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": { "platform": "web", "inject": ["slots"] },
+    "hostMin": "0.4.0-rc.1",
+    "compatibility": { "dshReleases": { "0.4.0-rc.1": "unknown", "0.4.0-rc.2": "unknown" } }
+  },
+  "scripts": { "test": "node --test \"test/*.test.mjs\"" }
+}
