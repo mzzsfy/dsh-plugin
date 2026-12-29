@@ -40,6 +40,8 @@ async function mount(t, ...replies) {
     return value instanceof Response ? value : Response.json(value)
   }
   let registration, slot, component
+  const flowSlots = []
+  const factories = []
   const window = { __ModuleLoader__: { load: value => { registration = value } } }
   vm.runInNewContext(source, { window, fetch, AbortController, location: { replace: path => redirects.push(path) } })
   assert.equal(registration.id, moduleId)
@@ -47,12 +49,21 @@ async function mount(t, ...replies) {
   assert.ok(plugin.inject.includes('slots'))
   assert.equal(requests.length, 0)
   plugin.apply({ slots: {
-    inject(key, setup) { assert.equal(key, 'settings.section'); return setup() },
-    register(meta, view) { slot = meta; component = view },
+    inject(key, setup) {
+      assert.ok(key === 'settings.section' || key.endsWith('.directoryFlow'))
+      return setup()
+    },
+    register(meta, view) {
+      if (meta.name === 'settings.section') { slot = meta; component = view }
+      else flowSlots.push(meta)
+    },
+    registerFactory(meta) { factories.push(meta) },
   } })
   assert.equal(slot.label, 'Web 认证')
   assert.equal(slot.name, 'settings.section')
   assert.equal(window.__navicIconQueue[0]['Web 认证'], 'lock')
+  assert.equal(factories.length, 1)
+  assert.equal(flowSlots.length, 4)
   assert.equal(requests.length, 0)
   async function openPanel() {
     const main = document.body.appendChild(document.createElement('main'))

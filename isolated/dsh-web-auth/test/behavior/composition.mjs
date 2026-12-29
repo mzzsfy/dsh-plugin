@@ -18,7 +18,7 @@ function unique(rows, id) {
 }
 
 for (const [slot, version] of [['040', '0.4.0-rc.1'], ['042', '0.4.0-rc.2']]) {
-  test(`AUTH-16 ${version} 组合仅停用原生远程连接，去掉候选层恢复原生组合`, async t => {
+  test(`AUTH-16 ${version} 组合固定浏览器目录选择并仅停用原生远程连接，去掉候选层恢复原生组合`, async t => {
     const station = join(compat, `web-auth-${slot}`)
     assert.equal(realpathSync.native(compat), compat)
     t.after(acquireWorkstationUse(station))
@@ -56,9 +56,13 @@ for (const [slot, version] of [['040', '0.4.0-rc.1'], ['042', '0.4.0-rc.2']]) {
 
     const expected = structuredClone(native)
     unique(expected, token).inject = ['webAuthReady']
-    expected.push({ id: 'web-auth', name: '@mzzsfy/dsh-web-auth' })
+    unique(expected, 'directory-picker').disabled = true
+    expected.push(
+      { id: 'directory-picker-browse', name: '@deepseek-ai/dsh-host-directory-picker-browse' },
+      { id: 'web-auth', name: '@mzzsfy/dsh-web-auth' },
+    )
     const withoutOverride = compose(overlay.filter(patch => patch.id !== remote))
-    assert.deepEqual(withoutOverride, expected, '去除远程覆写时只允许增加账号插件和原生就绪依赖')
+    assert.deepEqual(withoutOverride, expected, '去除远程覆写时只应固定目录选择、增加账号插件和原生就绪依赖')
 
     unique(expected, remote).disabled = true
     const combined = compose(overlay)

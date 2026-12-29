@@ -30,6 +30,7 @@ export async function verifySettings(page, credentials) {
   let phase = 'origin'
   let navigation
   let dismissed
+  let directory
   try {
     const { origin, hostname, protocol, port } = new URL(page.url())
     check(protocol === 'http:' && hostname === '127.0.0.1' && Number(port) >= 9296 && Number(port) <= 9310, 'settings-origin')
@@ -127,7 +128,41 @@ export async function verifySettings(page, credentials) {
     await page.keyboard.press('Escape')
     await panel.waitFor({ state: 'hidden' })
     samePage()
-    return { navigation, dismissed, network, enabled: true, capacityChanged: true, disabled: true, restored: true, sameSession: true }
+    phase = 'directory'
+    const add = page.locator('button[aria-label="添加工作区"]')
+    const triggers = await add.count()
+    check(triggers === 1, 'directory-trigger')
+    const requests = { list: 0, pick: 0 }
+    const onRequest = request => {
+      const path = new URL(request.url()).pathname
+      if (path === '/api/directoryPicker/list') requests.list++
+      if (path === '/api/directoryPicker/pick') requests.pick++
+    }
+    page.on('request', onRequest)
+    try {
+      const list = page.waitForResponse(response => {
+        const url = new URL(response.url())
+        return url.origin === origin && url.pathname === '/api/directoryPicker/list' && response.request().method() === 'POST'
+      })
+      await add.click()
+      const listing = await list
+      const body = await listing.json()
+      check(listing.status() === 200 && body?.type === 'server-response' && body.result?.ok === true &&
+        typeof body.result.value?.path === 'string' && Array.isArray(body.result.value?.entries) &&
+        Array.isArray(body.result.value?.crumbs), 'directory-list')
+      const picker = page.getByRole('dialog').filter({ has: page.getByRole('button', { name: /^(打开|Open)$/ }) })
+      await picker.waitFor()
+      samePage()
+      const cancel = picker.getByRole('button', { name: /^(取消|Cancel)$/ })
+      check(await cancel.count() === 1, 'directory-browser')
+      await cancel.click()
+      await picker.waitFor({ state: 'hidden' })
+      check(requests.list > 0 && requests.pick === 0, 'directory-requests')
+      directory = { triggers, browser: true, list: requests.list, pick: requests.pick, cancelled: true }
+    } finally {
+      page.off('request', onRequest)
+    }
+    return { navigation, dismissed, network, directory, enabled: true, capacityChanged: true, disabled: true, restored: true, sameSession: true }
   } catch (error) {
     // Playwright 的原始诊断可能携带输入值或页面内容。
     const detail = error.fixture ?? (error.name === 'TimeoutError' ? 'timeout' : 'failed')

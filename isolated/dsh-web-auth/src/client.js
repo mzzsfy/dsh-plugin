@@ -77,6 +77,33 @@ window.__ModuleLoader__.load({
       return data
     }
 
+    const DIRECTORY_FLOW_HOLES = [
+      'conversation.hero.workspace.directoryFlow',
+      'sidebar.workspaces.directoryFlow',
+      'workspace.picker.directoryFlow',
+      'workspace.dialogs.directoryFlow',
+    ]
+
+    function DirectoryFlow({ renderFactorySlot, surface, open, busy, onPicked, onCancel, onError }) {
+      return renderFactorySlot(surface, { open, busy, onPicked, onCancel, onError }, { fallback: null })
+    }
+
+    function DirectoryFlowOutlet({ renderFactorySlot, open, busy, onPicked, onCancel, onError }) {
+      return renderFactorySlot('directory.browser', { open, busy, onPicked, onCancel, onError }, { fallback: null })
+    }
+
+    // 自动目录选择仍在时由其决定交互；本包仅接管被固定为浏览器选择的组合。
+    function installDirectoryFlows(ctx) {
+      if (globalThis.__DSH_DIRECTORY_PICKER_BACKEND__ !== undefined || typeof ctx.slots.registerFactory !== 'function') return
+      ctx.slots.registerFactory({
+        name: 'directory.browser', scope: 'root',
+        inject: () => ({ surface: 'directory.browser.web' }),
+      }, DirectoryFlow)
+      for (const hole of DIRECTORY_FLOW_HOLES) {
+        ctx.slots.inject(hole, () => ctx.slots.register({ name: hole }, DirectoryFlowOutlet))
+      }
+    }
+
     function switchToggle(enabled) {
       return h('label', { className: 'dwa-switch' }, '自动登记访问入口',
         h('input', { type: 'checkbox', name: 'autoTrust', role: 'switch', defaultChecked: enabled }),
@@ -350,6 +377,7 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots'],
       apply(ctx) {
+        installDirectoryFlows(ctx)
         if (window.__navicIcons !== undefined) window.__navicIcons.register(NAV_ICON)
         else if (Array.isArray(window.__navicIconQueue)) window.__navicIconQueue.push(NAV_ICON)
         else window.__navicIconQueue = [NAV_ICON]

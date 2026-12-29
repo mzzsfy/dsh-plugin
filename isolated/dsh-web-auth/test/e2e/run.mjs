@@ -129,7 +129,10 @@ async function observe(station, label, cookie, allowed) {
       const remote = active('client-remote-connection')
       const deviceHub = active('device-hub')
       const token = active('host-authentication-token')
-      record({ remote, deviceHub, token }, !remote && deviceHub && token)
+      const browse = active('host-directory-picker-browse')
+      const auto = active('host-directory-picker-auto')
+      const native = active('host-directory-picker-native')
+      record({ remote, deviceHub, token, browse, auto, native }, !remote && deviceHub && token && browse && !auto && !native)
     }
   }
   stage(`${label}:ws`)
