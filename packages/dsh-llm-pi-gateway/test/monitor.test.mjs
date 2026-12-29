@@ -7,7 +7,7 @@ import { sampleFingerprint, setDetectorForTest } from '../src/dubias.mjs'
 
 const minute = 60 * 1000
 const target = { provider: 'echo', model: 'm/x', enabled: true }
-const interval = intervalMinutes => ({ provider: target.provider, model: target.model, action: 'interval', intervalMinutes })
+const interval = intervalSeconds => ({ provider: target.provider, model: target.model, action: 'interval', intervalSeconds })
 const key = 'echo/m/x'
 const match = (id, probability = null) => ({ id, name: id.toUpperCase(), probability })
 
@@ -117,7 +117,7 @@ test('接续样本不串同名渠道，运行中手动识别更新匹配并保�
   assert.ok(!f.writes.some(row => 'outputs' in row))
 })
 
-test('按路由显式启动，重复启用不额外计费；每分钟一次，概率波动不报，换模及恢复分别记一条', async t => {
+test('按路由显式启动，重复启用不额外计费；按默认间隔巡检，概率波动不报，换模及恢复分别记一条', async t => {
   const f = await setup(t)
   await f.tick()
   assert.equal(f.requests.length, 0)
@@ -150,6 +150,18 @@ test('按路由显式启动，重复启用不额外计费；每分钟一次，�
   assert.deepEqual(f.monitor.snapshot()[0].changes, row.changes)
 })
 
+test('最低间隔按秒计时，到期才发下一轮', async t => {
+  const f = await setup(t)
+  const intervalSeconds = 10
+  await f.configure({ ...target, intervalSeconds })
+  await f.tick(0)
+  assert.equal(f.requests.length, 1)
+  await f.tick(intervalSeconds * 1000 - 1)
+  assert.equal(f.requests.length, 1)
+  await f.tick(1)
+  assert.equal(f.requests.length, 2)
+})
+
 test('原位改间隔只替换待触发计时，保留样本、变更和错误；同值与重复开启不推迟下轮', async t => {
   const requests = []
   const f = await setup(t, { sample(req, route, outputs, signal, onSend) {
@@ -167,12 +179,12 @@ test('原位改间隔只替换待触发计时，保留样本、变更和错误�
   assert.equal(before.changes.length, 1)
   const saved = f.writes.at(-1)
 
-  await f.monitor.configure(interval(2))
-  assert.deepEqual(f.monitor.snapshot(), [{ ...before, intervalMinutes: 2 }])
-  assert.deepEqual(f.writes.at(-1), { ...saved, intervalMinutes: 2 })
+  await f.monitor.configure(interval(2 * 60))
+  assert.deepEqual(f.monitor.snapshot(), [{ ...before, intervalSeconds: 2 * 60 }])
+  assert.deepEqual(f.writes.at(-1), { ...saved, intervalSeconds: 2 * 60 })
   const writes = f.writes.length
   await f.tick(minute / 2)
-  await f.monitor.configure(interval(2))
+  await f.monitor.configure(interval(2 * 60))
   await f.configure(target)
   await f.tick(1.5 * minute - 1)
   assert.equal(f.writes.length, writes)
@@ -194,15 +206,15 @@ test('在途巡检改短间隔仍完成本轮，从迟到的实际发问按新�
     sent.push(Date.now())
     return { outputs: [{}], match: match('a') }
   } })
-  await f.configure({ ...target, intervalMinutes: 3 })
+  await f.configure({ ...target, intervalSeconds: 3 * 60 })
   await f.tick(0)
   assert.ok(f.active.has(key))
-  await f.monitor.configure(interval(1))
+  await f.monitor.configure(interval(60))
   await f.tick(1000)
   lookup.resolve({})
   await f.tick(0)
   assert.equal(f.writes.at(-1).match.id, 'a')
-  assert.equal(f.writes.at(-1).intervalMinutes, 1)
+  assert.equal(f.writes.at(-1).intervalSeconds, 60)
   await f.tick(minute - 1)
   assert.equal(sent.length, 1)
   await f.tick(1)
@@ -220,13 +232,13 @@ test('本轮已发问再改间隔：迟到的评分沿用新间隔，不把计�
   await f.tick(0)
   assert.equal(sent.length, 1)
   await f.tick(minute / 2)
-  await f.monitor.configure(interval(2))
+  await f.monitor.configure(interval(2 * 60))
   const savedAt = Date.now()
   await f.tick(minute / 2)
   response.resolve({ outputs: [{}], match: match('b') })
   await f.tick(0)
   assert.equal(f.writes.at(-1).match.id, 'b')
-  assert.equal(f.writes.at(-1).intervalMinutes, 2)
+  assert.equal(f.writes.at(-1).intervalSeconds, 2 * 60)
   await f.tick(1.5 * minute - 1)
   assert.equal(sent.length, 1)
   await f.tick(1)
@@ -238,18 +250,18 @@ test('间隔写入失败不推迟原定时，重试从保存成功时起算', as
   await f.configure(target)
   await f.tick(0); await f.tick(minute / 2)
   f.history.putMonitor = async () => { throw Error('disk') }
-  await assert.rejects(f.monitor.configure(interval(2)), /disk/)
+  await assert.rejects(f.monitor.configure(interval(2 * 60)), /disk/)
   await f.tick(minute / 2)
   assert.equal(f.requests.length, 2)
 
   const resume = Promise.withResolvers()
   f.history.putMonitor = () => resume.promise
-  const edit = f.monitor.configure(interval(2))
+  const edit = f.monitor.configure(interval(2 * 60))
   await f.tick(minute / 2)
   const [during] = f.monitor.snapshot()
   resume.resolve()
   await edit
-  assert.equal(during.intervalMinutes, 1)
+  assert.equal(during.intervalSeconds, 60)
   await f.tick(2 * minute - 1)
   assert.equal(f.requests.length, 2)
   await f.tick(1)
@@ -261,13 +273,13 @@ test('并发停用已先入队，改间隔提交时复核任务，不复活或�
   await f.configure(target)
   await f.tick(0)
   const stop = f.configure({ ...target, enabled: false })
-  const edit = f.monitor.configure(interval(2))
+  const edit = f.monitor.configure(interval(2 * 60))
   await Promise.all([stop, assert.rejects(edit, /已开启/)])
   await f.tick(2 * minute)
   assert.equal(f.requests.length, 1)
   assert.equal(f.writes.length, 2)
   assert.equal(f.writes.at(-1).enabled, false)
-  assert.equal(f.writes.at(-1).intervalMinutes, 1)
+  assert.equal(f.writes.at(-1).intervalSeconds, 60)
 })
 
 test('查询目录耗时不挤占计费间隔；对比指标与上次有效匹配同步，不以错误轮次时间冒充', async t => {
@@ -343,7 +355,7 @@ test('恢复只排启用项，不补发；保留基线、变更有界，新样�
   await f.tick(0)
   assert.equal(f.requests.length, 0)
   await f.tick()
-  await f.configure({ ...target, provider: 'other', intervalMinutes: 5 })
+  await f.configure({ ...target, provider: 'other', intervalSeconds: 5 * 60 })
   await f.tick(0)
   await f.tick()
   await f.tick()

@@ -14,8 +14,11 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
       const HISTORY_PATH = '/api/dsh-llm-pi-gateway/fingerprint/history'
       const MONITOR_PATH = `${SNAPSHOT_PATH}/monitor`
       const NOTIFY_PATH = `${SNAPSHOT_PATH}/notify`
-      const DEFAULT_MINUTES = 1
-      const MAX_MINUTES = 24 * 60
+      const SECONDS_PER_MINUTE = 60
+      const SECONDS_PER_DAY = 24 * 60 * SECONDS_PER_MINUTE
+      const MIN_INTERVAL_SECONDS = 10
+      const MAX_INTERVAL_SECONDS = SECONDS_PER_DAY
+      const DEFAULT_INTERVAL_SECONDS = SECONDS_PER_MINUTE
       const MONITOR_TIMEOUT_MS = 15 * 1000
       const BUS_GRACE_MS = 3 * 1000
       const STOP_LIMIT = 200
@@ -516,7 +519,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
           if (!draft) return
           const item = byRoute.get(draft.key)
           if (!snapshot?.verified?.has(draft.key) || state.running?.includes(draft.key) ||
-            draft.original !== (item?.enabled ? item.intervalMinutes : null)) setDraft(null)
+            draft.original !== (item?.enabled ? item.intervalSeconds : null)) setDraft(null)
         }, [draft, snapshot, state.running, byRoute])
         const narrow = React.useSyncExternalStore(watchModelWidth, narrowModels)
         const providers = React.useMemo(() => (state.providers ?? []).filter(entry => entry.models?.length)
@@ -853,7 +856,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         const { catalog } = selection
         const all = monitor.monitors ?? []
         const active = all.filter(item => item.enabled)
-        const daily = active.reduce((sum, item) => sum + MAX_MINUTES / item.intervalMinutes, 0)
+        const daily = active.reduce((sum, item) => sum + SECONDS_PER_DAY / item.intervalSeconds, 0)
         const needle = normalizeModelQuery(query)
         const fault = item => monitorFault(monitor, item, state.running)
         const rows = all.filter(item => statusFilters[status][1](item, fault) && routeKey(item).toLowerCase().includes(needle))
@@ -1157,7 +1160,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
 
       function confirmsIntent(monitors, command) {
         if (command.action === 'interval') return monitors.some(item => routeKey(item) === routeKey(command)
-          && item.enabled && item.intervalMinutes === command.intervalMinutes)
+          && item.enabled && item.intervalSeconds === command.intervalSeconds)
         const enabled = new Set(monitors.filter(item => item.enabled).map(routeKey))
         return command.enabled ? enabled.has(routeKey(command))
           : (command.stop ?? [command]).every(item => !enabled.has(routeKey(item)))
@@ -1409,12 +1412,12 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         const h = React.createElement
         const key = routeKey({ provider, model })
         const running = item?.enabled
-        const original = running ? item.intervalMinutes : null
+        const original = running ? item.intervalSeconds : null
         const draft = state.draft?.key === key && state.draft.original === original ? state.draft.value : null
         const setDraft = value => state.setDraft(value === null ? null : { key, value, compact, original })
-        const minutes = draft ?? item?.intervalMinutes ?? DEFAULT_MINUTES
-        const intervalMinutes = Number(minutes)
-        const valid = Number.isInteger(intervalMinutes) && intervalMinutes >= DEFAULT_MINUTES && intervalMinutes <= MAX_MINUTES
+        const seconds = draft ?? item?.intervalSeconds ?? DEFAULT_INTERVAL_SECONDS
+        const intervalSeconds = Number(seconds)
+        const valid = Number.isInteger(intervalSeconds) && intervalSeconds >= MIN_INTERVAL_SECONDS && intervalSeconds <= MAX_INTERVAL_SECONDS
         const action = running ? '修改间隔' : item ? '恢复巡检' : '设置巡检'
         const submit = running ? '保存间隔' : item ? '确认恢复' : '确认开启'
         const effort = item?.reasoningEffort ?? reasoningEffort
@@ -1423,26 +1426,26 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         const locked = !state.monitors || Boolean(state.pending) || Boolean(state.error)
         return h('div', { style: UI.detail },
           h('div', { style: UI.controls },
-            running && h('span', { style: { color: item.error ? WARN : TEXT } }, `巡检中 · 每 ${item.intervalMinutes} 分钟`),
+            running && h('span', { style: { color: item.error ? WARN : TEXT } }, `巡检中 · 每 ${item.intervalSeconds} 秒`),
             verified && (!running || !compact) && (draft === null || state.draft.compact !== compact) && h(Button, {
               style: UI.btnSmall, disabled: locked, 'aria-label': `${action} ${key}`,
-              onClick: () => setDraft(String(minutes)),
+              onClick: () => setDraft(String(seconds)),
             }, draft === null ? action : '继续设置'),
             running && !compact && !separateStop && h(StopMonitor, { state, item })),
           verified && draft !== null && state.draft.compact === compact && h('div', { role: 'group', 'aria-label': `${action} ${key}`, style: { display: 'grid', gap: 8 } },
               h('label', { style: { ...UI.controls, gap: 4 } }, '每', h('input', {
-                type: 'number', min: DEFAULT_MINUTES, max: MAX_MINUTES, step: 1, value: minutes,
-                'aria-label': `${key} 巡检间隔（分钟）`, 'aria-invalid': !valid, 'aria-describedby': !valid ? errorId : undefined,
+                type: 'number', min: MIN_INTERVAL_SECONDS, max: MAX_INTERVAL_SECONDS, step: 1, value: seconds,
+                'aria-label': `${key} 巡检间隔（秒）`, 'aria-invalid': !valid, 'aria-describedby': !valid ? errorId : undefined,
                 style: { ...UI.selectControl, width: 68 }, disabled: saving, onChange: e => setDraft(e.target.value),
-              }), '分钟检测一次'),
-              valid ? h('strong', { style: { color: TEXT } }, `预计每天 ${Math.round(MAX_MINUTES / intervalMinutes).toLocaleString('zh-CN')} 条请求`)
-                : h('div', { id: errorId, role: 'alert' }, `请输入 ${DEFAULT_MINUTES}–${MAX_MINUTES} 的整数`),
+              }), '秒检测一次'),
+              valid ? h('strong', { style: { color: TEXT } }, `预计每天 ${Math.round(SECONDS_PER_DAY / intervalSeconds).toLocaleString('zh-CN')} 条请求`)
+                : h('div', { id: errorId, role: 'alert' }, `请输入 ${MIN_INTERVAL_SECONDS}–${MAX_INTERVAL_SECONDS} 的整数`),
               item && !running && h('span', null, `思考等级：${REASONING_EFFORT_OPTIONS.find(option => option.value === effort)?.label ?? effort}`),
               h('span', null, running ? '保留样本和匹配记录，按新间隔继续计费。' : '优先沿用识别样本，无样本时立即检测。关闭页面仍持续计费。'),
               h('div', { style: UI.controls },
-                h(Button, { style: UI.btnSmall, disabled: locked || !valid || intervalMinutes === original, 'aria-label': `${submit} ${key}`,
-                  onClick: () => void monitorStore.save(running ? { provider, model, action: 'interval', intervalMinutes }
-                    : { provider, model, enabled: true, intervalMinutes, reasoningEffort: effort }) },
+                h(Button, { style: UI.btnSmall, disabled: locked || !valid || intervalSeconds === original, 'aria-label': `${submit} ${key}`,
+                  onClick: () => void monitorStore.save(running ? { provider, model, action: 'interval', intervalSeconds }
+                    : { provider, model, enabled: true, intervalSeconds, reasoningEffort: effort }) },
                 saving ? '保存中…' : submit),
                 h(Button, { style: UI.btnSmall, disabled: saving, onClick: () => setDraft(null) }, '取消'))),
           running && !compact && h('div', null, `样本 ${item.count}/${CHALLENGE_COUNT} · ${item.lastAt ? formatTime(item.lastAt) : '等待首轮'}`,
@@ -1608,7 +1611,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
             return h('section', { key, 'aria-label': key, style: { padding: '10px 0', borderBottom: `1px solid ${CARD_BORDER}` } },
               h('div', { style: line },
                 h('strong', { style: { ...UI.code, flex: '1 1 140px', fontSize: 13 } }, key),
-                h('span', { style: UI.detail }, `每 ${item.intervalMinutes} 分钟`)),
+                h('span', { style: UI.detail }, `每 ${item.intervalSeconds} 秒`)),
               h('div', { style: { ...UI.detail, margin: '2px 0' } },
                 item.lastAt && `${formatTime(item.lastAt)} · `, `样本 ${item.count}/${CHALLENGE_COUNT}`),
               item.match && !(current && applied) && h('div', null, `巡检：${matchLabel(item.match)}`),

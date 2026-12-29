@@ -26,7 +26,7 @@ const stopTarget = monitorConfig.pick({ provider: true, model: true }).strict()
 const monitorRequest = z.union([
   monitorConfig.strict(),
   z.object({ stop: z.array(stopTarget).min(1).max(MAX_STOPS) }).strict(),
-  stopTarget.extend({ action: z.literal('interval'), intervalMinutes: monitorConfig.shape.intervalMinutes.removeDefault() }),
+  stopTarget.extend({ action: z.literal('interval'), intervalSeconds: monitorConfig.shape.intervalSeconds.removeDefault() }),
 ])
 const JSON_CONTENT_TYPE = 'application/json; charset=utf-8'
 const SSE_CONTENT_TYPE = 'text/event-stream; charset=utf-8'

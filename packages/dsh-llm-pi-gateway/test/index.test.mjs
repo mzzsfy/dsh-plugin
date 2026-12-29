@@ -197,7 +197,7 @@ test('巡检入口注册失败回滚所有路由、历史域和计费调度', as
   const { llm } = makeHost()
   const { ctx, storageDomain } = makeHarness(llm)
   storageDomain.monitors.set(`${OFFICIAL_PROVIDER}/m`, { provider: OFFICIAL_PROVIDER, model: 'm', enabled: true, verified: true,
-    match: null, changes: [], intervalMinutes: 1, reasoningEffort: 'off' })
+    match: null, changes: [], intervalSeconds: 60, reasoningEffort: 'off' })
   let probes = 0
   llm.listModels = async () => { probes++; return [] }
   const paths = new Set()

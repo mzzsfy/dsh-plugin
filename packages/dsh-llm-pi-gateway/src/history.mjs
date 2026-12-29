@@ -15,11 +15,16 @@ const MONITORS = 'monitors'
 export const NOTIFY_TABLE = 'notify'
 export const NOTIFY_KEY = 'config'
 const id = z.string().min(1).refine(value => value.trim() === value && !value.includes('\0'))
+export const MIN_INTERVAL_SECONDS = 10
+const SECONDS_PER_MINUTE = 60
+const SECONDS_PER_DAY = 24 * 60 * SECONDS_PER_MINUTE
+export const MAX_INTERVAL_SECONDS = SECONDS_PER_DAY
+export const DEFAULT_INTERVAL_SECONDS = SECONDS_PER_MINUTE
 export const monitorConfig = z.object({
   provider: id.refine(value => !value.includes('/')),
   model: id,
   enabled: z.boolean(),
-  intervalMinutes: z.number().int().min(1).max(24 * 60).default(1),
+  intervalSeconds: z.number().int().min(MIN_INTERVAL_SECONDS).max(MAX_INTERVAL_SECONDS).default(DEFAULT_INTERVAL_SECONDS),
   reasoningEffort: z.enum(['off', 'low']).default('off'),
 })
 const match = z.object({ id: z.string().min(1), name: z.string(), probability: z.number().min(0).max(1).nullable() })

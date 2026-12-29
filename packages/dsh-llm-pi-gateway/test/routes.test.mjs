@@ -6,6 +6,7 @@ import { EventEmitter } from 'node:events'
 import { registerFingerprintRoutes } from '../src/routes.mjs'
 import { createModelFingerprint } from '../src/fingerprint.mjs'
 import { createMonitor } from '../src/monitor.mjs'
+import { DEFAULT_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS, MIN_INTERVAL_SECONDS } from '../src/history.mjs'
 
 const SNAPSHOT_PATH = '/api/dsh-llm-pi-gateway/fingerprint'
 const IDENTIFY_PATH = '/api/dsh-llm-pi-gateway/fingerprint/identify'
@@ -190,7 +191,8 @@ test('巡检接口: 只接受明确开关、合法间隔及官方目录里的模
     return res
   }
   const config = { provider: 'echo', model: 'a/b', enabled: true }
-  for (const patch of [{ enabled: 1 }, { intervalMinutes: 0 }, { intervalMinutes: 1.5 }, { intervalMinutes: 1441 },
+  for (const patch of [{ enabled: 1 }, { intervalSeconds: MIN_INTERVAL_SECONDS - 1 }, { intervalSeconds: 0 },
+    { intervalSeconds: 1.5 }, { intervalSeconds: MAX_INTERVAL_SECONDS + 1 },
     { reasoningEffort: 'high' }, { model: ' a' }, { model: '' }, { enabled: undefined }, { changes: [] }, { verified: true }]) {
     assert.equal((await send({ ...config, ...patch })).status, 400)
   }
@@ -200,7 +202,7 @@ test('巡检接口: 只接受明确开关、合法间隔及官方目录里的模
   assert.deepEqual(saved, [])
   const res = await send(config)
   assert.equal(res.status, 200)
-  assert.deepEqual(JSON.parse(res.body).monitors, [{ ...config, intervalMinutes: 1, reasoningEffort: 'off' }])
+  assert.deepEqual(JSON.parse(res.body).monitors, [{ ...config, intervalSeconds: DEFAULT_INTERVAL_SECONDS, reasoningEffort: 'off' }])
   available = false
   assert.equal((await send({ ...config, enabled: false })).status, 200)
   assert.equal(JSON.parse((await send()).body).monitors[0].enabled, false)
@@ -280,7 +282,7 @@ test('跨页快照只标记在途手测，区分同名渠道，进入和异常�
 
 test('复测报错并停止后，重新识别通过才能恢复巡检', async t => {
   const rows = new Map([['echo/m/x', {
-    provider: 'echo', model: 'm/x', enabled: true, intervalMinutes: 1, reasoningEffort: 'off',
+    provider: 'echo', model: 'm/x', enabled: true, intervalSeconds: DEFAULT_INTERVAL_SECONDS, reasoningEffort: 'off',
     verified: true, match: null, matchedAt: null, ttftMs: null, speed: null, changes: [],
   }]])
   let identifyOk = false
@@ -300,11 +302,11 @@ test('复测报错并停止后，重新识别通过才能恢复巡检', async t 
 })
 
 test('目录不可用时仍可恢复已停用的验证任务，首次开启仍要求可巡检路由', async t => {
-  const stopped = { provider: 'echo', model: 'm/x', enabled: false, intervalMinutes: 5, reasoningEffort: 'low',
+  const stopped = { provider: 'echo', model: 'm/x', enabled: false, intervalSeconds: 5 * 60, reasoningEffort: 'low',
     verified: true, match: null, matchedAt: null, ttftMs: null, speed: null, changes: [] }
   const rows = new Map([['echo/m/x', stopped]])
   const f = verificationRoutes(t, { rows, monitorRoute: () => { throw new Error('目录不可用') } })
-  const restored = await f.config({ provider: 'echo', model: 'm/x', enabled: true, intervalMinutes: 5, reasoningEffort: 'low' })
+  const restored = await f.config({ provider: 'echo', model: 'm/x', enabled: true, intervalSeconds: 5 * 60, reasoningEffort: 'low' })
   assert.equal(restored.status, 200)
   assert.equal(restored.body.monitors[0].enabled, true)
   assert.equal(rows.get('echo/m/x').enabled, true)
@@ -329,7 +331,7 @@ test('路由注销后在途手测退出释放互斥，不再通知刷新', async
 })
 
 test('原位改间隔只接受独立的合法命令，仅对已验证的运行项生效，不重复查目录', async t => {
-  const command = { ...model, action: 'interval', intervalMinutes: 24 * 60 }
+  const command = { ...model, action: 'interval', intervalSeconds: MAX_INTERVAL_SECONDS }
   const rows = new Map()
   let lookups = 0, writable = true
   const f = verificationRoutes(t, { rows, monitorRoute: () => { lookups++; return {} },
@@ -337,8 +339,9 @@ test('原位改间隔只接受独立的合法命令，仅对已验证的运行�
   await f.check(model)
   assert.equal((await f.config(command)).status, 409)
   const opened = await f.config({ ...enable, reasoningEffort: 'low' })
-  for (const patch of [{ intervalMinutes: undefined }, { intervalMinutes: 0 }, { intervalMinutes: 1.5 },
-    { intervalMinutes: 24 * 60 + 1 }, { intervalMinutes: '2' }, { action: 'other' }, { enabled: true },
+  for (const patch of [{ intervalSeconds: undefined }, { intervalSeconds: MIN_INTERVAL_SECONDS - 1 },
+    { intervalSeconds: 0 }, { intervalSeconds: 1.5 }, { intervalSeconds: MAX_INTERVAL_SECONDS + 1 },
+    { intervalSeconds: '2' }, { action: 'other' }, { enabled: true },
     { enabled: false }, { reasoningEffort: 'off' }, { stop: [model] }, { provider: 'other/path' }]) {
     assert.equal((await f.config({ ...command, ...patch })).status, 400)
   }
@@ -348,18 +351,18 @@ test('原位改间隔只接受独立的合法命令，仅对已验证的运行�
   writable = true
   const changed = await f.config(command)
   assert.equal(changed.status, 200)
-  assert.deepEqual(changed.body, { verified: ['echo/m/x'], monitors: [{ ...opened.body.monitors[0], intervalMinutes: 24 * 60 }] })
+  assert.deepEqual(changed.body, { verified: ['echo/m/x'], monitors: [{ ...opened.body.monitors[0], intervalSeconds: MAX_INTERVAL_SECONDS }] })
   assert.deepEqual((await verificationRoutes(t, { rows }).config()).body, changed.body)
   assert.equal(lookups, 1)
   assert.equal((await f.config({ ...enable, enabled: false })).status, 200)
-  assert.equal((await f.config({ ...command, intervalMinutes: 1 })).status, 409)
+  assert.equal((await f.config({ ...command, intervalSeconds: MIN_INTERVAL_SECONDS })).status, 409)
   assert.equal(rows.get('echo/m/x').enabled, false)
 })
 
 test('原位改间隔拒绝复测中及复测失败后仍在运行的巡检，不替用户停用', async t => {
   const started = Promise.withResolvers(), result = Promise.withResolvers()
-  const command = { ...model, action: 'interval', intervalMinutes: 2 }
-  const rows = new Map([['echo/m/x', { ...enable, verified: true, intervalMinutes: 1, reasoningEffort: 'off', match: null, changes: [] }]])
+  const command = { ...model, action: 'interval', intervalSeconds: 2 * 60 }
+  const rows = new Map([['echo/m/x', { ...enable, verified: true, intervalSeconds: DEFAULT_INTERVAL_SECONDS, reasoningEffort: 'off', match: null, changes: [] }]])
   const f = verificationRoutes(t, { rows, identify: () => { started.resolve(); return result.promise } })
   const checking = f.check(model)
   await started.promise
@@ -370,7 +373,7 @@ test('原位改间隔拒绝复测中及复测失败后仍在运行的巡检，�
   const row = rows.get('echo/m/x')
   assert.equal(row.enabled, true)
   assert.equal(row.verified, false)
-  assert.equal(row.intervalMinutes, 1)
+  assert.equal(row.intervalSeconds, DEFAULT_INTERVAL_SECONDS)
 })
 
 test('页面提交成功历史不能解锁；手动识别落盘后 SSE 与巡检快照只解锁同一路由', async t => {

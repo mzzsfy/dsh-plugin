@@ -8,6 +8,10 @@ const client = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8'
 const common = readFileSync(new URL('../../dsh-common-tools/src/client.js', import.meta.url), 'utf8')
 const PATH = '/api/dsh-llm-pi-gateway/fingerprint'
 const target = { provider: 'echo', model: 'org/alpha' }
+const SECONDS_PER_DAY = 24 * 60 * 60
+const MIN_INTERVAL_SECONDS = 10
+const MAX_INTERVAL_SECONDS = SECONDS_PER_DAY
+const DEFAULT_INTERVAL_SECONDS = 60
 const first = { id: 'a', name: 'Alpha', probability: null }
 const second = { id: 'b', name: 'Beta', probability: 0.86 }
 const stamp = new Date(2026, 9, 1, 12, 34, 56).getTime()
@@ -18,7 +22,7 @@ const providers = [
   { provider: 'echo', models: [{ id: 'org/alpha' }, { id: 'beta' }] },
 ]
 const enabled = {
-  ...target, enabled: true, intervalMinutes: 1, reasoningEffort: 'off', count: 3, lastAt: stamp,
+  ...target, enabled: true, intervalSeconds: DEFAULT_INTERVAL_SECONDS, reasoningEffort: 'off', count: 3, lastAt: stamp,
   error: null, match: second, changes: [{ at: stamp - 60 * 1000, from: first, to: second }],
 }
 
@@ -213,7 +217,7 @@ test('首次使用只需识别，失败给重试，完整验证后先看费用�
   const panel = await setupMonitor(f)
   assert.match(panel.textContent, /1,?440/)
   await change(panel.querySelector('input'), '10')
-  assert.match(panel.textContent, /144 条/)
+  assert.match(panel.textContent, /8,640 条/)
   await click(button(panel, /取消/))
   assert.equal(f.dialog().querySelector('input[type="number"]'), null)
   assert.equal(f.prompts, 0)
@@ -465,17 +469,17 @@ test('搜索直接展开命中渠道，筛选外已选数量可见；检测完�
   assert.equal(f.calls.filter(c => c.url.endsWith('/identify')).length, 2)
 })
 
-test('手动启停：仅所选行发送命令，默认为每分钟一次，旧读取不能复活已停的任务', async t => {
+test('手动启停：仅所选行发送命令，使用默认间隔，旧读取不能复活已停的任务', async t => {
   const f = await mount(t)
   await f.open()
   assert.equal(f.float(), null)
   assert.equal(f.calls.length, 1, '打开弹窗复用全局快照')
   const setup = await setupMonitor(f)
   assert.match(setup.textContent, /持续计费/)
-  assert.equal(setup.querySelector('input[type="number"]').value, '1')
+  assert.equal(setup.querySelector('input[type="number"]').value, String(DEFAULT_INTERVAL_SECONDS))
   f.monitors = [{ ...enabled, count: 1, match: null, changes: [] }]
   await click(button(setup, /确认开启/))
-  assert.deepEqual(f.posts(), [{ ...target, enabled: true, intervalMinutes: 1, reasoningEffort: 'off' }])
+  assert.deepEqual(f.posts(), [{ ...target, enabled: true, intervalSeconds: DEFAULT_INTERVAL_SECONDS, reasoningEffort: 'off' }])
   assert.match(f.row().textContent, /1\/3/)
   assert.equal(button(f.row('beta'), /设置巡检/), undefined)
   assert.ok(!f.float(), '检测弹窗内不叠加巡检入口')
@@ -493,23 +497,23 @@ test('手动启停：仅所选行发送命令，默认为每分钟一次，旧�
   assert.ok(button(f.row(), /恢复巡检/))
 })
 
-test('间隔必须是范围内的整分钟，开启采用指定间隔和思考等级；保存失败可重试', async t => {
+test('间隔必须是范围内的整数秒，开启采用指定间隔和思考等级；保存失败可重试', async t => {
   const f = await mount(t)
   await f.open()
   const setup = await setupMonitor(f)
   const minutes = setup.querySelector('input[type="number"]')
   assert.ok(minutes)
-  for (const value of ['', '0', '1.5', '1441']) {
+  for (const value of ['', '0', '1.5', String(MIN_INTERVAL_SECONDS - 1), String(MAX_INTERVAL_SECONDS + 1)]) {
     await change(minutes, value)
     assert.equal(button(setup, /确认开启/).disabled, true)
-    assert.match(setup.textContent, /1.*1440/)
+    assert.match(setup.textContent, new RegExp(`${MIN_INTERVAL_SECONDS}.*${MAX_INTERVAL_SECONDS}`))
   }
   assert.deepEqual(f.posts(), [])
-  await change(minutes, '1440')
+  await change(minutes, String(MAX_INTERVAL_SECONDS))
   await change(f.dialog().querySelector('select'), 'low')
   f.respond = () => Response.json({ error: '无法写入' }, { status: 502 })
   await click(button(setup, /确认开启/))
-  assert.deepEqual(f.posts(), [{ ...target, enabled: true, intervalMinutes: 1440, reasoningEffort: 'low' }])
+  assert.deepEqual(f.posts(), [{ ...target, enabled: true, intervalSeconds: MAX_INTERVAL_SECONDS, reasoningEffort: 'low' }])
   assert.match(f.dialog().textContent, /无法写入/)
   assert.equal(f.float(), null)
   assert.equal(button(setup, /确认开启/).disabled, false)
@@ -598,7 +602,7 @@ test('开启时拒绝浏览器通知不阻止保存、日志和页内提示，�
   await click(button(await setupMonitor(f), /确认开启/))
   assert.equal(f.prompts, 1)
   assert.match(f.dialog().textContent, /本机通知.*(拒绝|阻止)/)
-  assert.deepEqual(f.posts(), [{ ...target, enabled: true, intervalMinutes: 1, reasoningEffort: 'off' }])
+  assert.deepEqual(f.posts(), [{ ...target, enabled: true, intervalSeconds: DEFAULT_INTERVAL_SECONDS, reasoningEffort: 'off' }])
   await f.send(changed)
   assert.ok(button(f.row(), /变更日志/))
   assert.equal(f.toasts.length, 1)
@@ -1011,13 +1015,13 @@ test('管理行原位改间隔、确认停用、按原思考等级恢复，全�
   await click(button(row(), /修改间隔/))
   await change(row().querySelector('input[type=number]'), '0')
   assert.ok(button(row(), /保存间隔/).disabled)
-  await change(row().querySelector('input[type=number]'), '30')
-  assert.match(row().textContent, /预计每天 48 条/)
-  f.monitors = [{ ...item, intervalMinutes: 30 }]
+  await change(row().querySelector('input[type=number]'), String(30))
+  assert.match(row().textContent, /预计每天 2,880 条/)
+  f.monitors = [{ ...item, intervalSeconds: 30 }]
   await click(button(row(), /保存间隔/))
-  assert.deepEqual(f.posts(), [{ ...target, action: 'interval', intervalMinutes: 30 }])
+  assert.deepEqual(f.posts(), [{ ...target, action: 'interval', intervalSeconds: 30 }])
   assert.equal(f.prompts, 0)
-  assert.match(row().textContent, /每 30 分钟.*3\/3.*Beta/)
+  assert.match(row().textContent, /每 30 秒.*3\/3.*Beta/)
   await click(button(row(), /停止巡检/))
   await click(button(row(), /取消/))
   assert.equal(f.posts().length, 1)
@@ -1029,9 +1033,9 @@ test('管理行原位改间隔、确认停用、按原思考等级恢复，全�
   assert.match(row().textContent, /思考等级：低/)
   assert.match(row().textContent, /持续计费/)
   assert.equal(f.posts().length, 2)
-  f.monitors = [{ ...item, intervalMinutes: 30 }]
+  f.monitors = [{ ...item, intervalSeconds: 30 }]
   await click(button(row(), /确认恢复/))
-  assert.deepEqual(f.posts().slice(1), [{ ...target, enabled: false }, { ...target, enabled: true, intervalMinutes: 30, reasoningEffort: 'low' }])
+  assert.deepEqual(f.posts().slice(1), [{ ...target, enabled: false }, { ...target, enabled: true, intervalSeconds: 30, reasoningEffort: 'low' }])
 })
 
 test('复测失去资格后，运行项各入口持续提示计费与重启后果，停用后可直接重新识别', async t => {
@@ -1139,19 +1143,19 @@ test('巡检管理：目录未列出的已停用任务仍可恢复，失去资�
   assert.match(row().textContent, /持续计费/)
   f.monitors = [{ ...removed, enabled: true }]
   await click(button(row(), /确认恢复/))
-  assert.deepEqual(f.posts().at(-1), { provider: 'echo', model: 'removed', enabled: true, intervalMinutes: 1, reasoningEffort: 'off' })
+  assert.deepEqual(f.posts().at(-1), { provider: 'echo', model: 'removed', enabled: true, intervalSeconds: DEFAULT_INTERVAL_SECONDS, reasoningEffort: 'off' })
 })
 
 test('巡检管理：按站和状态看计费量，确认跨折叠组的筛选结果，排除停用项，保留移除路由日志', async t => {
-  const other = { ...enabled, provider: 'other', intervalMinutes: 2, error: '出错' }
-  const removed = { ...enabled, model: 'removed', intervalMinutes: 4, error: '模型路由不可用' }
+  const other = { ...enabled, provider: 'other', intervalSeconds: 2 * 60, error: '出错' }
+  const removed = { ...enabled, model: 'removed', intervalSeconds: 4 * 60, error: '模型路由不可用' }
   const f = await mount(t, [other, enabled, removed, { ...enabled, model: 'old', enabled: false }])
   await f.open()
   await click(button(f.dialog(), /^巡检管理$/))
   assert.match(f.dialog().textContent, /运行中 3.*异常 2.*2,?520/)
   const actions = f.dialog().querySelector('[aria-label="巡检操作 echo/org/alpha"]')
   assert.ok(actions && button(actions, /^停止巡检$/))
-  assert.doesNotMatch(actions.textContent, /巡检中|分钟|样本/)
+  assert.doesNotMatch(actions.textContent, /巡检中|秒|样本/)
   assert.match(actions.previousElementSibling.textContent, /巡检中.*样本/)
   assert.match(f.dialog().textContent, /当前目录未列出/)
   assert.doesNotMatch(f.dialog().textContent, /开启巡检/)

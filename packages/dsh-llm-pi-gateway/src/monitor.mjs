@@ -2,7 +2,7 @@ import { CHANGE_LIMIT } from './history.mjs'
 import { sampleFingerprint } from './dubias.mjs'
 import { interruptible } from './identify-run.mjs'
 
-const MINUTE_MS = 60 * 1000
+const SECOND_MS = 1000
 // 限制批量识别后尚未开启巡检的原始回答占用。淘汰窗口不撤销资格。
 const MAX_PENDING_WINDOWS = 64
 export const DIRECTORY_TIMEOUT_MS = 10 * 1000
@@ -38,7 +38,7 @@ export function createMonitor({ history, resolveCall, active, refresh, notify, s
     }
     jobs.set(key, job)
     if (!row.enabled) return
-    function schedule(delay = job.row.intervalMinutes * MINUTE_MS) {
+    function schedule(delay = job.row.intervalSeconds * SECOND_MS) {
       if (controller.signal.aborted) return
       clearTimeout(job.timer)
       job.timer = setTimeout(() => {
@@ -183,8 +183,8 @@ export function createMonitor({ history, resolveCall, active, refresh, notify, s
         const current = job?.row
         if (editing) {
           if (job !== original || !verified.has(key)) throw new Error(INTERVAL_UNAVAILABLE)
-          if (current.intervalMinutes === config.intervalMinutes) return
-          const next = { ...current, intervalMinutes: config.intervalMinutes }
+          if (current.intervalSeconds === config.intervalSeconds) return
+          const next = { ...current, intervalSeconds: config.intervalSeconds }
           await save(next)
           if (closed) return
           job.row = next

@@ -25,7 +25,7 @@ test('巡检启停、匹配基线与变更日志一并落盘，重启可查，�
   await first.putMonitor(verified)
   const from = { id: 'a', name: 'A', probability: null }
   const to = { id: 'b', name: 'B', probability: 0.6 }
-  const row = { provider: 'echo', model: 'm/x', verified: false, enabled: false, intervalMinutes: 1, reasoningEffort: 'off',
+  const row = { provider: 'echo', model: 'm/x', verified: false, enabled: false, intervalSeconds: 60, reasoningEffort: 'off',
     match: to, matchedAt: 123, ttftMs: 0, speed: 36, changes: [{ at: 123, from, to }] }
   await first.putMonitor({ ...row, outputs: [{ text: 'secret' }] })
   await first.close()

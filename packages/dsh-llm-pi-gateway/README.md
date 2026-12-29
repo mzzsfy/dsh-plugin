@@ -95,8 +95,8 @@ Anthropic 标记由 sessionId 派生，不包含原始 sessionId；同 owner 内
 
 `POST /api/dsh-llm-pi-gateway/fingerprint/monitor` 每次只接受一种命令：
 
-- 单项启停：`{provider, model, enabled}`，`enabled` 为布尔值。开启可带 `intervalMinutes` 与 `reasoningEffort`（`off` 或 `low`）。未验证时拒绝开启；重复开启不重启，也不改间隔。
-- 仅改间隔：`{provider, model, action: 'interval', intervalMinutes}`。只接受这四个必填字段；间隔按 `monitorConfig` 的整数分钟范围校验，不查模型目录。缺字段、值非法或混用其他命令字段返回 400，未启用或未验证返回 409，保存失败返回 503。成功返回 200，快照结构与 GET 相同。间隔相同不重置计时；不同则从保存成功时重新计时，若在途挑战更晚才实际发出，则从实际发送时计时。
+- 单项启停：`{provider, model, enabled}`，`enabled` 为布尔值。开启可带 `intervalSeconds` 与 `reasoningEffort`（`off` 或 `low`）。未验证时拒绝开启；重复开启不重启，也不改间隔。
+- 仅改间隔：`{provider, model, action: 'interval', intervalSeconds}`。只接受这四个必填字段；间隔按 `monitorConfig` 的整数秒范围校验（下限 `MIN_INTERVAL_SECONDS`，上限 `MAX_INTERVAL_SECONDS`），不查模型目录。缺字段、值非法或混用其他命令字段返回 400，未启用或未验证返回 409，保存失败返回 503。成功返回 200，快照结构与 GET 相同。间隔相同不重置计时；不同则从保存成功时重新计时，若在途挑战更晚才实际发出，则从实际发送时计时。
 - 批量停止：`{stop:[{provider,model},…]}`，不超过 `MAX_STOPS`，逐项保存，非原子操作。
 
 | 路由 | 方法 | 用途 |
