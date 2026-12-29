@@ -4,6 +4,8 @@ DSH(DeepSeek Harness)插件维护主仓库(monorepo)。
 
 产品规则、例外、回归场景和功能删并记录见[业务债总表](业务债总表.md)。
 
+独立实验：[Web 认证与可选自动信任](isolated/dsh-web-auth/README.md)（[验收计划](DSH%20Web%20认证自研计划.md)）。不进入下方生产插件清单、开发挂载或发布流程，禁止在 3080 装载。
+
 ## 仓库结构
 
 ```

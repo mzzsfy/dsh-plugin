@@ -19,6 +19,8 @@
 
 安全边界约定(全仓库强制):**不自建认证层,复用宿主闸门**。宿主的 Host 信任闸门由 dsh-auto-trust-all 统一放行(项目威胁模型:本地/内网可达即可信,认证由宿主原生 cookie/startup-auth 承担)。**每个插件 HTTP 路由及公共总线 WS upgrade 须经共享 `route-gate` 回问宿主闸门**:`ctx.bail(ctx.webServer, 'webserver/authorize', <WebAuthRequest>, 'required')`。`allow` 须携带存活 `peer` 才放行,`deny` 按 401/403/503 等 4xx/5xx 状态码结束响应(非法拒绝值收敛 403)。`ctx.bail` 缺失的精简上下文放行,有 `bail` 但无裁决返回 503,闸门自身异常按拒绝处理。禁止实现 Host 白名单、DNS-rebinding 防线、自有 token/cookie 校验;写路由的跨源防护仍以 Origin 与 Host 的同源比对为上限。共享实现的维护源、同步命令与历史背景见 [DEVELOPMENT/dsh-api-alignment.md](DEVELOPMENT/dsh-api-alignment.md) 安全边界节。
 
+**隔离认证实验的唯一例外**：`isolated/dsh-web-auth/` 是独立的、不可发布的宿主认证候选包，不属于上述业务包。仅它可为自身登录实现账号和会话、注册宿主认证 Provider；不得代签宿主凭据、跳过宿主授权或放宽其他包的路由要求。禁止将它放进 `packages/`、生产 profile、默认装载清单、dev-link 或批量发布。绝不在 3080 装载或验证；只在下述隔离工位显式启用。没有切换生产的授权。
+
 ## 子 agent 数据甄别:先分类再消费
 
 **凡是消费会话、回合、任务、用量、通知数据的插件,必须先把子 agent 数据与主会话数据区分开,再决定产品语义;不分类直接消费即缺陷。**子 agent 会话与主会话共用同一批数据面(host 的 `SessionHeader` / `sessionQuery`、client 的 `sessions.list`、`job/list`、会话事件流),不分类的后果在本仓库已多次出现:归档把子会话当用户会话(dsh-session-manager)、通知对子 agent 回合误报(dsh-turn-notify)、历史输入聚合混入子会话任务提示(dsh-context-manager 旧版缓存污染)、任务准入窗口口径反复(dsh-bug-perf)。

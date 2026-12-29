@@ -2,6 +2,7 @@
 
 ## 包结构与版本
 
+- 唯一隔离例外：`isolated/dsh-web-auth/` 为私有实验包，不进入 `packages/` 自动发现范围，禁止 dev-link、生产加载和发布。只在专用临时工位装载，不能通过移动目录或更改清单绕过隔离。
 - 插件一律位于 `packages/<包名>/`,npm 名为 `@mzzsfy/<包名>`,包清单 = `packages/` 下带 package.json 的目录,自动发现,不手工维护清单
 - 版本语义:feat → minor,fix/style → patch;breaking(refactor! 等)在 0.x 走 minor、1.x 走 major;普通 refactor 触及功能面随 fix 走 patch,docs/chore 不单独占版本位;本地 manifest 版本只允许 大于等于 线上(发布脚本强制)
 - `package-lock.json` 永不入库(.gitignore 已忽略);仓库根 package.json 是唯一解析桥(private,不发布,不参与任何包的 npm 包内容):宿主 peer 同源包钉版、playwright 测试依赖、以及各包 dependencies 外部依赖并集(工作副本经 junction realpath 解析时的唯一稳定锚点,见 profile-link.md),新 clone 在仓库根 `npm install --legacy-peer-deps` 一次装齐(宿主 peer 跨代际冲突需该标志,同 [dev-loop.md](dev-loop.md) 第 1 步);插件各包独立,包内 node_modules 不承担运行态依赖解析
