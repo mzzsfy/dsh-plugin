@@ -172,6 +172,24 @@ test('经过清空点但尚无行的日志仍提供日志菜单', async (t) => {
   assert.equal(menu?.querySelector('[data-menu-item="clearDisplay"]')?.textContent, '清空显示')
 })
 
+test('日志自动换行开关:默认开启,关闭后日志区不折行,再开恢复', async (t) => {
+  const plugin = await pluginOf(['a very long line', 'second line'])
+  t.after(() => plugin.dispose())
+  await openLog(plugin)
+  const doc = plugin.document
+  const toggle = () => doc.querySelector('.rd-more [data-role="log-wrap"]')
+  const log = () => doc.querySelector('.rd-log')
+  assert.ok(toggle() !== null, '更多菜单提供自动换行开关')
+  assert.equal(toggle().checked, true, '默认开启自动换行')
+  assert.equal(log().classList.contains('rd-log--nowrap'), false, '默认日志正文折行')
+  await plugin.click(toggle())
+  assert.equal(toggle().checked, false, '开关可关闭')
+  assert.equal(log().classList.contains('rd-log--nowrap'), true, '关闭后日志正文不折行')
+  await plugin.click(toggle())
+  assert.equal(toggle().checked, true, '开关可再开启')
+  assert.equal(log().classList.contains('rd-log--nowrap'), false, '重新开启后恢复折行')
+})
+
 test('日志页右键不抢查找输入框与已选正文的原生复制菜单', async (t) => {
   const plugin = await pluginOf(['hello world'])
   t.after(() => plugin.dispose())

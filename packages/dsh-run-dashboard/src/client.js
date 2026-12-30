@@ -1658,11 +1658,14 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
   flex: 1 1 auto;
   min-width: 0;
   padding-right: 4px;
-  /* 日志区自动换行且不可切换(需求 L641):长行折成多行,行号只标在第一折 */
+  /* 默认自动换行:长行折成多行,行号只标在第一折 */
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-all;
 }
+/* 关闭自动换行:正文按原样横向延伸,由日志区横向滚动 */
+.rd-log--nowrap .rd-log-line { width: max-content; min-width: 100%; }
+.rd-log--nowrap .rd-log-text { white-space: pre; overflow-wrap: normal; word-break: normal; }
 /* 异常/错误输出按 IDEA 控制台的错误色 */
 .rd-log-text--error { color: var(--dsw-alias-state-error-primary); }
 /* 日志视图:「查找条 + 控制台」同处一个框内,对齐 IDEA 控制台内嵌查找条 */
@@ -2689,6 +2692,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       noRecord = false,
       onDeepOpen = null,
       deepOpenRef = null,
+      wrap = true,
       onGeneration,
       actionsRef = null,
       onActionsChange = null,
@@ -3109,6 +3113,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const firstFrameRef = useRef(false)
       const clearedRef = useRef(false)
       const boxRef = useRef(null)
+      // 切换换行前是否贴底:换行改变内容高度后仍要贴底
+      const atBottomRef = useRef(true)
       const prependAnchor = useRef(null)
       const prepended = useRef(false)
       React.useLayoutEffect(() => {
@@ -3178,6 +3184,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }
         const box = boxRef.current
         if (box !== null) box.scrollTop = box.scrollHeight
+        atBottomRef.current = true
         setNewOutput(false)
         setViewBottom(true)
         if (archived || stopped()) return
@@ -3223,6 +3230,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const box = event.currentTarget
           if (location) return
           const viewport = readViewport(box)
+          atBottomRef.current = viewport.atBottom
           const terminal = archived || stopped()
           setViewBottom(viewport.atBottom && !terminal)
           const next = followOnScroll(
@@ -3256,7 +3264,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           })) {
             box.scrollTop = box.scrollHeight
           }
-          setViewBottom(readViewport(box).atBottom && !stopped())
+          const viewport = readViewport(box)
+          atBottomRef.current = viewport.atBottom
+          setViewBottom(viewport.atBottom && !stopped())
         })
         observer.observe(box)
         return () => observer.disconnect()
@@ -3299,8 +3309,20 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const box = boxRef.current
         if (box === null) return
         box.scrollTop = box.scrollHeight
+        atBottomRef.current = true
         setViewBottom(true)
       }, [lines, loaded, location])
+
+      // 换行切换会改变内容高度:切换前已贴底就继续贴底,否则保持当前阅读位置
+      const wrapRef = useRef(wrap)
+      useEffect(() => {
+        if (wrapRef.current === wrap) return
+        wrapRef.current = wrap
+        const box = boxRef.current
+        if (box === null || atBottomRef.current !== true || location) return
+        box.scrollTop = box.scrollHeight
+        setViewBottom(!stopped())
+      }, [wrap])
 
       // 「清空显示 / 恢复显示」:同一个菜单项。清空停止跟随;
       // 恢复显示另把视口贴到新底部并重算命中
@@ -3326,6 +3348,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         if (change.restores === false) return
         const box = boxRef.current
         if (box !== null) box.scrollTop = box.scrollHeight
+        atBottomRef.current = true
         setViewBottom(true)
       }, [])
 
@@ -3613,7 +3636,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const content = h(
         'div',
         {
-          className: 'rd-log',
+          className: wrap === false ? 'rd-log rd-log--nowrap' : 'rd-log',
           ref: boxRef,
               onScroll,
             },
@@ -3753,6 +3776,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         // 当前工作区的配置列表搜索词;切换已加载工作区时清空
         listQuery: '',
         listSearchWorkspace: null,
+        // 日志正文自动换行:显示偏好,页面会话内保留,默认开启
+        logWrap: true,
         // 已加载工作区分组折叠写入串行队列:按工作区路径
         groupWriteQueue: new Map(),
         // 正在提交的组:键是「工作区路径:组名」,提交期间禁用该组
@@ -6393,7 +6418,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           ? listText.clearDeletedUnavailable
           : listText.clearDeletedTitle(orphanCleanup.clearableRunIds.length)
       const showIssuesToggle = !storeCorrupted && (issueRows.length > 0 || onlyIssues)
-      const moreVisible = showHiddenToggle || showIssuesToggle || previous !== null || logMenuVisible || showOrphanCleanup
+      // 自动换行只作用于日志视图,选中记录时提供开关
+      const showLogWrap = pageSession.openLogRunId !== null
+      const moreVisible = showHiddenToggle || showIssuesToggle || previous !== null || logMenuVisible || showOrphanCleanup || showLogWrap
       const historyUnavailable = previous && !archived && !workspaceOf(previous)
       const resetLogOpenCountdown = () => {
         // 复位事件:失焦、移出面板、打开模态框只复位倒计时,不清失败原因
@@ -6544,6 +6571,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                   bump()
                 },
               }, listText.menu.clearDeleted) : null,
+              showLogWrap ? h(MenuToggle, {
+                label: '自动换行', role: 'log-wrap',
+                checked: pageSession.logWrap !== false,
+                onChange: value => { pageSession.logWrap = value; bump() },
+              }) : null,
               logMenuVisible ? h('div', { className: 'rd-more__log-actions' },
                 ...logMenuItems.map((item) => h('button', {
                   key: item.id,
@@ -6739,6 +6771,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               actionsRef: logActionsRef,
               onActionsChange: setLogActions,
               onOpenMenu: openLogMenu,
+              wrap: pageSession.logWrap !== false,
               // 深搜模态框在面板这一层渲染:遮罩盖住整个面板,不只是日志区(需求 L709)
               onDeepOpen: (frozen) => {
                 pageSession.deepGeneration = openLogGeneration

@@ -2,10 +2,10 @@
 // 覆盖第 1 轮修正的四件事:
 //   1. 运行钮按 IDEA 运行工具条图标化:选中行内只有主动作与停止两个图标钮,
 //      运行/重启/停止的完整三键与悬停语义在行菜单里;
-//   2. 日志控制台按 IDEA Run console 取形态(深底、命中双色;正文按需求 L641 自动换行);
+//   2. 日志控制台按 IDEA Run console 取形态(深底、命中双色;正文默认自动换行,可切换);
 //   3. 日志区不再有标题栏,搜索与清空显示入口在日志页右键菜单和「更多」菜单里;
 //   4. 日志查找条由日志菜单「搜索日志」打开,不注册快捷键,查找选项按钮用 VS Code/IDEA 的 Aa/Ab/.* 字形。
-// 第 3 轮:日志自动折行(不折行属文档自相矛盾,以 L641 与 D-200 为准)。
+// 第 3 轮:日志默认自动折行;自动换行开关关闭时按原样横向滚动。
 // 快捷键收敛:只保留 Esc 关闭浮窗,旧 Ctrl+F/F5 组不再拦截、不再触发。
 // 纯断言直接 import src/client-search-view.js;面板断言跑构建产物(panel-harness)。
 
@@ -56,12 +56,11 @@ test('对齐控制台样式:宿主主题、日志自动折行、当前命中双�
   assert.match(consoleRule, /font-family:\s*var\(--ds-font-family-code\)/, '控制台使用宿主等宽字体')
   assert.doesNotMatch(consoleRule, /#[\da-f]{3,8}\b|rgba?\(/i, '控制台不写裸颜色')
   assert.ok(source.includes('.rd-log-text--error'), '错误输出有独立配色钩子')
-  // 日志区自动换行且不可切换(需求 L641「自动换行,不可切换」;D-200 以渲染折行为锚定前提;
-  // §9「日志不折行」与 L641 自相矛盾,以详细行为条款为准)
+  // 日志默认自动换行,关闭开关后按原样横向滚动
   assert.ok(source.includes('white-space: pre-wrap'), '日志正文自动折行')
   assert.ok(source.includes('overflow-wrap: anywhere'), '长单词与超长无空格行也折行')
-  // 所有行号列/提示行(nowrap)都用 white-space: nowrap 带分号;不折行正文写法是 pre; 带空格,不能误伤
-  assert.ok(!/white-space:\s*pre;/i.test(source), '没有残留的不折行写法')
+  assert.ok(source.includes('.rd-log--nowrap .rd-log-text'), '关闭自动换行时正文不折行')
+  assert.ok(/white-space:\s*pre;/i.test(source), '关闭自动换行后正文按原样显示')
   // 命中双色:普通命中与当前命中
   assert.ok(source.includes('rd-find-hit--current'), '当前命中有独立类名')
   // 行内运行钮的图标按钮
