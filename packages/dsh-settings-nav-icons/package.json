@@ -4,9 +4,11 @@
   "version": "0.8.0",
   "type": "module",
   "main": "src/index.js",
+  "icon": "./icon.svg",
   "exports": {
     ".": "./src/index.js",
     "./client": "./src/client.js",
+    "./icon": "./icon.svg",
     "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
@@ -42,6 +44,7 @@
     "node": ">=20"
   },
   "files": [
+    "icon.svg",
     "locale",
     "src",
     "test",

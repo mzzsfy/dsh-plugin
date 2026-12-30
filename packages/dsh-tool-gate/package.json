@@ -4,12 +4,14 @@
   "version": "0.5.1",
   "type": "module",
   "main": "src/index.js",
+  "icon": "./icon.svg",
   "exports": {
     ".": "./src/index.js",
     "./converge": "./src/converge.mjs",
     "./registry": "./src/registry.mjs",
     "./web": "./src/web-routes.mjs",
     "./client": "./src/client.js",
+    "./icon": "./icon.svg",
     "./locale/*.json": "./locale/*.json",
     "./web/locale/*.json": "./locale/web/*.json",
     "./package.json": "./package.json"
@@ -56,6 +58,7 @@
     "@deepseek-ai/schemastery": "^3.18.4"
   },
   "files": [
+    "icon.svg",
     "locale",
     "src",
     "test",

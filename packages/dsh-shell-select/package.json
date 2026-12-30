@@ -4,12 +4,14 @@
   "version": "0.7.0",
   "type": "module",
   "main": "src/index.js",
+  "icon": "./icon.svg",
   "exports": {
     ".": "./src/index.js",
     "./executor": "./src/executor.mjs",
     "./guard": "./src/guard.js",
     "./web": "./src/web-routes.mjs",
     "./client": "./src/client.js",
+    "./icon": "./icon.svg",
     "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
@@ -69,6 +71,7 @@
     "js-yaml": "4.3.2"
   },
   "files": [
+    "icon.svg",
     "locale",
     "src",
     "test",

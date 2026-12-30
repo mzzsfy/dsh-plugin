@@ -1,4 +1,4 @@
-// 插件页面显示名守卫:带装载补丁的插件必须提供中英文通俗名称与说明,且 locale 可通过包 exports 解析。
+// 插件页面显示名与图标守卫:带装载补丁的插件必须提供中英文通俗名称与说明、独立图标,且可通过包 exports 解析。
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
@@ -40,4 +40,24 @@ test('插件 locale 通过 exports 可解析', () => {
     }
   }
   assert.deepEqual(unresolved, [])
+})
+
+test('插件都声明可独立渲染的图标', () => {
+  const problems = []
+  for (const entry of plugins) {
+    const manifest = JSON.parse(readFileSync(join(packagesDir, entry.name, 'package.json'), 'utf8'))
+    if (manifest.icon !== './icon.svg') { problems.push(`${entry.name}: package.json icon`); continue }
+    const file = join(packagesDir, entry.name, 'icon.svg')
+    if (!existsSync(file)) { problems.push(`${entry.name}: 缺 icon.svg`); continue }
+    const svg = readFileSync(file, 'utf8')
+    if (!svg.includes('viewBox=')) problems.push(`${entry.name}: icon 缺 viewBox`)
+    if (svg.includes('currentColor')) problems.push(`${entry.name}: icon 用了 currentColor,图片上下文无法继承主题色`)
+    const req = createRequire(join(packagesDir, entry.name, 'package.json'))
+    try {
+      req.resolve(`${manifest.name}/icon`)
+    } catch {
+      problems.push(`${entry.name}: icon 不可解析`)
+    }
+  }
+  assert.deepEqual(problems, [])
 })

@@ -4,9 +4,11 @@
   "version": "0.15.0",
   "type": "module",
   "main": "src/index.js",
+  "icon": "./icon.svg",
   "exports": {
     "./client": "./src/client.js",
     ".": "./src/index.js",
+    "./icon": "./icon.svg",
     "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
@@ -46,6 +48,7 @@
     "@deepseek-ai/schemastery": ">=3.18.0"
   },
   "files": [
+    "icon.svg",
     "locale",
     "src",
     "test",
