@@ -1243,6 +1243,7 @@ const CSS = [
   '.up-card--drop-before { box-shadow:0 -2px 0 0 var(--up-accent); }',
   '.up-card--drop-after { box-shadow:0 2px 0 0 var(--up-accent); }',
   '.up-card__row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0; }',
+  '.up-card__reading > .up-reading { flex:1 1 100%; min-width:0; }',
   // 头部操作组不拆行:标题与更新时间可收缩,刷新/编辑/删除保持同一行;读数行仍允许换行
   '.up-card > .up-card__row:first-child { flex-wrap:nowrap; gap:6px; }',
   '.up-card > .up-card__row:first-child .up-card__name { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }',
@@ -1283,7 +1284,7 @@ const CSS = [
   '.up-bar__fill--crit { background:var(--up-danger); }',
   '.up-pct { font-variant-numeric:tabular-nums; font-weight:600; font-size:13px; line-height:20px; text-align:right; }',
   '.up-row__reset { color:var(--up-text-dim); font-size:11px; line-height:16px; white-space:nowrap; text-align:left; }',
-  '.up-row__amount { color:var(--up-text-sub); font-size:12px; line-height:18px; text-align:right;',
+  '.up-row__amount { color:var(--up-text-sub); font-size:12px; line-height:18px; text-align:left;',
   '  font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }',
   '.up-forecast { display:flex; flex-wrap:wrap; gap:4px 16px; color:var(--up-text-sub); font-size:12px; line-height:18px;',
   '  padding-left:var(--up-label-w); }',
