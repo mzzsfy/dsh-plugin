@@ -20,6 +20,16 @@
 
 本包与组合补丁一起生效时，补丁停用宿主自动目录选择并显式装载浏览器目录后端；本包客户端接管工作区目录流，固定转到浏览器目录工厂，不保留本机选择器回退。即使从本机回环访问，点击“添加工作区”也打开应用内目录对话框，不调用宿主桌面的原生选择器。该约束只固定选择入口，目录权限与工作区访问范围仍由宿主既有配置决定。移除整个候选组合并重新装配时，恢复宿主原有的自动选择。
 
+## 宿主版本适配
+
+本包按 DSH 0.3 与 0.4 两个大版本兼容，声明范围为 `>=0.3.0-rc.1 <0.5.0-0`。0.5 尚未发布，不在声明内；实际验证版本为 0.3.0-rc.5、0.4.0-rc.1、0.4.0-rc.2。
+
+- 关联服务：0.4 的认证服务键为 `connection:authentication`，0.3 为 `connection.authentication`。入口只注入两代都有的 `webServer` 与 `connection`，按可用服务形状选择键后在内层等待；冒号键存在时优先使用，否则回退点号，两者都不可用时告警并停止。调用处仍读取 `ctx.connection.authentication`。
+- 卸载收尾：0.4 监听 `ctx.fiber.signal` 的 `abort`。0.3 的 Fiber 没有该信号，监听自身 fiber 的 `internal/status`，在 `webAuthReady` 不可见时执行同一关闭流程；普通的 effect 清理仍是兜底。
+- 目录槽位：0.4 增加 `workspace.dialogs.directoryFlow`，0.3 没有。客户端仍注册四个槽位；0.3 首启只验证前三槽位的目录流，第四槽位未单独验证。
+- 兼容判定使用服务形状和生命周期能力，不读取宿主版本号。权限、会话、隔离和失败关闭语义不随版本变化。
+- 关联服务的选择在启动时执行一次。已核对的目标宿主都在提供 `connection` 前先提供认证关联服务；若宿主改变这一顺序，候选会告警并保持停用，不会放行。
+
 ## 隔离复跑
 
 在仓库根执行。Node 要求与宿主一致，实测 Node 24.24、pnpm 12；另需可用的 Playwright Chromium、Chrome 或 Edge。干净工作区先在仓库根安装含开发依赖的解析桥（`npm install --legacy-peer-deps --include=dev`），无需给候选包单独装依赖。准备步骤只创建新的 `.compat/web-auth-*/dsh-host`，已存在的目录不覆盖。常规兼容运行器和 `dev-link` 不发现本包。
@@ -33,25 +43,30 @@ node isolated/dsh-web-auth/test/prepare.mjs 042
 node isolated/dsh-web-auth/test/e2e/run.mjs --mode A
 node isolated/dsh-web-auth/test/e2e/run.mjs --mode B
 node isolated/dsh-web-auth/test/e2e/run.mjs --mode C
+node isolated/dsh-web-auth/test/e2e/run.mjs --mode B --host-dir .compat/web-auth-030/dsh-host
+node isolated/dsh-web-auth/test/e2e/run.mjs --mode C --host-dir .compat/web-auth-030/dsh-host
 node isolated/dsh-web-auth/test/e2e/run.mjs --mode B --host-dir .compat/web-auth-042/dsh-host
 node isolated/dsh-web-auth/test/e2e/run.mjs --mode C --host-dir .compat/web-auth-042/dsh-host
 node isolated/dsh-web-auth/test/behavior/composition.mjs
 node isolated/dsh-web-auth/test/behavior/native.mjs
 node isolated/dsh-web-auth/test/behavior/first-run.mjs
 node isolated/dsh-web-auth/test/behavior/fault.mjs
+node isolated/dsh-web-auth/test/behavior/native.mjs .compat/web-auth-030/dsh-host
+node isolated/dsh-web-auth/test/behavior/first-run.mjs .compat/web-auth-030/dsh-host
+node isolated/dsh-web-auth/test/behavior/fault.mjs .compat/web-auth-030/dsh-host
 node isolated/dsh-web-auth/test/behavior/native.mjs .compat/web-auth-042/dsh-host
 node isolated/dsh-web-auth/test/behavior/first-run.mjs .compat/web-auth-042/dsh-host
 node isolated/dsh-web-auth/test/behavior/fault.mjs .compat/web-auth-042/dsh-host
 ```
 
-A 为旧版对照（0.3.0-rc.5 和旧插件 0.2.2）；B 为裸宿主；C 只增加本包。B/C 默认目标为 0.4.0-rc.1，指定 `web-auth-042` 复核 0.4.0-rc.2。
+A 为旧版对照（0.3.0-rc.5 和旧插件 0.2.2）；B 为裸宿主；C 只增加本包。B/C 默认目标为 0.4.0-rc.1；显式工位 `web-auth-030` 与 `web-auth-042` 分别复核 0.3.0-rc.5 与 0.4.0-rc.2。
 
 - `composition` 比较装配前后配置及恢复结果，包括固定浏览器目录选择和原生远程连接互斥。
 - `native` 核对裸宿主的原生入口交换、活动组件清单与设置导航，不进入远程连接面板。
 - `first-run` 从首次访问走到管理员初始化和实际设置操作，并验证“添加工作区”的浏览器目录列表、取消及没有本机目录选择请求。
 - `fault` 在新建工位预置损坏的测试库，观察故障启动与收尾。
 
-两版 C 的运行清单同时确认宿主浏览器目录后端活动，自动目录选择和本机目录后端不活动。
+三个 C 工位的运行清单同时确认宿主浏览器目录后端活动，自动目录选择和本机目录后端不活动。
 
 每次新建临时工位并检查监听归属，端口在 9296–9310 中随机选择。脚本自行准备互不重叠的 `DSH_HOME`、`DSH_CRON_BOARD_DATA_DIR`、`DSH_HISTORY_CACHE_DIR` 和 `DSH_USAGE_PANEL_DATA_DIR`。仅 C 的子进程设置 `DSH_WEB_AUTH_LAB=1` 和随机 `DSH_WEB_AUTH_SETUP_CODE`，测试收到的原生入口仅在内存中做原生协议对照。
 
