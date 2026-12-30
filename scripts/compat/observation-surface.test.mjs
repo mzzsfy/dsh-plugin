@@ -1,15 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { judgeImportFailures } from './compat-judges.mjs'
-import { newSessionEval, selectSessionModelEval } from './probe-evals.mjs'
+import { newSessionEval } from './probe-evals.mjs'
 
-function fakeWindow(sessionId) {
-  return {
-    localStorage: {
-      getItem: (key) => (key === 'dsh.sessions.current' && sessionId !== undefined ? JSON.stringify({ sessionId }) : null),
-    },
-  }
-}
+const runSource = readFileSync(new URL('./run.mjs', import.meta.url), 'utf8')
 
 function fakeDocument(rows) {
   const button = {
@@ -80,74 +75,26 @@ test('新会话谓词_按钮缺席返回未找到', async () => {
   assert.equal(await evaluate(document), 'new-session-not-found')
 })
 
-test('会话级模型切换_请求形状与成功结果', async () => {
-  const calls = []
-  const fetch = async (url, init) => {
-    calls.push({ url, init })
-    return {
-      ok: true,
-      status: 200,
-      json: async () => ({ result: { ok: true, value: { selected: { provider: 'echo-anthropic', model: 'echo-a-model' } } } }),
-    }
-  }
-  const evaluate = new Function('window', 'fetch', `return ${selectSessionModelEval('echo-anthropic', 'echo-a-model')}`)
-  const result = await evaluate(fakeWindow('session-test'), fetch)
-  assert.deepEqual(result, {
-    ok: true,
-    status: 200,
-    attempts: 1,
-    sessionId: 'session-test',
-    selected: { provider: 'echo-anthropic', model: 'echo-a-model' },
-    error: null,
-  })
-  const request = JSON.parse(calls[0].init.body)
-  assert.equal(calls[0].url, '/api/session/selectModel')
-  assert.equal(request.type, 'client-request')
-  assert.equal(request.method, 'session/selectModel')
-  assert.deepEqual(Object.keys(request.payload.args), ['request'])
-  assert.deepEqual(request.payload.args.request, {
-    sessionId: 'session-test',
-    provider: 'echo-anthropic',
-    model: 'echo-a-model',
-  })
-})
-
-test('会话级模型切换_无当前会话不请求', async () => {
-  let called = false
-  const fetch = async () => {
-    called = true
-    throw new Error('不应请求')
-  }
-  const evaluate = new Function('window', 'fetch', `return ${selectSessionModelEval('echo-anthropic', 'echo-a-model')}`)
-  const result = await evaluate(fakeWindow(''), fetch)
-  assert.equal(called, false)
-  assert.deepEqual(result, { ok: false, error: 'no-current-session', attempts: 0 })
-})
-
-test('会话级模型切换_业务失败不伪装成功', async () => {
-  const error = { code: 'session/model-unavailable', message: '模型不可用' }
-  const fetch = async () => ({ ok: true, status: 200, json: async () => ({ result: { ok: false, error } }) })
-  const evaluate = new Function('window', 'fetch', `return ${selectSessionModelEval('echo-anthropic', 'echo-a-model')}`)
-  const result = await evaluate(fakeWindow('session-test'), fetch)
-  assert.equal(result.ok, false)
-  assert.equal(result.attempts, 1)
-  assert.deepEqual(result.error, error)
-})
-
-test('会话级模型切换_写事务占用时重试', async () => {
-  let calls = 0
-  const fetch = async () => {
-    calls += 1
-    return {
-      ok: true,
-      status: 200,
-      json: async () => (calls < 3
-        ? { result: { ok: false, error: { code: 'session/writer-held', message: '会话写入中' } } }
-        : { result: { ok: true, value: { selected: { provider: 'echo-anthropic', model: 'echo-a-model' } } } }),
-    }
-  }
-  const evaluate = new Function('window', 'fetch', `return ${selectSessionModelEval('echo-anthropic', 'echo-a-model')}`)
-  const result = await evaluate(fakeWindow('session-test'), fetch)
-  assert.equal(result.ok, true)
-  assert.equal(result.attempts, 3)
+test('LLM 第二轮：改全局默认模型 + 新建会话，而非仅按会话切模型', () => {
+  assert.match(
+    runSource,
+    /name: 'switch-default-anthropic'[\s\S]*?path: '\/api\/settings\/update'/,
+    '第二轮必须先经 settings/update 改全局默认模型',
+  )
+  assert.match(
+    runSource,
+    /ns: 'agent-default-model'[\s\S]*?provider: 'echo-anthropic', model: 'echo-a-model'/,
+    '默认模型必须切到 anthropic 目标 provider/model',
+  )
+  assert.match(
+    runSource,
+    /name: 'new-session-anthropic',\s*eval: newSessionEval/,
+    '第二轮必须点新建会话，新会话生命周期必须纳入 LLM 判据',
+  )
+  assert.match(
+    runSource,
+    /stepByName\['switch-default-anthropic'\]\?\.ok === true\s*&& stepByName\['new-session-anthropic'\]\?\.value === 'clicked'/,
+    'anthropicDriven 必须同时依赖默认模型切换成功与新会话切换成功',
+  )
+  assert.doesNotMatch(runSource, /select-session-model-anthropic/, '不得用按会话切模型替代全局默认+新会话')
 })

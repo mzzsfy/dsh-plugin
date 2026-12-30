@@ -34,52 +34,6 @@ export const newSessionEval = `(async () => {
   }
   return 'new-session-not-switched'
 })()`
-const MODEL_SELECTION_RETRY_BUDGET_MS = 10 * 1000
-const MODEL_SELECTION_RETRY_INTERVAL_MS = 250
-// 按会话切模型(不写全局默认):0.4.1 起全局默认写事务会翻回被 shell-select 禁用的
-// 官方行,协议验证只需本会话下一次请求走目标 provider。返回结构化结果供步骤 expect;
-// 会话被 keep-working 等写事务短暂占用时重试。
-export function selectSessionModelEval(provider, model) {
-  const providerLiteral = JSON.stringify(provider)
-  const modelLiteral = JSON.stringify(model)
-  return `(async () => {
-    const selection = JSON.parse(window.localStorage.getItem('dsh.sessions.current') || '{}')
-    if (typeof selection.sessionId !== 'string' || selection.sessionId === '') return { ok: false, error: 'no-current-session', attempts: 0 }
-    const deadline = Date.now() + ${MODEL_SELECTION_RETRY_BUDGET_MS}
-    let attempts = 0
-    let last = { ok: false, error: 'not-attempted', attempts: 0 }
-    while (Date.now() < deadline) {
-      attempts += 1
-      const res = await fetch('/api/session/selectModel', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          type: 'client-request',
-          rpcId: 'compat-select-model-' + Date.now() + '-' + attempts,
-          method: 'session/selectModel',
-          path: '/api/session/selectModel',
-          payload: { args: { request: { sessionId: selection.sessionId, provider: ${providerLiteral}, model: ${modelLiteral} } } },
-        }),
-      })
-      let body = null
-      try { body = await res.json() } catch {}
-      const result = body?.result
-      last = {
-        ok: res.ok === true && result?.ok === true,
-        status: res.status,
-        attempts,
-        sessionId: selection.sessionId,
-        selected: result?.value?.selected ?? null,
-        error: result?.error ?? (body === null ? 'response-not-json' : null),
-      }
-      if (last.ok) return last
-      const code = result?.error?.code
-      if (code !== 'session/writer-held' && code !== 'session/agent-busy') return last
-      await new Promise((resolve) => setTimeout(resolve, ${MODEL_SELECTION_RETRY_INTERVAL_MS}))
-    }
-    return last
-  })()`
-}
 // 弹窗已清判定值表:dismiss 结果落在表内才允许发话判定继续(FIND-020-1 门);
 // scan-inconclusive(双缺)故意不在表内——判定端必须红
 export const ONBOARDING_CLEARED_VALUES = ['dialog-absent', 'dismissed']
