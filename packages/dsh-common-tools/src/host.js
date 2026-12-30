@@ -2,6 +2,7 @@ import { createRequire } from 'node:module'
 import { STATUS_CODES } from 'node:http'
 import { PROTOCOL, SUPPORTED_PROTOCOLS } from './protocol.mjs'
 import { canPublishFrom, hostRejection, rejectionStatus } from './route-gate.mjs'
+export { injectTimer } from './timer.js'
 
 // ws 解析失败只停总线,不拖垮宿主启动:消费方在 apply 里硬 import 本模块,
 // 任何顶层静态依赖缺失都会让整棵插件树的激活一起失败
@@ -17,7 +18,7 @@ try {
 const REGISTRY_KEY = '__dshCommonTools'
 const BUS_ROUTE = '/api/bus/ws'
 // 与 package.json 同锁(仓库测试守):注册表按此版本决定哪份 host 半区持有传输
-const PKG_VERSION = '0.5.6'
+const PKG_VERSION = '0.6.0'
 // 帧协议常量集中定义于 protocol.mjs,client 半区字面量由仓库测试与之互锁
 const MAX_BYTES = 1024 * 1024
 const HEARTBEAT_MS = 30 * 1000

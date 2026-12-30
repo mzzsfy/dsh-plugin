@@ -12,7 +12,7 @@ import {pathToFileURL} from 'node:url'
 test('Given ws 半装(有清单无入口) When 加载 host Then 降级为 noop 且各门面可调用', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'common-tools-degrade-'))
   t.after(() => rmSync(dir, {recursive: true, force: true}))
-  for (const file of ['host.js', 'protocol.mjs', 'route-gate.mjs']) {
+  for (const file of ['host.js', 'timer.js', 'protocol.mjs', 'route-gate.mjs']) {
     writeFileSync(join(dir, file), readFileSync(new URL(`../src/${file}`, import.meta.url)))
   }
   mkdirSync(join(dir, 'node_modules', 'ws'), {recursive: true})

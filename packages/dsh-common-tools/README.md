@@ -75,6 +75,24 @@ window.__ModuleLoader__.load({
 
 插件本身就是通道，没有 topic 和消息版本。不同插件不能通过本门面指定别人的空间；同插件多实例共享空间。业务需要区分消息时直接使用 payload 中的业务字段。回调同步抛错或异步拒绝均告警隔离。
 
+## 宿主 timer 注入
+
+0.4.0 起宿主 timer 服务名由 `timer` 改为 `std:timer`。需要宿主定时器的 host 插件不写死服务名，统一使用 host 入口导出的 helper：
+
+```js
+import { injectTimer } from '@mzzsfy/dsh-common-tools/host'
+
+const timer = injectTimer(ctx, (timerCtx) => {
+  const dispose = timerCtx.interval(() => {
+    // 周期任务
+  }, 30 * 1000)
+  return dispose
+})
+// timer.running / timer.service 可读取当前武装状态
+```
+
+`injectTimer` 同时等待 `std:timer` 与 `timer`，两代服务同时存在时只武装一个；当前服务卸载、替换或在插件停止后恢复时释放旧任务并在需要时切换到另一服务。`arm` 返回自己的释放函数，helper 负责在服务与插件生命周期中调用；武装或释放异常会告警并触发可选 `onError`。该 helper 不要求建立总线，使用 `./host` 入口即可，无需调用 `setupCommonTools`。
+
 ## 生命周期
 
 client 初始化取得插件实例的连接使用权；纯发送插件不需要制造接收订阅。组件提前退订仅停止接收，不影响发送。插件卸载自动清理自己的全部订阅和使用权，最后一个实例卸载才关闭页面共享 WS、取消重连。host 同样按实例清理，最后一个 host 使用方退出删除路由、连接和心跳。`setupCommonTools` 的 `ctx.effect` 挂载失败时回滚本次调用者 token；若传输由本次创建且无人共享，一并拆除路由与连接，异常继续上抛。
@@ -110,7 +128,9 @@ host 的 WS 实现多实体以进程级注册表共享传输，同版不重复�
 
 ## 兼容窗口与版本协商
 
-当前窗口 **0.5.x**：帧集合、导出形状与 `setupCommonTools` 门面语义在 0.5.x 内保持向后兼容，**只允许发 patch**。0.6.0 视为破坏性版本（0.x 语义里 minor 即破坏），必须与十个消费方的依赖范围抬升**同批发布**——npm 的 `^0.5.0` 只约束安装，装载行按包名取 profile 顶层那份，单独发 0.6.0 会被 hoist 给仍在 `^0.5.0` 的旧插件。窗口与红线见 [DEVELOPMENT/client-dependency.md](../../DEVELOPMENT/client-dependency.md)。
+当前窗口 **0.6.x**：帧集合、导出形状与 `setupCommonTools` 门面语义在 0.6.x 内保持向后兼容，**只允许发 patch**。0.7.0 视为破坏性版本（0.x 语义里 minor 即破坏），必须与 12 个消费方的依赖范围抬升**同批发布**——npm 的 `^0.6.0` 只约束安装，装载行按包名取 profile 顶层那份，单独发 0.7.0 会被 hoist 给仍在 `^0.6.0` 的旧插件。窗口与红线见 [DEVELOPMENT/client-dependency.md](../../DEVELOPMENT/client-dependency.md)。
+
+0.5.x → 0.6.0 的实际增量：host 入口新增导出 `injectTimer`（见「宿主 timer 注入」），全部消费方依赖范围抬到 `^0.6.0`；既有帧集合、`setupCommonTools` 门面与 toast 语义未变。
 
 0.4.x → 0.5.0 的实际增量：client 新增导出 `Tooltip` 与 `tipPlacement`（见「悬浮提示」），host 侧 WS upgrade 补一次宿主闸门回问；既有帧集合、门面与 toast 语义未变。
 
@@ -124,7 +144,7 @@ host 的 WS 实现多实体以进程级注册表共享传输，同版不重复�
 
 ## 装载与 Toast
 
-client 模块由**每个消费插件自带的装载行**进入宿主：消费方在自己的 `cordis.patch.yml` 里加一行 `id: <本包前缀>-dsh-common-tools`、`name: '@mzzsfy/dsh-common-tools'`。宿主按包名把多行合并成**一份** client 模块（`entriesByName` + `compose`），bundle 只拼一次、模块只注册一次，多行在宿主侧是多个空 `apply()` 条目；本包不 host 别人的行，也不依赖别人 host 自己的行——装任一消费插件即可独立运行。消费方声明 dependencies（`^0.5.x` 范围）与 external `@mzzsfy/dsh-common-tools/client`，factory 内 require 后经命名空间使用；该包须能从 profile 根解析，生产 profile 为 pnpm `nodeLinker: hoisted`。装载规约见 [DEVELOPMENT/client-dependency.md](../../DEVELOPMENT/client-dependency.md)。toast 不要求建立 bus：
+client 模块由**每个消费插件自带的装载行**进入宿主：消费方在自己的 `cordis.patch.yml` 里加一行 `id: <本包前缀>-dsh-common-tools`、`name: '@mzzsfy/dsh-common-tools'`。宿主按包名把多行合并成**一份** client 模块（`entriesByName` + `compose`），bundle 只拼一次、模块只注册一次，多行在宿主侧是多个空 `apply()` 条目；本包不 host 别人的行，也不依赖别人 host 自己的行——装任一消费插件即可独立运行。消费方声明 dependencies（`^0.6.x` 范围）与 external `@mzzsfy/dsh-common-tools/client`，factory 内 require 后经命名空间使用；该包须能从 profile 根解析，生产 profile 为 pnpm `nodeLinker: hoisted`。装载规约见 [DEVELOPMENT/client-dependency.md](../../DEVELOPMENT/client-dependency.md)。toast 不要求建立 bus：
 
 ```js
 const { toast } = require('@mzzsfy/dsh-common-tools/client')

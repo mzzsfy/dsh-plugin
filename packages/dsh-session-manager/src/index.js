@@ -16,6 +16,7 @@ import * as nodeZlib from 'node:zlib'
 import schemastery from '@deepseek-ai/schemastery'
 import { z } from 'zod'
 import { defineDomain } from '@deepseek-ai/dsh-storage-domain'
+import { injectTimer } from '@mzzsfy/dsh-common-tools/host'
 
 import {
   DAY_MS,
@@ -449,7 +450,7 @@ export function apply(ctx, config) {
   }, 'session-manager ledger domain')
 
   // 周期评估状态:running 供设置页降级提示;timer 为软依赖,服务缺失不阻塞插件装载
-  const periodic = { running: false, reason: '' }
+  const periodic = { running: false, reason: '宿主定时服务不可用' }
 
   // 归档集合可能残留子会话 id(历史版本把子会话当用户会话归档):启动清一次。
   // 只处理列表里仍有 header 且判为派生的 id;已删除/未知 id 留给宿主集合自然淘汰,
@@ -1450,13 +1451,7 @@ export function apply(ctx, config) {
   // 周期评估软依赖 timer:顶层注册(不嵌套在 settings 回调内,settings 服务重启会
   // 重跑其回调并新建 fiber,嵌套会使周期轮随重启累积复制)。服务未激活则回调不执行,
   // 插件其余能力不受影响,设置页提示降级
-  ctx.inject(['timer'], (timerCtx) => {
-    if (typeof timerCtx.interval !== 'function') {
-      periodic.reason = '宿主定时服务不可用'
-      return () => {
-        periodic.running = false
-      }
-    }
+  injectTimer(ctx, (timerCtx) => {
     // 固定短 tick + 到期判断:间隔设置变更自下一周期生效,缩短经 earliest 钳制前移
     let nextDueAt = null
     let lastArmedAt = 0
@@ -1465,33 +1460,34 @@ export function apply(ctx, config) {
       lastArmedAt = Date.now()
       nextDueAt = intervalHours > 0 ? lastArmedAt + intervalHours * HOUR_MS : null
     }
-    try {
-      const dispose = timerCtx.interval(() => {
-        const { intervalHours } = readSettings(ctx, config)
-        // 设置变更对账:0 即时暂停;缺失 due(0 重启用)时补排,防周期轮静默死亡;
-        // 缩短间隔时以 lastArmedAt 锚定前移,最长等新间隔而非等满旧周期
-        if (intervalHours === 0) {
-          nextDueAt = null
-          return
-        }
-        const earliest = lastArmedAt > 0 ? lastArmedAt + intervalHours * HOUR_MS : Infinity
-        if (nextDueAt !== null && nextDueAt > earliest) nextDueAt = earliest
-        if (nextDueAt === null || Date.now() >= nextDueAt) {
-          // 门闩占用(他源评估在途)时保持到期态,60s 后下个 tick 重试;
-          // 仅评估真正启动才重排周期,被丢弃的到期轮不会静默失效一个周期
-          if (evaluateArchives()) scheduleNext()
-        }
-      }, PERIODIC_TICK_MS)
-      // disposer 挂本 inject fiber:timer 服务移除/重启时复位降级状态并清理 interval
-      periodic.running = true
-      return () => {
-        dispose()
-        periodic.running = false
+    const dispose = timerCtx.interval(() => {
+      const { intervalHours } = readSettings(ctx, config)
+      // 设置变更对账:0 即时暂停;缺失 due(0 重启用)时补排,防周期轮静默死亡;
+      // 缩短间隔时以 lastArmedAt 锚定前移,最长等新间隔而非等满旧周期
+      if (intervalHours === 0) {
+        nextDueAt = null
+        return
       }
-    } catch (error) {
-      periodic.reason = '宿主定时服务调用失败: ' + String(error && error.message || error)
-      return undefined
+      const earliest = lastArmedAt > 0 ? lastArmedAt + intervalHours * HOUR_MS : Infinity
+      if (nextDueAt !== null && nextDueAt > earliest) nextDueAt = earliest
+      if (nextDueAt === null || Date.now() >= nextDueAt) {
+        // 门闩占用(他源评估在途)时保持到期态,60s 后下个 tick 重试;
+        // 仅评估真正启动才重排周期,被丢弃的到期轮不会静默失效一个周期
+        if (evaluateArchives()) scheduleNext()
+      }
+    }, PERIODIC_TICK_MS)
+    periodic.running = true
+    periodic.reason = ''
+    return () => {
+      dispose()
+      periodic.running = false
+      periodic.reason = '宿主定时服务不可用'
     }
+  }, {
+    onError: (error) => {
+      periodic.running = false
+      periodic.reason = '宿主定时服务调用失败: ' + String(error && error.message || error)
+    },
   })
 
   ctx.inject(['settings'], (settingsCtx) => {

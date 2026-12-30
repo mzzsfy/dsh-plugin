@@ -147,7 +147,11 @@ test('index:写路由接线 withRouteGate——无 JSON content-type 的 POST �
 })
 
 // 装配桩:webServer + settings + timer + 会话服务,记录注册与 interval 形态
-function makeFullCtx({ timerAvailable = true, overlay = null } = {}) {
+function makeFullCtx({
+  timerAvailable = true,
+  timerServices = timerAvailable ? ['std:timer', 'timer'] : [],
+  overlay = null,
+} = {}) {
   const routes = new Map()
   const registered = []
   resetBusStub()
@@ -204,7 +208,8 @@ function makeFullCtx({ timerAvailable = true, overlay = null } = {}) {
       return undefined
     },
     inject(deps, fn) {
-      if (deps[0] === 'timer') {
+      const timerName = deps.length === 1 ? deps[0] : null
+      if ((timerName === 'std:timer' || timerName === 'timer') && timerServices.includes(timerName)) {
         fn({
           interval(intervalFn, ms) {
             intervals.push({ fn: intervalFn, ms })
@@ -315,6 +320,24 @@ test('index:settings 注册 cron-board 命名空间且 timer 承载默认周期 
   // Then 命名空间注册,默认周期 30s 的 interval 建立
   assert.deepEqual(registered, ['cron-board'])
   assert.deepEqual(intervals.map((entry) => entry.ms), [30 * 1000])
+})
+
+test('index:仅新宿主 std:timer 可用时仍武装默认调度 tick', () => {
+  const { ctx, intervals } = makeFullCtx({ timerServices: ['std:timer'] })
+  apply(ctx)
+  assert.deepEqual(intervals.map((entry) => entry.ms), [30 * 1000])
+})
+
+test('index:仅旧宿主 timer 可用时仍武装默认调度 tick', () => {
+  const { ctx, intervals } = makeFullCtx({ timerServices: ['timer'] })
+  apply(ctx)
+  assert.deepEqual(intervals.map((entry) => entry.ms), [30 * 1000])
+})
+
+test('index:两代 timer 同时可用时只创建一个调度 interval', () => {
+  const { ctx, intervals } = makeFullCtx({ timerServices: ['std:timer', 'timer'] })
+  apply(ctx)
+  assert.equal(intervals.length, 1)
 })
 
 test('index:settings.update 异步拒绝(镜像 rc.1 无命名空间条目)被路由级 catch 接住降级 400,不打崩进程', async () => {

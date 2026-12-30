@@ -54,7 +54,7 @@
     "兼容性测试.md"
   ],
   "dependencies": {
-    "@mzzsfy/dsh-common-tools": "^0.5.0"
+    "@mzzsfy/dsh-common-tools": "^0.6.0"
   },
   "peerDependencies": {
     "@deepseek-ai/schemastery": "^3.18.1",

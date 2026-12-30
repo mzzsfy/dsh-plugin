@@ -1,7 +1,7 @@
 // dsh-cron-board Host 半区:轻量级定时任务看板。环境变量集中管理 + 定时任务(cron)调度,
 // 执行体两类:本地脚本(宿主进程内 spawn)与 dsh 会话任务(定时向 dsh 会话投递任务文本)。
 // 模块分层:store(持久化)/ logger(日志)/ executor(执行链)/ scheduler(调度)/ api(路由)。
-import { setupCommonTools, createChangeNotifier } from '@mzzsfy/dsh-common-tools/host'
+import { setupCommonTools, createChangeNotifier, injectTimer } from '@mzzsfy/dsh-common-tools/host'
 // timer 为软依赖(嵌套注入,缺失降级只影响自动调度);settings 缺省时读默认常量。
 
 import { homedir } from 'node:os'
@@ -190,7 +190,7 @@ export function apply(ctx, config) {
   const runtimeCache = createRuntimeCache(buildRuntime)
   const getRuntime = () => runtimeCache.get()
 
-  const periodic = { running: false, reason: null }
+  const periodic = { running: false, reason: TIMER_UNAVAILABLE_REASON }
   const toolReconcilers = new Set()
   const reconcileTools = () => {
     for (const reconcile of toolReconcilers) reconcile()
@@ -255,11 +255,7 @@ export function apply(ctx, config) {
     return readNumber('maxConcurrent', DEFAULT_MAX_CONCURRENT)
   }
 
-  ctx.inject(['timer'], (tctx) => {
-    if (typeof tctx.interval !== 'function') {
-      periodic.reason = TIMER_UNAVAILABLE_REASON
-      return () => {}
-    }
+  injectTimer(ctx, (tctx) => {
     armTick = () => {
       if (disposeTick) disposeTick()
       disposeTick = tctx.interval(() => {
@@ -272,11 +268,19 @@ export function apply(ctx, config) {
     }
     armTick()
     periodic.running = true
+    periodic.reason = null
     return () => {
       if (disposeTick) disposeTick()
       disposeTick = null
+      armTick = null
       periodic.running = false
+      periodic.reason = TIMER_UNAVAILABLE_REASON
     }
+  }, {
+    onError: (error) => {
+      periodic.running = false
+      periodic.reason = '宿主定时服务调用失败: ' + String(error && error.message || error)
+    },
   })
 
   // 0.1.7 节写经 loader/volatile-update 原地热更(apply 不重入):tickSeconds 变更必须重建 interval,

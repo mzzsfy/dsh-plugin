@@ -71,13 +71,13 @@ function tagsBody(tags) {
 globalThis.fetch = async () => tagsBody(MOCK_TAGS)
 
 // exits:退出证据收集器,经 dependencies.exitHost 注入——调度退出只记录,不真杀测试进程
-function makeCtx({ settingsStore, settingsAvailable = true, configEditorAvailable = true, timerAvailable = true, services = {}, dependencies = {}, installAnchor = TEST_RUNTIME_MANIFEST, hostVersionProbeAvailable = true, home, profileName = 'web', profileDir = TEST_PROFILE_DIR, exits = [], applyPlugin = apply } = {}) {
+function makeCtx({ settingsStore, settingsAvailable = true, configEditorAvailable = true, timerAvailable = true, timerServices = timerAvailable ? ['std:timer', 'timer'] : [], services = {}, dependencies = {}, installAnchor = TEST_RUNTIME_MANIFEST, hostVersionProbeAvailable = true, home, profileName = 'web', profileDir = TEST_PROFILE_DIR, exits = [], applyPlugin = apply } = {}) {
   const routes = new Map()
   let tick = null
   // 条目配置桩:settingsStore 对象即 apply 入参 config(0.1.7 形态的宿主解析配置);
   // configEditor 桩经 change 合并后原样写回,模拟 loader 仅 volatile 变化的原地热更。
   const config = settingsStore ?? {}
-  const calls = { exits: [], registered: [], disposers: [], editCalls: [], configureCalls: [], hooks: [] }
+  const calls = { exits: [], registered: [], disposers: [], editCalls: [], configureCalls: [], hooks: [], intervalCount: 0 }
   const settingsService = {
     configure(presentation, owner) {
       calls.configureCalls.push({ presentation, owner })
@@ -127,6 +127,8 @@ function makeCtx({ settingsStore, settingsAvailable = true, configEditorAvailabl
       if (typeof disposer === 'function') calls.disposers.push(disposer)
     },
     inject(deps, fn) {
+      const timerName = deps.length === 1 && (deps[0] === 'timer' || deps[0] === 'std:timer') ? deps[0] : null
+      if (timerName !== null && !timerServices.includes(timerName)) return
       // timer 服务桩:模拟宿主 timer 激活后的 interval(返回 disposer 同官方契约);
       // timerAvailable=false 模拟服务缺失
       fn({
@@ -137,6 +139,7 @@ function makeCtx({ settingsStore, settingsAvailable = true, configEditorAvailabl
         },
         interval: timerAvailable
           ? (intervalFn) => {
+              calls.intervalCount += 1
               tick = intervalFn
               return () => { if (tick === intervalFn) tick = null }
             }
@@ -456,6 +459,27 @@ test('timer 服务缺失:自动轮询降级,面板状态照常响应', async () 
   const refreshed = await call(routes, '/api/maintain/refresh', makeReq({ body: {} }))
   assert.equal(refreshed.status, 200)
   assert.ok(refreshed.payload.checkedAt !== null)
+})
+
+test('timer 服务名:仅新宿主 std:timer 可用时自动轮询武装', async () => {
+  const { ctx, routes } = makeCtx({ timerServices: ['std:timer'] })
+  const res = await call(routes, '/api/maintain/status', makeReq({ method: 'GET' }))
+  assert.equal(res.payload.pollRunning, true)
+  assert.equal(ctx.calls.intervalCount, 1)
+})
+
+test('timer 服务名:仅旧宿主 timer 可用时自动轮询武装', async () => {
+  const { ctx, routes } = makeCtx({ timerServices: ['timer'] })
+  const res = await call(routes, '/api/maintain/status', makeReq({ method: 'GET' }))
+  assert.equal(res.payload.pollRunning, true)
+  assert.equal(ctx.calls.intervalCount, 1)
+})
+
+test('timer 服务名:两代服务同时可用只创建一个轮询 interval', async () => {
+  const { ctx, routes } = makeCtx({ timerServices: ['std:timer', 'timer'] })
+  const res = await call(routes, '/api/maintain/status', makeReq({ method: 'GET' }))
+  assert.equal(res.payload.pollRunning, true)
+  assert.equal(ctx.calls.intervalCount, 1)
 })
 
 test('interval dispose 回归:fiber 停用后轮询 tick 失效(防双 interval 回归)', async () => {

@@ -28,7 +28,12 @@ afterEach(() => {
   for (const dispose of created.splice(0).reverse()) dispose()
 })
 
-function makeCtx({ timerAvailable = true, settingsValue = {}, dshIm = undefined } = {}) {
+function makeCtx({
+  timerAvailable = true,
+  timerServices = timerAvailable ? ['std:timer', 'timer'] : [],
+  settingsValue = {},
+  dshIm = undefined,
+} = {}) {
   let value = settingsValue
   const routes = new Map()
   const disposers = []
@@ -57,6 +62,8 @@ function makeCtx({ timerAvailable = true, settingsValue = {}, dshIm = undefined 
     },
     inject(deps, fn) {
       injectedDeps.push([...deps])
+      const timerName = deps.length === 1 ? deps[0] : null
+      if ((timerName === 'std:timer' || timerName === 'timer') && !timerServices.includes(timerName)) return
       // timer 服务桩:模拟宿主 timer 激活后的 interval(返回 disposer 同官方契约)
       fn({
         settings: settingsService,
@@ -149,7 +156,7 @@ test('settings:timer 服务激活时 pollArmed 为 true', async () => {
 })
 
 test('settings:timer 服务名双代际兼容:同时等待 std:timer 与 timer', async () => {
-  const { ctx, routes, injectedDeps } = makeCtx({ timerAvailable: true })
+  const { ctx, routes, injectedDeps, intervals } = makeCtx({ timerAvailable: true })
   apply(ctx)
   assert.ok(
     injectedDeps.some((deps) => deps.length === 1 && deps[0] === 'std:timer'),
@@ -162,6 +169,25 @@ test('settings:timer 服务名双代际兼容:同时等待 std:timer 与 timer',
   const res = await call(routes, '/api/usage-panel/settings', makeReq('GET'))
   assert.equal(res.status, 200)
   assert.equal(res.payload.pollArmed, true)
+  assert.equal(intervals.length, 1, '两代服务同时可用时只允许一个轮询 interval')
+})
+
+test('settings:仅新宿主 std:timer 可用时自动轮询照常武装', async () => {
+  const { ctx, routes, intervals } = makeCtx({ timerServices: ['std:timer'] })
+  apply(ctx)
+  const res = await call(routes, '/api/usage-panel/settings', makeReq('GET'))
+  assert.equal(res.status, 200)
+  assert.equal(res.payload.pollArmed, true)
+  assert.equal(intervals.length, 1)
+})
+
+test('settings:仅旧宿主 timer 可用时自动轮询照常武装', async () => {
+  const { ctx, routes, intervals } = makeCtx({ timerServices: ['timer'] })
+  apply(ctx)
+  const res = await call(routes, '/api/usage-panel/settings', makeReq('GET'))
+  assert.equal(res.status, 200)
+  assert.equal(res.payload.pollArmed, true)
+  assert.equal(intervals.length, 1)
 })
 
 // 启动即预载配置:tick 驱动自动查询的先决条件——懒加载形态下宿主重启后

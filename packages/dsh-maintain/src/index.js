@@ -10,6 +10,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import z from '@deepseek-ai/schemastery'
+import { injectTimer } from '@mzzsfy/dsh-common-tools/host'
 
 import {
   TARGET_PACKAGE,
@@ -829,22 +830,14 @@ export function apply(ctx, config, dependencies = {}) {
     nextDueAt = intervalSec > 0 && intervalSec <= POLL_INTERVAL_MAX_SEC ? Date.now() + intervalSec * 1000 : null
   }
 
-  // 固定短 tick + 到期判断:间隔设置变更即时生效。timer 软依赖经嵌套 inject 等待:
+  // 固定短 tick + 到期判断:间隔设置变更即时生效。timer 软依赖经统一注入等待:
   // 服务激活才武装轮询,缺失则回调不执行,面板以 pollRunning 提示降级。
-  // dispose 显式挂回插件 fiber:timer 服务重启导致嵌套 fiber 重跑时不产生双 interval
-  let pollRunning = false
-  ctx.inject(['timer'], (timerCtx) => {
-    if (typeof timerCtx.interval !== 'function') {
-      console.warn('[dsh-maintain] timer 服务方法面不可用,自动轮询停用(面板可手动检查更新)')
-      return
-    }
-    const dispose = timerCtx.interval(() => {
+  const poller = injectTimer(ctx, (timerCtx) => {
+    return timerCtx.interval(() => {
       // restartScheduled 窗口内不再发起检查:关机延迟期间的网络请求与磁盘读取都是半写状态风险
       if (maintenance.restartScheduled || checkInFlight !== null || nextDueAt === null || Date.now() < nextDueAt) return
       runCheck().then(scheduleNext, scheduleNext)
     }, TICK_MS)
-    ctx.effect(() => dispose, 'dsh-maintain poll interval')
-    pollRunning = true
   })
 
   function judgeNow() {
@@ -932,7 +925,7 @@ export function apply(ctx, config, dependencies = {}) {
       healthChecking: typeof appReadyService?.onReady === 'function' && !healthSettledAtRead
         && profileId != null && persistedState?.profileId === profileId
         && persistedLast?.landed === true && persistedLast.ok === null && !upgrade.last,
-      pollRunning,
+      pollRunning: poller.running,
       runningVersion,
       runningSource: managedInstall.error === null ? 'managed-layout' : 'unknown',
       managedReady: managedInstall.error === null,

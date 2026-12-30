@@ -139,6 +139,7 @@ function makeCtx({
   settingsValue,
   settingsService: settingsServiceOverride,
   timerAvailable,
+  timerServices: timerServicesOverride,
   observeSession,
   configRef,
   configEditor,
@@ -148,6 +149,8 @@ function makeCtx({
   const eventHandlers = {}
   const pendingInjects = []
   const disposers = []
+  const timerServices = timerServicesOverride ?? (timerAvailable === false ? [] : ['std:timer', 'timer'])
+  let intervalCount = 0
   const ledgerDomain = ledger === undefined ? makeLedgerDomain([]) : ledger
   const workspaceList = workspaces || []
   const settingsService = settingsServiceOverride ?? {
@@ -155,6 +158,7 @@ function makeCtx({
   }
   // timer 服务桩:模拟宿主 timer 激活后的 interval;unref 保证测试进程可自然退出
   const intervalStub = (fn, ms) => {
+    intervalCount += 1
     const timer = setInterval(fn, ms)
     timer.unref()
     return () => clearInterval(timer)
@@ -187,7 +191,11 @@ function makeCtx({
       if (typeof disposer === 'function') disposers.push(disposer)
       return disposer
     },
-    inject: (_deps, fn) => { pendingInjects.push(fn) },
+    inject: (deps, fn) => {
+      const timerName = deps.length === 1 && (deps[0] === 'timer' || deps[0] === 'std:timer') ? deps[0] : null
+      if (timerName !== null && !timerServices.includes(timerName)) return
+      pendingInjects.push(fn)
+    },
     // fiber 桩:0.1.7 configure 装配以本条目 fiber 为 owner
     fiber: { entry: { options: { id: 'session-manager', name: '@mzzsfy/dsh-session-manager' } } },
     get: (name) => {
@@ -227,6 +235,7 @@ function makeCtx({
     registry: services.workspaceRegistry,
     logger: base.logger,
     emitted: base.emitted,
+    intervalCount: () => intervalCount,
     // 模拟宿主插件卸载:按注册逆序释放全部 effect
     disposeAll: () => {
       while (disposers.length > 0) disposers.pop()()
@@ -1529,6 +1538,54 @@ test('定时服务缺失:周期评估降级,状态接口提示且不影响启动
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('timer 服务名:仅新宿主 std:timer 可用时周期评估武装', skipMissingDeps, () => {
+  const { activateSettings, handlers, intervalCount } = makeCtx({
+    archivedIds: [],
+    headers: [],
+    agents: new Map(),
+    timerServices: ['std:timer'],
+  })
+  activateSettings()
+  const status = response()
+  return handlers.get('/api/session-manager/status')(request('x', 'GET'), status).then(() => {
+    assert.equal(status.status, 200)
+    assert.equal(status.body.periodic.running, true)
+    assert.equal(intervalCount(), 1)
+  })
+})
+
+test('timer 服务名:仅旧宿主 timer 可用时周期评估武装', skipMissingDeps, () => {
+  const { activateSettings, handlers, intervalCount } = makeCtx({
+    archivedIds: [],
+    headers: [],
+    agents: new Map(),
+    timerServices: ['timer'],
+  })
+  activateSettings()
+  const status = response()
+  return handlers.get('/api/session-manager/status')(request('x', 'GET'), status).then(() => {
+    assert.equal(status.status, 200)
+    assert.equal(status.body.periodic.running, true)
+    assert.equal(intervalCount(), 1)
+  })
+})
+
+test('timer 服务名:两代服务同时可用只创建一个周期 interval', skipMissingDeps, () => {
+  const { activateSettings, handlers, intervalCount } = makeCtx({
+    archivedIds: [],
+    headers: [],
+    agents: new Map(),
+    timerServices: ['std:timer', 'timer'],
+  })
+  activateSettings()
+  const status = response()
+  return handlers.get('/api/session-manager/status')(request('x', 'GET'), status).then(() => {
+    assert.equal(status.status, 200)
+    assert.equal(status.body.periodic.running, true)
+    assert.equal(intervalCount(), 1)
+  })
 })
 
 test('周期评估:到期 tick 恰逢门闩占用时保持到期态,下个 tick 重试而非推后一个周期', skipMissingDeps, async () => {

@@ -29,7 +29,8 @@
         "0.2.1-rc.5": "compatible",
         "0.2.2-rc.1": "compatible",
         "0.2.2-rc.3": "compatible",
-        "0.4.0-alpha.1": "compatible"
+        "0.4.0-alpha.1": "compatible",
+        "0.4.0-rc.2": "compatible"
       }
     }
   },
@@ -49,7 +50,7 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@mzzsfy/dsh-common-tools": "^0.5.0",
+    "@mzzsfy/dsh-common-tools": "^0.6.0",
     "croner": "^10.0.1"
   },
   "peerDependencies": {
