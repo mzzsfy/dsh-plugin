@@ -80,6 +80,19 @@ test('/runs:运行记录损坏时返回结构化错误,不是成功里的空列�
   )
 })
 
+test('/runs/:runId/pid:返回本机运行进程的 PID,不可用时明确拒绝', async () => {
+  const service = {
+    pidOf: runId => runId === 'run-local' ? { ok: true, pid: 4321 } : { ok: false },
+  }
+  await withRouter(
+    async ({ router }) => {
+      assert.deepEqual(await call(router, '/runs/run-local/pid'), { ok: true, pid: 4321, runId: 'run-local' })
+      assert.deepEqual(await call(router, '/runs/run-remote/pid'), { ok: false, runId: 'run-remote' })
+    },
+    { service },
+  )
+})
+
 test('/runs:运行记录正常时返回 runs 数组', async () => {
   const service = { runsState: () => ({ ok: true, runs: [{ runId: 'r1' }], droppedCount: 2 }) }
   await withRouter(

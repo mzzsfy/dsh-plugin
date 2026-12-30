@@ -145,7 +145,17 @@ export async function loadPlugin({ sessions, workspaces, routes, initialStorage 
   const sources = []
   const EventSourceStub = eventSourceStub(sseUrls, sources)
   const busListeners = new Set()
+  const toasts = []
   const commonToolsStub = {
+    toast: {
+      show(text, options = {}) {
+        toasts.push({ text: String(text), ...options })
+        const node = dom.document.createElement('div')
+        node.className = `dsh-toast dsh-toast--${options.kind ?? 'info'}`
+        node.textContent = String(text)
+        dom.document.body.appendChild(node)
+      },
+    },
     setupCommonTools: () => ({
       subscribe(listener) {
         busListeners.add(listener)
@@ -311,6 +321,7 @@ export async function loadPlugin({ sessions, workspaces, routes, initialStorage 
       await refresh()
     },
     busListenerCount: () => busListeners.size,
+    toasts,
     React,
     Refresh: refresh,
     get pageSession() {

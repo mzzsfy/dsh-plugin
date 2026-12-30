@@ -66,6 +66,7 @@ export const listText = Object.freeze({
     restoreDisplay: '恢复显示',
     copyConfigId: '复制 configId',
     copyRunId: '复制 runId',
+    copyPid: '复制 PID',
   }),
   newGroupPrompt: (label) => `为「${label}」新建分组`,
   newGroupName: '分组名',

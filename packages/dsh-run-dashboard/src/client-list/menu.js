@@ -175,6 +175,11 @@ export function rowMenuOf({ kind, state, hidden = false, anomaly = ANOMALY.NONE,
   }
   if (kind !== 'orphan') push('copyConfigId', listText.menu.copyConfigId, true, null, 'record', null, 'ids')
   if (owned === true) push('copyRunId', listText.menu.copyRunId, true, null, 'record', null, 'ids')
+  if (owned === true) {
+    // 只有进程还在的本地运行态才可能取到 PID;其余状态保留入口并说明原因
+    const hasPid = ['running', 'stopping', 'stop-unconfirmed-live'].includes(state)
+    push('copyPid', listText.menu.copyPid, hasPid, '当前状态没有可复制的 PID', 'record', null, 'ids')
+  }
   return items
 }
 

@@ -44,6 +44,46 @@ test('停止:并发多次强制停止都能拿到结果', async () => {
   })
 })
 
+test('强制停止:按启动时记录的 PID 树补杀,宿主 terminate 不生效也能退出', async () => {
+  await withDir(async (dir, fake) => {
+    let real = null
+    let killed = null
+    const pm = createProcessManager({
+      spawnProcess: (spec) => {
+        real = fake.spawn(spec)
+        return { ...real, terminate() {} }
+      },
+      timings: () => FAST.local,
+      hardKill: async (pid) => {
+        killed = pid
+        real.terminate()
+        return true
+      },
+    })
+    const started = await pm.start({
+      runId: 'force-pid',
+      logFile: join(dir, 'force-pid.log'),
+      // Windows 本地真实调用走 windows-script,PID 捕获在这条路径上
+      invocation: process.platform === 'win32'
+        ? { kind: 'windows-script', composed: `"${process.execPath}" -e "setInterval(()=>{},1000)"`, env: process.env, cwd: dir }
+        : { kind: 'direct', argv: [process.execPath, '-e', 'setInterval(()=>{},1000)'], env: process.env, cwd: dir },
+      targetType: 'local',
+    })
+    assert.equal(started.ok, true)
+    let recorded = null
+    for (let i = 0; i < 50 && recorded === null; i += 1) {
+      recorded = await pm.pidOf('force-pid')
+      if (recorded === null) await delay(20)
+    }
+    assert.equal(recorded, real.pid, 'PID 文件记录的是宿主拉起的顶层进程')
+    const result = await pm.forceStop('force-pid')
+    assert.equal(result.ok, true, JSON.stringify(result))
+    assert.equal(killed, recorded, '强停按启动时记录的 PID 补杀')
+    assert.equal(pm.isRunning('force-pid'), false)
+    assert.equal(await pm.pidOf('force-pid'), null, '退出后不再提供旧 PID')
+  })
+})
+
 test('停止阶梯:每种目标类型都有固定值', () => {
   for (const type of ['local', 'wsl-bare', 'wslc', 'docker-local', 'docker-remote']) {
     const timing = timingsFor(type)

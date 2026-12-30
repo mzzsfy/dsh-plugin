@@ -168,9 +168,9 @@ export function composeWindowsCommand(command, args) {
  * 走文件时 cmd 只收到一个不含引号与特殊字符的路径,重写与否都不影响,
  * 管道、重定向、&& 与引号规则全部保留,退出码如实是最后一条命令的。
  */
-export function windowsScriptOf(composed) {
-  // 关掉回显,别的什么都不加:命令行原样执行
-  return `@echo off\r\n${composed}\r\n`
+// 关掉回显;preamble 只放必须在业务命令之前完成的启动记录,命令行本身原样执行
+export function windowsScriptOf(composed, preamble = null) {
+  return `@echo off\r\n${preamble === null ? '' : `${preamble}\r\n`}${composed}\r\n`
 }
 
 /**

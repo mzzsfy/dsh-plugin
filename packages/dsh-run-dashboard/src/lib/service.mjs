@@ -2873,6 +2873,14 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       return this.listEntries()
     },
 
+    // 手动执行命令时用的 PID:只给本机仍在管理的进程;远程与容器客户端进程的 PID 不代表目标进程
+    async pidOf(runId) {
+      const binding = instances.get(runId)
+      if (!binding || binding.target.type !== 'local') return { ok: false }
+      const pid = await processes.pidOf(runId)
+      return Number.isInteger(pid) && pid > 0 ? { ok: true, pid } : { ok: false }
+    },
+
     // 浏览器侧运行记录快照:只读落盘状态,不触发未确认记录探测(那是 Agent `list` 的行为)。
     // 运行记录损坏时给结构化错误,reason 区分 config-duplicate 与 store/corrupted(r24 L88)。
     // 损坏那一刻先在后台触发一次恢复校正(r24 L82 的同一规则,面板的「重新加载工作区」重新

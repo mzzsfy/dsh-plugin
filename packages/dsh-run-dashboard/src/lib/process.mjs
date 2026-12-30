@@ -10,7 +10,8 @@ import { forwardOutput, rangeCleared } from './process-output.mjs'
 import { checkExecutable, DEFAULT_STEP_TIMEOUT_MS } from './prepare.mjs'
 import { decodeBytes } from './log-reader.mjs'
 import { windowsScriptOf } from './targets.mjs'
-import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -19,6 +20,13 @@ const scriptFiles = new Map()
 
 // 宿主给终止程序的宽限时长:超过它,provider 自己会升级
 export const PROVIDER_GRACE_MS = 5_000
+export const PID_FILE_ENV = 'DSH_RD_PID_FILE'
+
+// 每轮本地运行把自己的顶层 PID 写在这个文件里;宿主句柄不提供 PID。
+const pidFileOf = (runId) => join(tmpdir(), 'dsh-rd-pids', `${String(runId).replace(/[^a-zA-Z0-9]/g, '')}-${process.pid}.pid`)
+
+// Windows 脚本开头用同版本的 node 记下父 cmd 的 PID。
+const pidPreambleOf = () => `"${process.execPath}" -e "require('node:fs').writeFileSync(process.env.${PID_FILE_ENV},String(process.ppid))" >nul 2>nul`
 
 // 停止阶梯的默认时长:每种目标类型一个固定值。本地进程与容器的合理等待差一个量级。
 export const STOP_TIMINGS = Object.freeze({
@@ -33,11 +41,33 @@ export const STOP_TIMINGS = Object.freeze({
 
 export const timingsFor = (targetType) => STOP_TIMINGS[targetType] ?? STOP_TIMINGS.local
 
+// 强停时按 PID 树补一次系统级终止:宿主的 terminate 在 Windows 上可能只覆盖它管理的范围,
+// 从 shell 里脱离出去的后代不会随范围关闭。
+async function hardKillTree(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  if (process.platform === 'win32') {
+    return new Promise((resolve) => {
+      execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, error => resolve(error === null))
+    })
+  }
+  try {
+    process.kill(-pid, 'SIGKILL')
+    return true
+  } catch {
+    try {
+      process.kill(pid, 'SIGKILL')
+      return true
+    } catch {
+      return false
+    }
+  }
+}
+
 /**
  * 进程管理器。持有 runId → 运行实例的映射,负责拉起与停止。
  * 所有对外的动作都返回结构化结果,不抛出。
  */
-export function createProcessManager({ spawnProcess, resolveExecutable, carrierProbe, hasInstance, timings = timingsFor, onOutput, onExit, onAutoForceFailed, onWriterState, onFileReplaced, onFileTruncated }) {
+export function createProcessManager({ spawnProcess, resolveExecutable, carrierProbe, hasInstance, timings = timingsFor, onOutput, onExit, onAutoForceFailed, onWriterState, onFileReplaced, onFileTruncated, hardKill = hardKillTree }) {
   /** @type {Map<string, object>} */
   const handles = new Map()
 
@@ -53,13 +83,13 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
 
   // Windows 本地目标的命令行落成一个临时 .cmd,再让 cmd 执行这个文件。
   // 准备阶段与主进程共用同一套物化逻辑,脚本按事务归并,事务结束统一删。
-  async function materializeInvocation(runId, invocation, slot = 'main') {
+  async function materializeInvocation(runId, invocation, slot = 'main', pidFile = null) {
     if (invocation.kind !== 'windows-script') return invocation
     const dir = join(tmpdir(), 'dsh-rd-steps')
     await mkdir(dir, { recursive: true })
     const safeId = String(runId).replace(/[^a-zA-Z0-9]/g, '')
     const file = join(dir, `${safeId}-${slot}-${process.pid}-${Date.now()}.cmd`)
-    await writeFile(file, windowsScriptOf(invocation.composed), 'utf8')
+    await writeFile(file, windowsScriptOf(invocation.composed, pidFile === null ? null : pidPreambleOf()), 'utf8')
     const list = scriptFiles.get(runId) ?? []
     list.push(file)
     scriptFiles.set(runId, list)
@@ -170,11 +200,29 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     const abortStart = async (reason, detail) => {
       await writer.close()
       await dropScriptFile(runId)
+      if (pidFile !== null) await rm(pidFile, { force: true }).catch(() => {})
       return { ok: false, reason, ...(detail && { detail }) }
+    }
+    let pidFile = null
+    if (targetType === 'local') {
+      const candidate = pidFileOf(runId)
+      try {
+        await mkdir(join(tmpdir(), 'dsh-rd-pids'), { recursive: true })
+        await rm(candidate, { force: true })
+        pidFile = candidate
+      } catch {
+        // 记录 PID 失败只影响复制 PID 与按 PID 兜底强杀,不能拦住启动。
+      }
     }
     let child
     try {
-      const resolved = await materializeInvocation(runId, invocation)
+      const resolved = await materializeInvocation(runId, invocation, 'main', pidFile)
+      if (pidFile !== null) {
+        resolved.env = { ...resolved.env, [PID_FILE_ENV]: pidFile }
+        if (process.platform !== 'win32' && resolved.kind === 'direct') {
+          resolved.argv = ['sh', '-c', `echo $$ > "$${PID_FILE_ENV}"; exec "$@"`, 'dsh-rd', ...resolved.argv]
+        }
+      }
       if (canStart && !canStart()) return abortStart('cancelled')
       // 承载类命令由目标外壳解释；本机查找必须允许取消，即使宿主不响应信号。
       if (resolved.kind === 'direct' && resolveExecutable) {
@@ -198,7 +246,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
       runId,
       child,
       writer,
-      pid: typeof child?.pid === 'number' ? child.pid : null,
+      pidFile,
       // 这次启动的承载实例标识与目标:停止、探测、清理都靠它找回承载
       instance: carrierInstance ?? null,
       target: target ?? null,
@@ -266,6 +314,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
       handle.graceTimer = null
       handles.delete(runId)
       void dropScriptFile(runId)
+      if (handle.pidFile !== null) void rm(handle.pidFile, { force: true }).catch(() => {})
       // 先把排队中的写入放完、关好文件,再通知调用方:
       // 收到通知的一方会立刻去读日志,晚一步就看不到尾巴
       handle.finishing = Promise.resolve(writer.freeze())
@@ -318,12 +367,24 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
       settleIfReady()
     }
     void handle.observeRange()
-    return { ok: true, pid: handle.pid, opened }
+    return { ok: true, opened }
   }
 
   // 终止与观察必须指向宿主创建的同一范围。PID 可能已复用，不能用历史快照补杀。
   function terminateChild(child) {
     if (child.terminate() === false) throw new Error('宿主拒绝终止')
+  }
+
+  // 已经在退出流程里的进程不再给出 PID,避免拿旧编号误杀复用的进程。
+  async function pidOfHandle(handle) {
+    if (handle === null || handle.exited || handle.commandExit !== null) return null
+    if (handle.pidFile === null) return null
+    try {
+      const pid = Number((await readFile(handle.pidFile, 'utf8')).trim())
+      return Number.isInteger(pid) && pid > 0 ? pid : null
+    } catch {
+      return null
+    }
   }
 
   async function sendStop(handle, force, userStop) {
@@ -335,8 +396,28 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     // SSH 需要接收远端退出回执；终止容器客户端也不是容器本身收到了停止命令。
     if (handle.targetType === 'ssh') return
     const localStop = userStop && !handle.commandExit && !handle.stopCarrier
-    terminateChild(handle.child)
-    if (localStop && handle.binding) handle.binding.stopAccepted = true
+    let failed = null
+    try {
+      terminateChild(handle.child)
+    } catch (error) {
+      failed = error
+    }
+    // 先登记已接受停止，退出回调可能在异步强杀返回前就到达。
+    if (failed === null && localStop && handle.binding) handle.binding.stopAccepted = true
+    if (force === true && handle.targetType === 'local' && handle.commandExit === null) {
+      const pid = await pidOfHandle(handle)
+      let killed = false
+      if (pid !== null && handle.commandExit === null) {
+        try {
+          killed = await hardKill(pid)
+        } catch {
+          killed = false
+        }
+      }
+      if (failed !== null && !killed) throw failed
+    } else if (failed !== null) {
+      throw failed
+    }
   }
 
   // 优雅停止:发起终止,超时自动升级为强制停止
@@ -486,6 +567,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     handle.detach?.()
     handles.delete(runId)
     void dropScriptFile(runId)
+    if (handle.pidFile !== null) void rm(handle.pidFile, { force: true }).catch(() => {})
     // 放弃确认也要叫醒等退出的人,否则他们的 Promise 永远挂着
     for (const waiter of [...handle.exitWaiters]) waiter({ ok: true })
     handle.exitWaiters.clear()
@@ -536,6 +618,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
       handle.exitWaiters.clear()
       handles.delete(runId)
       await dropScriptFile(runId)
+      if (handle.pidFile !== null) await rm(handle.pidFile, { force: true }).catch(() => {})
     }
   }
 
@@ -554,6 +637,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     carrierState,
     // 强制停止在途?(alreadyStopping 的判据:不用等,已经在强制停止)
     isStoppingByForce: (runId) => handleOf(runId)?.stopping != null,
+    pidOf: (runId) => pidOfHandle(handleOf(runId)),
     stopDeadlineOf: (runId) => handleOf(runId)?.gracefulDeadline ?? null,
     abandon,
     stopAll,

@@ -8988,7 +8988,8 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       clearDisplay: "清空显示",
       restoreDisplay: "恢复显示",
       copyConfigId: "复制 configId",
-      copyRunId: "复制 runId"
+      copyRunId: "复制 runId",
+      copyPid: "复制 PID"
     }),
     newGroupPrompt: (label) => `为「${label}」新建分组`,
     newGroupName: "分组名",
@@ -9595,6 +9596,10 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     }
     if (kind !== "orphan") push("copyConfigId", listText.menu.copyConfigId, true, null, "record", null, "ids");
     if (owned === true) push("copyRunId", listText.menu.copyRunId, true, null, "record", null, "ids");
+    if (owned === true) {
+      const hasPid = ["running", "stopping", "stop-unconfirmed-live"].includes(state);
+      push("copyPid", listText.menu.copyPid, hasPid, "当前状态没有可复制的 PID", "record", null, "ids");
+    }
     return items;
   }
   function groupHeaderMenuOf({ members = 0, writableGray = null }) {
@@ -10862,7 +10867,6 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   // src/client-run-status.js
   var readinessLabels = /* @__PURE__ */ new Map([
     ["waiting", "等待就绪"],
-    ["ready", "已就绪"],
     ["timeout", "就绪超时"],
     ["cancelled", "就绪检查已取消"]
   ]);
@@ -16190,8 +16194,23 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const generation = pageGeneration;
           const copied = await writeClipboard(text3);
           if (generation !== pageGeneration) return;
-          pushNotice(copied ? done : "复制失败，请允许访问剪贴板后重试");
-          bump();
+          commonTools.toast.show(copied ? done : "复制失败，请允许访问剪贴板后重试", { kind: copied ? "ok" : "error" });
+        };
+        const copyPid = async (record) => {
+          if (record === null || record === void 0) return;
+          const generation = pageGeneration;
+          let result = null;
+          try {
+            result = await fetchJson(`/runs/${encodeURIComponent(record.runId)}/pid`, {}, workspaceOf(record));
+          } catch {
+            result = null;
+          }
+          if (generation !== pageGeneration) return;
+          if (!Number.isInteger(result?.pid)) {
+            commonTools.toast.show("没有可复制的 PID（仅本机运行中的任务提供）", { kind: "warn" });
+            return;
+          }
+          return copyText(String(result.pid), "已复制 PID");
         };
         const rows = loadedRows(state);
         const knownConfigs = new Set(rows.configs.map((config) => config.configId));
@@ -16563,6 +16582,7 @@ ${state.loaded.path ?? ""}`;
           }
           if (item.id === "copyConfigId") return copyText(String(configId ?? ""), "已复制 configId");
           if (item.id === "copyRunId") return copyText(String(record?.runId ?? ""), "已复制 runId");
+          if (item.id === "copyPid") return copyPid(record);
           bump();
         };
         const onConfirmInput = (value) => {

@@ -358,7 +358,7 @@ test('右键菜单:编辑配置位于运行操作之后、移到分组之前', (
   assert.deepEqual(items.map(item => `${item.group}:${item.id}`), [
     'run:run', 'run:restart', 'run:stop',
     'config:editConfig', 'config:manageGroup', 'config:hide',
-    'ids:copyConfigId', 'ids:copyRunId',
+    'ids:copyConfigId', 'ids:copyRunId', 'ids:copyPid',
   ])
 })
 
@@ -376,6 +376,7 @@ test('右键菜单:终态记录可清日志、编辑和分组，不直接提供�
   assert.equal(items.has('deleteConfig'), false)
   assert.equal(items.get('copyConfigId').enabled, true)
   assert.equal(items.get('copyRunId').enabled, true)
+  assert.equal(items.get('copyPid').enabled, false, '已停止的记录没有可复制的进程')
   assert.equal(items.has('openLogDir'), false)
   assert.equal(items.get('manageGroup').enabled, true)
   // 取消隐藏不在面板上
@@ -389,6 +390,7 @@ test('右键菜单:配置行没有「重启」可点、没有「清理」、没�
   assert.equal(items.has('clear'), false, '没有记录时清理项不出现')
   assert.equal(items.has('viewLog'), false)
   assert.equal(items.has('copyRunId'), false)
+  assert.equal(items.has('copyPid'), false)
   assert.equal(items.get('copyConfigId').enabled, true)
   assert.equal(items.has('openLogDir'), false)
 })
@@ -413,6 +415,8 @@ test('右键菜单:孤儿行没有配置级项,只有运行/重启可点并返�
   assert.equal(items.has('viewLog'), false)
   for (const id of ['editConfig', 'duplicate', 'hide', 'manageGroup', 'deleteConfig', 'copyConfigId']) assert.equal(items.has(id), false, `孤儿行没有 ${id}`)
   assert.equal(items.has('copyRunId'), true)
+  assert.equal(items.has('copyPid'), true)
+  assert.equal(items.get('copyPid').enabled, false)
 })
 
 test('右键菜单:孤儿行在目标不可访问态下「运行」置灰,记录级操作照常可用', () => {

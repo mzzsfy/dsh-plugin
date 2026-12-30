@@ -396,7 +396,7 @@ test('列表区:终态菜单只留一个日志文件入口，彻底清空日志�
   const menu = plugin.document.querySelector('[data-role="row-menu"]')
   assert.deepEqual([...menu.querySelectorAll('[role="menuitem"]')].map(node => node.textContent), [
     '运行', '重启', '停止', '彻底清空日志', '编辑配置', '新建分组…', '隐藏',
-    '复制 configId', '复制 runId', '打开原始日志文件',
+    '复制 configId', '复制 runId', '复制 PID', '打开原始日志文件',
   ])
   await plugin.click(menu.querySelector('[data-menu-item="clear"]'))
   const confirm = plugin.document.querySelector('[data-role="confirm"]')

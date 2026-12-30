@@ -31,6 +31,7 @@ export const ROUTES = Object.freeze({
   runs: '/runs',
   run: '/runs/:runId',
   runStop: '/runs/:runId/stop',
+  runPid: '/runs/:runId/pid',
   runRestart: '/runs/:runId/restart',
   runAbandon: '/runs/:runId/abandon',
   runLog: '/runs/:runId/log',
@@ -1189,6 +1190,15 @@ export function createRouter({ ctx, name, getService: ensureService, resolver, s
         if (!await checkOnceAccess(service, runId, req, res)) return
         const result = await service.stop({ runId, force: body?.force === true })
         sendJson(res, 200, { ...result, runId })
+      },
+    },
+    {
+      method: 'GET',
+      path: ROUTES.runPid,
+      handle: async (req, res, { runId }) => {
+        const service = await getService()
+        if (!await checkOnceAccess(service, runId, req, res)) return
+        sendJson(res, 200, { ...await service.pidOf(runId), runId })
       },
     },
     {

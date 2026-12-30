@@ -5662,8 +5662,23 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const generation = pageGeneration
         const copied = await writeClipboard(text)
         if (generation !== pageGeneration) return
-        pushNotice(copied ? done : '复制失败，请允许访问剪贴板后重试')
-        bump()
+        commonTools.toast.show(copied ? done : '复制失败，请允许访问剪贴板后重试', { kind: copied ? 'ok' : 'error' })
+      }
+      const copyPid = async (record) => {
+        if (record === null || record === undefined) return
+        const generation = pageGeneration
+        let result = null
+        try {
+          result = await fetchJson(`/runs/${encodeURIComponent(record.runId)}/pid`, {}, workspaceOf(record))
+        } catch {
+          result = null
+        }
+        if (generation !== pageGeneration) return
+        if (!Number.isInteger(result?.pid)) {
+          commonTools.toast.show('没有可复制的 PID（仅本机运行中的任务提供）', { kind: 'warn' })
+          return
+        }
+        return copyText(String(result.pid), '已复制 PID')
       }
       // ---------- 列表模型 ----------
       const rows = loadedRows(state)
@@ -6056,6 +6071,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         }
         if (item.id === 'copyConfigId') return copyText(String(configId ?? ''), '已复制 configId')
         if (item.id === 'copyRunId') return copyText(String(record?.runId ?? ''), '已复制 runId')
+        if (item.id === 'copyPid') return copyPid(record)
         bump()
       }
       const onConfirmInput = (value) => {
