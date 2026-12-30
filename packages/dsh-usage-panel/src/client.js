@@ -1948,7 +1948,7 @@ function buildAccountFromDraft(draft, savedType) {
     if (account.apiKey.length === 0 && !(sameType && draft.hasKey)) throw new Error('火山方舟需要填写 AccessKey ID')
     if (account.apiSecret.length === 0 && !(sameType && draft.hasSecret)) throw new Error('火山方舟需要填写 AccessKey Secret')
   } else if (draft.type === 'newapi' && account.baseUrl.length === 0) {
-    throw new Error('NewApi/OneApi 需要填写 API 基础地址')
+    throw new Error('NewApi/OneApi 需要填写 API 地址')
   } else if (draft.apiKey.length === 0 && !(sameType && draft.hasKey)) {
     throw new Error('该平台需要填写 API Key')
   }
@@ -2019,8 +2019,10 @@ function AccountForm(props) {
           className: 'up-field__label',
           title: isVolcengine
             ? '留空查 Coding Plan;Agent Plan 请填包含 /api/plan 的地址'
-            : isCommandCode ? '留空使用控制面根地址' : '留空使用平台官方默认地址',
-        }, 'API 基础地址'),
+            : isCommandCode
+              ? '只填域名时覆盖控制面主机,接口路径不变'
+              : '只填域名(可省略协议)时覆盖默认主机,接口路径不变;带路径时视为完整请求地址',
+        }, 'API 地址'),
         h('input', {
           value: draft.baseUrl,
           onChange: (e) => patch({ baseUrl: e.target.value }),

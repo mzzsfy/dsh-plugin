@@ -260,6 +260,13 @@ function isUsableUrl(value) {
   return typeof value === 'string' && /^https?:\/\/\S+$/.test(value)
 }
 
+// 省略协议时按 https 处理;带协议则原样交给 URL 解析校验。
+function normalizeEndpointText(value) {
+  const text = String(value).trim()
+  if (text.length === 0) return text
+  return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(text) ? text : 'https://' + text
+}
+
 function stripUnsafeHeaderChars(value) {
   return String(value).replace(/[\r\n]+/g, ' ')
 }
@@ -286,7 +293,8 @@ function buildRequest(account) {
   const meta = TYPE_META[account.type]
   if (account.type === TYPE_CUSTOM) {
     const custom = account.custom || {}
-    if (!isUsableUrl(custom.url)) throw new Error('自定义端点 URL 无效(需 http/https 且无空白)')
+    const customUrl = normalizeEndpointText(custom.url || '')
+    if (!isUsableUrl(customUrl)) throw new Error('自定义端点 URL 无效(需 http/https 且无空白)')
     const method = HTTP_METHODS.indexOf(String(custom.method || 'GET').toUpperCase()) >= 0
       ? String(custom.method).toUpperCase()
       : 'GET'
@@ -297,20 +305,35 @@ function buildRequest(account) {
       headers[stripUnsafeHeaderChars(name)] = stripUnsafeHeaderChars(rawHeaders[name])
     }
     return {
-      url: custom.url,
+      url: customUrl,
       method,
       headers: mergeHeaders(headers, account.extraHeaders),
       body: method !== 'GET' && method !== 'HEAD' && typeof custom.body === 'string' && custom.body.length > 0 ? custom.body : undefined,
     }
   }
-  const base = (account.baseUrl || '').trim() || meta.defaultBase
+  const configuredBase = normalizeEndpointText(account.baseUrl || '')
+  const base = configuredBase || meta.defaultBase
   if (base.length === 0) throw new Error('该平台需要填写 API 基础地址')
   if (!isUsableUrl(base)) throw new Error('API 基础地址无效')
   const key = (account.apiKey || '').trim()
   if (key.length === 0) throw new Error('未配置 API Key')
   const headers = { Authorization: (meta.rawAuth ? '' : 'Bearer ') + key, Accept: 'application/json' }
   if (meta.userAgent) headers['User-Agent'] = meta.userAgent
-  return { url: base.replace(/\/+$/, '') + meta.path, method: 'GET', headers: mergeHeaders(headers, account.extraHeaders), body: undefined }
+  const url = configuredBase.length > 0 ? requestUrlFor(configuredBase, meta.path) : base.replace(/\/+$/, '') + meta.path
+  return { url, method: 'GET', headers: mergeHeaders(headers, account.extraHeaders), body: undefined }
+}
+
+// 仅含协议/主机(可带根斜杠)视为覆盖默认主机;带路径或查询视为完整请求地址。
+function requestUrlFor(base, path) {
+  let parsed
+  try {
+    parsed = new URL(base)
+  } catch {
+    throw new Error('API 基础地址无效')
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('API 基础地址须为 http(s) 地址')
+  const hostOnly = (parsed.pathname === '' || parsed.pathname === '/') && parsed.search === '' && parsed.hash === ''
+  return hostOnly ? base.replace(/\/+$/, '') + path : base
 }
 
 async function performRequest(request, lifecycleSignal) {
@@ -346,7 +369,7 @@ function parseEndpointUrl(value, label) {
   try {
     parsed = new URL(value)
   } catch {
-    throw new Error(label + ' 不是合法的 URL,请填写完整的 http(s) 地址')
+    throw new Error(label + ' 不是合法的 URL,请填写 http(s) 地址(可省略协议)')
   }
   requireOk(parsed.protocol === 'http:' || parsed.protocol === 'https:', label + ' 须为 http(s) 地址')
   return parsed
@@ -360,10 +383,10 @@ function normalizeAccounts(input) {
     const type = String(raw.type || '')
     requireOk(ACCOUNT_TYPES.indexOf(type) >= 0, '未知平台类型: ' + type)
     const customSource = raw.custom && typeof raw.custom === 'object' ? raw.custom : {}
-    const baseUrl = typeof raw.baseUrl === 'string' ? raw.baseUrl.trim() : ''
+    const baseUrl = normalizeEndpointText(typeof raw.baseUrl === 'string' ? raw.baseUrl : '')
     const apiKey = typeof raw.apiKey === 'string' ? raw.apiKey.trim() : ''
     const apiSecret = type === TYPE_VOLCENGINE && typeof raw.apiSecret === 'string' ? raw.apiSecret.trim() : ''
-    const customUrl = typeof customSource.url === 'string' ? customSource.url.trim() : ''
+    const customUrl = normalizeEndpointText(typeof customSource.url === 'string' ? customSource.url : '')
     if (baseUrl.length > 0) parseEndpointUrl(baseUrl, '第 ' + (index + 1) + ' 个账号的 baseUrl')
     if (customUrl.length > 0) parseEndpointUrl(customUrl, '第 ' + (index + 1) + ' 个账号的 custom.url')
     const headers = {}
@@ -725,6 +748,8 @@ export const __test = {
   assertRestoredExtraHeaders,
   assertRestoredUrl,
   mergeHeaders,
+  normalizeEndpointText,
+  requestUrlFor,
   volcenginePlan,
   volcengineRegion,
   volcengineCanonicalQuery,
@@ -748,7 +773,7 @@ function assertTopLevelError(body) {
 }
 
 function commandCodeBase(account) {
-  const configured = (account.baseUrl || '').trim() || TYPE_META[TYPE_COMMANDCODE].defaultBase
+  const configured = normalizeEndpointText(account.baseUrl || '') || TYPE_META[TYPE_COMMANDCODE].defaultBase
   try {
     const url = new URL(configured)
     url.pathname = url.pathname.replace(/\/provider(?:\/v1)?\/?$/i, '')
@@ -802,7 +827,7 @@ function volcengineResponseError(body) {
 }
 
 async function queryVolcengine(account, lifecycleSignal) {
-  const base = (account.baseUrl || '').trim() || TYPE_META[TYPE_VOLCENGINE].defaultBase
+  const base = normalizeEndpointText(account.baseUrl || '') || TYPE_META[TYPE_VOLCENGINE].defaultBase
   const request = buildVolcengineRequest({
     baseUrl: base,
     accessKeyId: account.apiKey || '',
