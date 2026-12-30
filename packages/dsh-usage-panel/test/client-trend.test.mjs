@@ -22,7 +22,7 @@ function clientLogic() {
       + ' nearestTrendIndex,'
       + ' trendRangeOptions, filterTrendPoints, niceTickValues, formatAxisValue, thresholdMarkerOf,'
       + ' cycleAverages, balanceAmountText, normalizeCurrency, balanceSuffix, balanceCurrencyOfSuffix,'
-      + ' balanceEntriesOf, balanceAmountsByCurrency, trendSequenceList };',
+      + ' balanceEntriesOf, balanceAmountsByCurrency, trendSequenceList, currencySymbolOf };',
   )()
 }
 
@@ -30,6 +30,14 @@ const logic = clientLogic()
 const MINUTE = 60 * 1000
 const HOUR = 60 * 60 * 1000
 const DAY = 24 * HOUR
+
+test('币种符号:已知代码映射,未知代码带空格,符号类标识原样', () => {
+  assert.equal(logic.currencySymbolOf('CNY'), '¥')
+  assert.equal(logic.currencySymbolOf('USD'), '$')
+  assert.equal(logic.currencySymbolOf('RMB'), 'RMB ')
+  assert.equal(logic.currencySymbolOf('¥'), '¥')
+  assert.equal(logic.currencySymbolOf('元'), '元')
+})
 
 test('趋势几何:绝对值模式生成 Y 轴三档刻度与 X 轴端点', () => {
   const points = [

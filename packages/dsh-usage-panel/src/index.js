@@ -22,6 +22,7 @@ import {
   parseVolcengine,
   extractCustom,
 } from './parsers.mjs'
+import { normalizeCurrency } from './currency.mjs'
 import {
   buildVolcengineRequest,
   volcenginePlan,
@@ -134,6 +135,7 @@ const ACCOUNT_TYPES = [
   TYPE_CUSTOM,
 ]
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH']
+const CONVERSION_SYMBOL_MAX_LENGTH = 16
 
 // 各预设平台的默认基址与余额接口路径。
 const TYPE_META = {
@@ -172,6 +174,42 @@ function parseReading(account, body) {
   return account.type === TYPE_CUSTOM
     ? extractCustom(body, account.custom && account.custom.extract)
     : PARSERS[account.type](body)
+}
+
+const CONVERSION_AMOUNT_FIELDS = ['total', 'remaining', 'used', 'granted', 'toppedUp']
+
+function conversionOf(account) {
+  const source = account && account.conversion && typeof account.conversion === 'object' ? account.conversion : {}
+  const rate = typeof source.rate === 'number' && Number.isFinite(source.rate) && source.rate > 0 ? source.rate : 1
+  const symbol = typeof source.symbol === 'string' ? normalizeCurrency(source.symbol, '') : ''
+  return { rate, symbol }
+}
+
+// 仅换算余额类读数金额;换币种标识时保留历史等下游的同口径键。
+function applyConversion(reading, conversion) {
+  if (conversion.rate === 1 && conversion.symbol.length === 0) return reading
+  if (!reading || reading.kind !== 'balance' || !Array.isArray(reading.entries)) return reading
+  const scale = (value) => (Number.isFinite(value) ? value * conversion.rate : value)
+  return {
+    ...reading,
+    entries: reading.entries.map((entry) => {
+      if (!entry || typeof entry !== 'object') return entry
+      const next = {
+        ...entry,
+        currency: conversion.symbol.length > 0 ? conversion.symbol : entry.currency,
+      }
+      for (const field of CONVERSION_AMOUNT_FIELDS) {
+        if (Number.isFinite(next[field])) next[field] = scale(next[field])
+      }
+      return next
+    }),
+  }
+}
+
+function sameConversion(left, right) {
+  const a = conversionOf({ conversion: left })
+  const b = conversionOf({ conversion: right })
+  return a.rate === b.rate && a.symbol === b.symbol
 }
 
 // ---- HTTP 工具 ----
@@ -401,6 +439,20 @@ function normalizeAccounts(input) {
         if (typeof raw.extraHeaders[name] === 'string') extraHeaders[name] = raw.extraHeaders[name]
       }
     }
+    const conversionSource = raw.conversion && typeof raw.conversion === 'object' && !Array.isArray(raw.conversion)
+      ? raw.conversion
+      : {}
+    let conversionRate = 1
+    if (conversionSource.rate !== undefined && conversionSource.rate !== null && conversionSource.rate !== '') {
+      requireOk(
+        typeof conversionSource.rate === 'number' && Number.isFinite(conversionSource.rate) && conversionSource.rate > 0,
+        '第 ' + (index + 1) + ' 个账号的换算汇率须为正数',
+      )
+      conversionRate = conversionSource.rate
+    }
+    const conversionSymbol = typeof conversionSource.symbol === 'string' ? conversionSource.symbol.trim() : ''
+    requireOk(conversionSymbol.length <= CONVERSION_SYMBOL_MAX_LENGTH, '第 ' + (index + 1) + ' 个账号的换算符号过长')
+    requireOk(!/\s/.test(conversionSymbol), '第 ' + (index + 1) + ' 个账号的换算符号不能包含空白')
     const lastSource = raw.last && typeof raw.last === 'object' ? raw.last : null
     const last = lastSource && typeof lastSource.ok === 'boolean'
       ? {
@@ -425,6 +477,10 @@ function normalizeAccounts(input) {
       apiKey,
       apiSecret,
       extraHeaders,
+      conversion: {
+        rate: conversionRate,
+        symbol: conversionSymbol.length > 0 ? normalizeCurrency(conversionSymbol) : '',
+      },
       custom: {
         url: customUrl,
         method: typeof customSource.method === 'string' ? customSource.method.toUpperCase() : 'GET',
@@ -750,6 +806,8 @@ export const __test = {
   mergeHeaders,
   normalizeEndpointText,
   requestUrlFor,
+  applyConversion,
+  conversionOf,
   volcenginePlan,
   volcengineRegion,
   volcengineCanonicalQuery,
@@ -874,6 +932,7 @@ async function queryAccount(account, lifecycleSignal) {
       assertTopLevelError(body)
       reading = parseReading(account, body)
     }
+    reading = applyConversion(reading, conversionOf(account))
     last = { ok: true, reading, error: null, queriedAt }
   } catch (error) {
     last = { ok: false, reading: null, error: error && error.message ? error.message : String(error), queriedAt }
@@ -1160,8 +1219,12 @@ export function apply(ctx, configRef) {
             }
             await ensureHistory()
             const previous = Array.isArray(config.accounts) ? config.accounts : []
+            // 换算口径变化后旧读数与旧余额历史不可比,清理后重新采集
+            const conversionChangedIds = new Set()
             const saved = normalizeAccounts(body && body.accounts).map((account) => {
               const old = previous.find((item) => item.id === account.id)
+              const conversionChanged = old !== undefined && !sameConversion(old.conversion, account.conversion)
+              if (conversionChanged) conversionChangedIds.add(account.id)
               // 基础地址与自定义端点 URL 同样可能带 userinfo/敏感查询参数:回显已脱敏,
               // 回存按旧账号对称还原;任何账号(含新建)都不得把占位当凭据落盘
               const baseUrl = restoreUrl(account.baseUrl, old === undefined ? '' : old.baseUrl)
@@ -1193,17 +1256,27 @@ export function apply(ctx, configRef) {
               }
               // 凭据可能被替换或清空,回填旧错误前先按旧账号凭据遮住,避免响应只按
               // 当前凭据脱敏而把旧平台的 Key/Secret 明文带回客户端。
-              const last = old.last && typeof old.last === 'object'
-                ? { ...old.last, error: redactTextSecrets(old.last.error, accountSecretValues(old)) }
-                : old.last
-              return { ...merged, baseUrl, extraHeaders, custom, last, notifyState: old.notifyState }
+              const last = conversionChanged
+                ? null
+                : old.last && typeof old.last === 'object'
+                  ? { ...old.last, error: redactTextSecrets(old.last.error, accountSecretValues(old)) }
+                  : old.last
+              return {
+                ...merged,
+                baseUrl,
+                extraHeaders,
+                custom,
+                last,
+                notifyState: conversionChanged ? normalizeNotifyState(null) : old.notifyState,
+              }
             })
             // P1-2:删除前先快照 history/pollState,persistConfig 成功才算删除生效;
             // 失败时逐项恢复(只恢复被删项,保留并发查询新增的数据)
             const removedPollEntries = [...pollState.entries()].filter(([id]) => !saved.some((account) => account.id === id))
             const removedHistoryEntries = Object.entries(history).filter(([key]) => {
               const accountId = key.slice(0, key.indexOf(':'))
-              return !saved.some((account) => account.id === accountId)
+              if (!saved.some((account) => account.id === accountId)) return true
+              return conversionChangedIds.has(accountId) && key.startsWith(accountId + ':balance:')
             })
             config = { version: 1, accounts: saved }
             accountsRevision += 1

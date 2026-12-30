@@ -367,7 +367,7 @@ window.__ModuleLoader__.load({
     function currencySymbolOf(currency) {
       return Object.prototype.hasOwnProperty.call(TREND_CURRENCY_SYMBOLS, currency)
         ? TREND_CURRENCY_SYMBOLS[currency]
-        : currency + ' '
+        : /^[A-Za-z]{2,4}$/.test(currency) ? currency + ' ' : currency
     }
 
     function balanceSuffix(currency) {
@@ -1462,6 +1462,7 @@ const TYPE_LABELS = {
 }
 
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH']
+const CONVERSION_SYMBOL_MAX_LENGTH = 16
 const WARN_PCT = 70
 const CRIT_PCT = 90
 
@@ -1870,6 +1871,7 @@ function draftFromAccount(account) {
   const empty = {
     id: null, isNew: true, name: '', type: 'deepseek',
     baseUrl: '', apiKey: '', apiSecret: '', hasSecret: false,
+    conversionRate: '', conversionSymbol: '',
     extraHeadersText: '',
     url: '', method: 'GET', headersText: '', bodyText: '', extractText: '',
     notifyQuota: '', notifyBalance: '', notifyReset: '',
@@ -1889,6 +1891,10 @@ function draftFromAccount(account) {
     apiKey: account.apiKey || '',
     apiSecret: account.apiSecret || '',
     hasSecret: account.hasSecret === true,
+    conversionRate: account.conversion && account.conversion.rate !== undefined && account.conversion.rate !== 1
+      ? String(account.conversion.rate)
+      : '',
+    conversionSymbol: account.conversion && typeof account.conversion.symbol === 'string' ? account.conversion.symbol : '',
     extraHeadersText: account.extraHeaders && Object.keys(account.extraHeaders).length > 0
       ? JSON.stringify(account.extraHeaders, null, 2)
       : '',
@@ -1935,6 +1941,16 @@ function buildAccountFromDraft(draft, savedType) {
     apiKey: draft.apiKey.trim(),
     custom: { url: '', method: 'GET', headers: {}, body: '', extract: {} },
   }
+  const conversionRateText = typeof draft.conversionRate === 'string' ? draft.conversionRate.trim() : ''
+  let conversionRate = 1
+  if (conversionRateText.length > 0) {
+    conversionRate = Number(conversionRateText)
+    if (!Number.isFinite(conversionRate) || conversionRate <= 0) throw new Error('换算汇率须为正数')
+  }
+  const conversionSymbol = typeof draft.conversionSymbol === 'string' ? draft.conversionSymbol.trim() : ''
+  if (conversionSymbol.length > CONVERSION_SYMBOL_MAX_LENGTH) throw new Error('换算符号最多 ' + CONVERSION_SYMBOL_MAX_LENGTH + ' 个字符')
+  if (/\s/.test(conversionSymbol)) throw new Error('换算符号不能包含空白')
+  account.conversion = { rate: conversionRate, symbol: conversionSymbol }
   if (draft.type !== 'custom') account.extraHeaders = parseJsonField(draft.extraHeadersText, '额外请求头')
   if (draft.type === 'volcengine') account.apiSecret = draft.apiSecret.trim()
   if (draft.type === 'custom') {
@@ -2071,6 +2087,31 @@ function AccountForm(props) {
         placeholder: '{"X-Custom-Header": "value"}',
       }),
     ) : null,
+    h('div', { className: 'up-grid' },
+      h('div', { className: 'up-field' },
+        h('label', {
+          className: 'up-field__label',
+          title: '余额金额乘以该汇率后展示与通知;留空为 1,仅换算余额金额,不改额度窗口',
+        }, '换算汇率'),
+        h('input', {
+          type: 'number', min: 0, step: 'any',
+          value: draft.conversionRate,
+          onChange: (e) => patch({ conversionRate: e.target.value }),
+          placeholder: '留空为 1',
+        }),
+      ),
+      h('div', { className: 'up-field' },
+        h('label', {
+          className: 'up-field__label',
+          title: '换算后金额的币种符号或代码,如 ¥ 或 CNY;留空沿用上游币种',
+        }, '换算符号'),
+        h('input', {
+          value: draft.conversionSymbol,
+          onChange: (e) => patch({ conversionSymbol: e.target.value }),
+          placeholder: '如 ¥ 或 CNY',
+        }),
+      ),
+    ),
     isCustom ? h('div', { className: 'up-field' },
       h('label', { className: 'up-field__label', title: '自定义余额端点的完整地址' }, '请求 URL'),
       h('input', { value: draft.url, onChange: (e) => patch({ url: e.target.value }), placeholder: 'https://example.com/api/balance' }),
@@ -3063,9 +3104,7 @@ function OverviewBar(props) {
   const balanceText = overview.balances.length === 0
     ? '—'
     : overview.balances.map((item) => {
-        const symbol = Object.prototype.hasOwnProperty.call(TREND_CURRENCY_SYMBOLS, item.currency)
-          ? TREND_CURRENCY_SYMBOLS[item.currency]
-          : item.currency + ' '
+        const symbol = currencySymbolOf(item.currency)
         return symbol + item.value.toFixed(2)
       }).join(' · ')
   const statusParts = ['正常 ' + overview.ok]
