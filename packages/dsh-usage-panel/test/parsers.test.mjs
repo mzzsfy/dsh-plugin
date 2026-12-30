@@ -262,6 +262,22 @@ test('场景7 NewApi token:quota 换算 USD,无限额度报错', () => {
     /无限额度/,
   )
   assert.throws(() => parseNewApi({ code: 401, message: '无权进行此操作,未登录' }), /无权/)
+
+  // /api/user/self 形态:success 信封、quota/used_quota 为额度的剩余与已用
+  const self = parseNewApi({
+    success: true,
+    message: '',
+    data: { quota: 4 * QUOTA_PER_USD, used_quota: QUOTA_PER_USD },
+  })
+  assert.deepEqual(self.entries[0], { currency: 'USD', total: 5, used: 1, remaining: 4 })
+
+  const selfWithoutUsed = parseNewApi({ success: true, message: '', data: { quota: 4 * QUOTA_PER_USD } })
+  assert.deepEqual(selfWithoutUsed.entries[0], { currency: 'USD', total: null, used: null, remaining: 4 })
+
+  assert.throws(
+    () => parseNewApi({ success: false, message: 'Invalid token' }),
+    /Invalid token/,
+  )
 })
 
 test('场景8 custom extract:点路径/add/subtract/divide/常量', () => {

@@ -273,7 +273,10 @@ function parseMiniMax(body) {
 }
 
 function parseNewApi(body) {
-  if (body && typeof body.message === 'string' && body.code !== 200) {
+  if (body && body.success === false) {
+    throw new Error(String(body.message || '接口返回错误'))
+  }
+  if (body && typeof body.message === 'string' && body.message.length > 0 && body.code !== 200) {
     throw new Error(body.message)
   }
   const data = body && body.data
@@ -284,9 +287,25 @@ function parseNewApi(body) {
   const total = toStrictNumber(data.total_granted)
   const used = toStrictNumber(data.total_used)
   const remaining = toStrictNumber(data.total_available)
+  const userQuota = toStrictNumber(data.quota)
+  const userUsed = toStrictNumber(data.used_quota)
+  // /api/user/self 形态:quota 为剩余额度,used_quota 为已用额度,合计还原总额
+  if (!Number.isFinite(total) && !Number.isFinite(remaining) && Number.isFinite(userQuota)) {
+    return {
+      kind: 'balance',
+      entries: [
+        {
+          currency: 'USD',
+          total: Number.isFinite(userUsed) ? (userQuota + userUsed) / QUOTA_PER_USD : null,
+          used: Number.isFinite(userUsed) ? userUsed / QUOTA_PER_USD : null,
+          remaining: userQuota / QUOTA_PER_USD,
+        },
+      ],
+    }
+  }
   requireOk(
     Number.isFinite(total) || Number.isFinite(remaining),
-    '响应缺少 total_granted/total_available 字段',
+    '响应缺少 total_granted/total_available/quota 字段',
   )
   return {
     kind: 'balance',
