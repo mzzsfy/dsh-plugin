@@ -552,6 +552,18 @@ test('浮窗:四边与四角都能拖动缩放', async (t) => {
   }
 })
 
+test('浮窗:四角把手不显示角标', async (t) => {
+  const { plugin, panel } = await mountPanel(t)
+  const css = plugin.document.getElementById('rd-style')?.textContent ?? ''
+  assert.ok(css.length > 0, '样式已注入')
+  assert.equal(/\.rd-float-resize--corner\s*\{[^}]*\bbackground\b/.test(css), false, '四角把手没有斜角底纹')
+  assert.equal(/\.rd-float-resize--corner:hover\s*\{/.test(css), false, '四角把手没有悬停角标')
+  for (const direction of ['nw', 'ne', 'sw', 'se']) {
+    const handle = panel.querySelector(`.rd-float-resize[data-resize="${direction}"]`)
+    assert.ok(handle.classList.contains('rd-float-resize--corner'), `${direction} 保留角部命中区`)
+  }
+})
+
 test('浮窗:位置与尺寸写入存储，重新启用和刷新后恢复', async (t) => {
   const { plugin, panel } = await mountPanel(t)
   const { PANEL_RECT_STORAGE_KEY } = plugin.exports.__testing

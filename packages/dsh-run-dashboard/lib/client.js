@@ -11482,15 +11482,11 @@ ${SCAN_KIND_TONE_RULES}
 }
 .rd-float-resize--corner {
   z-index: 3;
-  /* hairline 角标:面板底色上的一条对角斜线,hover 时转正色提示可拖 */
-  background: linear-gradient(var(--rd-resize-angle), transparent 50%, var(--rd-text-3) 50%);
-  opacity: 0.35;
 }
-.rd-float-resize--corner:hover { opacity: 0.8; }
-.rd-float-resize[data-resize="nw"] { top: 0; left: 0; cursor: nwse-resize; --rd-resize-angle: 315deg; }
-.rd-float-resize[data-resize="ne"] { top: 0; right: 0; cursor: nesw-resize; --rd-resize-angle: 45deg; }
-.rd-float-resize[data-resize="sw"] { bottom: 0; left: 0; cursor: nesw-resize; --rd-resize-angle: 225deg; }
-.rd-float-resize[data-resize="se"] { bottom: 0; right: 0; cursor: nwse-resize; --rd-resize-angle: 135deg; }
+.rd-float-resize[data-resize="nw"] { top: 0; left: 0; cursor: nwse-resize; }
+.rd-float-resize[data-resize="ne"] { top: 0; right: 0; cursor: nesw-resize; }
+.rd-float-resize[data-resize="sw"] { bottom: 0; left: 0; cursor: nesw-resize; }
+.rd-float-resize[data-resize="se"] { bottom: 0; right: 0; cursor: nwse-resize; }
 .rd-float-title { align-self: stretch; cursor: move; touch-action: none; display: flex; align-items: center; padding-inline: 6px; }
 .rd-more { position: relative; }
 .rd-more > summary { list-style: none; cursor: pointer; }
