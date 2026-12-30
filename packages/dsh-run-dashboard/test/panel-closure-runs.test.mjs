@@ -105,10 +105,12 @@ test('主命令就绪状态与进程运行分开，随帧更新；换代、停�
   const { p, node } = await mount(() => ({ ok: true, runs: [run('web', 'running', { readiness: readiness('waiting') })] }))
   const row = () => node('[data-config-id="web"]')
   assert.match(row().textContent, /运行中.*等待就绪/)
-  for (const [status, text] of [['timeout', '就绪超时'], ['cancelled', '就绪检查已取消'], ['ready', '已就绪']]) {
+  for (const [status, text] of [['timeout', '就绪超时'], ['cancelled', '就绪检查已取消']]) {
     await p.emitFrame({ kind: 'state', ...run('web', 'running', { readiness: readiness(status) }) })
     assert.match(row().textContent, new RegExp(`运行中.*${text}`))
   }
+  await p.emitFrame({ kind: 'state', ...run('web', 'running', { readiness: readiness('ready') }) })
+  assert.doesNotMatch(row().textContent, /已就绪/, '已就绪不占行内文字')
   await p.emitFrame({ kind: 'state', ...run('web', 'running', { environmentPending: true, readiness: readiness('ready') }) })
   assert.doesNotMatch(row().textContent, /就绪/)
   await p.emitFrame({ kind: 'state', ...run('web', 'running', { runSeq: 2, readiness: readiness('ready') }) })

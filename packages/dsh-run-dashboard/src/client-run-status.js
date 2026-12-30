@@ -1,8 +1,9 @@
 import { hasFailureMark, isUnconfirmed } from './lib/state.mjs'
 import { orphanLabelOf } from './client-list/format.js'
 
+// 已就绪是正常运行的常态，不再单独占一行文字；只有等待、超时与取消需要提示
 const readinessLabels = new Map([
-  ['waiting', '等待就绪'], ['ready', '已就绪'], ['timeout', '就绪超时'], ['cancelled', '就绪检查已取消'],
+  ['waiting', '等待就绪'], ['timeout', '就绪超时'], ['cancelled', '就绪检查已取消'],
 ])
 
 function readinessOf(record) {
