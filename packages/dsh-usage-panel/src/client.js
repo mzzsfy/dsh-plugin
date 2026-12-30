@@ -1284,8 +1284,8 @@ const CSS = [
   '.up-bar__fill--crit { background:var(--up-danger); }',
   '.up-pct { font-variant-numeric:tabular-nums; font-weight:600; font-size:13px; line-height:20px; text-align:right; }',
   '.up-row__reset { color:var(--up-text-dim); font-size:11px; line-height:16px; white-space:nowrap; text-align:left; }',
-  '.up-row__amount { color:var(--up-text-sub); font-size:12px; line-height:18px; text-align:left;',
-  '  font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }',
+  '.up-row:not(.up-row--plain) .up-amount { color:var(--up-text-sub); font-size:12px; line-height:18px;',
+  '  font-variant-numeric:tabular-nums; text-align:left; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }',
   '.up-forecast { display:flex; flex-wrap:wrap; gap:4px 16px; color:var(--up-text-sub); font-size:12px; line-height:18px;',
   '  padding-left:var(--up-label-w); }',
   '.up-forecast__item { min-width:0; overflow-wrap:anywhere; }',
@@ -1616,8 +1616,6 @@ function BalanceReading(props) {
       entry.used !== null && entry.used !== undefined
       ? (entry.used / entry.total) * PERCENT_BASE
       : null
-    const available = availableAmountOf(entry)
-    const rowAmount = available !== null ? '余额 ' + sym + fmtMoney(available) : main
     // 无进度条时只有标签 + 金额两段,不能用读数行的四列网格,否则金额被压进窄列换行
     const rowClass = usedPct !== null ? 'up-row' : 'up-row up-row--plain'
     return h(ReadingRow, { key: String(index), className: rowClass, lines: [main].concat(tipLines) },
@@ -1625,11 +1623,9 @@ function BalanceReading(props) {
       usedPct !== null
         ? h('span', { className: 'up-bar' },
             h('span', { className: 'up-bar__fill' + fillClass(usedPct), style: { width: barWidth(usedPct) } }))
-        : h('span', { className: 'up-amount' }, main),
-      usedPct !== null ? h('span', { className: 'up-pct ' + pctClass(usedPct) }, fmtPct(usedPct)) : null,
-      usedPct !== null
-        ? h('span', { className: 'up-row__amount' }, rowAmount)
         : null,
+      usedPct !== null ? h('span', { className: 'up-pct ' + pctClass(usedPct) }, fmtPct(usedPct)) : null,
+      h('span', { className: 'up-amount' }, main),
     )
   })
   return h('div', { className: 'up-reading' }, rows)
