@@ -92,7 +92,8 @@ test('正常卸载确认本机进程树已空，下一宿主能复用配置，�
   const second = make()
   try {
     await second.init()
-    assert.equal(second.recordOf(runId).state, 'failed-exit')
+    assert.equal(second.recordOf(runId).state, 'stopped')
+    assert.equal(second.recordOf(runId).exitCode, -1)
     const again = await second.start({ configId: 'c-replay', workspace })
     assert.equal(again.ok, true)
     assert.notEqual(again.runId, runId)
@@ -106,7 +107,7 @@ test('正常卸载确认本机进程树已空，下一宿主能复用配置，�
   } finally { await third.shutdown() }
 })
 
-test('回灌:宿主重启后 running 记录经探测按归属表落 failed-exit(不落 cleanup)', async () => {
+test('回灌:宿主重启后本地 running 记录直接落 stopped 并置退出码 -1', async () => {
   const { root, data, workspace, make } = await setup()
   try {
     const svc1 = make()
@@ -131,8 +132,9 @@ test('回灌:宿主重启后 running 记录经探测按归属表落 failed-exit(
     assert.equal(initResult.ok, true, JSON.stringify(initResult))
     const after = svc2.recordOf(runId)
     assert.ok(after !== null, '回灌后有记录')
-    assert.equal(after.state, 'failed-exit', `回灌后应落 failed-exit,实际 ${after.state}`)
-    assert.equal(after.failureMark, 'failed-exit', '带失败标记')
+    assert.equal(after.state, 'stopped', `回灌后应落 stopped,实际 ${after.state}`)
+    assert.equal(after.exitCode, -1, '本地任务状态丢失后退出码统一为 -1')
+    assert.equal(after.failureMark, null, '已停止不带失败标记')
     assert.equal(after.interruptedFrom, null, '落终态后 interruptedFrom 清空')
     await svc2.shutdown()
   } finally {

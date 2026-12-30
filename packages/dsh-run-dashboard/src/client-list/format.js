@@ -84,6 +84,11 @@ export const listText = Object.freeze({
   clearDeletedBusy: '正在处理',
   clearDeletedSwitched: '工作区已切换，请重新选择要清理的已删除配置',
   clearDeletedStateChanged: '已删除配置的状态已变化，未执行清理，请重新选择要清理的记录',
+  batchAbandon: '批量放弃',
+  batchAbandonConfirm: (count) => `批量放弃停止未确认的任务（可选 ${count} 个）？`,
+  batchAbandonNote: '只放弃勾选的任务；未勾选的任务不受影响。',
+  batchAbandonWarning: '看板会将所选任务记为异常退出，不会终止原进程。请先核实进程状态，避免重复启动。',
+  batchAbandonSwitched: '工作区已切换，请重新选择要批量放弃的任务',
   // 第 2 节:写盘失败时该次操作回滚,列表区显示「本次操作已撤销」和原因
   undo: (reason) => `本次操作已撤销：${reason}`,
 })
@@ -129,6 +134,26 @@ export function clearDeletedFailureText({ cleared = 0, failed = 0, result = null
   return cleared > 0
     ? `已清理 ${cleared} 条已删除配置的记录，${failed} 条清理失败（${reason}）。`
     : `清理已删除配置失败：${failed} 条未清理（${reason}）。`
+}
+
+export function abandonFailureReason(result) {
+  if (result?.code === 'network') return '网络连接失败，请重新加载工作区确认结果'
+  if (result?.code === 'http') return `服务端返回 HTTP ${result.status}`
+  if (result?.code === 'store/corrupted') return '运行记录文件损坏'
+  if (result?.code === 'run/not-found') return '任务记录已不存在'
+  if (result?.reason === 'not-unconfirmed-live') return '任务状态已变化，不能再放弃'
+  if (result?.reason === 'abandon-in-progress') return '该任务已有放弃操作正在进行'
+  if (result?.reason === 'log-unreadable') return '原始日志文件不可用'
+  if (typeof result?.reason === 'string' && result.reason !== '') return result.reason
+  if (typeof result?.code === 'string' && result.code !== '') return result.code
+  return '未知原因'
+}
+
+export function batchAbandonResultText({ abandoned = 0, failed = 0, result = null }) {
+  const reason = abandonFailureReason(result)
+  if (failed === 0) return `已放弃 ${abandoned} 个任务的停止确认。`
+  if (abandoned > 0) return `已放弃 ${abandoned} 个任务，${failed} 个失败（${reason}）。`
+  return `批量放弃失败：${failed} 个任务未处理（${reason}）。`
 }
 
 const BADGE_WORD = Object.freeze({ 准备中: '准备中', 运行中: '运行中', 已停止: '已停止' })

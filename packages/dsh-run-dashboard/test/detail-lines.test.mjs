@@ -76,6 +76,17 @@ test('详情区:失败类终态写阶段与原因,全部已确认终态统一追
   assert.equal(lineOf(running, 'exit-code'), null)
 })
 
+test('详情区:宿主重启丢失本地任务显示已停止与退出码 -1', () => {
+  const { lines } = detailLinesOf({
+    record: { runId: 'r1', configId: 'c1', state: 'stopped', exitCode: -1 },
+    label: 'svc',
+    config: { configId: 'c1' },
+  })
+  assert.equal(lineOf(lines, 'badge'), '已停止')
+  assert.equal(lineOf(lines, 'failure'), null, '已停止不带失败阶段')
+  assert.equal(lineOf(lines, 'exit-code'), '退出码未知（-1）', '退出码字段统一保留 -1')
+})
+
 for (const [stage, name] of [['build', '前置构建'], ['beforeRun', '启动前步骤']]) {
   test(`详情区:${name}失败时区分步骤退出码与未启动的主命令`, () => {
     const record = { state: `failed-${stage}`, failureStage: stage, failureDetail: '退出码 1', exitCode: -1 }

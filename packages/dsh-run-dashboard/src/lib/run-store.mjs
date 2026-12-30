@@ -17,9 +17,11 @@ import {
   applyClearPoint,
   applyHostInterrupt,
   applyPromotion,
+  applyRecoveredLocalStop,
   applyTerminal,
   createRecord,
   isInterruptible,
+  isUnconfirmedRecord,
   isRemovedByHostInterrupt,
   prepareReuse,
   recordSummary,
@@ -41,6 +43,9 @@ function sameLocalExit(record, disk) {
 
 // 全库回灌和按编号恢复使用同一判定：已经可能拉起的记录必须有退出证据才能释放。
 function restoredRecord(record) {
+  if (record.targetType === 'local' && (record.mainLaunchPending || isInterruptible(record.state) || isUnconfirmedRecord(record))) {
+    return applyRecoveredLocalStop(record)
+  }
   if (record.mainLaunchPending || isInterruptible(record.state)) return applyHostInterrupt(record)
   return isRemovedByHostInterrupt(record.state) ? null : record
 }
@@ -429,8 +434,9 @@ export function createRunStore({ dataDir, logPathOf, now = () => new Date().toIS
       return prev
     },
 
-    // 宿主中断的回灌(第一步):准备中的记录删除;running / stopping 落 live 并把
-    // 中断前状态写进 interruptedFrom;两种未确认态不退化;已确认终态原样回灌。
+    // 宿主中断的回灌(第一步):本地直接运行落 stopped;其他准备中的记录删除,
+    // running / stopping 落 live 并把中断前状态写进 interruptedFrom;未确认态不退化;
+    // 已确认终态原样回灌。
     // 第二步(探测)在服务层做,中间态只存在于回灌流程内部,不发状态帧
     restoreAfterHostRestart(owned = new Set()) {
       const changes = []

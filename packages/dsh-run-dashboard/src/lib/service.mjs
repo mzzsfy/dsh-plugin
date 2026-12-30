@@ -1207,7 +1207,11 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     }
     if (container) containerLogRoots.set(runId, containerLogHostDir)
     else containerLogRoots.delete(runId)
-    store.update(runId, { containerLogType: container ? check.target.type : null, containerLogInData: container && process.platform === 'win32' })
+    store.update(runId, {
+      targetType: check.target.type,
+      containerLogType: container ? check.target.type : null,
+      containerLogInData: container && process.platform === 'win32',
+    })
     const cleared = advanceLog(runId, logFile, true)
     if (cleared === null) return
     // 截断已经做完、落盘却失败:文件已空,这是唯一一种「失败了文件却被清空」的情形。
@@ -2679,6 +2683,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       original = store.byRunId(current.runId)
       if (loaded.restored) {
         if (original.containerLogType) restoreContainerLog(original)
+        if (original.targetType === 'local') await store.persist()
         changed(original.runId)
       }
     }

@@ -57,6 +57,13 @@ export async function readRuns(dataDir) {
   const exits = new Map()
   // 日志归属随启动冻结，不是当前配置的属性。内部索引不进入运行摘要。
   const containers = new Map()
+  // 目标类型随启动冻结:宿主重启时仅本地直接运行的任务需要按丢失句柄收口。
+  const targets = new Map()
+  if (Array.isArray(raw.runTargets)) {
+    for (const item of raw.runTargets) {
+      if (typeof item?.runId === 'string' && typeof item?.type === 'string') targets.set(item.runId, item)
+    }
+  }
   if (Array.isArray(raw.containerLogs)) {
     for (const item of raw.containerLogs) {
       if (typeof item?.runId === 'string') containers.set(item.runId, item)
@@ -84,6 +91,10 @@ export async function readRuns(dataDir) {
     if (item.environmentPending === true) parsed.record.environmentPending = true
     if (Number.isSafeInteger(item.mainStartByte) && item.mainStartByte > 0) parsed.record.mainStartByte = item.mainStartByte
     if (Number.isSafeInteger(item.logEndByte) && item.logEndByte >= 0) parsed.record.logEndByte = item.logEndByte
+    const target = targets.get(parsed.record.runId)
+    if (target?.runSeq === parsed.record.runSeq && target.startedAt === parsed.record.startedAt && target.type !== '') {
+      parsed.record.targetType = target.type
+    }
     const container = containers.get(parsed.record.runId)
     if (container?.runSeq === parsed.record.runSeq && container.startedAt === parsed.record.startedAt && isContainerTargetType(container.type)) {
       parsed.record.containerLogType = container.type
@@ -128,6 +139,10 @@ export async function writeRuns(dataDir, records, signal) {
     ...(record.logEndByte != null && { logEndByte: record.logEndByte }),
   }))
   const payload = { version: RUNS_VERSION, runs }
+  const runTargets = records.filter(record => typeof record.targetType === 'string' && record.targetType !== '' && record.startedAt)
+  if (runTargets.length) payload.runTargets = runTargets.map(({ runId, runSeq, startedAt, targetType: type }) => ({
+    runId, runSeq, startedAt, type,
+  }))
   const containerLogs = records.filter(record => record.containerLogType)
   if (containerLogs.length) payload.containerLogs = containerLogs.map(({ runId, runSeq, startedAt, containerLogType: type, containerLogInData }) => ({
     runId, runSeq, startedAt, type, ...(containerLogInData ? { inData: true } : {}),

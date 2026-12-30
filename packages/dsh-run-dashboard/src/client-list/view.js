@@ -452,7 +452,7 @@ export function createListView({ React }) {
   // 新建分组需要输入名称，非破坏性动作不使用删除样式。
   // 焦点:打开即落在输入框(有)或「取消」按钮(无)——回车是最容易误触的路径,
   // 破坏性动作(删除/清理)不吃默认回车,用户必须显式 Tab 或点击确认
-  function Confirm({ prompt, onCancel, onConfirm, onInput }) {
+  function Confirm({ prompt, onCancel, onConfirm, onInput, onChoice, onChoiceAll }) {
     const dialogRef = useRef(null)
     const focusRef = useRef(null)
     React.useLayoutEffect(() => {
@@ -480,6 +480,11 @@ export function createListView({ React }) {
       }
     }, [prompt !== null])
     if (prompt === null) return null
+    const choices = prompt.choices
+    const selected = prompt.selected instanceof Set ? prompt.selected : new Set()
+    const chosenCount = choices === undefined ? 0 : choices.filter(choice => selected.has(choice.id)).length
+    const allChosen = choices !== undefined && choices.length > 0 && chosenCount === choices.length
+    const okDisabled = choices !== undefined && choices.length > 0 && chosenCount === 0
     const cancel = event => {
       event.preventDefault()
       event.stopPropagation()
@@ -522,11 +527,40 @@ export function createListView({ React }) {
             onConfirm()
           },
         }),
+      choices === undefined
+        ? null
+        : h('div', { className: 'rd-confirm__choices', role: 'group', 'aria-label': '选择要放弃的任务' },
+          h('label', { className: 'rd-confirm__choice rd-confirm__choice--all' },
+            h('input', {
+              type: 'checkbox',
+              'data-role': 'confirm-select-all',
+              checked: allChosen,
+              disabled: choices.length === 0,
+              onChange: (event) => onChoiceAll?.(event.target.checked),
+            }),
+            h('span', { className: 'rd-confirm__choice-text' }, `全选（已选 ${chosenCount}/${choices.length}）`),
+          ),
+          choices.map(choice => h('label', { key: choice.id, className: 'rd-confirm__choice' },
+            h('input', {
+              type: 'checkbox',
+              'data-role': 'confirm-choice',
+              'data-choice-id': choice.id,
+              checked: selected.has(choice.id),
+              onChange: (event) => onChoice?.(choice.id, event.target.checked),
+            }),
+            h('span', { className: 'rd-confirm__choice-text' },
+              h('span', { className: 'rd-confirm__choice-label' }, choice.label),
+              choice.detail === undefined || choice.detail === null
+                ? null
+                : h('span', { className: 'rd-confirm__choice-detail' }, choice.detail),
+            ),
+          )),
+        ),
       ...(prompt.notes ?? []).map((note, index) => h('div', { key: `note-${index}`, id: `rd-confirm-note-${index}`, className: 'rd-confirm__note' }, note)),
       h(
         'div',
         { className: 'rd-confirm__actions' },
-        h('button', { type: 'button', className: prompt.input ? 'rd-button' : 'rd-button rd-button--danger', 'data-role': 'confirm-ok', onClick: onConfirm }, prompt.okText),
+        h('button', { type: 'button', className: prompt.input ? 'rd-button' : 'rd-button rd-button--danger', 'data-role': 'confirm-ok', disabled: okDisabled, onClick: onConfirm }, prompt.okText),
         h('button', { type: 'button', ref: prompt.input === undefined ? focusRef : null, className: 'rd-button', 'data-role': 'confirm-cancel', onClick: onCancel }, '取消'),
       ),
     )

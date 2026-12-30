@@ -35,6 +35,7 @@ import {
   selectedKeysAfterRescan,
 } from './model/scan-view.js'
 import {
+  batchAbandonResultText,
   badgeClassOfRun,
   badgeTextOfRun,
   cleanupFailureReason,
@@ -1379,7 +1380,8 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-menu__item[aria-checked="true"]::after { content: ''; width: 5px; height: 10px; margin-inline-start: auto; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); flex: none; }
 .rd-menu__name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .rd-menu__item[data-menu-item="clear"]:is(:hover,:focus-visible):enabled,
-.rd-menu__item[data-menu-item="clearDeleted"]:is(:hover,:focus-visible):enabled { color: var(--rd-err); background: var(--dsw-alias-interactive-bg-hover-danger); }
+.rd-menu__item[data-menu-item="clearDeleted"]:is(:hover,:focus-visible):enabled,
+.rd-menu__item[data-menu-item="batchAbandon"]:is(:hover,:focus-visible):enabled { color: var(--rd-err); background: var(--dsw-alias-interactive-bg-hover-danger); }
 /* 菜单的键盘焦点项:与悬停同一底色,由方向键移动 */
 .rd-menu__item:focus-visible { background: var(--rd-bg-hover); outline: none; }
 /* 分组之间的分隔线:项按操作组排开 */
@@ -1411,6 +1413,32 @@ html:has(dialog.rd-confirm[open]) { overflow: hidden; }
 }
 .rd-confirm__text { font-size: 14px; font-weight: 600; }
 .rd-confirm__note { font-size: 13px; color: var(--rd-text-2); }
+.rd-confirm:has(.rd-confirm__choices) { width: min(440px, calc(100vw - 24px)); }
+.rd-confirm__choices {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: min(40dvh, 280px);
+  padding: 4px;
+  overflow: auto;
+  border: 1px solid var(--rd-line-soft);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--rd-bg-panel);
+}
+.rd-confirm__choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 5px 6px;
+  border-radius: var(--dsw-radius-sm);
+  cursor: pointer;
+}
+.rd-confirm__choice:hover { background: var(--rd-bg-hover); }
+.rd-confirm__choice--all { border-bottom: 1px solid var(--rd-line-soft); border-radius: var(--dsw-radius-sm) var(--dsw-radius-sm) 0 0; font-weight: 600; }
+.rd-confirm__choice input { flex: none; margin: 2px 0 0; accent-color: var(--rd-err); }
+.rd-confirm__choice-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: 13px; }
+.rd-confirm__choice-label { overflow-wrap: anywhere; }
+.rd-confirm__choice-detail { color: var(--rd-text-2); font-size: 12px; overflow-wrap: anywhere; }
 .rd-confirm__actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 8px; }
 .rd-confirm .rd-button { min-height: 32px; padding-inline: 14px; }
 .rd-confirm .rd-button--danger, .rd-confirm .rd-button--danger:hover:not(:disabled) { background: var(--rd-err); color: var(--dsw-alias-bg-base); }
@@ -5577,6 +5605,64 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           if (generation === pageGeneration) setBusy(false)
         }
       }
+      // 批量放弃:逐条复用单条放弃接口,先核对当前状态,结束后统一对账
+      const batchAbandonTasks = async (confirm) => {
+        const generation = pageGeneration
+        const before = pageSession.state.loaded
+        if (before === null || !sameLoaded(confirm.workspace)) {
+          pushNotice(listText.batchAbandonSwitched)
+          bump()
+          return
+        }
+        const selectedIds = confirm.selected instanceof Set ? confirm.selected : new Set()
+        const choices = (confirm.choices ?? []).filter(choice => selectedIds.has(choice.id))
+        if (choices.length === 0) return
+        returnFocus.current = true
+        setBusy(true)
+        try {
+          let abandoned = 0
+          let failed = 0
+          let failure = null
+          const replaceNotice = (text) => {
+            pageSession.notices = (pageSession.notices ?? []).filter(item => item.kind !== 'batchAbandon')
+            if (text !== null) pushNotice(text, { kind: 'batchAbandon' })
+          }
+          for (const choice of choices) {
+            if (generation !== pageGeneration || !sameLoaded(before)) return
+            const current = pageSession.state.runs.find(run => run.runId === choice.runId)
+            if (current?.workspace !== choice.workspace || current?.configId !== choice.configId
+              || current?.runSeq !== choice.runSeq || current?.state !== 'stop-unconfirmed-live') {
+              failed += 1
+              failure = failure ?? { code: 'run/abandon-rejected', reason: 'not-unconfirmed-live' }
+              continue
+            }
+            try {
+              const result = await fetchJson(`/runs/${encodeURIComponent(choice.runId)}/abandon`, {
+                method: 'POST', body: JSON.stringify({ confirm: true }),
+              }, before.id)
+              if (generation !== pageGeneration) return
+              if (result?.ok === true) {
+                abandoned += 1
+                continue
+              }
+              failed += 1
+              failure = failure ?? result
+            } catch (error) {
+              failed += 1
+              failure = failure ?? (Number.isInteger(error?.status)
+                ? { code: 'http', status: error.status, reason: `HTTP ${error.status}` }
+                : { code: 'network', reason: String(error?.message ?? error) })
+            }
+          }
+          if (generation !== pageGeneration || !sameLoaded(before)) return
+          await settleRows(before)
+          if (generation !== pageGeneration || !sameLoaded(before)) return
+          replaceNotice(batchAbandonResultText({ abandoned, failed, result: failure }))
+          bump()
+        } finally {
+          if (generation === pageGeneration) setBusy(false)
+        }
+      }
       const cancelRestartForPanel = async (record, label) => {
         return await commitConfig('restart', { runId: record.runId, configId: record.configId, label, cancelRestart: true })
       }
@@ -5730,7 +5816,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const current = pageSession.state
         if (confirm.kind === 'rebuildTasks') return current.target === confirm.boundWorkspace && current.loadFailure === 'tasks-file-missing'
         if (!sameLoaded(confirm.workspace)) return false
-        if (current.runsFailed && ['clear', 'clearOnce', 'clearDeleted', 'abandon'].includes(confirm.kind)) return false
+        if (current.runsFailed && ['clear', 'clearOnce', 'clearDeleted', 'batchAbandon', 'abandon'].includes(confirm.kind)) return false
+        if (confirm.kind === 'batchAbandon') return current.storeCorrupted !== true
         if (confirm.kind === 'abandon') return currentTarget(confirm.row, confirm.workspace)
         if (confirm.kind === 'clearOnce') return !!findOnce(current, confirm.runId)
         if (confirm.kind === 'clear' && confirm.archived) return archived && previous.runId === confirm.runId && logWorkspaceId === confirm.workspaceId
@@ -6239,12 +6326,30 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         pageSession.confirm = { ...pageSession.confirm, value }
         bump()
       }
+      const onConfirmChoice = (id, checked) => {
+        const confirm = pageSession.confirm
+        if (confirm?.kind !== 'batchAbandon') return
+        const selected = new Set(confirm.selected ?? [])
+        if (checked) selected.add(id)
+        else selected.delete(id)
+        pageSession.confirm = { ...confirm, selected }
+        bump()
+      }
+      const onConfirmChoiceAll = (checked) => {
+        const confirm = pageSession.confirm
+        if (confirm?.kind !== 'batchAbandon') return
+        const selected = checked ? new Set((confirm.choices ?? []).map(choice => choice.id)) : new Set()
+        pageSession.confirm = { ...confirm, selected }
+        bump()
+      }
       const onConfirmOk = () => {
         const confirm = pageSession.confirm
         if (confirm === null) return
         if (confirm.kind === 'rebuildTasks' && (busy || pageSession.tasksRebuild !== null)) return
+        if (confirm.kind === 'batchAbandon' && (confirm.selected?.size ?? 0) === 0) return
         pageSession.confirm = null
         if (!currentConfirm(confirm)) return bump()
+        if (confirm.kind === 'batchAbandon') return void batchAbandonTasks(confirm)
         if (confirm.kind === 'abandon') {
           const { record, label } = confirm.row
           return void commitConfig('abandon', { runId: record.runId, configId: record.configId, label })
@@ -6523,6 +6628,34 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       // 零配置空态标题不显示
       const emptyState = displayConfigs.length === 0 && state.loaded !== null && anomaly !== ANOMALY.CONFIG_CORRUPTED
       const { newConfig: newBlocked, editConfig: editBlocked } = grayReasonsOf({ anomaly })
+      const batchCandidates = []
+      if (state.loaded !== null && state.storeCorrupted !== true && state.runsFailed !== true) {
+        const seen = new Set()
+        const addCandidate = (record, label) => {
+          if (record?.state !== 'stop-unconfirmed-live' || record.archived === true) return
+          const runId = record.runId
+          if (typeof runId !== 'string' || runId === '' || isOnceRunId(runId) || seen.has(runId)) return
+          if (typeof record.workspace !== 'string' || record.workspace === '') return
+          seen.add(runId)
+          batchCandidates.push({
+            id: runId,
+            runId,
+            configId: record.configId,
+            workspace: record.workspace,
+            runSeq: record.runSeq,
+            label,
+            detail: `${record.workspace} · ${runId}`,
+          })
+        }
+        for (const row of plan.configRows) {
+          if (row.config?.ephemeral !== true) addCandidate(row.record, row.label)
+        }
+        for (const row of plan.orphans) addCandidate(row.record, orphanName(row.record))
+        for (const group of plan.others) {
+          for (const item of group.records) addCandidate(item.record, item.record.configLabel ?? item.record.configId)
+        }
+      }
+      const showBatchAbandon = batchCandidates.length > 0
       const showHiddenToggle = hostSwitched === false && state.loaded !== null && displayConfigs.length > 0 && state.storeCorrupted === false
       const listSearchEmpty = showListSearch && listSearch.active && searchMatchCount === 0
       const emptyProject = emptyState && anomaly === ANOMALY.NONE && !onlyIssues && !listSearchEmpty
@@ -6596,7 +6729,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const showIssuesToggle = !storeCorrupted && (issueRows.length > 0 || onlyIssues)
       // 自动换行只作用于日志视图,选中记录时提供开关
       const showLogWrap = pageSession.openLogRunId !== null
-      const moreVisible = showHiddenToggle || showIssuesToggle || previous !== null || logMenuVisible || showOrphanCleanup || showLogWrap
+      const moreVisible = showHiddenToggle || showIssuesToggle || previous !== null || logMenuVisible || showOrphanCleanup || showBatchAbandon || showLogWrap
       const historyUnavailable = previous && !archived && !workspaceOf(previous)
       const resetLogOpenCountdown = () => {
         // 复位事件:失焦、移出面板、打开模态框只复位倒计时,不清失败原因
@@ -6815,6 +6948,29 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
                   bump()
                 },
               }, listText.menu.clearDeleted) : null,
+              showBatchAbandon ? h('button', {
+                type: 'button',
+                className: 'rd-menu__item',
+                'data-role': 'batch-abandon',
+                'data-menu-item': 'batchAbandon',
+                disabled: busy,
+                title: busy ? '正在处理' : `选择并放弃停止未确认的任务（${batchCandidates.length} 个可选）`,
+                onClick: () => {
+                  if (moreRef.current !== null) moreRef.current.open = false
+                  if (busy) return
+                  moreRef.current?.querySelector('summary')?.focus({ preventScroll: true })
+                  pageSession.confirm = {
+                    kind: 'batchAbandon',
+                    workspace: state.loaded,
+                    text: listText.batchAbandonConfirm(batchCandidates.length),
+                    notes: [listText.batchAbandonNote, listText.batchAbandonWarning],
+                    okText: '放弃所选',
+                    choices: batchCandidates,
+                    selected: new Set(),
+                  }
+                  bump()
+                },
+              }, listText.batchAbandon) : null,
               showLogWrap ? h(MenuToggle, {
                 label: '自动换行', role: 'log-wrap',
                 checked: pageSession.logWrap !== false,
@@ -7051,11 +7207,15 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               text: pageSession.confirm.text,
               notes: pageSession.confirm.notes,
               okText: pageSession.confirm.okText,
+              choices: pageSession.confirm.choices,
+              selected: pageSession.confirm.selected,
               input: pageSession.confirm.input === undefined
                 ? undefined
                 : { placeholder: pageSession.confirm.input.placeholder, value: pageSession.confirm.value ?? pageSession.confirm.input.value },
             },
           onInput: onConfirmInput,
+          onChoice: onConfirmChoice,
+          onChoiceAll: onConfirmChoiceAll,
           onCancel: () => {
             pageSession.confirm = null
             bump()

@@ -9007,6 +9007,11 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
     clearDeletedBusy: "正在处理",
     clearDeletedSwitched: "工作区已切换，请重新选择要清理的已删除配置",
     clearDeletedStateChanged: "已删除配置的状态已变化，未执行清理，请重新选择要清理的记录",
+    batchAbandon: "批量放弃",
+    batchAbandonConfirm: (count) => `批量放弃停止未确认的任务（可选 ${count} 个）？`,
+    batchAbandonNote: "只放弃勾选的任务；未勾选的任务不受影响。",
+    batchAbandonWarning: "看板会将所选任务记为异常退出，不会终止原进程。请先核实进程状态，避免重复启动。",
+    batchAbandonSwitched: "工作区已切换，请重新选择要批量放弃的任务",
     // 第 2 节:写盘失败时该次操作回滚,列表区显示「本次操作已撤销」和原因
     undo: (reason) => `本次操作已撤销：${reason}`
   });
@@ -9044,6 +9049,24 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
   function clearDeletedFailureText({ cleared = 0, failed = 0, result = null }) {
     const reason = cleanupFailureReason(result);
     return cleared > 0 ? `已清理 ${cleared} 条已删除配置的记录，${failed} 条清理失败（${reason}）。` : `清理已删除配置失败：${failed} 条未清理（${reason}）。`;
+  }
+  function abandonFailureReason(result) {
+    if (result?.code === "network") return "网络连接失败，请重新加载工作区确认结果";
+    if (result?.code === "http") return `服务端返回 HTTP ${result.status}`;
+    if (result?.code === "store/corrupted") return "运行记录文件损坏";
+    if (result?.code === "run/not-found") return "任务记录已不存在";
+    if (result?.reason === "not-unconfirmed-live") return "任务状态已变化，不能再放弃";
+    if (result?.reason === "abandon-in-progress") return "该任务已有放弃操作正在进行";
+    if (result?.reason === "log-unreadable") return "原始日志文件不可用";
+    if (typeof result?.reason === "string" && result.reason !== "") return result.reason;
+    if (typeof result?.code === "string" && result.code !== "") return result.code;
+    return "未知原因";
+  }
+  function batchAbandonResultText({ abandoned = 0, failed = 0, result = null }) {
+    const reason = abandonFailureReason(result);
+    if (failed === 0) return `已放弃 ${abandoned} 个任务的停止确认。`;
+    if (abandoned > 0) return `已放弃 ${abandoned} 个任务，${failed} 个失败（${reason}）。`;
+    return `批量放弃失败：${failed} 个任务未处理（${reason}）。`;
   }
   var BADGE_WORD = Object.freeze({ 准备中: "准备中", 运行中: "运行中", 已停止: "已停止" });
   var BADGE_CLASS_OF = Object.freeze({
@@ -10054,7 +10077,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         ) : null
       );
     }
-    function Confirm({ prompt, onCancel, onConfirm, onInput }) {
+    function Confirm({ prompt, onCancel, onConfirm, onInput, onChoice, onChoiceAll }) {
       const dialogRef = useRef(null);
       const focusRef = useRef(null);
       React.useLayoutEffect(() => {
@@ -10081,6 +10104,11 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
         };
       }, [prompt !== null]);
       if (prompt === null) return null;
+      const choices = prompt.choices;
+      const selected = prompt.selected instanceof Set ? prompt.selected : /* @__PURE__ */ new Set();
+      const chosenCount = choices === void 0 ? 0 : choices.filter((choice) => selected.has(choice.id)).length;
+      const allChosen = choices !== void 0 && choices.length > 0 && chosenCount === choices.length;
+      const okDisabled = choices !== void 0 && choices.length > 0 && chosenCount === 0;
       const cancel = (event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -10126,11 +10154,44 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
             onConfirm();
           }
         }),
+        choices === void 0 ? null : h(
+          "div",
+          { className: "rd-confirm__choices", role: "group", "aria-label": "选择要放弃的任务" },
+          h(
+            "label",
+            { className: "rd-confirm__choice rd-confirm__choice--all" },
+            h("input", {
+              type: "checkbox",
+              "data-role": "confirm-select-all",
+              checked: allChosen,
+              disabled: choices.length === 0,
+              onChange: (event) => onChoiceAll?.(event.target.checked)
+            }),
+            h("span", { className: "rd-confirm__choice-text" }, `全选（已选 ${chosenCount}/${choices.length}）`)
+          ),
+          choices.map((choice) => h(
+            "label",
+            { key: choice.id, className: "rd-confirm__choice" },
+            h("input", {
+              type: "checkbox",
+              "data-role": "confirm-choice",
+              "data-choice-id": choice.id,
+              checked: selected.has(choice.id),
+              onChange: (event) => onChoice?.(choice.id, event.target.checked)
+            }),
+            h(
+              "span",
+              { className: "rd-confirm__choice-text" },
+              h("span", { className: "rd-confirm__choice-label" }, choice.label),
+              choice.detail === void 0 || choice.detail === null ? null : h("span", { className: "rd-confirm__choice-detail" }, choice.detail)
+            )
+          ))
+        ),
         ...(prompt.notes ?? []).map((note, index) => h("div", { key: `note-${index}`, id: `rd-confirm-note-${index}`, className: "rd-confirm__note" }, note)),
         h(
           "div",
           { className: "rd-confirm__actions" },
-          h("button", { type: "button", className: prompt.input ? "rd-button" : "rd-button rd-button--danger", "data-role": "confirm-ok", onClick: onConfirm }, prompt.okText),
+          h("button", { type: "button", className: prompt.input ? "rd-button" : "rd-button rd-button--danger", "data-role": "confirm-ok", disabled: okDisabled, onClick: onConfirm }, prompt.okText),
           h("button", { type: "button", ref: prompt.input === void 0 ? focusRef : null, className: "rd-button", "data-role": "confirm-cancel", onClick: onCancel }, "取消")
         )
       );
@@ -12347,7 +12408,8 @@ label.rd-editor__scan-item:has(.rd-editor__scan-item-checkbox:disabled) { cursor
 .rd-menu__item[aria-checked="true"]::after { content: ''; width: 5px; height: 10px; margin-inline-start: auto; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); flex: none; }
 .rd-menu__name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .rd-menu__item[data-menu-item="clear"]:is(:hover,:focus-visible):enabled,
-.rd-menu__item[data-menu-item="clearDeleted"]:is(:hover,:focus-visible):enabled { color: var(--rd-err); background: var(--dsw-alias-interactive-bg-hover-danger); }
+.rd-menu__item[data-menu-item="clearDeleted"]:is(:hover,:focus-visible):enabled,
+.rd-menu__item[data-menu-item="batchAbandon"]:is(:hover,:focus-visible):enabled { color: var(--rd-err); background: var(--dsw-alias-interactive-bg-hover-danger); }
 /* 菜单的键盘焦点项:与悬停同一底色,由方向键移动 */
 .rd-menu__item:focus-visible { background: var(--rd-bg-hover); outline: none; }
 /* 分组之间的分隔线:项按操作组排开 */
@@ -12379,6 +12441,32 @@ html:has(dialog.rd-confirm[open]) { overflow: hidden; }
 }
 .rd-confirm__text { font-size: 14px; font-weight: 600; }
 .rd-confirm__note { font-size: 13px; color: var(--rd-text-2); }
+.rd-confirm:has(.rd-confirm__choices) { width: min(440px, calc(100vw - 24px)); }
+.rd-confirm__choices {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: min(40dvh, 280px);
+  padding: 4px;
+  overflow: auto;
+  border: 1px solid var(--rd-line-soft);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--rd-bg-panel);
+}
+.rd-confirm__choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 5px 6px;
+  border-radius: var(--dsw-radius-sm);
+  cursor: pointer;
+}
+.rd-confirm__choice:hover { background: var(--rd-bg-hover); }
+.rd-confirm__choice--all { border-bottom: 1px solid var(--rd-line-soft); border-radius: var(--dsw-radius-sm) var(--dsw-radius-sm) 0 0; font-weight: 600; }
+.rd-confirm__choice input { flex: none; margin: 2px 0 0; accent-color: var(--rd-err); }
+.rd-confirm__choice-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: 13px; }
+.rd-confirm__choice-label { overflow-wrap: anywhere; }
+.rd-confirm__choice-detail { color: var(--rd-text-2); font-size: 12px; overflow-wrap: anywhere; }
 .rd-confirm__actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 8px; }
 .rd-confirm .rd-button { min-height: 32px; padding-inline: 14px; }
 .rd-confirm .rd-button--danger, .rd-confirm .rd-button--danger:hover:not(:disabled) { background: var(--rd-err); color: var(--dsw-alias-bg-base); }
@@ -16123,6 +16211,61 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
             if (generation === pageGeneration) setBusy(false);
           }
         };
+        const batchAbandonTasks = async (confirm) => {
+          const generation = pageGeneration;
+          const before = pageSession.state.loaded;
+          if (before === null || !sameLoaded(confirm.workspace)) {
+            pushNotice(listText.batchAbandonSwitched);
+            bump();
+            return;
+          }
+          const selectedIds = confirm.selected instanceof Set ? confirm.selected : /* @__PURE__ */ new Set();
+          const choices = (confirm.choices ?? []).filter((choice) => selectedIds.has(choice.id));
+          if (choices.length === 0) return;
+          returnFocus.current = true;
+          setBusy(true);
+          try {
+            let abandoned = 0;
+            let failed = 0;
+            let failure = null;
+            const replaceNotice = (text3) => {
+              pageSession.notices = (pageSession.notices ?? []).filter((item) => item.kind !== "batchAbandon");
+              if (text3 !== null) pushNotice(text3, { kind: "batchAbandon" });
+            };
+            for (const choice of choices) {
+              if (generation !== pageGeneration || !sameLoaded(before)) return;
+              const current = pageSession.state.runs.find((run) => run.runId === choice.runId);
+              if (current?.workspace !== choice.workspace || current?.configId !== choice.configId || current?.runSeq !== choice.runSeq || current?.state !== "stop-unconfirmed-live") {
+                failed += 1;
+                failure = failure ?? { code: "run/abandon-rejected", reason: "not-unconfirmed-live" };
+                continue;
+              }
+              try {
+                const result = await fetchJson(`/runs/${encodeURIComponent(choice.runId)}/abandon`, {
+                  method: "POST",
+                  body: JSON.stringify({ confirm: true })
+                }, before.id);
+                if (generation !== pageGeneration) return;
+                if (result?.ok === true) {
+                  abandoned += 1;
+                  continue;
+                }
+                failed += 1;
+                failure = failure ?? result;
+              } catch (error) {
+                failed += 1;
+                failure = failure ?? (Number.isInteger(error?.status) ? { code: "http", status: error.status, reason: `HTTP ${error.status}` } : { code: "network", reason: String(error?.message ?? error) });
+              }
+            }
+            if (generation !== pageGeneration || !sameLoaded(before)) return;
+            await settleRows(before);
+            if (generation !== pageGeneration || !sameLoaded(before)) return;
+            replaceNotice(batchAbandonResultText({ abandoned, failed, result: failure }));
+            bump();
+          } finally {
+            if (generation === pageGeneration) setBusy(false);
+          }
+        };
         const cancelRestartForPanel = async (record, label) => {
           return await commitConfig("restart", { runId: record.runId, configId: record.configId, label, cancelRestart: true });
         };
@@ -16263,7 +16406,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           const current = pageSession.state;
           if (confirm.kind === "rebuildTasks") return current.target === confirm.boundWorkspace && current.loadFailure === "tasks-file-missing";
           if (!sameLoaded(confirm.workspace)) return false;
-          if (current.runsFailed && ["clear", "clearOnce", "clearDeleted", "abandon"].includes(confirm.kind)) return false;
+          if (current.runsFailed && ["clear", "clearOnce", "clearDeleted", "batchAbandon", "abandon"].includes(confirm.kind)) return false;
+          if (confirm.kind === "batchAbandon") return current.storeCorrupted !== true;
           if (confirm.kind === "abandon") return currentTarget(confirm.row, confirm.workspace);
           if (confirm.kind === "clearOnce") return !!findOnce(current, confirm.runId);
           if (confirm.kind === "clear" && confirm.archived) return archived && previous.runId === confirm.runId && logWorkspaceId === confirm.workspaceId;
@@ -16746,12 +16890,30 @@ ${state.loaded.path ?? ""}`;
           pageSession.confirm = { ...pageSession.confirm, value };
           bump();
         };
+        const onConfirmChoice = (id, checked) => {
+          const confirm = pageSession.confirm;
+          if (confirm?.kind !== "batchAbandon") return;
+          const selected = new Set(confirm.selected ?? []);
+          if (checked) selected.add(id);
+          else selected.delete(id);
+          pageSession.confirm = { ...confirm, selected };
+          bump();
+        };
+        const onConfirmChoiceAll = (checked) => {
+          const confirm = pageSession.confirm;
+          if (confirm?.kind !== "batchAbandon") return;
+          const selected = checked ? new Set((confirm.choices ?? []).map((choice) => choice.id)) : /* @__PURE__ */ new Set();
+          pageSession.confirm = { ...confirm, selected };
+          bump();
+        };
         const onConfirmOk = () => {
           const confirm = pageSession.confirm;
           if (confirm === null) return;
           if (confirm.kind === "rebuildTasks" && (busy || pageSession.tasksRebuild !== null)) return;
+          if (confirm.kind === "batchAbandon" && (confirm.selected?.size ?? 0) === 0) return;
           pageSession.confirm = null;
           if (!currentConfirm(confirm)) return bump();
+          if (confirm.kind === "batchAbandon") return void batchAbandonTasks(confirm);
           if (confirm.kind === "abandon") {
             const { record, label } = confirm.row;
             return void commitConfig("abandon", { runId: record.runId, configId: record.configId, label });
@@ -17010,6 +17172,34 @@ ${state.loaded.path ?? ""}`;
         const storeCorrupted = state.storeCorrupted === true;
         const emptyState = displayConfigs.length === 0 && state.loaded !== null && anomaly !== ANOMALY.CONFIG_CORRUPTED;
         const { newConfig: newBlocked, editConfig: editBlocked } = grayReasonsOf({ anomaly });
+        const batchCandidates = [];
+        if (state.loaded !== null && state.storeCorrupted !== true && state.runsFailed !== true) {
+          const seen = /* @__PURE__ */ new Set();
+          const addCandidate = (record, label) => {
+            if (record?.state !== "stop-unconfirmed-live" || record.archived === true) return;
+            const runId = record.runId;
+            if (typeof runId !== "string" || runId === "" || isOnceRunId(runId) || seen.has(runId)) return;
+            if (typeof record.workspace !== "string" || record.workspace === "") return;
+            seen.add(runId);
+            batchCandidates.push({
+              id: runId,
+              runId,
+              configId: record.configId,
+              workspace: record.workspace,
+              runSeq: record.runSeq,
+              label,
+              detail: `${record.workspace} · ${runId}`
+            });
+          };
+          for (const row of plan.configRows) {
+            if (row.config?.ephemeral !== true) addCandidate(row.record, row.label);
+          }
+          for (const row of plan.orphans) addCandidate(row.record, orphanName(row.record));
+          for (const group of plan.others) {
+            for (const item of group.records) addCandidate(item.record, item.record.configLabel ?? item.record.configId);
+          }
+        }
+        const showBatchAbandon = batchCandidates.length > 0;
         const showHiddenToggle = hostSwitched === false && state.loaded !== null && displayConfigs.length > 0 && state.storeCorrupted === false;
         const listSearchEmpty = showListSearch && listSearch.active && searchMatchCount === 0;
         const emptyProject = emptyState && anomaly === ANOMALY.NONE && !onlyIssues && !listSearchEmpty && state.runsLoaded && !state.runsFailed && plan.orphans.length === 0 && plan.others.length === 0 && pageSession.openLogRunId === null;
@@ -17062,7 +17252,7 @@ ${state.loaded.path ?? ""}`;
         const orphanCleanupTitle = busy === true ? listText.clearDeletedBusy : orphanCleanup.clearableRunIds.length === 0 ? listText.clearDeletedUnavailable : listText.clearDeletedTitle(orphanCleanup.clearableRunIds.length);
         const showIssuesToggle = !storeCorrupted && (issueRows.length > 0 || onlyIssues);
         const showLogWrap = pageSession.openLogRunId !== null;
-        const moreVisible = showHiddenToggle || showIssuesToggle || previous !== null || logMenuVisible || showOrphanCleanup || showLogWrap;
+        const moreVisible = showHiddenToggle || showIssuesToggle || previous !== null || logMenuVisible || showOrphanCleanup || showBatchAbandon || showLogWrap;
         const historyUnavailable = previous && !archived && !workspaceOf(previous);
         const resetLogOpenCountdown = () => {
           const next = openLogResetCountdown(pageSession);
@@ -17321,6 +17511,29 @@ ${state.loaded.path ?? ""}`;
                     bump();
                   }
                 }, listText.menu.clearDeleted) : null,
+                showBatchAbandon ? h("button", {
+                  type: "button",
+                  className: "rd-menu__item",
+                  "data-role": "batch-abandon",
+                  "data-menu-item": "batchAbandon",
+                  disabled: busy,
+                  title: busy ? "正在处理" : `选择并放弃停止未确认的任务（${batchCandidates.length} 个可选）`,
+                  onClick: () => {
+                    if (moreRef.current !== null) moreRef.current.open = false;
+                    if (busy) return;
+                    moreRef.current?.querySelector("summary")?.focus({ preventScroll: true });
+                    pageSession.confirm = {
+                      kind: "batchAbandon",
+                      workspace: state.loaded,
+                      text: listText.batchAbandonConfirm(batchCandidates.length),
+                      notes: [listText.batchAbandonNote, listText.batchAbandonWarning],
+                      okText: "放弃所选",
+                      choices: batchCandidates,
+                      selected: /* @__PURE__ */ new Set()
+                    };
+                    bump();
+                  }
+                }, listText.batchAbandon) : null,
                 showLogWrap ? h(MenuToggle, {
                   label: "自动换行",
                   role: "log-wrap",
@@ -17563,9 +17776,13 @@ ${state.loaded.path ?? ""}`;
                 text: pageSession.confirm.text,
                 notes: pageSession.confirm.notes,
                 okText: pageSession.confirm.okText,
+                choices: pageSession.confirm.choices,
+                selected: pageSession.confirm.selected,
                 input: pageSession.confirm.input === void 0 ? void 0 : { placeholder: pageSession.confirm.input.placeholder, value: pageSession.confirm.value ?? pageSession.confirm.input.value }
               },
               onInput: onConfirmInput,
+              onChoice: onConfirmChoice,
+              onChoiceAll: onConfirmChoiceAll,
               onCancel: () => {
                 pageSession.confirm = null;
                 bump();

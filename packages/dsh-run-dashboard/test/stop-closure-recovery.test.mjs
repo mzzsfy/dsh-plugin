@@ -39,7 +39,7 @@ async function setup(t) {
   return { dataDir, settingsStore, config, context, spawns, open, service: await open() }
 }
 
-test('本机运行后改绑容器，卸载确认本机范围为空，冷启动仍按原日志和本机退出回执结算', async t => {
+test('本机运行后改绑容器，卸载确认本机范围为空，冷启动按原日志收口为本地停止', async t => {
   const { dataDir, settingsStore, config, context, spawns, service, open } = await setup(t)
   const { runId } = await service.start({ configId: config.configId, workspace: context.workspace })
   const file = service.logPathOf(service.recordOf(runId))
@@ -52,7 +52,7 @@ test('本机运行后改绑容器，卸载确认本机范围为空，冷启动�
   assert.equal(await readFile(file, 'utf8'), 'local output\n')
   const reopened = await open()
   const row = reopened.recordOf(runId)
-  assert.deepEqual([row.state, reopened.logPathOf(row)], ['failed-exit', file])
+  assert.deepEqual([row.state, row.exitCode, reopened.logPathOf(row)], ['stopped', -1, file])
   assert.deepEqual((await reopened.runAction('log', { runId }, context)).lines, [{ line: 1, byteStart: 0, text: 'local output' }])
   assert.equal(spawns.length, 1)
 })

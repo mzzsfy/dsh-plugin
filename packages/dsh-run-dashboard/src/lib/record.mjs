@@ -15,6 +15,7 @@ import {
   isTerminal,
   isUnconfirmed,
   promotedTerminalOf,
+  UNKNOWN_EXIT_CODE,
 } from './state.mjs'
 
 // 运行记录字段中，删除配置时冻结的展示信息只供磁盘与面板快照使用。
@@ -298,7 +299,7 @@ export function applyClearPoint(record, { now }) {
 // 不动 runSeq/cleared/日志(清空点才换)。interruptedFrom 不被受理清空——它只由
 // 宿主中断写入、由推进到已确认终态或放弃确认清空(第 6 节)
 export function prepareReuse(record, { queuePosition = null, readyAt = null } = {}) {
-  const { readiness, mainStartByte, environmentPending, mainLaunchPending, ...reusable } = record
+  const { readiness, mainStartByte, environmentPending, mainLaunchPending, targetType, ...reusable } = record
   return {
     ...reusable,
     state: 'queued',
@@ -340,6 +341,12 @@ export function applyHostInterrupt(record) {
     queuePosition: null,
     stopDeadline: null,
   }
+}
+
+// 宿主重启后本地直接运行已失去进程句柄:统一按已停止、退出码未知收口
+export function applyRecoveredLocalStop(record) {
+  const { mainLaunchPending, environmentPending, ...rest } = record
+  return { ...applyTerminal(rest, { state: 'stopped', exitCode: UNKNOWN_EXIT_CODE }), interruptedFrom: null }
 }
 
 // 推进到已确认终态:按归属表取 state 与失败标记,并把 interruptedFrom 清空。

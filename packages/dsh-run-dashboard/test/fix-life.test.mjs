@@ -63,12 +63,13 @@ async function fixture(t, overrides = {}) {
 }
 
 for (const restarting of [false, true]) {
-  test(`闭环04 ${restarting ? '重启后继' : '普通启动'}已拉起但运行态未写入，冷恢复仍阻止重入`, limits, async t => {
+  test(`闭环04 ${restarting ? '重启后继' : '普通启动'}已拉起但运行态未写入，本地冷恢复统一收口`, limits, async t => {
     const launched = Promise.withResolvers()
     let freeze = !restarting
     const { service, start, open, children, workspace } = await fixture(t, {
       spawnProcess() {
         if (freeze) {
+          freeze = false
           service.store.closeWrites()
           launched.resolve()
         }
@@ -81,21 +82,21 @@ for (const restarting of [false, true]) {
     await service.store.drainPersist()
     const cold = await open()
     const recovered = await cold.runAction('run.recover', { runId }, { workspace })
-    assert.equal(recovered.state, 'stop-unconfirmed-live')
-    assert.equal((await cold.start({ workspace, configId: 'a' })).code, 'run/conflict')
-    assert.equal(children.length, restarting ? 2 : 1)
-    assert.equal((await cold.abandon(runId)).ok, true)
-    assert.equal((await cold.start({ workspace, configId: 'a' })).ok, true)
+    assert.deepEqual([recovered.state, recovered.exitCode], ['stopped', -1])
+    const next = await cold.start({ workspace, configId: 'a' })
+    assert.equal(next.ok, true)
+    assert.notEqual(next.runId, runId)
+    assert.equal(children.length, restarting ? 3 : 2)
   })
 }
 
-test('闭环04 按编号从磁盘接回未知实例时也不能丢弃可能已执行的记录', limits, async t => {
+test('闭环04 按编号从磁盘接回本地记录统一收口且不丢弃', limits, async t => {
   const { service, open, start, workspace } = await fixture(t, { spawnProcess() { service.store.closeWrites() } })
   const observer = await open()
   const { runId } = await start()
   const recovered = await observer.runAction('run.recover', { runId }, { workspace })
-  assert.equal(recovered.state, 'stop-unconfirmed-live')
-  assert.equal((await observer.start({ workspace, configId: 'a' })).code, 'run/conflict')
+  assert.deepEqual([recovered.state, recovered.exitCode], ['stopped', -1])
+  assert.equal(observer.recordOf(runId)?.state, 'stopped')
 })
 
 test('闭环04 查找期间尚未进入拉起闸门，中断后不留下虚假的未确认记录', limits, async t => {

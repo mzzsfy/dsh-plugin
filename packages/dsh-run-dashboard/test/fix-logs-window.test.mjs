@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { createService } from '../src/lib/service.mjs'
 import { createLogWindows } from '../src/lib/log-windows.mjs'
 import { readAfterByte, readTailPage } from '../src/lib/log-reader.mjs'
-import { readRuns } from '../src/lib/runs-store.mjs'
+import { readRuns, runsPathOf } from '../src/lib/runs-store.mjs'
 
 async function fixture(t, windowBytes) {
   const workspace = await mkdtemp(join(tmpdir(), 'rd-log-bounds-'))
@@ -21,8 +21,14 @@ async function fixture(t, windowBytes) {
   t.after(async () => {
     try { await close() } finally { await rm(workspace, { recursive: true, force: true, maxRetries: 4 }) }
   })
-  async function reload() {
+  async function reload({ legacyRecord = false } = {}) {
     await close()
+    if (legacyRecord) {
+      const path = runsPathOf(dataDir)
+      const raw = JSON.parse(await readFile(path, 'utf8'))
+      delete raw.runTargets
+      await writeFile(path, `${JSON.stringify(raw, null, 2)}\n`, 'utf8')
+    }
     service = createService({ dataDir, windowBytes,
       loadWorkspace: async () => ({ ok: true, configs: [{ configId: 'demo', label: '日志', command: 'fixture' }] }),
       spawnProcess() {
@@ -477,7 +483,7 @@ test('15 截短采样期间追加，本页保留原上界，续读、终态、�
 })
 
 for (const [payload, cold, before] of [['first\n', false], ['first\n', true], ['', true], ['first\n', true, true], ['', true, true]]) {
-  test(`26 放弃后的外部尾部不进本轮或归档（${before ? '先冷开' : cold ? '冷开' : '原服务'}，${payload.length} 字节）`, async t => {
+  test(`26 放弃后的外部尾部不进本轮或归档（${before ? '旧记录先冷开' : cold ? '冷开' : '原服务'}，${payload.length} 字节）`, async t => {
     const f = await fixture(t)
     const runId = await f.start()
     if (payload) await f.service.processes.appendOutput(runId, payload)
@@ -487,7 +493,7 @@ for (const [payload, cold, before] of [['first\n', false], ['first\n', true], ['
     if (before) {
       await f.service.store.drainPersist()
       f.service.store.closeWrites()
-      await f.reload()
+      await f.reload({ legacyRecord: true })
       assert.equal(f.service.recordOf(runId).state, 'stop-unconfirmed-live')
       if (payload) {
         await rename(file, `${file}.moved`)

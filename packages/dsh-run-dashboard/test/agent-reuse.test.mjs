@@ -155,6 +155,19 @@ test('R-RECOVER 宿主失去原控制身份时不冒充已停止；恢复仅探�
   assert.equal(children.length, 0)
 })
 
+test('R-RECOVER 后补的本地记录按编号恢复直接收口并落盘', async t => {
+  const { run, workspace } = await setup(t)
+  await writeRuns(workspace, [{
+    runId: 'local-on-disk', configId: 'api', workspace, targetType: 'local',
+    state: 'running', runSeq: 2, startedAt: new Date(0).toISOString(),
+  }])
+  const recovered = await run.execute({ action: 'run.recover', id: 'local-on-disk' }, {})
+  assert.deepEqual([recovered.ok, recovered.outcome, recovered.state, recovered.exitCode],
+    [true, 'settled', 'stopped', -1])
+  const disk = (await readRuns(workspace)).records[0]
+  assert.deepEqual([disk.state, disk.exitCode, disk.failureMark], ['stopped', -1, null])
+})
+
 test('R-RECOVER 运行库损坏不改原文；外部修好后找回中断前记录，不按旧状态补跑', async t => {
   const { run, workspace, children } = await setup(t, { broken: true })
   const recover = () => run.execute({ action: 'run.recover', query: 'configId=api' }, {})
