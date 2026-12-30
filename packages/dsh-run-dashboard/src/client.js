@@ -139,6 +139,38 @@ window.__ModuleLoader__.load({
     // 悬浮根节点的标记:重载插件时按它清理上一个根,不留两份
     const ROOT_ATTR = 'data-dsh-run-dashboard-root'
 
+    // 日志自动换行的本机显示偏好
+    const LOG_WRAP_STORAGE_KEY = 'dsh-run-dashboard:log-wrap'
+    const LOG_WRAP_DEFAULT = true
+    function browserStorageOf(win) {
+      try {
+        const host = win === undefined ? (typeof window === 'undefined' ? null : window) : win
+        return host?.localStorage ?? null
+      } catch {
+        return null
+      }
+    }
+    function readLogWrap(storage) {
+      if (!storage || typeof storage.getItem !== 'function') return LOG_WRAP_DEFAULT
+      try {
+        const raw = storage.getItem(LOG_WRAP_STORAGE_KEY)
+        if (typeof raw !== 'string') return LOG_WRAP_DEFAULT
+        const saved = JSON.parse(raw)
+        return typeof saved === 'boolean' ? saved : LOG_WRAP_DEFAULT
+      } catch {
+        return LOG_WRAP_DEFAULT
+      }
+    }
+    function writeLogWrap(storage, enabled) {
+      if (!storage || typeof storage.setItem !== 'function') return false
+      try {
+        storage.setItem(LOG_WRAP_STORAGE_KEY, JSON.stringify(enabled === true))
+        return true
+      } catch {
+        return false
+      }
+    }
+
     // 球与面板的几何(第 13 节)
     const BALL_SIZE = 44
     const BALL_SIDE = { LEFT: 'left', RIGHT: 'right' }
@@ -3776,8 +3808,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         // 当前工作区的配置列表搜索词;切换已加载工作区时清空
         listQuery: '',
         listSearchWorkspace: null,
-        // 日志正文自动换行:显示偏好,页面会话内保留,默认开启
-        logWrap: true,
+        // 日志正文自动换行:本机浏览器保留的显示偏好
+        logWrap: readLogWrap(browserStorageOf()),
         // 已加载工作区分组折叠写入串行队列:按工作区路径
         groupWriteQueue: new Map(),
         // 正在提交的组:键是「工作区路径:组名」,提交期间禁用该组
@@ -6590,7 +6622,11 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
               showLogWrap ? h(MenuToggle, {
                 label: '自动换行', role: 'log-wrap',
                 checked: pageSession.logWrap !== false,
-                onChange: value => { pageSession.logWrap = value; bump() },
+                onChange: value => {
+                  pageSession.logWrap = value
+                  writeLogWrap(browserStorageOf(), value)
+                  bump()
+                },
               }) : null,
               logMenuVisible ? h('div', { className: 'rd-more__log-actions' },
                 ...logMenuItems.map((item) => h('button', {
@@ -6971,12 +7007,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
     }
     const BALL_STORAGE_KEY = 'dsh-run-dashboard:ball-position'
     function ballStorageOf(win) {
-      try {
-        const host = win === undefined ? (typeof window === 'undefined' ? null : window) : win
-        return host?.localStorage ?? null
-      } catch {
-        return null
-      }
+      return browserStorageOf(win)
     }
     function readBallPlacement(storage) {
       if (!storage || typeof storage.getItem !== 'function') return null
@@ -7419,6 +7450,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         fitPanelRect,
         defaultPanelRect,
         defaultBallPosition,
+        LOG_WRAP_STORAGE_KEY,
+        readLogWrap,
+        writeLogWrap,
         BALL_STORAGE_KEY,
         ballStorageOf,
         readBallPlacement,

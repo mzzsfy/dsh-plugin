@@ -11147,6 +11147,36 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const PANEL_LABEL = "运行看板";
       const STYLE_ID2 = "rd-style";
       const ROOT_ATTR = "data-dsh-run-dashboard-root";
+      const LOG_WRAP_STORAGE_KEY = "dsh-run-dashboard:log-wrap";
+      const LOG_WRAP_DEFAULT = true;
+      function browserStorageOf(win) {
+        try {
+          const host = win === void 0 ? typeof window === "undefined" ? null : window : win;
+          return host?.localStorage ?? null;
+        } catch {
+          return null;
+        }
+      }
+      function readLogWrap(storage) {
+        if (!storage || typeof storage.getItem !== "function") return LOG_WRAP_DEFAULT;
+        try {
+          const raw = storage.getItem(LOG_WRAP_STORAGE_KEY);
+          if (typeof raw !== "string") return LOG_WRAP_DEFAULT;
+          const saved = JSON.parse(raw);
+          return typeof saved === "boolean" ? saved : LOG_WRAP_DEFAULT;
+        } catch {
+          return LOG_WRAP_DEFAULT;
+        }
+      }
+      function writeLogWrap(storage, enabled) {
+        if (!storage || typeof storage.setItem !== "function") return false;
+        try {
+          storage.setItem(LOG_WRAP_STORAGE_KEY, JSON.stringify(enabled === true));
+          return true;
+        } catch {
+          return false;
+        }
+      }
       const BALL_SIZE = 44;
       const BALL_SIDE = { LEFT: "left", RIGHT: "right" };
       const VIEWPORT_MARGIN = 16;
@@ -14388,8 +14418,8 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           // 当前工作区的配置列表搜索词;切换已加载工作区时清空
           listQuery: "",
           listSearchWorkspace: null,
-          // 日志正文自动换行:显示偏好,页面会话内保留,默认开启
-          logWrap: true,
+          // 日志正文自动换行:本机浏览器保留的显示偏好
+          logWrap: readLogWrap(browserStorageOf()),
           // 已加载工作区分组折叠写入串行队列:按工作区路径
           groupWriteQueue: /* @__PURE__ */ new Map(),
           // 正在提交的组:键是「工作区路径:组名」,提交期间禁用该组
@@ -17106,6 +17136,7 @@ ${state.loaded.path ?? ""}`;
                   checked: pageSession.logWrap !== false,
                   onChange: (value) => {
                     pageSession.logWrap = value;
+                    writeLogWrap(browserStorageOf(), value);
                     bump();
                   }
                 }) : null,
@@ -17485,12 +17516,7 @@ ${state.loaded.path ?? ""}`;
       }
       const BALL_STORAGE_KEY = "dsh-run-dashboard:ball-position";
       function ballStorageOf(win) {
-        try {
-          const host = win === void 0 ? typeof window === "undefined" ? null : window : win;
-          return host?.localStorage ?? null;
-        } catch {
-          return null;
-        }
+        return browserStorageOf(win);
       }
       function readBallPlacement(storage) {
         if (!storage || typeof storage.getItem !== "function") return null;
@@ -17930,6 +17956,9 @@ ${state.loaded.path ?? ""}`;
           fitPanelRect,
           defaultPanelRect,
           defaultBallPosition,
+          LOG_WRAP_STORAGE_KEY,
+          readLogWrap,
+          writeLogWrap,
           BALL_STORAGE_KEY,
           ballStorageOf,
           readBallPlacement,

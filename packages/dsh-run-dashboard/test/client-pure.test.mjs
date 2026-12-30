@@ -331,6 +331,25 @@ test('持久化:存储不可用或抛错时读写静默失败', async () => {
   assert.equal(tests.writeBallPlacement(null, { x: -22, y: 300 }, 'left'), false)
 })
 
+test('持久化:自动换行坏值回默认开启，读写失败静默', async () => {
+  const { tests } = await loadViewport(1200, 900)
+  const key = 'dsh-run-dashboard:log-wrap'
+  assert.equal(tests.LOG_WRAP_STORAGE_KEY, key)
+  const store = (raw) => ({ getItem: (name) => (name === key ? raw : null) })
+  for (const raw of [null, '{bad json', '"false"', '0', 'null', '[]']) {
+    assert.equal(tests.readLogWrap(store(raw)), true, `坏存储 ${raw} 回默认开启`)
+  }
+  assert.equal(tests.readLogWrap(store('false')), false, '关闭偏好可读回')
+  assert.equal(tests.readLogWrap(store('true')), true, '开启偏好可读回')
+  assert.equal(tests.readLogWrap({ getItem() { throw new Error('denied') } }), true, '读取抛错回默认')
+  assert.equal(tests.readLogWrap(null), true, '存储不可用回默认')
+  const written = []
+  assert.equal(tests.writeLogWrap({ setItem: (name, value) => written.push([name, value]) }, false), true)
+  assert.deepEqual(written, [[key, 'false']], '关闭写入 JSON 布尔')
+  assert.equal(tests.writeLogWrap({ setItem() { throw new Error('quota') } }, false), false, '写入抛错静默失败')
+  assert.equal(tests.writeLogWrap(null, false), false, '存储不可用写入失败')
+})
+
 test('几何:半隐球点开时,面板按收进屏内的同一落点摆放且整块在视口里', async () => {
   const width = 1516
   const height = 1058

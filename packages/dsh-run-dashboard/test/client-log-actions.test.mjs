@@ -32,9 +32,10 @@ const linesOf = (texts) => texts.map((text, index) => ({
   text,
 }))
 
-const pluginWithRows = (lineRows, patch = {}, logFields = {}) => loadPlugin({
+const pluginWithRows = (lineRows, patch = {}, logFields = {}, initialStorage = null) => loadPlugin({
   sessions: sessionsState(SESSION_A),
   workspaces: workspacesState(WS_A, WS_B),
+  initialStorage,
   routes: ({ path }) => {
     if (path === '/scan') return scanOf('/work/a', [config('c1', 1000)], [], [])
     if (path === '/runs') return { ok: true, runs: [record(patch)] }
@@ -62,7 +63,7 @@ const pluginWithRows = (lineRows, patch = {}, logFields = {}) => loadPlugin({
   },
 })
 
-const pluginOf = (lines, patch = {}) => pluginWithRows(linesOf(lines), patch)
+const pluginOf = (lines, patch = {}, initialStorage = null) => pluginWithRows(linesOf(lines), patch, {}, initialStorage)
 
 const openLog = async (plugin) => {
   await plugin.refresh()
@@ -188,6 +189,50 @@ test('日志自动换行开关:默认开启,关闭后日志区不折行,再开�
   await plugin.click(toggle())
   assert.equal(toggle().checked, true, '开关可再开启')
   assert.equal(log().classList.contains('rd-log--nowrap'), false, '重新开启后恢复折行')
+})
+
+test('日志自动换行开关:关闭后重新启用和刷新页面仍保持关闭', async (t) => {
+  const plugin = await pluginOf(['a very long line'])
+  t.after(() => plugin.dispose())
+  await openLog(plugin)
+  const { LOG_WRAP_STORAGE_KEY } = plugin.exports.__testing
+  const toggle = () => plugin.document.querySelector('.rd-more [data-role="log-wrap"]')
+  await plugin.click(toggle())
+  assert.equal(toggle().checked, false)
+  const saved = plugin.dom.window.localStorage.getItem(LOG_WRAP_STORAGE_KEY)
+  assert.equal(saved, 'false', '关闭后写入本机偏好')
+  await plugin.React.act(async () => {
+    plugin.teardown()
+    plugin.exports.apply(plugin.ctx)
+  })
+  await openLog(plugin)
+  assert.equal(toggle().checked, false, '重新启用后保留关闭')
+  assert.equal(plugin.document.querySelector('.rd-log').classList.contains('rd-log--nowrap'), true, '重新启用后仍不折行')
+  await plugin.dispose()
+  const reloaded = await pluginOf(['a very long line'], {}, { [LOG_WRAP_STORAGE_KEY]: saved })
+  t.after(() => reloaded.dispose())
+  await openLog(reloaded)
+  assert.equal(reloaded.document.querySelector('.rd-more [data-role="log-wrap"]').checked, false, '刷新后保留关闭')
+  assert.equal(reloaded.document.querySelector('.rd-log').classList.contains('rd-log--nowrap'), true, '刷新后仍不折行')
+})
+
+test('日志自动换行开关:重新开启后写入偏好并在刷新后保持开启', async (t) => {
+  const plugin = await pluginOf(['a very long line'])
+  t.after(() => plugin.dispose())
+  await openLog(plugin)
+  const { LOG_WRAP_STORAGE_KEY } = plugin.exports.__testing
+  const toggle = () => plugin.document.querySelector('.rd-more [data-role="log-wrap"]')
+  await plugin.click(toggle())
+  assert.equal(plugin.dom.window.localStorage.getItem(LOG_WRAP_STORAGE_KEY), 'false')
+  await plugin.click(toggle())
+  assert.equal(plugin.dom.window.localStorage.getItem(LOG_WRAP_STORAGE_KEY), 'true', '重新开启写入偏好')
+  const saved = plugin.dom.window.localStorage.getItem(LOG_WRAP_STORAGE_KEY)
+  await plugin.dispose()
+  const reloaded = await pluginOf(['a very long line'], {}, { [LOG_WRAP_STORAGE_KEY]: saved })
+  t.after(() => reloaded.dispose())
+  await openLog(reloaded)
+  assert.equal(reloaded.document.querySelector('.rd-more [data-role="log-wrap"]').checked, true, '刷新后保持开启')
+  assert.equal(reloaded.document.querySelector('.rd-log').classList.contains('rd-log--nowrap'), false, '刷新后恢复折行')
 })
 
 test('日志页右键不抢查找输入框与已选正文的原生复制菜单', async (t) => {
