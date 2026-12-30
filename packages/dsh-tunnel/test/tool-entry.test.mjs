@@ -35,7 +35,7 @@ test('Given apply When 看工具表 Then 只有一个 tunnel 工具, 顶层固�
   assert.deepEqual(tool.parameters.properties.action.enum, ['open', 'list', 'ports', 'probe', 'update', 'close', 'logs'])
   assert.deepEqual(tool.parameters.required, ['action'])
   assert.deepEqual(Object.keys(tool.parameters.properties), ['action', 'name', 'port', 'limit', 'query', 'options'])
-  assert.deepEqual(Object.keys(tool.parameters.properties.options.properties), ['host', 'patch', 'entry', 'refresh'])
+  assert.deepEqual(Object.keys(tool.parameters.properties.options.properties), ['host', 'patch', 'entry', 'fullDomain', 'refresh'])
   assert.equal(tool.parameters.properties.options.required, undefined, 'options 全部可选')
 })
 
@@ -68,6 +68,40 @@ test('Given open 缺 port When 调用 Then 服务层报可读错误而不是开�
   assert.equal(outcome.ok, false)
   assert.match(outcome.error, /targetPort|port/i)
   assert.deepEqual((await call(plugin, { action: 'list' })).tunnels, [])
+})
+
+test('Given open 带 options.fullDomain When 调用 Then 创建完整域名子域名隧道', async () => {
+  const target = await startTarget((req, res) => { res.writeHead(200); res.end('ok') })
+  cleanup.push(() => target.stop())
+  const { plugin } = await scenario()
+  const opened = await call(plugin, {
+    action: 'open',
+    name: 'app.example.com',
+    port: target.port,
+    options: { entry: 'subdomain', fullDomain: true },
+  })
+  assert.equal(opened.ok, true)
+  assert.equal(opened.fullDomain, true)
+  assert.equal(opened.host, 'app.example.com')
+  const listed = await call(plugin, { action: 'list' })
+  assert.equal(listed.tunnels[0].fullDomain, true)
+  assert.equal(listed.tunnels[0].access, 'app.example.com')
+})
+
+test('Given update patch 带 fullDomain When 调用 Then 切换完整域名模式', async () => {
+  const target = await startTarget((req, res) => { res.writeHead(200); res.end('ok') })
+  cleanup.push(() => target.stop())
+  const { plugin } = await scenario()
+  await call(plugin, { action: 'open', name: 'app', port: target.port, options: { entry: 'subdomain' } })
+  const updated = await call(plugin, {
+    action: 'update',
+    name: 'app',
+    options: { patch: { name: 'app.example.com', fullDomain: true } },
+  })
+  assert.equal(updated.ok, true)
+  assert.equal(updated.name, 'app.example.com')
+  assert.equal(updated.fullDomain, true)
+  assert.equal(updated.access, 'app.example.com')
 })
 
 test('Given logs When 无请求 Then 返回空摘要与容量', async () => {

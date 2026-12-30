@@ -1444,7 +1444,13 @@ export function apply(ctx, config) {
   // 统一入口: 顶层固定 action/name/port/limit/query/options 六个参数;
   // 查询条件按 URL 查询串表达(logs), 动作开关收进 options
   const toolRunners = {
-    open: ({ name, port, options }) => api.open({ name, targetHost: options.host, targetPort: port, entry: options.entry }),
+    open: ({ name, port, options }) => api.open({
+      name,
+      targetHost: options.host,
+      targetPort: port,
+      entry: options.entry,
+      fullDomain: options.fullDomain,
+    }),
     list: ({ options }) => api.list({ probe: options.refresh === true }),
     ports: ({ limit, options }) => runPorts({ all: options.refresh === true, refresh: options.refresh === true, limit }),
     probe: ({ port, options }) => api.probePort(port, options.host),
@@ -1457,8 +1463,8 @@ export function apply(ctx, config) {
       description: [
         '穿透隧道管理入口, 按 action 分发: open/list/ports/probe/update/close/logs。',
         '参数固定为 action/name/port/limit/query/options; 查询条件用 URL 查询串放 query, 动作开关放 options, 用不到就省略。',
-        'open: 反向代理 port，默认本机，options.host 指定目标主机。省略 name 自动命名。options.entry=path（默认）转发 /p/<name>/ 并去前缀，应用需支持子路径；subdomain 在 <name>.<域名> 转发全路径。均支持 WebSocket。返回 url 与可用时的 lanUrl（仅 path）。同名未激活项会按本次参数重设目标和入口。',
-        'update: name 必填，options.patch 可改 targetHost/targetPort/entry/enabled/name；只传 enabled:true 可保留原目标和入口并重新启用。改目标或入口会重挂路由并断开现有 WebSocket。',
+        'open: 反向代理 port，默认本机，options.host 指定目标主机。省略 name 自动命名。options.entry=path（默认）转发 /p/<name>/ 并去前缀，应用需支持子路径；subdomain 在 <name>.<域名> 转发全路径，options.fullDomain=true 时 name 填完整域名并只完整匹配该 Host（name 必填）。均支持 WebSocket。返回 url 与可用时的 lanUrl（仅 path）。同名未激活项会按本次参数重设目标和入口。',
+        'update: name 必填，options.patch 可改 targetHost/targetPort/entry/fullDomain/enabled/name；只传 enabled:true 可保留原目标和入口并重新启用。改目标或入口会重挂路由并断开现有 WebSocket。',
         IDLE_HELP + '如返回 persistenceWarning，需告知用户重启风险。',
         'probe: 对目标做一次 TCP 探活, port 必填, options.host 指定主机(省略即本机), 返回 listening 与 health。',
         'list: 列出隧道(名称/入口/地址/目标主机与端口/启用状态/最近访问/运行期统计)。options.refresh=true 对活动隧道做一次 TCP 探活。enabled=false 且带 autoStoppedAt 表示因空闲被自动停用。',
@@ -1468,7 +1474,7 @@ export function apply(ctx, config) {
       ].join('\n'),
       parameters: {
         action: { type: 'string', required: true, enum: TOOL_ACTIONS, description: '操作: open/list/ports/probe/update/close/logs' },
-        name: { type: 'string', description: '隧道名: 小写字母/数字/连字符, ≤32 位, 至少含一个字母; open 可省略(自动命名), close 必填' },
+        name: { type: 'string', description: '隧道名: 小写字母/数字/连字符, ≤32 位, 至少含一个字母; 子域名完整域名模式填完整域名; open 可省略(自动命名, 完整域名模式必填), close 必填' },
         port: { type: 'number', description: 'open/probe 必填: 目标端口 1..65535(默认连本机, 配 options.host 则连该主机)' },
         limit: { type: 'number', description: `ports/logs: 返回条数上限(ports 默认 ${TOOL_PORTS_LIMIT_DEFAULT}, logs 默认取全部容量)` },
         query: { type: 'string', description: 'logs: URL 查询串过滤, 支持 status/minMs/sinceMinutes/detail, 如 status=errors&minMs=200&detail=1' },
@@ -1481,9 +1487,10 @@ export function apply(ctx, config) {
             patch: {
               type: 'object',
               additionalProperties: true,
-              description: 'update: 只填要更改的 targetHost、targetPort、entry、enabled 或 name',
+              description: 'update: 只填要更改的 targetHost、targetPort、entry、fullDomain、enabled 或 name',
             },
             entry: { type: 'string', description: 'open: path(默认)或 subdomain' },
+            fullDomain: { type: 'boolean', description: 'open: 子域名模式启用完整域名, name 填完整域名并只完整匹配该 Host' },
             refresh: { type: 'boolean', description: 'list/ports: 实时刷新(list 探活, ports 全量重扫)' },
           },
         },
