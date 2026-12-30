@@ -57,7 +57,8 @@
 
 - 全路径全协议透传: 无 strip、不改写 Location、WebSocket 任意路径可用
 - 应用按根路径正常启动, 无需 base 参数
-- 限制: 隧道名至少含一个字母(纯数字会与纯 IP 访问首段冲突);子域名隧道名等于**当前设置页地址**首标签时拒绝(保存后该地址会被隧道接管, 含 `/api/*`), 换名或改用其它地址打开设置页后再建;HTTPS 需泛域名证书
+- 「完整域名」开关: 开启后隧道名填完整域名(如 `app.example.com`), 只有 Host 与该完整域名匹配才转发, 「打开/复制」直接使用该完整域名; 关闭时保持 `<名>.*` 首标签分流
+- 限制: 标签模式隧道名至少含一个字母(纯数字会与纯 IP 访问首段冲突), 且不得等于**当前设置页地址**首标签; 完整域名模式不得等于当前设置页 Host; 两者保存后都会接管该地址(含 `/api/*`), 需换名或改用其它地址打开设置页后再建; HTTPS 需泛域名证书或对应域名解析
 - 分流只按 Host 首标签命中, 不读宿主 `trustedHosts`: 该集合由 `dsh-auto-trust-all` 按到达的 Host 动态累积, 泛解析部署下用它判入口会把每个试用过的子域当成入口
 
 ## 使用
@@ -69,7 +70,7 @@
 - 省略 `name` 时服务端生成 `app-<port>`，冲突自动加 `-2`。已激活的同名隧道拒绝重复创建；未激活时，同名 `open` 按新参数设置目标和入口，不等同于「启用」。
 - 访问地址: path 为同源 `/p/<name>/`;subdomain 按当前域名派生 `<name>.<域名>`, IP/localhost 访问退回 `<name>.localhost` 并标注仅本机。
 - 状态: 停用 > 路由错误 > 健康探测(在线/离线) > 未检测;健康探测为目标主机 TCP 500ms(本机走 `localhost`, 远端按 IP/主机名), 缓存 3s, 不做 HTTP/title 探测。
-- 持久化 `~/.dsh/dsh-tunnel/tunnels.json`(随 `DSH_HOME`): `name/targetHost/targetPort/entry/enabled/createdAt/autoStoppedAt`;旧盘缺少 `targetHost` 按本机处理;运行期统计(请求数/错误数/最近访问)不落盘;请求日志默认只在内存, 显式开启 `requestLogFile` 后追加到 `requests.log`。目标拒连 502, 响应头等待超时(默认 10s, 头到即解除, SSE 不受影响)504;对外错误文案收敛成中文说明(如「目标端口没有服务在监听」「目标连接被重置」), Node 原始错误串只进请求日志。自代理环只对回环/本机字面量上的宿主端口判定, 其它设备恰好同号端口不受影响。
+- 持久化 `~/.dsh/dsh-tunnel/tunnels.json`(随 `DSH_HOME`): `name/targetHost/targetPort/entry/fullDomain/enabled/createdAt/autoStoppedAt`;旧盘缺少 `targetHost` 按本机处理;运行期统计(请求数/错误数/最近访问)不落盘;请求日志默认只在内存, 显式开启 `requestLogFile` 后追加到 `requests.log`。目标拒连 502, 响应头等待超时(默认 10s, 头到即解除, SSE 不受影响)504;对外错误文案收敛成中文说明(如「目标端口没有服务在监听」「目标连接被重置」), Node 原始错误串只进请求日志。自代理环只对回环/本机字面量上的宿主端口判定, 其它设备恰好同号端口不受影响。
 
 ## 空闲自动停用
 

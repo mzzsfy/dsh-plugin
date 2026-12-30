@@ -11,7 +11,12 @@ const SLOT_BUCKETS = ['main', 'sidebar.panellist', 'settings.plugin.item', 'plug
 function attachRefs(element) {
   if (element === null || typeof element !== 'object') return
   if (element.props?.ref && typeof element.props.ref === 'object') {
-    element.props.ref.current = { mockNode: true, contains: () => false }
+    element.props.ref.current = {
+      mockNode: true,
+      contains: () => false,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    }
   }
   for (const child of element.props?.children ?? []) attachRefs(child)
 }
@@ -76,6 +81,7 @@ export function createClientHarness(options = {}) {
     // 悬浮位尺寸测量读节点: 固定给一个非零盒, 让胶囊有可夹取的尺寸
     documentElement: { clientWidth: options.innerWidth ?? 1280, clientHeight: options.innerHeight ?? 800 },
     querySelector: () => null,
+    querySelectorAll: () => [],
     getElementById: () => ({ textContent: '', setAttribute() {} }),
     createElement: () => ({ style: {}, setAttribute() {}, select() {}, id: '', textContent: '' }),
     head: { appendChild() {} },

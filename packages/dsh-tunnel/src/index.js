@@ -33,6 +33,9 @@ const PATH_PREFIX = '/p/'
 const TUNNEL_NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/
 // 纯数字名会与纯 IP 访问的首段撞上(Host: 127.0.0.1 命中隧道名 127, 整个入口被劫持)
 const NAME_HAS_LETTER_RE = /[a-z]/
+const FULL_DOMAIN_MAX = 253
+const DOMAIN_LABEL_MAX = 63
+const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/
 const PORT_MIN = 1
 const PORT_MAX = 65535
 const DEFAULT_CONNECT_TIMEOUT = 10 * 1000
@@ -162,6 +165,18 @@ export const SETTINGS_SCHEMA = z.object({
 
 function validateName(value) {
   return typeof value === 'string' && TUNNEL_NAME_RE.test(value) && NAME_HAS_LETTER_RE.test(value)
+}
+
+function validateFullDomain(value) {
+  if (typeof value !== 'string' || value.length > FULL_DOMAIN_MAX) return false
+  const labels = value.split('.')
+  return labels.length >= 2
+    && labels.every((label) => label.length > 0 && label.length <= DOMAIN_LABEL_MAX && DOMAIN_LABEL_RE.test(label))
+    && NAME_HAS_LETTER_RE.test(labels[labels.length - 1])
+}
+
+function validateTunnelName(value, fullDomain) {
+  return fullDomain === true ? validateFullDomain(value) : validateName(value)
 }
 
 function validatePort(port) {
@@ -295,6 +310,7 @@ function lanOriginOf(webServer) {
 function accessUrlFor(record, origin, port) {
   if (record.entry === ENTRY_PATH) return origin + PATH_PREFIX + record.name + '/'
   const protocol = origin.startsWith('https:') ? 'https' : 'http'
+  if (record.fullDomain === true) return `${protocol}://${record.name}:${port}/`
   return `${protocol}://${record.name}.localhost:${port}/`
 }
 
@@ -318,15 +334,19 @@ function respondProxyError(req, res, record, status, message) {
   res.end(html)
 }
 
-// 首标签取值: 无点主机名不参与子域名匹配(裸 localhost 不劫持)
-function firstLabelOf(hostHeader) {
+function hostnameOf(hostHeader) {
   if (typeof hostHeader !== 'string' || hostHeader === '') return undefined
-  let hostname
   try {
-    hostname = new URL('http://' + hostHeader).hostname.toLowerCase()
+    return new URL('http://' + hostHeader).hostname.toLowerCase()
   } catch {
     return undefined
   }
+}
+
+// 首标签取值: 无点主机名不参与子域名匹配(裸 localhost 不劫持)
+function firstLabelOf(hostHeader) {
+  const hostname = hostnameOf(hostHeader)
+  if (hostname === undefined) return undefined
   const at = hostname.indexOf('.')
   return at === -1 ? undefined : hostname.slice(0, at)
 }
@@ -336,12 +356,14 @@ function firstLabelOf(hostHeader) {
 // 不扫描宿主 trustedHosts: 该集合由 auto-trust-all 按到达的 Host 动态累积,
 // 泛解析部署下每个试用过的 <name>.<域> 都会永久留在集合里, 用它判入口必然误报
 // (名字等于任一历史访问地址就被拒), 而真正会自劫持的只有当前这一个地址。
-function entryHostConflict(entryHost, name) {
+function entryHostConflict(entryHost, name, fullDomain) {
+  if (fullDomain === true) return hostnameOf(entryHost) === name
   return firstLabelOf(entryHost) === name
 }
 
-const entryConflictReason = (name, entryHost) =>
-  `隧道名与当前访问地址首标签冲突: ${name} 是 ${entryHost} 的首标签, 保存后该地址(含 /api/*)会进入隧道而不是设置页; 换名, 或改用其它地址打开设置页后再建`
+const entryConflictReason = (name, entryHost, fullDomain) => fullDomain === true
+  ? `完整域名与当前访问地址冲突: ${name} 是当前设置页地址, 保存后该地址(含 /api/*)会进入隧道而不是设置页; 换一个完整域名, 或改用其它地址打开设置页后再建`
+  : `隧道名与当前访问地址首标签冲突: ${name} 是 ${entryHost} 的首标签, 保存后该地址(含 /api/*)会进入隧道而不是设置页; 换名, 或改用其它地址打开设置页后再建`
 
 // strip 隧道前缀: 前缀本身映射 '/', 其余保留前导 '/' 携带查询串
 function targetPathOf(reqUrl, prefix) {
@@ -935,10 +957,11 @@ export function apply(ctx, config) {
 
   let persistenceWarning
   const persist = () => {
-    const saved = saveStore(dataDir, [...rows.values()].map(({ createdAt, enabled, entry, name, targetHost, targetPort, autoStoppedAt }) => ({
+    const saved = saveStore(dataDir, [...rows.values()].map(({ createdAt, enabled, entry, fullDomain, name, targetHost, targetPort, autoStoppedAt }) => ({
       createdAt,
       enabled: enabled !== false,
       entry,
+      ...(fullDomain === true ? { fullDomain: true } : {}),
       name,
       targetHost: targetHost ?? TARGET_HOST_LOCAL,
       targetPort,
@@ -991,7 +1014,10 @@ export function apply(ctx, config) {
     return {
       name: row.name,
       entry: row.entry,
-      access: row.entry === ENTRY_SUBDOMAIN ? `${row.name}.*` : PATH_PREFIX + row.name,
+      fullDomain: row.fullDomain === true,
+      access: row.entry === ENTRY_SUBDOMAIN
+        ? (row.fullDomain === true ? row.name : `${row.name}.*`)
+        : PATH_PREFIX + row.name,
       targetHost: row.targetHost ?? TARGET_HOST_LOCAL,
       targetPort: row.targetPort,
       target: targetTextOf(row.targetHost ?? TARGET_HOST_LOCAL, row.targetPort),
@@ -1012,13 +1038,25 @@ export function apply(ctx, config) {
       if (!validatePort(args.targetPort)) {
         return { ok: false, error: '参数不合法: targetPort 须为 1..65535 整数' }
       }
-      const requestedName = typeof args.name === 'string' && args.name.trim() !== '' ? args.name.trim() : undefined
-      if (requestedName !== undefined && !validateName(requestedName)) {
-        return { ok: false, error: '参数不合法: name 须为小写字母/数字/连字符(≤32 位, 且至少含一个字母)' }
-      }
       const entry = args.entry ?? ENTRY_PATH
       if (!VALID_ENTRIES.has(entry)) {
         return { ok: false, error: `entry 不合法: 须为 ${ENTRY_PATH} 或 ${ENTRY_SUBDOMAIN}` }
+      }
+      if (args.fullDomain !== undefined && typeof args.fullDomain !== 'boolean') {
+        return { ok: false, error: 'fullDomain 须为布尔' }
+      }
+      const fullDomain = entry === ENTRY_SUBDOMAIN && args.fullDomain === true
+      const requestedName = typeof args.name === 'string' && args.name.trim() !== '' ? args.name.trim() : undefined
+      if (fullDomain && requestedName === undefined) {
+        return { ok: false, error: '参数不合法: 启用完整域名时 name 须填完整域名' }
+      }
+      if (requestedName !== undefined && !validateTunnelName(requestedName, fullDomain)) {
+        return {
+          ok: false,
+          error: fullDomain
+            ? '参数不合法: name 须为完整域名(小写字母/数字/连字符/点, 每段≤63 位, 总长≤253)'
+            : '参数不合法: name 须为小写字母/数字/连字符(≤32 位, 且至少含一个字母)',
+        }
       }
       const targetHost = normalizeTargetHost(args.targetHost)
       if (targetHost === undefined) {
@@ -1028,8 +1066,8 @@ export function apply(ctx, config) {
       if (loop !== undefined) return { ok: false, error: loop }
       const name = requestedName ?? uniqueTunnelName(rows, AUTO_NAME_PREFIX, args.targetPort)
       // 仅子域名入口按 Host 分流, 名等于当前管理地址首标签即接管该地址; 路径入口只在 /p/<名> 下, 无此冲突
-      if (entry === ENTRY_SUBDOMAIN && entryHostConflict(args.entryHost, name)) {
-        return { ok: false, error: entryConflictReason(name, args.entryHost) }
+      if (entry === ENTRY_SUBDOMAIN && entryHostConflict(args.entryHost, name, fullDomain)) {
+        return { ok: false, error: entryConflictReason(name, args.entryHost, fullDomain) }
       }
       const existing = rows.get(name)
       // 活动行才占用名字; 未激活行允许原地重激活(占位释放后同名 open 不得被死条目永久拒绝)
@@ -1041,14 +1079,16 @@ export function apply(ctx, config) {
         targetHost,
         targetPort: args.targetPort,
         entry,
+        fullDomain,
         enabled: true,
         createdAt: new Date().toISOString(),
       }
-      const previous = existing === undefined ? undefined : { targetHost: existing.targetHost, targetPort: existing.targetPort, entry: existing.entry, enabled: existing.enabled }
+      const previous = existing === undefined ? undefined : { targetHost: existing.targetHost, targetPort: existing.targetPort, entry: existing.entry, fullDomain: existing.fullDomain === true, enabled: existing.enabled }
       if (existing !== undefined) {
         existing.targetHost = targetHost
         existing.targetPort = args.targetPort
         existing.entry = entry
+        existing.fullDomain = fullDomain
         existing.enabled = true
       }
       try {
@@ -1058,6 +1098,7 @@ export function apply(ctx, config) {
           existing.targetHost = previous.targetHost
           existing.targetPort = previous.targetPort
           existing.entry = previous.entry
+          existing.fullDomain = previous.fullDomain
           existing.enabled = previous.enabled
           existing.error = String(error.message)
         }
@@ -1075,6 +1116,7 @@ export function apply(ctx, config) {
         ok: true,
         name: row.name,
         entry,
+        fullDomain: row.fullDomain === true,
         port: webServer.port,
         enabled: true,
         url: accessUrlFor(row, origin, webServer.port),
@@ -1082,7 +1124,7 @@ export function apply(ctx, config) {
         ...storeStatus(),
       }
       if (entry === ENTRY_SUBDOMAIN) {
-        outcome.host = `${row.name}.localhost`
+        outcome.host = row.fullDomain === true ? row.name : `${row.name}.localhost`
       } else {
         outcome.path = PATH_PREFIX + row.name
         if (lanOrigin !== undefined) outcome.lanUrl = lanOrigin + PATH_PREFIX + row.name + '/'
@@ -1128,18 +1170,20 @@ export function apply(ctx, config) {
       if (typeof currentName !== 'string' || patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
         return { ok: false, error: '参数不合法: name 与 patch 必填' }
       }
-      const allowed = new Set(['name', 'targetHost', 'targetPort', 'entry', 'enabled'])
+      const allowed = new Set(['name', 'targetHost', 'targetPort', 'entry', 'fullDomain', 'enabled'])
       for (const key of Object.keys(patch)) {
         if (!allowed.has(key)) return { ok: false, error: `不支持修改字段: ${key}` }
       }
       if (Object.keys(patch).length === 0) return { ok: false, error: 'patch 不能为空' }
       const row = rows.get(currentName)
       if (row === undefined) return { ok: false, error: `隧道不存在: ${currentName}` }
-      const next = { name: currentName, targetHost: row.targetHost ?? TARGET_HOST_LOCAL, targetPort: row.targetPort, entry: row.entry, enabled: row.enabled !== false }
-      if (patch.name !== undefined) {
-        const requestedName = typeof patch.name === 'string' ? patch.name.trim() : ''
-        if (!validateName(requestedName)) return { ok: false, error: 'name 须为小写字母/数字/连字符(≤32 位, 且至少含一个字母)' }
-        next.name = requestedName
+      const next = {
+        name: currentName,
+        targetHost: row.targetHost ?? TARGET_HOST_LOCAL,
+        targetPort: row.targetPort,
+        entry: row.entry,
+        fullDomain: row.fullDomain === true,
+        enabled: row.enabled !== false,
       }
       if (patch.targetHost !== undefined) {
         const targetHost = normalizeTargetHost(patch.targetHost)
@@ -1156,22 +1200,46 @@ export function apply(ctx, config) {
         if (!VALID_ENTRIES.has(patch.entry)) return { ok: false, error: `entry 不合法: 须为 ${ENTRY_PATH} 或 ${ENTRY_SUBDOMAIN}` }
         next.entry = patch.entry
       }
+      if (patch.fullDomain !== undefined) {
+        if (typeof patch.fullDomain !== 'boolean') return { ok: false, error: 'fullDomain 须为布尔' }
+        next.fullDomain = patch.fullDomain
+      }
+      if (next.entry !== ENTRY_SUBDOMAIN) next.fullDomain = false
+      if (patch.name !== undefined) {
+        next.name = typeof patch.name === 'string' ? patch.name.trim() : ''
+      }
+      if (!validateTunnelName(next.name, next.fullDomain)) {
+        return {
+          ok: false,
+          error: next.fullDomain
+            ? 'name 须为完整域名(小写字母/数字/连字符/点, 每段≤63 位, 总长≤253)'
+            : 'name 须为小写字母/数字/连字符(≤32 位, 且至少含一个字母)',
+        }
+      }
       if (patch.enabled !== undefined) {
         if (typeof patch.enabled !== 'boolean') return { ok: false, error: 'enabled 须为布尔' }
         next.enabled = patch.enabled
       }
       if (next.name !== currentName && rows.has(next.name)) return { ok: false, error: `隧道名已占用: ${next.name}` }
-      if (next.entry === ENTRY_SUBDOMAIN && entryHostConflict(args.entryHost, next.name)) {
-        return { ok: false, error: entryConflictReason(next.name, args.entryHost) }
+      if (next.entry === ENTRY_SUBDOMAIN && entryHostConflict(args.entryHost, next.name, next.fullDomain)) {
+        return { ok: false, error: entryConflictReason(next.name, args.entryHost, next.fullDomain) }
       }
-      const previous = { name: currentName, targetHost: row.targetHost ?? TARGET_HOST_LOCAL, targetPort: row.targetPort, entry: row.entry, enabled: row.enabled !== false }
-      const routeChanged = previous.name !== next.name || previous.targetHost !== next.targetHost || previous.targetPort !== next.targetPort || previous.entry !== next.entry
+      const previous = {
+        name: currentName,
+        targetHost: row.targetHost ?? TARGET_HOST_LOCAL,
+        targetPort: row.targetPort,
+        entry: row.entry,
+        fullDomain: row.fullDomain === true,
+        enabled: row.enabled !== false,
+      }
+      const routeChanged = previous.name !== next.name || previous.targetHost !== next.targetHost || previous.targetPort !== next.targetPort || previous.entry !== next.entry || previous.fullDomain !== next.fullDomain
       const wasActive = tunnels.has(currentName)
       if ((routeChanged || !next.enabled) && wasActive) deactivate(currentName)
       const rollback = () => {
         row.targetHost = previous.targetHost
         row.targetPort = previous.targetPort
         row.entry = previous.entry
+        row.fullDomain = previous.fullDomain
         row.enabled = previous.enabled
         if (next.name !== previous.name) {
           rows.delete(next.name)
@@ -1183,6 +1251,7 @@ export function apply(ctx, config) {
       row.targetHost = next.targetHost
       row.targetPort = next.targetPort
       row.entry = next.entry
+      row.fullDomain = next.fullDomain
       row.enabled = next.enabled
       if (next.name !== currentName) {
         rows.delete(currentName)
@@ -1268,6 +1337,10 @@ export function apply(ctx, config) {
 
   // 分发载体先行: 之后安装的包装器全部经它分发, 插件重载时整体切到新代
   const matchHost = (req) => {
+    const hostname = hostnameOf(req.headers.host)
+    if (hostname === undefined) return undefined
+    const exact = tunnels.get(hostname)
+    if (exact !== undefined && exact.entry === ENTRY_SUBDOMAIN && exact.fullDomain === true) return { record: exact, url: req.url }
     const label = firstLabelOf(req.headers.host)
     if (label === undefined) return undefined
     const record = tunnels.get(label)
@@ -1309,16 +1382,18 @@ export function apply(ctx, config) {
 
   // 激活恢复: 先入行表再激活, 激活失败的行留在磁盘待下次重试(不得被后续 persist 抹掉)
   for (const raw of loadStore(dataDir, eventLog.warn)) {
-    if (!validateName(raw?.name) || !validatePort(raw?.targetPort)) {
+    if (raw?.entry !== undefined && !VALID_ENTRIES.has(raw.entry)) {
+      eventLog.warn(`隧道 ${raw.name} 的 entry 非法, 已跳过: ${String(raw.entry)}`)
+      continue
+    }
+    const entry = raw?.entry ?? ENTRY_PATH
+    const fullDomain = entry === ENTRY_SUBDOMAIN && raw?.fullDomain === true
+    if (!validatePort(raw?.targetPort) || !validateTunnelName(raw?.name, fullDomain)) {
       eventLog.warn(`隧道表存在非法行, 已跳过: ${JSON.stringify(raw)}`)
       continue
     }
     if (rows.has(raw.name)) {
       eventLog.warn(`隧道表存在重复名 ${raw.name}, 仅保留首行`)
-      continue
-    }
-    if (raw.entry !== undefined && !VALID_ENTRIES.has(raw.entry)) {
-      eventLog.warn(`隧道 ${raw.name} 的 entry 非法, 已跳过: ${String(raw.entry)}`)
       continue
     }
     // 旧盘没有 targetHost, 缺省即本机
@@ -1335,7 +1410,8 @@ export function apply(ctx, config) {
       name: raw.name,
       targetHost,
       targetPort: raw.targetPort,
-      entry: raw.entry ?? ENTRY_PATH,
+      entry,
+      fullDomain,
       enabled: raw.enabled !== false,
       createdAt: raw.createdAt ?? null,
       ...(typeof raw.autoStoppedAt === 'string' ? { autoStoppedAt: raw.autoStoppedAt } : {}),

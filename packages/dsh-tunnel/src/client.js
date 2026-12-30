@@ -18,6 +18,9 @@ const PORT_LIMIT = 8
 const PATH_PREFIX = '/p/'
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/
 const NAME_HAS_LETTER_RE = /[a-z]/
+const FULL_DOMAIN_MAX = 253
+const DOMAIN_LABEL_MAX = 63
+const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/
 const IDLE_STOP_MIN = 0
 const IDLE_STOP_MAX = 24 * 60
 const DEFAULT_IDLE_STOP_MINUTES = 10
@@ -55,12 +58,13 @@ function targetTextOf(row) {
 function accessUrlOf(row, location) {
   if (row.entry !== ENTRY_SUBDOMAIN) return location.origin + PATH_PREFIX + row.name + '/'
   const port = location.port === '' ? '' : ':' + location.port
+  if (row.fullDomain === true) return location.protocol + '//' + row.name + port + '/'
   const base = LOCAL_HOST_RE.test(location.hostname) ? 'localhost' : location.hostname
   return location.protocol + '//' + row.name + '.' + base + port + '/'
 }
 
 function accessLocalOnly(row, location) {
-  return row.entry === ENTRY_SUBDOMAIN && LOCAL_HOST_RE.test(location.hostname)
+  return row.entry === ENTRY_SUBDOMAIN && row.fullDomain !== true && LOCAL_HOST_RE.test(location.hostname)
 }
 
 function entryLabelOf(hostname) {
@@ -72,6 +76,23 @@ function entryLabelOf(hostname) {
 function isEntryLabelConflict(name, hostname) {
   const label = entryLabelOf(hostname)
   return label !== '' && name === label
+}
+
+function isEntryConflict(name, hostname, fullDomain) {
+  if (fullDomain === true) return String(name ?? '').toLowerCase() === String(hostname ?? '').toLowerCase()
+  return isEntryLabelConflict(name, hostname)
+}
+
+function isValidFullDomain(value) {
+  if (typeof value !== 'string' || value.length > FULL_DOMAIN_MAX) return false
+  const labels = value.split('.')
+  return labels.length >= 2
+    && labels.every((label) => label.length > 0 && label.length <= DOMAIN_LABEL_MAX && DOMAIN_LABEL_RE.test(label))
+    && NAME_HAS_LETTER_RE.test(labels[labels.length - 1])
+}
+
+function tunnelNameValid(name, fullDomain) {
+  return fullDomain === true ? isValidFullDomain(name) : NAME_RE.test(name) && NAME_HAS_LETTER_RE.test(name)
 }
 
 function isLoopbackHost(hostname) {
@@ -360,6 +381,7 @@ function portView(items, options = {}) {
 function tunnelBodyOf(mode, draft, name) {
   const body = { targetHost: String(draft.targetHost ?? '').trim(), targetPort: Number(draft.targetPort), entry: draft.entry }
   if (name !== '') body.name = name
+  if (draft.entry === ENTRY_SUBDOMAIN) body.fullDomain = draft.fullDomain === true
   return body
 }
 
@@ -1459,7 +1481,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     }
 
     function TunnelDialog({ mode, row, portItem, onClose, onSaved }) {
-      const initial = row ?? { name: '', targetHost: '', targetPort: portItem?.port ?? '', entry: defaultEntryFor(window.location) }
+      const initial = row ?? { name: '', targetHost: '', targetPort: portItem?.port ?? '', entry: defaultEntryFor(window.location), fullDomain: false }
       const [draft, setDraft] = useState(initial)
       const [nameTouched, setNameTouched] = useState(mode === 'edit')
       const [error, setError] = useState('')
@@ -1489,13 +1511,14 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
         return () => { alive = false; clearTimeout(timer) }
       }, [draft.targetPort, targetHost, remote])
       const trimmedName = draft.name.trim()
-      const nameValid = NAME_RE.test(trimmedName) && NAME_HAS_LETTER_RE.test(trimmedName)
+      const fullDomainMode = draft.entry === ENTRY_SUBDOMAIN && draft.fullDomain === true
+      const nameValid = tunnelNameValid(trimmedName, fullDomainMode)
       // 创建允许留空(自动命名), 改名必须给出合法名
-      const nameOk = mode === 'edit' ? nameValid : trimmedName === '' || nameValid
+      const nameOk = mode === 'edit' ? nameValid : (fullDomainMode ? nameValid : trimmedName === '' || nameValid)
       const portValue = Number(draft.targetPort)
       const portOk = Number.isInteger(portValue) && portValue >= PORT_MIN && portValue <= PORT_MAX
       const hostOk = TARGET_HOST_RE.test(targetHost) && targetHost.length <= TARGET_HOST_MAX
-      const entryConflict = draft.entry === ENTRY_SUBDOMAIN && trimmedName !== '' && isEntryLabelConflict(trimmedName, window.location.hostname)
+      const entryConflict = draft.entry === ENTRY_SUBDOMAIN && trimmedName !== '' && isEntryConflict(trimmedName, window.location.hostname, fullDomainMode)
       const submit = async () => {
         setBusy(true)
         setError('')
@@ -1520,20 +1543,45 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
             h('input', { id: 'tu-tunnel-port', type: 'number', className: 'tu-input', value: draft.targetPort, placeholder: PORT_MIN + '..' + PORT_MAX, onChange: (event) => patch({ targetPort: event.target.value }) }),
             probe === null ? h('span', { className: 'tu-hint' }, remote ? '对端服务端口' : '本机应用监听端口') : h('span', { className: probe.listening ? 'tu-ok' : 'tu-hint' }, probe.listening ? '端口在监听' : '端口未在监听, 可稍后启动; 远端不可达时访问回 502')),
           h('div', { className: 'tu-field' },
-            h('label', { className: 'tu-field__label', htmlFor: 'tu-tunnel-name' }, '隧道名'),
-            h('input', { id: 'tu-tunnel-name', type: 'text', className: 'tu-input', value: draft.name, placeholder: '留空自动生成 app-<端口>', onChange: (event) => { setNameTouched(true); patch({ name: event.target.value }) } }),
-            h('span', { className: 'tu-hint' }, mode === 'edit' ? '名称即访问地址, 改动后旧地址失效' : '小写字母/数字/连字符, 留空自动生成')),
+            h('label', { className: 'tu-field__label', htmlFor: 'tu-tunnel-name' }, fullDomainMode ? '完整域名' : '隧道名'),
+            h('input', {
+              id: 'tu-tunnel-name',
+              type: 'text',
+              className: 'tu-input',
+              value: draft.name,
+              placeholder: fullDomainMode ? 'app.example.com' : '留空自动生成 app-<端口>',
+              onChange: (event) => { setNameTouched(true); patch({ name: event.target.value }) },
+            }),
+            h('span', { className: 'tu-hint' }, fullDomainMode
+              ? '填完整域名, 如 app.example.com; 只匹配该 Host'
+              : (mode === 'edit' ? '名称即访问地址, 改动后旧地址失效' : '小写字母/数字/连字符, 留空自动生成'))),
           h('div', { className: 'tu-field tu-field--wide' },
             h('span', { className: 'tu-field__label' }, '入口形态'),
             h(PillGroup, {
-              options: [{ label: '路径 /p/<名>', value: ENTRY_PATH }, { label: '子域名 <名>.*', value: ENTRY_SUBDOMAIN }],
+              options: [
+                { label: '路径 /p/<名>', value: ENTRY_PATH },
+                { label: fullDomainMode ? '子域名' : '子域名 <名>.*', value: ENTRY_SUBDOMAIN },
+              ],
               value: draft.entry,
               onChange: (entry) => patch({ entry }),
             }),
-            h('span', { className: 'tu-hint' }, entryHintOf(draft.entry, window.location))),
+            draft.entry === ENTRY_SUBDOMAIN
+              ? h(switchToggle, {
+                checked: draft.fullDomain === true,
+                label: '完整域名',
+                onChange: (event) => patch({ fullDomain: event.target.checked }),
+              })
+              : null,
+            h('span', { className: 'tu-hint' }, fullDomainMode
+              ? '只转发完整匹配该域名的请求, 其它 Host 回落宿主'
+              : entryHintOf(draft.entry, window.location))),
           mode === 'edit' ? h('span', { className: 'tu-hint' }, '修改目标端口或入口会短暂断开当前连接; 入口变化会改变访问地址。') : null,
           error !== '' ? h('div', { className: 'tu-error', role: 'alert' }, error) : null,
-          entryConflict ? h('div', { className: 'tu-error' }, '隧道名与当前访问地址首标签冲突(' + entryLabelOf(window.location.hostname) + '): 保存后该地址会进入隧道而不是设置页; 换名, 或改用其它地址打开设置页后再建') : null),
+          entryConflict
+            ? h('div', { className: 'tu-error' }, fullDomainMode
+              ? '完整域名与当前访问地址冲突(' + window.location.hostname + '): 保存后该地址会进入隧道而不是设置页; 换一个完整域名, 或改用其它地址打开设置页后再建'
+              : '隧道名与当前访问地址首标签冲突(' + entryLabelOf(window.location.hostname) + '): 保存后该地址会进入隧道而不是设置页; 换名, 或改用其它地址打开设置页后再建')
+            : null),
         h('div', { className: 'tu-modal__foot' },
           h('button', { type: 'button', className: 'tu-button', onClick: onClose }, '取消'),
           h('button', { type: 'button', className: 'tu-button tu-button--primary', disabled: busy || !nameOk || !portOk || !hostOk || entryConflict, onClick: submit }, busy ? '提交中…' : (mode === 'create' ? '创建' : '保存'))))

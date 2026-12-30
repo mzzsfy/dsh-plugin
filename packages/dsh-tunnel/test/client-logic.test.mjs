@@ -16,7 +16,7 @@ function loadLogic(navigator) {
   const end = clientSource.indexOf('/* LOGIC-END */')
   assert.ok(start >= 0 && end > start, '缺少 LOGIC 标记')
   const code = clientSource.slice(start, end)
-  return new Function('navigator', code + '\nreturn { accessUrlOf, accessLocalOnly, copyText, createRefreshGate, isPageVisible, entryLabelOf, isEntryLabelConflict, defaultEntryFor, entryHintOf, relativeTime, statusOf, statusTextOf, statusToneOf, statsTextOf, tunnelRowVM, portView, suggestName, tunnelBodyOf, targetTextOf, liveTunnels, openAgeText, statusBarSummary, statusBarRowVM, filterRequestLogs, requestLogToneOf, requestLogStatusText, requestLogMsText, requestLogTimeText, requestLogIsError, requestLogBytesText, requestLogHeaderRows, requestLogDetailRows, requestLogEmptyText, requestLogFileOf, REQUEST_LOG_FILE_HINT, idleStopMinutesOf, idlePolicyText, rowToggleLabel, rowTogglePatch, stopAllNotice, statusBarDefaultPosition, statusBarMountOf, statusBarPriorityOf, clampFloatPlacement, floatAnchorOf, resolveFloatPlacement, readFloatStored, writeFloatStored, FLOAT_POSITION_KEY, FLOAT_MARGIN, FLOAT_ANCHOR_BOTTOM_LEFT, FLOAT_ANCHOR_BOTTOM, STATUSBAR_PRIORITY, DEFAULT_STATUSBAR_POSITION, PATH_PREFIX, NAME_RE, NAME_HAS_LETTER_RE, ENTRY_PATH, ENTRY_SUBDOMAIN, PORT_MIN, PORT_MAX, STALE_OPEN_MS, IDLE_STOP_MIN, IDLE_STOP_MAX, DEFAULT_IDLE_STOP_MINUTES }')(navigator)
+  return new Function('navigator', code + '\nreturn { accessUrlOf, accessLocalOnly, copyText, createRefreshGate, isPageVisible, entryLabelOf, isEntryLabelConflict, isEntryConflict, isValidFullDomain, tunnelNameValid, defaultEntryFor, entryHintOf, relativeTime, statusOf, statusTextOf, statusToneOf, statsTextOf, tunnelRowVM, portView, suggestName, tunnelBodyOf, targetTextOf, liveTunnels, openAgeText, statusBarSummary, statusBarRowVM, filterRequestLogs, requestLogToneOf, requestLogStatusText, requestLogMsText, requestLogTimeText, requestLogIsError, requestLogBytesText, requestLogHeaderRows, requestLogDetailRows, requestLogEmptyText, requestLogFileOf, REQUEST_LOG_FILE_HINT, idleStopMinutesOf, idlePolicyText, rowToggleLabel, rowTogglePatch, stopAllNotice, statusBarDefaultPosition, statusBarMountOf, statusBarPriorityOf, clampFloatPlacement, floatAnchorOf, resolveFloatPlacement, readFloatStored, writeFloatStored, FLOAT_POSITION_KEY, FLOAT_MARGIN, FLOAT_ANCHOR_BOTTOM_LEFT, FLOAT_ANCHOR_BOTTOM, STATUSBAR_PRIORITY, DEFAULT_STATUSBAR_POSITION, PATH_PREFIX, NAME_RE, NAME_HAS_LETTER_RE, DOMAIN_LABEL_RE, FULL_DOMAIN_MAX, DOMAIN_LABEL_MAX, ENTRY_PATH, ENTRY_SUBDOMAIN, PORT_MIN, PORT_MAX, STALE_OPEN_MS, IDLE_STOP_MIN, IDLE_STOP_MAX, DEFAULT_IDLE_STOP_MINUTES }')(navigator)
 }
 
 function constantOf(source, name) {
@@ -27,6 +27,7 @@ function constantOf(source, name) {
 
 test('常量同源: 路径前缀/名字规则/入口枚举/端口范围 host 与 client 完全一致', () => {
   const pairs = [['PATH_PREFIX', 'PATH_PREFIX'], ['NAME_RE', 'TUNNEL_NAME_RE'], ['NAME_HAS_LETTER_RE', 'NAME_HAS_LETTER_RE'],
+    ['DOMAIN_LABEL_RE', 'DOMAIN_LABEL_RE'], ['FULL_DOMAIN_MAX', 'FULL_DOMAIN_MAX'], ['DOMAIN_LABEL_MAX', 'DOMAIN_LABEL_MAX'],
     ['ENTRY_PATH', 'ENTRY_PATH'], ['ENTRY_SUBDOMAIN', 'ENTRY_SUBDOMAIN'], ['PORT_MIN', 'PORT_MIN'], ['PORT_MAX', 'PORT_MAX']]
   for (const [clientName, hostName] of pairs) {
     assert.equal(constantOf(clientSource, clientName), constantOf(hostSource, hostName), clientName + ' 两侧不一致')
@@ -152,6 +153,44 @@ test('子域名地址: IP/localhost 入口退回 <名>.localhost 并标注仅本
   assert.equal(logic.accessLocalOnly({ entry: 'path' }, domain), false)
 })
 
+test('完整域名地址: 快捷打开直接使用完整域名, 不再按当前入口域名派生', () => {
+  const logic = loadLogic(undefined)
+  const local = { protocol: 'http:', hostname: '127.0.0.1', port: '3080', origin: 'http://127.0.0.1:3080' }
+  assert.equal(
+    logic.accessUrlOf({ name: 'app.example.com', entry: 'subdomain', fullDomain: true }, local),
+    'http://app.example.com:3080/',
+  )
+  const page = { protocol: 'https:', hostname: 'dsh.example.com', port: '', origin: 'https://dsh.example.com' }
+  assert.equal(
+    logic.accessUrlOf({ name: 'app.example.com', entry: 'subdomain', fullDomain: true }, page),
+    'https://app.example.com/',
+  )
+  assert.equal(logic.accessLocalOnly({ entry: 'subdomain', fullDomain: true }, local), false)
+})
+
+test('完整域名校验: 至少两段、每段与总长受限、仅小写域名标签', () => {
+  const logic = loadLogic(undefined)
+  for (const name of ['app.example.com', 'a.b', 'my-app.example.com', 'a'.repeat(63) + '.example.com']) {
+    assert.equal(logic.isValidFullDomain(name), true, name)
+  }
+  for (const name of ['app', 'localhost', 'App.example.com', '-app.example.com', 'app-.example.com', 'app..example.com', 'app.example.com.', 'a'.repeat(64) + '.example.com', `${'a'.repeat(63)}.${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(63)}`, '127.0.0.1', '192.168.1.5', '10.0.0.1', '123.456']) {
+    assert.equal(logic.isValidFullDomain(name), false, name)
+  }
+  assert.equal(logic.tunnelNameValid('app', false), true)
+  assert.equal(logic.tunnelNameValid('app.example.com', false), false)
+  assert.equal(logic.tunnelNameValid('app.example.com', true), true)
+  assert.equal(logic.tunnelNameValid('app', true), false)
+})
+
+test('完整域名入口冲突: 只有隧道名等于当前 Host 才算冲突', () => {
+  const logic = loadLogic(undefined)
+  assert.equal(logic.isEntryConflict('app.example.com', 'app.example.com', true), true)
+  assert.equal(logic.isEntryConflict('app.example.com', 'App.Example.com', true), true)
+  assert.equal(logic.isEntryConflict('app.example.com', 'entry.example.com', true), false)
+  assert.equal(logic.isEntryConflict('app.example.com', 'app.example.com', false), false, '标签模式按首标签比较')
+  assert.equal(logic.isEntryConflict('app', 'app.example.com', false), true)
+})
+
 /* 入口域首标签冲突(P2-44): 子域名隧道名等于入口域首标签会把整个 GUI 劫持到隧道目标。
    服务端以宿主信任面为准;client 侧用 location.hostname 先拦一次,提交按钮同步禁用。 */
 test('入口域首标签: 取 hostname 首段, 无点主机名不产生标签', () => {
@@ -201,6 +240,16 @@ test('提交体: 创建与编辑都带名称(编辑可改名)与目标主机', (
   assert.deepEqual(logic.tunnelBodyOf('edit', draft, 'app'), { targetHost: '', targetPort: 8090, entry: 'path', name: 'app' })
   const remote = { name: 'app', targetHost: '  192.168.1.20  ', targetPort: '8080', entry: 'path' }
   assert.equal(logic.tunnelBodyOf('create', remote, 'app').targetHost, '192.168.1.20', '主机两侧空白要清掉')
+  const full = { name: 'app.example.com', targetHost: '', targetPort: '8090', entry: 'subdomain', fullDomain: true }
+  assert.deepEqual(logic.tunnelBodyOf('create', full, 'app.example.com'), {
+    targetHost: '',
+    targetPort: 8090,
+    entry: 'subdomain',
+    name: 'app.example.com',
+    fullDomain: true,
+  })
+  assert.equal(logic.tunnelBodyOf('edit', { ...full, fullDomain: false }, 'app.example.com').fullDomain, false, '关闭开关也要回传')
+  assert.equal('fullDomain' in logic.tunnelBodyOf('create', { ...draft, fullDomain: true }, 'app'), false, '路径入口不携带完整域名开关')
 })
 
 test('行内目标: 本机只显示端口, 远端带主机前缀', () => {
