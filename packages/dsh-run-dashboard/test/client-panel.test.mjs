@@ -1996,7 +1996,7 @@ test('生命周期:同一 factory 再 apply 时页面会话从头开始', async 
   assert.equal(session.editorState, null, '编辑器状态清空')
 })
 
-test('生命周期:页面会话结束(同一 factory 再 apply)后回到悬浮球,几何与分隔条回默认', async (t) => {
+test('生命周期:页面会话结束(同一 factory 再 apply)后回到悬浮球,分隔条回默认且未拖动的几何保持默认', async (t) => {
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
     workspaces: workspacesState(WS_A, WS_B),
@@ -2025,7 +2025,7 @@ test('生命周期:页面会话结束(同一 factory 再 apply)后回到悬浮�
   assert.equal(ball.style.left, `${defaultBall.x}px`, '球位置回默认')
   assert.equal(ball.style.top, `${defaultBall.y}px`)
   assert.equal(plugin.pageSession.list.showHidden, false, '开关回默认(不显示隐藏配置)')
-  // 再展开:分隔条与面板几何都回默认
+  // 再展开:分隔条回默认;面板未拖动或缩放时仍按悬浮球锚定默认几何
   await plugin.click(ball)
   assert.equal(Number(plugin.document.querySelector('.rd-splitter').getAttribute('aria-valuenow')), 35, '分隔条回默认比例')
   const panel = plugin.document.querySelector('.rd-float-panel')

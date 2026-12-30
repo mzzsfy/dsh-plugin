@@ -79,6 +79,91 @@ test('几何:移动只挪位置,不改尺寸', async () => {
   assert.equal(moved.top, 0)
 })
 
+test('几何:面板八向缩放从被拖动的一边改变位置与尺寸', async () => {
+  const { tests } = await loadViewport(1280, 800)
+  const origin = { left: 200, top: 150, width: 500, height: 300 }
+  const viewport = { width: 1280, height: 800 }
+  const cases = {
+    se: [{ left: 200, top: 150, width: 530, height: 320 }, 30, 20],
+    sw: [{ left: 170, top: 150, width: 530, height: 320 }, -30, 20],
+    ne: [{ left: 200, top: 130, width: 530, height: 320 }, 30, -20],
+    nw: [{ left: 170, top: 130, width: 530, height: 320 }, -30, -20],
+    e: [{ left: 200, top: 150, width: 530, height: 300 }, 30, 20],
+    s: [{ left: 200, top: 150, width: 500, height: 320 }, 30, 20],
+    w: [{ left: 170, top: 150, width: 530, height: 300 }, -30, 20],
+    n: [{ left: 200, top: 130, width: 500, height: 320 }, 30, -20],
+  }
+  for (const [direction, [expected, dx, dy]] of Object.entries(cases)) {
+    assert.deepEqual(tests.resizePanelRect(origin, direction, dx, dy, viewport), expected, direction)
+  }
+})
+
+test('几何:面板缩放约束在视口内且不小于最小尺寸', async () => {
+  const { tests } = await loadViewport(1280, 800)
+  const viewport = { width: 1280, height: 800 }
+  const origin = { left: 200, top: 150, width: 500, height: 300 }
+  assert.deepEqual(
+    tests.resizePanelRect(origin, 'e', -10000, 0, viewport),
+    { left: 200, top: 150, width: tests.PANEL_MIN_WIDTH, height: 300 },
+  )
+  assert.deepEqual(
+    tests.resizePanelRect(origin, 'w', 10000, 0, viewport),
+    { left: 700 - tests.PANEL_MIN_WIDTH, top: 150, width: tests.PANEL_MIN_WIDTH, height: 300 },
+  )
+  assert.deepEqual(
+    tests.resizePanelRect(origin, 's', 0, -10000, viewport),
+    { left: 200, top: 150, width: 500, height: tests.PANEL_MIN_HEIGHT },
+  )
+  assert.deepEqual(
+    tests.resizePanelRect(origin, 'n', 0, 10000, viewport),
+    { left: 200, top: 450 - tests.PANEL_MIN_HEIGHT, width: 500, height: tests.PANEL_MIN_HEIGHT },
+  )
+  assert.deepEqual(
+    tests.resizePanelRect(origin, 'nw', -10000, -10000, viewport),
+    { left: 0, top: 0, width: 700, height: 450 },
+  )
+  assert.deepEqual(
+    tests.resizePanelRect({ left: 800, top: 500, width: 400, height: 300 }, 'se', 10000, 10000, viewport),
+    { left: 800, top: 500, width: 480, height: 300 },
+  )
+  const tiny = await loadViewport(200, 150)
+  const fitted = { left: 0, top: 0, width: 200, height: 150 }
+  const tinyViewport = { width: 200, height: 150 }
+  assert.deepEqual(tiny.tests.resizePanelRect(fitted, 'e', -100, 0, tinyViewport), fitted, '视口小于最小尺寸时保持视口尺寸')
+  assert.deepEqual(tiny.tests.resizePanelRect(fitted, 'se', -100, -100, tinyViewport), fitted, '视口小于最小尺寸时四角也不缩小')
+})
+
+test('几何:小视口下的面板手势只更新本次改动的字段', async () => {
+  const { tests } = await loadViewport(500, 800)
+  const remembered = { left: 520, top: 280, width: 760, height: 520 }
+  const origin = { left: 0, top: 280, width: 500, height: 520 }
+  assert.deepEqual(
+    tests.mergePanelGesture(remembered, origin, { left: 0, top: 260, width: 500, height: 520 }),
+    { left: 520, top: 260, width: 760, height: 520 },
+    '纵向移动保留宽度和横向位置',
+  )
+  assert.deepEqual(
+    tests.mergePanelGesture(remembered, origin, { left: 30, top: 280, width: 500, height: 520 }),
+    { left: 30, top: 280, width: 760, height: 520 },
+    '横向移动保留高度和纵向位置',
+  )
+  assert.deepEqual(
+    tests.mergePanelGesture(remembered, origin, { left: 0, top: 280, width: 400, height: 520 }),
+    { left: 520, top: 280, width: 400, height: 520 },
+    '只改宽度时保留位置',
+  )
+  assert.deepEqual(
+    tests.mergePanelGesture(remembered, origin, { left: 0, top: 300, width: 500, height: 500 }),
+    { left: 520, top: 300, width: 760, height: 500 },
+    '纵向缩放保留宽度和横向位置',
+  )
+  assert.deepEqual(
+    tests.mergePanelGesture(null, origin, { left: 0, top: 260, width: 500, height: 520 }),
+    { left: 0, top: 260, width: 500, height: 520 },
+    '没有记住值时以本次显示为基线',
+  )
+})
+
 test('几何:L13 首次展开贴球上方、左侧或视口右下角', async () => {
   const { tests } = await loadViewport(820, 900)
   assert.deepEqual(tests.defaultPanelRect({ x: 760, y: 840 }), { left: 44, top: 320, width: 760, height: 520 })
@@ -348,6 +433,41 @@ test('持久化:自动换行坏值回默认开启，读写失败静默', async (
   assert.deepEqual(written, [[key, 'false']], '关闭写入 JSON 布尔')
   assert.equal(tests.writeLogWrap({ setItem() { throw new Error('quota') } }, false), false, '写入抛错静默失败')
   assert.equal(tests.writeLogWrap(null, false), false, '存储不可用写入失败')
+})
+
+test('持久化:面板位置尺寸坏值忽略，读写失败静默', async () => {
+  const { tests } = await loadViewport(1200, 900)
+  const key = 'dsh-run-dashboard:panel-rect'
+  assert.equal(tests.PANEL_RECT_STORAGE_KEY, key)
+  const store = (raw) => ({ getItem: (name) => (name === key ? raw : null) })
+  const rect = { left: 12, top: 34, width: 560, height: 420 }
+  assert.deepEqual(
+    tests.readPanelRect(store(JSON.stringify({ ...rect, extra: 1 }))),
+    rect,
+    '只读位置与尺寸字段',
+  )
+  for (const raw of [
+    null,
+    '{bad json',
+    'null',
+    '[]',
+    '{}',
+    JSON.stringify({ ...rect, width: 0 }),
+    JSON.stringify({ ...rect, left: null }),
+    JSON.stringify({ ...rect, width: '560' }),
+  ]) {
+    assert.equal(tests.readPanelRect(store(raw)), null, `坏存储 ${raw} 忽略`)
+  }
+  assert.equal(tests.readPanelRect({ getItem() { throw new Error('denied') } }), null, '读取抛错忽略')
+  assert.equal(tests.readPanelRect(null), null, '存储不可用忽略')
+  const written = []
+  assert.equal(
+    tests.writePanelRect({ setItem: (name, value) => written.push([name, value]) }, { ...rect, extra: 1 }),
+    true,
+  )
+  assert.deepEqual(written, [[key, JSON.stringify(rect)]], '只写位置与尺寸字段')
+  assert.equal(tests.writePanelRect({ setItem() { throw new Error('quota') } }, rect), false, '写入抛错静默失败')
+  assert.equal(tests.writePanelRect(null, rect), false, '存储不可用写入失败')
 })
 
 test('几何:半隐球点开时,面板按收进屏内的同一落点摆放且整块在视口里', async () => {

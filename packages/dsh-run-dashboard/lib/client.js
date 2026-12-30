@@ -11149,6 +11149,7 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const ROOT_ATTR = "data-dsh-run-dashboard-root";
       const LOG_WRAP_STORAGE_KEY = "dsh-run-dashboard:log-wrap";
       const LOG_WRAP_DEFAULT = true;
+      const PANEL_RECT_STORAGE_KEY = "dsh-run-dashboard:panel-rect";
       function browserStorageOf(win) {
         try {
           const host = win === void 0 ? typeof window === "undefined" ? null : window : win;
@@ -11177,6 +11178,30 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
           return false;
         }
       }
+      function readPanelRect(storage) {
+        if (!storage || typeof storage.getItem !== "function") return null;
+        try {
+          const raw = storage.getItem(PANEL_RECT_STORAGE_KEY);
+          if (typeof raw !== "string") return null;
+          const saved = JSON.parse(raw);
+          if (saved === null || typeof saved !== "object" || Array.isArray(saved)) return null;
+          const { left, top, width, height } = saved;
+          if (![left, top, width, height].every(Number.isFinite) || width <= 0 || height <= 0) return null;
+          return { left, top, width, height };
+        } catch {
+          return null;
+        }
+      }
+      function writePanelRect(storage, rect) {
+        if (!storage || typeof storage.setItem !== "function" || rect === null) return false;
+        try {
+          const { left, top, width, height } = rect;
+          storage.setItem(PANEL_RECT_STORAGE_KEY, JSON.stringify({ left, top, width, height }));
+          return true;
+        } catch {
+          return false;
+        }
+      }
       const BALL_SIZE = 44;
       const BALL_SIDE = { LEFT: "left", RIGHT: "right" };
       const VIEWPORT_MARGIN = 16;
@@ -11188,6 +11213,11 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const PANEL_HEIGHT = 520;
       const PANEL_MIN_WIDTH = 320;
       const PANEL_BAR_HEIGHT = 40;
+      const PANEL_BAR_PADDING = 8;
+      const PANEL_BAR_PADDING_COMPACT = 4;
+      const PANEL_RESIZE_EDGE = 4;
+      const PANEL_RESIZE_CORNER = 14;
+      const PANEL_RESIZE_CORNER_TOP = PANEL_BAR_PADDING;
       const PANEL_BORDER = 1;
       const DEFAULT_SPLIT = 50;
       const SPLIT_MIN = 20;
@@ -11203,6 +11233,16 @@ ${configSearchTextOf(state.drafts.get(id))}`)) : rows;
       const BALL_SHAKE_FRAMES = [0, -4, 4, -4, 4, -2, 2, 0].map((x) => ({
         transform: x === 0 ? "none" : `translateX(${x}px) rotate(${x}deg)`
       }));
+      const PANEL_RESIZE_HANDLES = {
+        se: { horizontal: "end", vertical: "end" },
+        sw: { horizontal: "start", vertical: "end" },
+        ne: { horizontal: "end", vertical: "start" },
+        nw: { horizontal: "start", vertical: "start" },
+        n: { horizontal: null, vertical: "start" },
+        s: { horizontal: null, vertical: "end" },
+        e: { horizontal: "end", vertical: null },
+        w: { horizontal: "start", vertical: null }
+      };
       const MARK_VIEW = 16;
       const MARK_INNER = `<g fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round">
       <rect x="1.5" y="2.75" width="13" height="10.5" rx="2.5"/>
@@ -11389,7 +11429,7 @@ ${SCAN_KIND_TONE_RULES}
   align-items: center;
   justify-content: space-between;
   height: ${PANEL_BAR_HEIGHT}px;
-  padding: 0 8px;
+  padding: 0 ${PANEL_BAR_PADDING}px;
   border-bottom: 1px solid var(--rd-line);
   background: var(--rd-bg-panel);
   flex: 0 0 auto;
@@ -11398,18 +11438,59 @@ ${SCAN_KIND_TONE_RULES}
 }
 .rd-float-resize {
   position: absolute;
-  right: 0;
-  bottom: 0;
-  width: 14px;
-  height: 14px;
-  cursor: nwse-resize;
-  /* hairline 角标:面板底色上的一条对角斜线,hover 时转正色提示可拖 */
-  background: linear-gradient(135deg, transparent 50%, var(--rd-text-3) 50%);
-  opacity: 0.35;
-  border-bottom-right-radius: 9px;
+  z-index: 2;
   touch-action: none;
 }
-.rd-float-resize:hover { opacity: 0.8; }
+.rd-float-resize--edge:hover { background: var(--rd-line-soft); }
+.rd-float-resize[data-resize="n"] {
+  top: 0;
+  left: 0;
+  right: 0;
+  height: ${PANEL_RESIZE_EDGE}px;
+  cursor: ns-resize;
+}
+.rd-float-resize[data-resize="s"] {
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: ${PANEL_RESIZE_EDGE}px;
+  cursor: ns-resize;
+}
+.rd-float-resize[data-resize="e"] {
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: ${PANEL_RESIZE_EDGE}px;
+  cursor: ew-resize;
+}
+.rd-float-resize[data-resize="w"] {
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: ${PANEL_RESIZE_EDGE}px;
+  cursor: ew-resize;
+}
+.rd-float-resize[data-resize="nw"],
+.rd-float-resize[data-resize="ne"] {
+  width: ${PANEL_RESIZE_CORNER_TOP}px;
+  height: ${PANEL_RESIZE_CORNER_TOP}px;
+}
+.rd-float-resize[data-resize="sw"],
+.rd-float-resize[data-resize="se"] {
+  width: ${PANEL_RESIZE_CORNER}px;
+  height: ${PANEL_RESIZE_CORNER}px;
+}
+.rd-float-resize--corner {
+  z-index: 3;
+  /* hairline 角标:面板底色上的一条对角斜线,hover 时转正色提示可拖 */
+  background: linear-gradient(var(--rd-resize-angle), transparent 50%, var(--rd-text-3) 50%);
+  opacity: 0.35;
+}
+.rd-float-resize--corner:hover { opacity: 0.8; }
+.rd-float-resize[data-resize="nw"] { top: 0; left: 0; cursor: nwse-resize; --rd-resize-angle: 315deg; }
+.rd-float-resize[data-resize="ne"] { top: 0; right: 0; cursor: nesw-resize; --rd-resize-angle: 45deg; }
+.rd-float-resize[data-resize="sw"] { bottom: 0; left: 0; cursor: nesw-resize; --rd-resize-angle: 225deg; }
+.rd-float-resize[data-resize="se"] { bottom: 0; right: 0; cursor: nwse-resize; --rd-resize-angle: 135deg; }
 .rd-float-title { align-self: stretch; cursor: move; touch-action: none; display: flex; align-items: center; padding-inline: 6px; }
 .rd-more { position: relative; }
 .rd-more > summary { list-style: none; cursor: pointer; }
@@ -11481,7 +11562,9 @@ ${SCAN_KIND_TONE_RULES}
 .rd-float-bar .rd-toolbar-new:disabled { opacity: .5; cursor: not-allowed; }
 .rd-float-bar .rd-toolbar-new svg { width: 14px; height: 14px; }
 @container rd-panel (max-width: 480px) {
-  .rd-float-bar { padding-inline: 4px; }
+  .rd-float-bar { padding-inline: ${PANEL_BAR_PADDING_COMPACT}px; }
+  .rd-float-resize[data-resize="nw"],
+  .rd-float-resize[data-resize="ne"] { width: ${PANEL_BAR_PADDING_COMPACT}px; }
   .rd-float-bar .rd-toolbar-new { width: 28px; padding: 0; background: transparent; border: none; }
   .rd-toolbar-new span { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
 }
@@ -17561,12 +17644,16 @@ ${state.loaded.path ?? ""}`;
           ballBootRef.current = restored === null ? { ball: defaultBallPosition(), side: BALL_SIDE.RIGHT, placed: false } : { ball: restored.ball, side: restored.side, placed: true };
         }
         const ballBoot = ballBootRef.current;
+        const panelBootRef = useRef(null);
+        if (panelBootRef.current === null) {
+          panelBootRef.current = { rect: readPanelRect(browserStorageOf()) };
+        }
         const [expanded, setExpanded] = useState(false);
         const [ball, setBall] = useState(ballBoot.ball);
         const [panelRect, setPanelRect] = useState(null);
         const ballRef = useRef(ballBoot.ball);
         const panelRef = useRef(panelRect);
-        const panelCommittedRef = useRef(null);
+        const panelCommittedRef = useRef(panelBootRef.current.rect);
         const ballCommittedRef = useRef(ballBoot.ball);
         const ballPhaseRef = useRef(ballBoot.placed ? BALL_PHASE.PLACED : BALL_PHASE.INITIAL);
         const ballSideRef = useRef(ballBoot.side);
@@ -17630,7 +17717,8 @@ ${state.loaded.path ?? ""}`;
           }
           if (panelDragRef.current && (pointerId === null || panelDragRef.current.pointerId === pointerId)) {
             panelDragRef.current = null;
-            panelRef.current = panelCommittedRef.current;
+            const remembered = panelCommittedRef.current;
+            panelRef.current = remembered === null ? null : fitPanelRect(remembered);
             setPanelRect(panelRef.current);
           }
         }, []);
@@ -17689,8 +17777,9 @@ ${state.loaded.path ?? ""}`;
         }, [expanded]);
         const openPanel = useCallback(() => {
           const anchor = refitBall(ballRef.current);
-          const restored = fitPanelRect(panelCommittedRef.current ?? defaultPanelRect(anchor));
-          panelCommittedRef.current = restored;
+          const remembered = panelCommittedRef.current;
+          const restored = fitPanelRect(remembered ?? defaultPanelRect(anchor));
+          if (remembered === null) panelCommittedRef.current = restored;
           setPanelRect(restored);
           setExpanded(true);
         }, []);
@@ -17755,7 +17844,7 @@ ${state.loaded.path ?? ""}`;
           if (typeof hit?.closest === "function" && hit.closest(".rd-float-close, .rd-float-reload") !== null) return;
           const rect = panelRef.current;
           if (rect === null) return;
-          panelDragRef.current = { pointerId: event.pointerId, mode: "move", startX: event.clientX, startY: event.clientY, origin: rect };
+          panelDragRef.current = { pointerId: event.pointerId, mode: "move", startX: event.clientX, startY: event.clientY, origin: rect, moved: false };
           event.currentTarget.setPointerCapture?.(event.pointerId);
           event.preventDefault();
         }, []);
@@ -17764,7 +17853,9 @@ ${state.loaded.path ?? ""}`;
           event.stopPropagation();
           const rect = panelRef.current;
           if (rect === null) return;
-          panelDragRef.current = { pointerId: event.pointerId, mode: "resize", startX: event.clientX, startY: event.clientY, origin: rect };
+          const direction = event.currentTarget?.getAttribute?.("data-resize");
+          if (Object.hasOwn(PANEL_RESIZE_HANDLES, direction) !== true) return;
+          panelDragRef.current = { pointerId: event.pointerId, mode: "resize", direction, startX: event.clientX, startY: event.clientY, origin: rect, moved: false };
           event.currentTarget.setPointerCapture?.(event.pointerId);
           event.preventDefault();
         }, []);
@@ -17773,18 +17864,21 @@ ${state.loaded.path ?? ""}`;
           if (!drag || drag.pointerId !== event.pointerId) return;
           const dx = event.clientX - drag.startX;
           const dy = event.clientY - drag.startY;
-          const next = drag.mode === "move" ? clampPosition({ ...drag.origin, left: drag.origin.left + dx, top: drag.origin.top + dy }) : clampSize({
-            ...drag.origin,
-            width: Math.min(window.innerWidth - drag.origin.left, drag.origin.width + dx),
-            height: Math.min(window.innerHeight - drag.origin.top, drag.origin.height + dy)
-          });
+          const next = drag.mode === "move" ? clampPosition({ ...drag.origin, left: drag.origin.left + dx, top: drag.origin.top + dy }) : resizePanelRect(drag.origin, drag.direction, dx, dy, { width: window.innerWidth, height: window.innerHeight });
+          drag.moved = drag.moved || next.left !== drag.origin.left || next.top !== drag.origin.top || next.width !== drag.origin.width || next.height !== drag.origin.height;
           panelRef.current = next;
           setPanelRect(next);
         }, []);
         const onPanelPointerUp = useCallback((event) => {
-          if (!panelDragRef.current || panelDragRef.current.pointerId !== event.pointerId) return;
-          panelCommittedRef.current = panelRef.current;
+          const drag = panelDragRef.current;
+          if (!drag || drag.pointerId !== event.pointerId) return;
           panelDragRef.current = null;
+          if (drag.moved !== true) return;
+          const committed = panelRef.current;
+          if (committed === null) return;
+          const remembered = mergePanelGesture(panelCommittedRef.current, drag.origin, committed);
+          panelCommittedRef.current = remembered;
+          writePanelRect(browserStorageOf(), remembered);
         }, []);
         const onPanelPointerCancel = useCallback((event) => {
           cancelGesture(event.pointerId);
@@ -17806,15 +17900,17 @@ ${state.loaded.path ?? ""}`;
               badgeRuns,
               barProps: { className: "rd-float-bar", onPointerMove: onPanelPointerMove, onPointerUp: onPanelPointerUp, onPointerCancel: onPanelPointerCancel, onLostPointerCapture: onPanelPointerCancel }
             }),
-            h("div", {
-              className: "rd-float-resize",
+            ...Object.entries(PANEL_RESIZE_HANDLES).map(([direction, axes]) => h("div", {
+              key: direction,
+              className: `rd-float-resize ${axes.horizontal !== null && axes.vertical !== null ? "rd-float-resize--corner" : "rd-float-resize--edge"}`,
+              "data-resize": direction,
               title: "调整大小",
               onPointerDown: onResizeDown,
               onPointerMove: onPanelPointerMove,
               onPointerUp: onPanelPointerUp,
               onPointerCancel: onPanelPointerCancel,
               onLostPointerCapture: onPanelPointerCancel
-            })
+            }))
           );
         }
         return h(
@@ -17851,6 +17947,37 @@ ${state.loaded.path ?? ""}`;
       }
       function fitPanelRect(rect) {
         return clampPosition(clampSize(rect));
+      }
+      function resizePanelAxis(position, size, delta, edge, limit, minimum) {
+        if (edge === "end") {
+          const available = Math.max(0, limit - position);
+          return {
+            position,
+            size: Math.min(Math.max(size + delta, Math.min(minimum, available)), available)
+          };
+        }
+        if (edge === "start") {
+          const end = Math.min(position + size, limit);
+          const next = Math.min(Math.max(size - delta, Math.min(minimum, end)), end);
+          return { position: end - next, size: next };
+        }
+        return { position, size };
+      }
+      function resizePanelRect(origin, direction, dx, dy, viewport) {
+        const axes = PANEL_RESIZE_HANDLES[direction];
+        if (axes === void 0) return origin;
+        const horizontal = resizePanelAxis(origin.left, origin.width, dx, axes.horizontal, viewport.width, PANEL_MIN_WIDTH);
+        const vertical = resizePanelAxis(origin.top, origin.height, dy, axes.vertical, viewport.height, PANEL_MIN_HEIGHT);
+        return { left: horizontal.position, top: vertical.position, width: horizontal.size, height: vertical.size };
+      }
+      function mergePanelGesture(remembered, origin, next) {
+        const base = remembered ?? origin;
+        return {
+          left: next.left !== origin.left ? next.left : base.left,
+          top: next.top !== origin.top ? next.top : base.top,
+          width: next.width !== origin.width ? next.width : base.width,
+          height: next.height !== origin.height ? next.height : base.height
+        };
       }
       const SettingsSection = createSettingsSection({
         h,
@@ -17954,11 +18081,16 @@ ${state.loaded.path ?? ""}`;
           clampSize,
           clampPosition,
           fitPanelRect,
+          resizePanelRect,
+          mergePanelGesture,
           defaultPanelRect,
           defaultBallPosition,
           LOG_WRAP_STORAGE_KEY,
           readLogWrap,
           writeLogWrap,
+          PANEL_RECT_STORAGE_KEY,
+          readPanelRect,
+          writePanelRect,
           BALL_STORAGE_KEY,
           ballStorageOf,
           readBallPlacement,

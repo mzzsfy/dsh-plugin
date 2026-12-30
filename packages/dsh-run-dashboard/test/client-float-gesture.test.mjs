@@ -1,6 +1,6 @@
 // 浮窗手势的行为测试:真实 DOM + 真实 React.act 事件驱动构建产物。
 // 覆盖非发起指针隔离、pointercancel / lostpointercapture / 窗口 blur 回退、
-// 关闭重开保持最后提交、收起期间缩小再恢复窗口不损失面板尺寸。
+// 关闭重开保持最后提交、八向缩放、位置尺寸持久化、视口缩小时不损失已记住的几何。
 
 import { test } from 'node:test'
 import assert from './helpers/dom-assert.mjs'
@@ -71,11 +71,13 @@ async function resize(plugin, width, height) {
   await plugin.refresh()
 }
 
-async function mountPanel(t, { width = 1280, height = 800 } = {}) {
+async function mountPanel(t, { width = 1280, height = 800, initialStorage = null } = {}) {
   const plugin = await loadPlugin({
     sessions: sessionsState(SESSION_A),
     workspaces: workspacesState(WS_A),
     routes,
+    initialStorage,
+    viewport: initialStorage === null ? null : { width, height },
   })
   t.after(() => plugin.dispose())
   await resize(plugin, width, height)
@@ -485,7 +487,7 @@ test('浮窗:非发起指针不能移动或提交', async (t) => {
 // Given 面板已提交一个改小后的几何; When 收起期间窗口缩小再恢复; Then 重新打开的几何不损失面板尺寸。
 test('浮窗:收起期间缩小再恢复窗口不损失面板尺寸', async (t) => {
   const { plugin, panel } = await mountPanel(t, { width: 1280, height: 800 })
-  const resizeHandle = plugin.document.querySelector('.rd-float-resize')
+  const resizeHandle = plugin.document.querySelector('.rd-float-resize[data-resize="se"]')
   const initial = geometry(panel)
 
   await dispatch(plugin, resizeHandle, 'pointerdown', { pointerId: HANDLE, clientX: 100, clientY: 100, isPrimary: true })
@@ -507,7 +509,7 @@ test('浮窗:收起期间缩小再恢复窗口不损失面板尺寸', async (t) 
 test('浮窗:展开期间临时缩小的窗口恢复后，面板回到最后一次提交的位置和尺寸', async t => {
   const { plugin, panel } = await mountPanel(t, { width: 1280, height: 800 })
   const { left, top, width, height } = geometry(panel)
-  const handle = plugin.document.querySelector('.rd-float-resize')
+  const handle = plugin.document.querySelector('.rd-float-resize[data-resize="se"]')
   await dispatch(plugin, handle, 'pointerdown', { clientX: left + width, clientY: top + height })
   await dispatch(plugin, handle, 'pointermove', { clientX: left + width - 32, clientY: top + height - 20 })
   await dispatch(plugin, handle, 'pointerup', { clientX: left + width - 32, clientY: top + height - 20 })
@@ -520,4 +522,183 @@ test('浮窗:展开期间临时缩小的窗口恢复后，面板回到最后一�
   assert.equal(narrow.top, 0)
   await resize(plugin, 1280, 800)
   assert.deepEqual(geometry(plugin.document.querySelector('.rd-float-panel')), committed)
+})
+
+test('浮窗:四边与四角都能拖动缩放', async (t) => {
+  const { plugin, panel } = await mountPanel(t)
+  const cases = {
+    e: [-10, 0, { left: 0, top: 0, width: -10, height: 0 }],
+    w: [10, 0, { left: 10, top: 0, width: -10, height: 0 }],
+    s: [0, -10, { left: 0, top: 0, width: 0, height: -10 }],
+    n: [0, 10, { left: 0, top: 10, width: 0, height: -10 }],
+    se: [-10, -10, { left: 0, top: 0, width: -10, height: -10 }],
+    sw: [10, -10, { left: 10, top: 0, width: -10, height: -10 }],
+    ne: [-10, 10, { left: 0, top: 10, width: -10, height: -10 }],
+    nw: [10, 10, { left: 10, top: 10, width: -10, height: -10 }],
+  }
+  for (const [direction, [dx, dy, delta]] of Object.entries(cases)) {
+    const handle = plugin.document.querySelector(`.rd-float-resize[data-resize="${direction}"]`)
+    assert.ok(handle !== null, `${direction} 把手应存在`)
+    const before = geometry(panel)
+    await dispatch(plugin, handle, 'pointerdown', { clientX: 100, clientY: 100 })
+    await dispatch(plugin, handle, 'pointermove', { clientX: 100 + dx, clientY: 100 + dy })
+    await dispatch(plugin, handle, 'pointerup', { clientX: 100 + dx, clientY: 100 + dy })
+    assert.deepEqual(geometry(panel), {
+      left: before.left + delta.left,
+      top: before.top + delta.top,
+      width: before.width + delta.width,
+      height: before.height + delta.height,
+    }, `${direction} 方向缩放`)
+  }
+})
+
+test('浮窗:位置与尺寸写入存储，重新启用和刷新后恢复', async (t) => {
+  const { plugin, panel } = await mountPanel(t)
+  const { PANEL_RECT_STORAGE_KEY } = plugin.exports.__testing
+  const storage = plugin.dom.window.localStorage
+  assert.equal(storage.getItem(PANEL_RECT_STORAGE_KEY), null, '未移动或缩放前不写存储')
+
+  const title = plugin.document.querySelector('.rd-float-title')
+  await dispatch(plugin, title, 'pointerdown', { clientX: 100, clientY: 100 })
+  await dispatch(plugin, title, 'pointermove', { clientX: 80, clientY: 110 })
+  assert.equal(storage.getItem(PANEL_RECT_STORAGE_KEY), null, '拖动中不逐帧写存储')
+  await dispatch(plugin, title, 'pointerup', { clientX: 80, clientY: 110 })
+  const moved = geometry(panel)
+  assert.deepEqual(JSON.parse(storage.getItem(PANEL_RECT_STORAGE_KEY)), moved, '移动松手记录位置')
+
+  const handle = plugin.document.querySelector('.rd-float-resize[data-resize="nw"]')
+  await dispatch(plugin, handle, 'pointerdown', { clientX: 100, clientY: 100 })
+  await dispatch(plugin, handle, 'pointermove', { clientX: 130, clientY: 120 })
+  assert.deepEqual(JSON.parse(storage.getItem(PANEL_RECT_STORAGE_KEY)), moved, '缩放拖动中不写存储')
+  await dispatch(plugin, handle, 'pointercancel', { clientX: 130, clientY: 120 })
+  assert.deepEqual(geometry(panel), moved, '缩放取消回退到最后提交的几何')
+  assert.deepEqual(JSON.parse(storage.getItem(PANEL_RECT_STORAGE_KEY)), moved, '缩放取消不覆盖记住的几何')
+
+  await dispatch(plugin, handle, 'pointerdown', { clientX: 100, clientY: 100 })
+  await dispatch(plugin, handle, 'pointermove', { clientX: 70, clientY: 80 })
+  await dispatch(plugin, handle, 'pointerup', { clientX: 70, clientY: 80 })
+  const committed = geometry(panel)
+  assert.ok(committed.width > moved.width && committed.height > moved.height, 'nw 拖动放大面板')
+  assert.deepEqual(JSON.parse(storage.getItem(PANEL_RECT_STORAGE_KEY)), committed, '缩放松手记录位置与尺寸')
+
+  await plugin.React.act(async () => {
+    plugin.teardown()
+    plugin.exports.apply(plugin.ctx)
+  })
+  await plugin.refresh()
+  await plugin.click(plugin.document.querySelector('.rd-ball'))
+  assert.deepEqual(geometry(plugin.document.querySelector('.rd-float-panel')), committed, '重新启用后恢复')
+
+  const stored = storageSnapshot(plugin)
+  await plugin.dispose()
+  const reloaded = await mountPanel(t, { width: 1280, height: 800, initialStorage: stored })
+  assert.deepEqual(geometry(reloaded.panel), committed, '刷新打开后恢复记住的位置与尺寸')
+})
+
+test('浮窗:面板几何存储损坏时回默认位置与尺寸', async (t) => {
+  const { panel } = await mountPanel(t, {
+    initialStorage: { 'dsh-run-dashboard:panel-rect': '{bad json' },
+  })
+  const rect = geometry(panel)
+  assert.equal(rect.width, 760, '宽度回默认')
+  assert.equal(rect.height, 520, '高度回默认')
+  assert.ok(Number.isFinite(rect.left) && Number.isFinite(rect.top), '位置回默认')
+})
+
+test('浮窗:小视口打开只收进显示，窗口放大后回到记住的几何', async (t) => {
+  const stored = { left: 520, top: 280, width: 760, height: 520 }
+  const { plugin, panel } = await mountPanel(t, {
+    width: 500,
+    height: 400,
+    initialStorage: { 'dsh-run-dashboard:panel-rect': JSON.stringify(stored) },
+  })
+  assert.deepEqual(geometry(panel), { left: 0, top: 0, width: 500, height: 400 }, '小视口按当前视口收进显示')
+  const title = plugin.document.querySelector('.rd-float-title')
+  await dispatch(plugin, title, 'pointerdown', { clientX: 100, clientY: 100 })
+  await dispatch(plugin, title, 'pointerup', { clientX: 100, clientY: 100 })
+  assert.deepEqual(
+    JSON.parse(plugin.dom.window.localStorage.getItem('dsh-run-dashboard:panel-rect')),
+    stored,
+    '无位移的按压不覆盖记住的几何',
+  )
+  await dispatch(plugin, title, 'pointerdown', { clientX: 100, clientY: 100 })
+  await dispatch(plugin, title, 'pointercancel', { clientX: 100, clientY: 100 })
+  assert.deepEqual(geometry(panel), { left: 0, top: 0, width: 500, height: 400 }, 'pointercancel 后仍按视口收进显示')
+  assert.deepEqual(
+    JSON.parse(plugin.dom.window.localStorage.getItem('dsh-run-dashboard:panel-rect')),
+    stored,
+    'pointercancel 不写存储',
+  )
+  await dispatch(plugin, title, 'pointerdown', { clientX: 100, clientY: 100 })
+  await React.act(async () => {
+    plugin.dom.window.dispatchEvent(new plugin.dom.window.Event('blur'))
+  })
+  await plugin.refresh()
+  assert.deepEqual(geometry(panel), { left: 0, top: 0, width: 500, height: 400 }, 'blur 后仍按视口收进显示')
+  assert.deepEqual(
+    JSON.parse(plugin.dom.window.localStorage.getItem('dsh-run-dashboard:panel-rect')),
+    stored,
+    'blur 不写存储',
+  )
+  await resize(plugin, 1280, 800)
+  assert.deepEqual(geometry(plugin.document.querySelector('.rd-float-panel')), stored, '窗口放大后显示记住的几何')
+})
+
+test('浮窗:小视口下纵向移动保留记住的宽度与横向位置', async (t) => {
+  const stored = { left: 520, top: 280, width: 760, height: 520 }
+  const { plugin, panel } = await mountPanel(t, {
+    width: 500,
+    height: 800,
+    initialStorage: { 'dsh-run-dashboard:panel-rect': JSON.stringify(stored) },
+  })
+  assert.deepEqual(geometry(panel), { left: 0, top: 280, width: 500, height: 520 }, '小视口只收进显示')
+  const title = plugin.document.querySelector('.rd-float-title')
+  await dispatch(plugin, title, 'pointerdown', { clientX: 100, clientY: 100 })
+  await dispatch(plugin, title, 'pointermove', { clientX: 100, clientY: 80 })
+  assert.deepEqual(geometry(panel), { left: 0, top: 260, width: 500, height: 520 }, '拖动只改变纵向显示')
+  await dispatch(plugin, title, 'pointerup', { clientX: 100, clientY: 80 })
+  assert.deepEqual(
+    JSON.parse(plugin.dom.window.localStorage.getItem('dsh-run-dashboard:panel-rect')),
+    { left: 520, top: 260, width: 760, height: 520 },
+    '未触碰的宽度与横向位置保持记住值',
+  )
+  await dispatch(plugin, title, 'pointerdown', { clientX: 100, clientY: 100 })
+  await dispatch(plugin, title, 'pointercancel', { clientX: 100, clientY: 100 })
+  assert.deepEqual(
+    geometry(panel),
+    { left: 0, top: 260, width: 500, height: 520 },
+    '提交后取消仍按视口收进显示',
+  )
+  assert.deepEqual(
+    JSON.parse(plugin.dom.window.localStorage.getItem('dsh-run-dashboard:panel-rect')),
+    { left: 520, top: 260, width: 760, height: 520 },
+    '取消不覆盖已提交的记忆',
+  )
+  await resize(plugin, 1280, 800)
+  assert.deepEqual(
+    geometry(plugin.document.querySelector('.rd-float-panel')),
+    { left: 520, top: 260, width: 760, height: 520 },
+    '窗口恢复后回到记住的完整几何',
+  )
+})
+
+test('浮窗:小视口下单轴缩放保留另一轴记住的几何', async (t) => {
+  const stored = { left: 520, top: 280, width: 760, height: 520 }
+  const { plugin, panel } = await mountPanel(t, {
+    width: 500,
+    height: 800,
+    initialStorage: { 'dsh-run-dashboard:panel-rect': JSON.stringify(stored) },
+  })
+  const handle = plugin.document.querySelector('.rd-float-resize[data-resize="n"]')
+  await dispatch(plugin, handle, 'pointerdown', { clientX: 100, clientY: 100 })
+  await dispatch(plugin, handle, 'pointermove', { clientX: 100, clientY: 120 })
+  await dispatch(plugin, handle, 'pointerup', { clientX: 100, clientY: 120 })
+  const committed = { left: 520, top: 300, width: 760, height: 500 }
+  assert.deepEqual(
+    JSON.parse(plugin.dom.window.localStorage.getItem('dsh-run-dashboard:panel-rect')),
+    committed,
+    '纵向缩放只更新纵向位置与高度',
+  )
+  await resize(plugin, 1280, 800)
+  assert.deepEqual(geometry(plugin.document.querySelector('.rd-float-panel')), committed, '窗口恢复后保持完整几何')
 })
