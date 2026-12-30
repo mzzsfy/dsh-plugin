@@ -53,7 +53,7 @@ test('Given 完整域名开关开启 When 提交完整域名 Then 请求体携�
   const nameInput = findById(tree, 'tu-tunnel-name')
   assert.equal(textOf(findAll(tree, (node) => node.props?.htmlFor === 'tu-tunnel-name')[0]).trim(), '完整域名')
   assert.match(nameInput.props.placeholder, /app\.example\.com/)
-  nameInput.props.onChange({ target: { value: 'app.example.com' } })
+  nameInput.props.onChange({ target: { value: 'https://app.example.com:8443/console' } })
   const portInput = findById(tree, 'tu-tunnel-port')
   portInput.props.onChange({ target: { value: '8090' } })
   tree = harness.renderSection()
@@ -66,7 +66,7 @@ test('Given 完整域名开关开启 When 提交完整域名 Then 请求体携�
     targetHost: '',
     targetPort: 8090,
     entry: 'subdomain',
-    name: 'app.example.com',
+    name: 'https://app.example.com:8443/console',
     fullDomain: true,
   })
 })

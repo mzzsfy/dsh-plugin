@@ -57,7 +57,7 @@
 
 - 全路径全协议透传: 无 strip、不改写 Location、WebSocket 任意路径可用
 - 应用按根路径正常启动, 无需 base 参数
-- 「完整域名」开关: 开启后隧道名填完整域名(如 `app.example.com`), 只有 Host 与该完整域名匹配才转发, 「打开/复制」直接使用该完整域名; 关闭时保持 `<名>.*` 首标签分流
+- 「完整域名」开关: 开启后隧道名填完整域名或 `http(s)://` 完整地址(如 `app.example.com`、`https://app.example.com`), 只有 Host 完整匹配才转发, 「打开/复制」原样使用填写地址(不补端口); 关闭时保持 `<名>.*` 首标签分流
 - 限制: 标签模式隧道名至少含一个字母(纯数字会与纯 IP 访问首段冲突), 且不得等于**当前设置页地址**首标签; 完整域名模式不得等于当前设置页 Host; 两者保存后都会接管该地址(含 `/api/*`), 需换名或改用其它地址打开设置页后再建; HTTPS 需泛域名证书或对应域名解析
 - 分流只按 Host 首标签命中, 不读宿主 `trustedHosts`: 该集合由 `dsh-auto-trust-all` 按到达的 Host 动态累积, 泛解析部署下用它判入口会把每个试用过的子域当成入口
 
@@ -66,11 +66,11 @@
 - GUI: 设置 > 穿透隧道。顶部「手动添加」;弹窗「目标主机」留空即本机, 填内网 IP 或主机名即把对端设备的端口挂过来(对端需监听在所有网卡并放行该端口, 本进程主动连过去);「目标端口」旁的探活按填的主机走, 远端不可达时行内标「目标未在监听」。「本机服务」默认折叠, 展开后按端口/进程/地址过滤, 一键开放;行内「打开/复制/停用(启用)/⋯」, 停启直接生效不经过菜单;`⋯` 里有复制局域网地址、编辑(可改名)、删除(二次确认)。菜单挂在 body 上, 不会被设置面板滚动区裁剪。「空闲自动停用」卡片提供开关与分钟数。
 - 底部状态条: 有启用隧道时出现在窗口最底部(宿主 `shell.bottom`), 固定单行。单条显示名称与开放时长, 多条显示「隧道 N 条运行中」;有超过 24 小时未关的追加警示文案。悬停可看全部地址。点击左侧摘要, 打开与设置分区同一套内容的内嵌管理弹窗(创建/编辑/停用/删除);右侧「停止」一键停止全部隧道——只停用不删除, 条目、目标端口与统计保留, 可在设置分区逐条重新启用;已建立的 WebSocket 会断开, 进行中的 HTTP 响应继续到结束, 之后回落宿主。停用隧道不计入;超过 24 小时未关时,单条时长用警示色、多条追加「有隧道开放超过 24 小时」。无隧道、加载中或旧宿主无该槽时不渲染, 不占高度。
 - 状态条落点(`statusBarPosition`): 宿主 `shell.bottom` 是独占 single 槽, 同一优先级再注册会直接抛错, 本包以非默认优先级注册。偏好 `bottom`(默认)占底栏;偏好 `float` 时撤下底栏注册, 改挂 `shell.overlay` 的左下角胶囊(窄屏 <768px 铺成贴底条), 胶囊可拖动、落点存 localStorage、越界自动收回视口, 点击同样打开内嵌管理弹窗并保留「停止」, 从而把底栏让给其它插件。想让回底栏时先探测底栏是否空着, 被占用则继续悬浮, 不抢占。悬浮态才订阅总线判偏好变化;底栏态只在激活时读一次偏好, 请求节奏与改动前一致。
-- ai: 单一入口 `tunnel(action, name?, port?, limit?, query?, options?)`,action 取 `open(port, name?, options.entry?, options.fullDomain?, options.host?)` / `list(options.refresh?)` / `ports(limit?, options.refresh?)` / `probe(port, options.host?)` / `update(name, options.patch?)` / `close(name)` / `logs(name?, limit?, query?)`;`open` 的子域名完整域名模式需 `options.fullDomain=true` 且 `name` 填完整域名;查询条件用 URL 串(如 `status=errors&minMs=200&detail=1`)。「允许 ai 使用」关闭即向 ai 注销工具, GUI/REST 不受影响。
+- ai: 单一入口 `tunnel(action, name?, port?, limit?, query?, options?)`,action 取 `open(port, name?, options.entry?, options.fullDomain?, options.host?)` / `list(options.refresh?)` / `ports(limit?, options.refresh?)` / `probe(port, options.host?)` / `update(name, options.patch?)` / `close(name)` / `logs(name?, limit?, query?)`;`open` 的子域名完整域名模式需 `options.fullDomain=true` 且 `name` 填完整域名或 `http(s)://` 完整地址;查询条件用 URL 串(如 `status=errors&minMs=200&detail=1`)。「允许 ai 使用」关闭即向 ai 注销工具, GUI/REST 不受影响。
 - 省略 `name` 时服务端生成 `app-<port>`，冲突自动加 `-2`。已激活的同名隧道拒绝重复创建；未激活时，同名 `open` 按新参数设置目标和入口，不等同于「启用」。
 - 访问地址: path 为同源 `/p/<name>/`;subdomain 按当前域名派生 `<name>.<域名>`, IP/localhost 访问退回 `<name>.localhost` 并标注仅本机。
 - 状态: 停用 > 路由错误 > 健康探测(在线/离线) > 未检测;健康探测为目标主机 TCP 500ms(本机走 `localhost`, 远端按 IP/主机名), 缓存 3s, 不做 HTTP/title 探测。
-- 持久化 `~/.dsh/dsh-tunnel/tunnels.json`(随 `DSH_HOME`): `name/targetHost/targetPort/entry/fullDomain/enabled/createdAt/autoStoppedAt`;旧盘缺少 `targetHost` 按本机处理;运行期统计(请求数/错误数/最近访问)不落盘;请求日志默认只在内存, 显式开启 `requestLogFile` 后追加到 `requests.log`。目标拒连 502, 响应头等待超时(默认 10s, 头到即解除, SSE 不受影响)504;对外错误文案收敛成中文说明(如「目标端口没有服务在监听」「目标连接被重置」), Node 原始错误串只进请求日志。自代理环只对回环/本机字面量上的宿主端口判定, 其它设备恰好同号端口不受影响。
+- 持久化 `~/.dsh/dsh-tunnel/tunnels.json`(随 `DSH_HOME`): `name/targetHost/targetPort/entry/fullDomain/address/enabled/createdAt/autoStoppedAt`;旧盘缺少 `targetHost` 按本机处理;运行期统计(请求数/错误数/最近访问)不落盘;请求日志默认只在内存, 显式开启 `requestLogFile` 后追加到 `requests.log`。目标拒连 502, 响应头等待超时(默认 10s, 头到即解除, SSE 不受影响)504;对外错误文案收敛成中文说明(如「目标端口没有服务在监听」「目标连接被重置」), Node 原始错误串只进请求日志。自代理环只对回环/本机字面量上的宿主端口判定, 其它设备恰好同号端口不受影响。
 
 ## 空闲自动停用
 

@@ -16,7 +16,7 @@ function loadLogic(navigator) {
   const end = clientSource.indexOf('/* LOGIC-END */')
   assert.ok(start >= 0 && end > start, '缺少 LOGIC 标记')
   const code = clientSource.slice(start, end)
-  return new Function('navigator', code + '\nreturn { accessUrlOf, accessLocalOnly, copyText, createRefreshGate, isPageVisible, entryLabelOf, isEntryLabelConflict, isEntryConflict, isValidFullDomain, tunnelNameValid, defaultEntryFor, entryHintOf, relativeTime, statusOf, statusTextOf, statusToneOf, statsTextOf, tunnelRowVM, portView, suggestName, tunnelBodyOf, targetTextOf, liveTunnels, openAgeText, statusBarSummary, statusBarRowVM, filterRequestLogs, requestLogToneOf, requestLogStatusText, requestLogMsText, requestLogTimeText, requestLogIsError, requestLogBytesText, requestLogHeaderRows, requestLogDetailRows, requestLogEmptyText, requestLogFileOf, REQUEST_LOG_FILE_HINT, idleStopMinutesOf, idlePolicyText, rowToggleLabel, rowTogglePatch, stopAllNotice, statusBarDefaultPosition, statusBarMountOf, statusBarPriorityOf, clampFloatPlacement, floatAnchorOf, resolveFloatPlacement, readFloatStored, writeFloatStored, FLOAT_POSITION_KEY, FLOAT_MARGIN, FLOAT_ANCHOR_BOTTOM_LEFT, FLOAT_ANCHOR_BOTTOM, STATUSBAR_PRIORITY, DEFAULT_STATUSBAR_POSITION, PATH_PREFIX, NAME_RE, NAME_HAS_LETTER_RE, DOMAIN_LABEL_RE, FULL_DOMAIN_MAX, DOMAIN_LABEL_MAX, ENTRY_PATH, ENTRY_SUBDOMAIN, PORT_MIN, PORT_MAX, STALE_OPEN_MS, IDLE_STOP_MIN, IDLE_STOP_MAX, DEFAULT_IDLE_STOP_MINUTES }')(navigator)
+  return new Function('navigator', code + '\nreturn { accessUrlOf, accessLocalOnly, copyText, createRefreshGate, isPageVisible, entryLabelOf, isEntryLabelConflict, isEntryConflict, isValidFullDomain, isValidFullDomainAddress, fullDomainUrlOf, tunnelNameValid, defaultEntryFor, entryHintOf, dialogInitialOf, relativeTime, statusOf, statusTextOf, statusToneOf, statsTextOf, tunnelRowVM, portView, suggestName, tunnelBodyOf, targetTextOf, liveTunnels, openAgeText, statusBarSummary, statusBarRowVM, filterRequestLogs, requestLogToneOf, requestLogStatusText, requestLogMsText, requestLogTimeText, requestLogIsError, requestLogBytesText, requestLogHeaderRows, requestLogDetailRows, requestLogEmptyText, requestLogFileOf, REQUEST_LOG_FILE_HINT, idleStopMinutesOf, idlePolicyText, rowToggleLabel, rowTogglePatch, stopAllNotice, statusBarDefaultPosition, statusBarMountOf, statusBarPriorityOf, clampFloatPlacement, floatAnchorOf, resolveFloatPlacement, readFloatStored, writeFloatStored, FLOAT_POSITION_KEY, FLOAT_MARGIN, FLOAT_ANCHOR_BOTTOM_LEFT, FLOAT_ANCHOR_BOTTOM, STATUSBAR_PRIORITY, DEFAULT_STATUSBAR_POSITION, PATH_PREFIX, NAME_RE, NAME_HAS_LETTER_RE, DOMAIN_LABEL_RE, FULL_DOMAIN_MAX, DOMAIN_LABEL_MAX, ENTRY_PATH, ENTRY_SUBDOMAIN, PORT_MIN, PORT_MAX, STALE_OPEN_MS, IDLE_STOP_MIN, IDLE_STOP_MAX, DEFAULT_IDLE_STOP_MINUTES }')(navigator)
 }
 
 function constantOf(source, name) {
@@ -153,17 +153,21 @@ test('子域名地址: IP/localhost 入口退回 <名>.localhost 并标注仅本
   assert.equal(logic.accessLocalOnly({ entry: 'path' }, domain), false)
 })
 
-test('完整域名地址: 快捷打开直接使用完整域名, 不再按当前入口域名派生', () => {
+test('完整域名地址: 快捷打开按用户填写值, 不补端口; 带协议时原样使用', () => {
   const logic = loadLogic(undefined)
   const local = { protocol: 'http:', hostname: '127.0.0.1', port: '3080', origin: 'http://127.0.0.1:3080' }
   assert.equal(
     logic.accessUrlOf({ name: 'app.example.com', entry: 'subdomain', fullDomain: true }, local),
-    'http://app.example.com:3080/',
+    'http://app.example.com',
   )
   const page = { protocol: 'https:', hostname: 'dsh.example.com', port: '', origin: 'https://dsh.example.com' }
   assert.equal(
     logic.accessUrlOf({ name: 'app.example.com', entry: 'subdomain', fullDomain: true }, page),
-    'https://app.example.com/',
+    'http://app.example.com',
+  )
+  assert.equal(
+    logic.accessUrlOf({ name: 'app.example.com', entry: 'subdomain', fullDomain: true, address: 'https://app.example.com:8443/console?x=1' }, local),
+    'https://app.example.com:8443/console?x=1',
   )
   assert.equal(logic.accessLocalOnly({ entry: 'subdomain', fullDomain: true }, local), false)
 })
@@ -182,13 +186,42 @@ test('完整域名校验: 至少两段、每段与总长受限、仅小写域名
   assert.equal(logic.tunnelNameValid('app', true), false)
 })
 
+test('完整地址校验与快捷地址: 允许 http(s)://、端口、路径, 拒绝 IP 与非 http 协议', () => {
+  const logic = loadLogic(undefined)
+  for (const value of ['https://app.example.com', 'https://app.example.com/', 'http://app.example.com:8443/console?x=1', 'app.example.com/path', 'App.Example.com']) {
+    assert.equal(logic.isValidFullDomainAddress(value), true, value)
+  }
+  for (const value of ['app', '127.0.0.1', 'https://127.0.0.1', 'ftp://app.example.com', 'https://app.example.com:99999', 'app.example.com:abc', 'https://']) {
+    assert.equal(logic.isValidFullDomainAddress(value), false, value)
+  }
+  assert.equal(logic.fullDomainUrlOf('app.example.com'), 'http://app.example.com')
+  assert.equal(logic.fullDomainUrlOf('https://app.example.com'), 'https://app.example.com')
+  assert.equal(logic.fullDomainUrlOf('https://app.example.com:8443/x'), 'https://app.example.com:8443/x')
+})
+
 test('完整域名入口冲突: 只有隧道名等于当前 Host 才算冲突', () => {
   const logic = loadLogic(undefined)
   assert.equal(logic.isEntryConflict('app.example.com', 'app.example.com', true), true)
   assert.equal(logic.isEntryConflict('app.example.com', 'App.Example.com', true), true)
   assert.equal(logic.isEntryConflict('app.example.com', 'entry.example.com', true), false)
+  assert.equal(logic.isEntryConflict('https://app.example.com/path', 'app.example.com', true), true)
+  assert.equal(logic.isEntryConflict('https://app.example.com', 'entry.example.com', true), false)
   assert.equal(logic.isEntryConflict('app.example.com', 'app.example.com', false), false, '标签模式按首标签比较')
   assert.equal(logic.isEntryConflict('app', 'app.example.com', false), true)
+})
+
+test('编辑回填: 完整域名行回填用户原始地址, 其它行回填隧道名', () => {
+  const logic = loadLogic(undefined)
+  const location = { hostname: 'dsh.example.com', port: '', protocol: 'https:', origin: 'https://dsh.example.com' }
+  const full = logic.dialogInitialOf({ name: 'app.example.com', entry: 'subdomain', fullDomain: true, address: 'https://app.example.com/x' }, undefined, location)
+  assert.equal(full.name, 'https://app.example.com/x')
+  assert.equal(full.targetPort, undefined)
+  const label = logic.dialogInitialOf({ name: 'app', entry: 'subdomain' }, undefined, location)
+  assert.equal(label.name, 'app')
+  const created = logic.dialogInitialOf(undefined, { port: 8090 }, location)
+  assert.equal(created.name, '')
+  assert.equal(created.targetPort, 8090)
+  assert.equal(created.fullDomain, false)
 })
 
 /* 入口域首标签冲突(P2-44): 子域名隧道名等于入口域首标签会把整个 GUI 劫持到隧道目标。

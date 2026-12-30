@@ -58,7 +58,7 @@ function targetTextOf(row) {
 function accessUrlOf(row, location) {
   if (row.entry !== ENTRY_SUBDOMAIN) return location.origin + PATH_PREFIX + row.name + '/'
   const port = location.port === '' ? '' : ':' + location.port
-  if (row.fullDomain === true) return location.protocol + '//' + row.name + port + '/'
+  if (row.fullDomain === true) return fullDomainUrlOf(row.address ?? row.name)
   const base = LOCAL_HOST_RE.test(location.hostname) ? 'localhost' : location.hostname
   return location.protocol + '//' + row.name + '.' + base + port + '/'
 }
@@ -79,7 +79,10 @@ function isEntryLabelConflict(name, hostname) {
 }
 
 function isEntryConflict(name, hostname, fullDomain) {
-  if (fullDomain === true) return String(name ?? '').toLowerCase() === String(hostname ?? '').toLowerCase()
+  if (fullDomain === true) {
+    const parsed = parseFullDomainAddress(name)
+    return parsed !== undefined && parsed.hostname === String(hostname ?? '').toLowerCase()
+  }
   return isEntryLabelConflict(name, hostname)
 }
 
@@ -91,8 +94,36 @@ function isValidFullDomain(value) {
     && NAME_HAS_LETTER_RE.test(labels[labels.length - 1])
 }
 
+function fullDomainUrlOf(value) {
+  const text = typeof value === 'string' ? value.trim() : ''
+  return /^https?:\/\//i.test(text) ? text : 'http://' + text
+}
+
+// 完整域名输入允许写成 http(s)://域名[:端口][/路径]; 路由只取 Host, 打开地址保留用户原文
+function parseFullDomainAddress(value) {
+  const address = typeof value === 'string' ? value.trim() : ''
+  if (address === '' || /\s/.test(address) || address.startsWith('//')) return undefined
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(address)?.[1]
+  if (scheme !== undefined && !/^https?$/i.test(scheme)) return undefined
+  const candidate = /^https?:\/\//i.test(address) ? address : 'http://' + address
+  let parsed
+  try {
+    parsed = new URL(candidate)
+  } catch {
+    return undefined
+  }
+  if (parsed.username !== '' || parsed.password !== '') return undefined
+  const hostname = parsed.hostname.toLowerCase()
+  if (!isValidFullDomain(hostname)) return undefined
+  return { address, hostname }
+}
+
+function isValidFullDomainAddress(value) {
+  return parseFullDomainAddress(value) !== undefined
+}
+
 function tunnelNameValid(name, fullDomain) {
-  return fullDomain === true ? isValidFullDomain(name) : NAME_RE.test(name) && NAME_HAS_LETTER_RE.test(name)
+  return fullDomain === true ? isValidFullDomainAddress(name) : NAME_RE.test(name) && NAME_HAS_LETTER_RE.test(name)
 }
 
 function isLoopbackHost(hostname) {
@@ -105,6 +136,13 @@ function defaultEntryFor(location) {
   if (isLoopbackHost(hostname)) return ENTRY_SUBDOMAIN
   if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname) || hostname.startsWith('[')) return ENTRY_PATH
   return ENTRY_SUBDOMAIN
+}
+
+function dialogInitialOf(row, portItem, location) {
+  if (row !== undefined) {
+    return { ...row, name: row.fullDomain === true ? (row.address ?? row.name) : row.name }
+  }
+  return { name: '', targetHost: '', targetPort: portItem?.port ?? '', entry: defaultEntryFor(location), fullDomain: false }
 }
 
 function entryHintOf(entry, location) {
@@ -1481,7 +1519,7 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
     }
 
     function TunnelDialog({ mode, row, portItem, onClose, onSaved }) {
-      const initial = row ?? { name: '', targetHost: '', targetPort: portItem?.port ?? '', entry: defaultEntryFor(window.location), fullDomain: false }
+      const initial = dialogInitialOf(row, portItem, window.location)
       const [draft, setDraft] = useState(initial)
       const [nameTouched, setNameTouched] = useState(mode === 'edit')
       const [error, setError] = useState('')
@@ -1549,11 +1587,11 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               type: 'text',
               className: 'tu-input',
               value: draft.name,
-              placeholder: fullDomainMode ? 'app.example.com' : '留空自动生成 app-<端口>',
+              placeholder: fullDomainMode ? 'app.example.com 或 https://app.example.com' : '留空自动生成 app-<端口>',
               onChange: (event) => { setNameTouched(true); patch({ name: event.target.value }) },
             }),
             h('span', { className: 'tu-hint' }, fullDomainMode
-              ? '填完整域名, 如 app.example.com; 只匹配该 Host'
+              ? '填完整域名或 http(s):// 完整地址; 只匹配其中的 Host, 快捷打开按填写值'
               : (mode === 'edit' ? '名称即访问地址, 改动后旧地址失效' : '小写字母/数字/连字符, 留空自动生成'))),
           h('div', { className: 'tu-field tu-field--wide' },
             h('span', { className: 'tu-field__label' }, '入口形态'),
@@ -1573,13 +1611,13 @@ if (typeof window !== 'undefined' && window.__ModuleLoader__) {
               })
               : null,
             h('span', { className: 'tu-hint' }, fullDomainMode
-              ? '只转发完整匹配该域名的请求, 其它 Host 回落宿主'
+              ? '只转发完整匹配该 Host 的请求, 其它 Host 回落宿主'
               : entryHintOf(draft.entry, window.location))),
           mode === 'edit' ? h('span', { className: 'tu-hint' }, '修改目标端口或入口会短暂断开当前连接; 入口变化会改变访问地址。') : null,
           error !== '' ? h('div', { className: 'tu-error', role: 'alert' }, error) : null,
           entryConflict
             ? h('div', { className: 'tu-error' }, fullDomainMode
-              ? '完整域名与当前访问地址冲突(' + window.location.hostname + '): 保存后该地址会进入隧道而不是设置页; 换一个完整域名, 或改用其它地址打开设置页后再建'
+              ? '完整域名与当前访问地址冲突(' + window.location.hostname + '): 保存后该地址会进入隧道而不是设置页; 换一个域名, 或改用其它地址打开设置页后再建'
               : '隧道名与当前访问地址首标签冲突(' + entryLabelOf(window.location.hostname) + '): 保存后该地址会进入隧道而不是设置页; 换名, 或改用其它地址打开设置页后再建')
             : null),
         h('div', { className: 'tu-modal__foot' },

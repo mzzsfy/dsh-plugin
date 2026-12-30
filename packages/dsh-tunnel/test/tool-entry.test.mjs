@@ -76,16 +76,20 @@ test('Given open 带 options.fullDomain When 调用 Then 创建完整域名子�
   const { plugin } = await scenario()
   const opened = await call(plugin, {
     action: 'open',
-    name: 'app.example.com',
+    name: 'https://app.example.com',
     port: target.port,
     options: { entry: 'subdomain', fullDomain: true },
   })
   assert.equal(opened.ok, true)
   assert.equal(opened.fullDomain, true)
   assert.equal(opened.host, 'app.example.com')
+  assert.equal(opened.address, 'https://app.example.com')
+  assert.equal(opened.url, 'https://app.example.com')
   const listed = await call(plugin, { action: 'list' })
+  assert.equal(listed.tunnels[0].name, 'app.example.com')
   assert.equal(listed.tunnels[0].fullDomain, true)
-  assert.equal(listed.tunnels[0].access, 'app.example.com')
+  assert.equal(listed.tunnels[0].address, 'https://app.example.com')
+  assert.equal(listed.tunnels[0].access, 'https://app.example.com')
 })
 
 test('Given update patch 带 fullDomain When 调用 Then 切换完整域名模式', async () => {
@@ -96,12 +100,13 @@ test('Given update patch 带 fullDomain When 调用 Then 切换完整域名模�
   const updated = await call(plugin, {
     action: 'update',
     name: 'app',
-    options: { patch: { name: 'app.example.com', fullDomain: true } },
+    options: { patch: { name: 'https://app.example.com', fullDomain: true } },
   })
   assert.equal(updated.ok, true)
   assert.equal(updated.name, 'app.example.com')
   assert.equal(updated.fullDomain, true)
-  assert.equal(updated.access, 'app.example.com')
+  assert.equal(updated.address, 'https://app.example.com')
+  assert.equal(updated.access, 'https://app.example.com')
 })
 
 test('Given logs When 无请求 Then 返回空摘要与容量', async () => {

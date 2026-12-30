@@ -175,8 +175,28 @@ function validateFullDomain(value) {
     && NAME_HAS_LETTER_RE.test(labels[labels.length - 1])
 }
 
-function validateTunnelName(value, fullDomain) {
-  return fullDomain === true ? validateFullDomain(value) : validateName(value)
+function fullDomainUrlOf(value) {
+  const text = typeof value === 'string' ? value.trim() : ''
+  return /^https?:\/\//i.test(text) ? text : `http://${text}`
+}
+
+// 完整域名输入允许写成 http(s)://域名[:端口][/路径]; 路由只取 Host, 打开地址保留用户原文
+function parseFullDomainAddress(value) {
+  const address = typeof value === 'string' ? value.trim() : ''
+  if (address === '' || /\s/.test(address) || address.startsWith('//')) return undefined
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(address)?.[1]
+  if (scheme !== undefined && !/^https?$/i.test(scheme)) return undefined
+  const candidate = /^https?:\/\//i.test(address) ? address : `http://${address}`
+  let parsed
+  try {
+    parsed = new URL(candidate)
+  } catch {
+    return undefined
+  }
+  if (parsed.username !== '' || parsed.password !== '') return undefined
+  const hostname = parsed.hostname.toLowerCase()
+  if (!validateFullDomain(hostname)) return undefined
+  return { address, hostname }
 }
 
 function validatePort(port) {
@@ -310,7 +330,7 @@ function lanOriginOf(webServer) {
 function accessUrlFor(record, origin, port) {
   if (record.entry === ENTRY_PATH) return origin + PATH_PREFIX + record.name + '/'
   const protocol = origin.startsWith('https:') ? 'https' : 'http'
-  if (record.fullDomain === true) return `${protocol}://${record.name}:${port}/`
+  if (record.fullDomain === true) return fullDomainUrlOf(record.address ?? record.name)
   return `${protocol}://${record.name}.localhost:${port}/`
 }
 
@@ -957,11 +977,12 @@ export function apply(ctx, config) {
 
   let persistenceWarning
   const persist = () => {
-    const saved = saveStore(dataDir, [...rows.values()].map(({ createdAt, enabled, entry, fullDomain, name, targetHost, targetPort, autoStoppedAt }) => ({
+    const saved = saveStore(dataDir, [...rows.values()].map(({ address, createdAt, enabled, entry, fullDomain, name, targetHost, targetPort, autoStoppedAt }) => ({
       createdAt,
       enabled: enabled !== false,
       entry,
       ...(fullDomain === true ? { fullDomain: true } : {}),
+      ...(fullDomain === true ? { address: address ?? name } : {}),
       name,
       targetHost: targetHost ?? TARGET_HOST_LOCAL,
       targetPort,
@@ -1015,8 +1036,9 @@ export function apply(ctx, config) {
       name: row.name,
       entry: row.entry,
       fullDomain: row.fullDomain === true,
+      ...(row.fullDomain === true ? { address: row.address ?? row.name } : {}),
       access: row.entry === ENTRY_SUBDOMAIN
-        ? (row.fullDomain === true ? row.name : `${row.name}.*`)
+        ? (row.fullDomain === true ? (row.address ?? row.name) : `${row.name}.*`)
         : PATH_PREFIX + row.name,
       targetHost: row.targetHost ?? TARGET_HOST_LOCAL,
       targetPort: row.targetPort,
@@ -1050,13 +1072,12 @@ export function apply(ctx, config) {
       if (fullDomain && requestedName === undefined) {
         return { ok: false, error: '参数不合法: 启用完整域名时 name 须填完整域名' }
       }
-      if (requestedName !== undefined && !validateTunnelName(requestedName, fullDomain)) {
-        return {
-          ok: false,
-          error: fullDomain
-            ? '参数不合法: name 须为完整域名(小写字母/数字/连字符/点, 每段≤63 位, 总长≤253)'
-            : '参数不合法: name 须为小写字母/数字/连字符(≤32 位, 且至少含一个字母)',
-        }
+      const fullAddress = fullDomain && requestedName !== undefined ? parseFullDomainAddress(requestedName) : undefined
+      if (fullDomain && fullAddress === undefined) {
+        return { ok: false, error: '参数不合法: name 须为完整域名或 http(s):// 完整地址(仅匹配其中的 Host)' }
+      }
+      if (!fullDomain && requestedName !== undefined && !validateName(requestedName)) {
+        return { ok: false, error: '参数不合法: name 须为小写字母/数字/连字符(≤32 位, 且至少含一个字母)' }
       }
       const targetHost = normalizeTargetHost(args.targetHost)
       if (targetHost === undefined) {
@@ -1064,7 +1085,7 @@ export function apply(ctx, config) {
       }
       const loop = selfProxyReason(webServer, targetHost, args.targetPort)
       if (loop !== undefined) return { ok: false, error: loop }
-      const name = requestedName ?? uniqueTunnelName(rows, AUTO_NAME_PREFIX, args.targetPort)
+      const name = fullDomain ? fullAddress.hostname : (requestedName ?? uniqueTunnelName(rows, AUTO_NAME_PREFIX, args.targetPort))
       // 仅子域名入口按 Host 分流, 名等于当前管理地址首标签即接管该地址; 路径入口只在 /p/<名> 下, 无此冲突
       if (entry === ENTRY_SUBDOMAIN && entryHostConflict(args.entryHost, name, fullDomain)) {
         return { ok: false, error: entryConflictReason(name, args.entryHost, fullDomain) }
@@ -1080,15 +1101,17 @@ export function apply(ctx, config) {
         targetPort: args.targetPort,
         entry,
         fullDomain,
+        address: fullDomain ? fullAddress.address : undefined,
         enabled: true,
         createdAt: new Date().toISOString(),
       }
-      const previous = existing === undefined ? undefined : { targetHost: existing.targetHost, targetPort: existing.targetPort, entry: existing.entry, fullDomain: existing.fullDomain === true, enabled: existing.enabled }
+      const previous = existing === undefined ? undefined : { targetHost: existing.targetHost, targetPort: existing.targetPort, entry: existing.entry, fullDomain: existing.fullDomain === true, address: existing.address, enabled: existing.enabled }
       if (existing !== undefined) {
         existing.targetHost = targetHost
         existing.targetPort = args.targetPort
         existing.entry = entry
         existing.fullDomain = fullDomain
+        existing.address = fullDomain ? fullAddress.address : undefined
         existing.enabled = true
       }
       try {
@@ -1099,6 +1122,7 @@ export function apply(ctx, config) {
           existing.targetPort = previous.targetPort
           existing.entry = previous.entry
           existing.fullDomain = previous.fullDomain
+          existing.address = previous.address
           existing.enabled = previous.enabled
           existing.error = String(error.message)
         }
@@ -1117,6 +1141,7 @@ export function apply(ctx, config) {
         name: row.name,
         entry,
         fullDomain: row.fullDomain === true,
+        ...(row.fullDomain === true ? { address: row.address ?? row.name } : {}),
         port: webServer.port,
         enabled: true,
         url: accessUrlFor(row, origin, webServer.port),
@@ -1183,6 +1208,7 @@ export function apply(ctx, config) {
         targetPort: row.targetPort,
         entry: row.entry,
         fullDomain: row.fullDomain === true,
+        address: row.fullDomain === true ? (row.address ?? row.name) : '',
         enabled: row.enabled !== false,
       }
       if (patch.targetHost !== undefined) {
@@ -1205,16 +1231,32 @@ export function apply(ctx, config) {
         next.fullDomain = patch.fullDomain
       }
       if (next.entry !== ENTRY_SUBDOMAIN) next.fullDomain = false
-      if (patch.name !== undefined) {
-        next.name = typeof patch.name === 'string' ? patch.name.trim() : ''
-      }
-      if (!validateTunnelName(next.name, next.fullDomain)) {
-        return {
-          ok: false,
-          error: next.fullDomain
-            ? 'name 须为完整域名(小写字母/数字/连字符/点, 每段≤63 位, 总长≤253)'
-            : 'name 须为小写字母/数字/连字符(≤32 位, 且至少含一个字母)',
+      if (!next.fullDomain) next.address = ''
+      else if (next.address === '') next.address = next.name
+      const requestedName = patch.name === undefined
+        ? undefined
+        : (typeof patch.name === 'string' ? patch.name.trim() : '')
+      if (requestedName !== undefined) {
+        if (next.fullDomain) {
+          const parsed = parseFullDomainAddress(requestedName)
+          if (parsed === undefined) {
+            return { ok: false, error: 'name 须为完整域名或 http(s):// 完整地址(仅匹配其中的 Host)' }
+          }
+          next.name = parsed.hostname
+          next.address = parsed.address
+        } else {
+          next.name = requestedName
         }
+      } else if (next.fullDomain) {
+        const parsed = parseFullDomainAddress(next.address)
+        if (parsed === undefined) {
+          return { ok: false, error: 'name 须为完整域名或 http(s):// 完整地址(仅匹配其中的 Host)' }
+        }
+        next.name = parsed.hostname
+        next.address = parsed.address
+      }
+      if (!next.fullDomain && !validateName(next.name)) {
+        return { ok: false, error: 'name 须为小写字母/数字/连字符(≤32 位, 且至少含一个字母)' }
       }
       if (patch.enabled !== undefined) {
         if (typeof patch.enabled !== 'boolean') return { ok: false, error: 'enabled 须为布尔' }
@@ -1230,6 +1272,7 @@ export function apply(ctx, config) {
         targetPort: row.targetPort,
         entry: row.entry,
         fullDomain: row.fullDomain === true,
+        address: row.fullDomain === true ? (row.address ?? row.name) : '',
         enabled: row.enabled !== false,
       }
       const routeChanged = previous.name !== next.name || previous.targetHost !== next.targetHost || previous.targetPort !== next.targetPort || previous.entry !== next.entry || previous.fullDomain !== next.fullDomain
@@ -1240,6 +1283,7 @@ export function apply(ctx, config) {
         row.targetPort = previous.targetPort
         row.entry = previous.entry
         row.fullDomain = previous.fullDomain
+        row.address = previous.address
         row.enabled = previous.enabled
         if (next.name !== previous.name) {
           rows.delete(next.name)
@@ -1252,6 +1296,7 @@ export function apply(ctx, config) {
       row.targetPort = next.targetPort
       row.entry = next.entry
       row.fullDomain = next.fullDomain
+      row.address = next.fullDomain ? next.address : undefined
       row.enabled = next.enabled
       if (next.name !== currentName) {
         rows.delete(currentName)
@@ -1388,12 +1433,23 @@ export function apply(ctx, config) {
     }
     const entry = raw?.entry ?? ENTRY_PATH
     const fullDomain = entry === ENTRY_SUBDOMAIN && raw?.fullDomain === true
-    if (!validatePort(raw?.targetPort) || !validateTunnelName(raw?.name, fullDomain)) {
+    let name = raw?.name
+    let address
+    if (fullDomain) {
+      const source = typeof raw?.address === 'string' && raw.address.trim() !== '' ? raw.address : raw?.name
+      const parsed = parseFullDomainAddress(source)
+      if (parsed === undefined || !validatePort(raw?.targetPort)) {
+        eventLog.warn(`隧道表存在非法行, 已跳过: ${JSON.stringify(raw)}`)
+        continue
+      }
+      name = parsed.hostname
+      address = parsed.address
+    } else if (!validatePort(raw?.targetPort) || !validateName(raw?.name)) {
       eventLog.warn(`隧道表存在非法行, 已跳过: ${JSON.stringify(raw)}`)
       continue
     }
-    if (rows.has(raw.name)) {
-      eventLog.warn(`隧道表存在重复名 ${raw.name}, 仅保留首行`)
+    if (rows.has(name)) {
+      eventLog.warn(`隧道表存在重复名 ${name}, 仅保留首行`)
       continue
     }
     // 旧盘没有 targetHost, 缺省即本机
@@ -1407,11 +1463,12 @@ export function apply(ctx, config) {
       continue
     }
     const row = {
-      name: raw.name,
+      name,
       targetHost,
       targetPort: raw.targetPort,
       entry,
       fullDomain,
+      ...(fullDomain ? { address } : {}),
       enabled: raw.enabled !== false,
       createdAt: raw.createdAt ?? null,
       ...(typeof raw.autoStoppedAt === 'string' ? { autoStoppedAt: raw.autoStoppedAt } : {}),
@@ -1463,7 +1520,7 @@ export function apply(ctx, config) {
       description: [
         '穿透隧道管理入口, 按 action 分发: open/list/ports/probe/update/close/logs。',
         '参数固定为 action/name/port/limit/query/options; 查询条件用 URL 查询串放 query, 动作开关放 options, 用不到就省略。',
-        'open: 反向代理 port，默认本机，options.host 指定目标主机。省略 name 自动命名。options.entry=path（默认）转发 /p/<name>/ 并去前缀，应用需支持子路径；subdomain 在 <name>.<域名> 转发全路径，options.fullDomain=true 时 name 填完整域名并只完整匹配该 Host（name 必填）。均支持 WebSocket。返回 url 与可用时的 lanUrl（仅 path）。同名未激活项会按本次参数重设目标和入口。',
+        'open: 反向代理 port，默认本机，options.host 指定目标主机。省略 name 自动命名。options.entry=path（默认）转发 /p/<name>/ 并去前缀，应用需支持子路径；subdomain 在 <name>.<域名> 转发全路径，options.fullDomain=true 时 name 填完整域名或 http(s):// 完整地址并按其中的 Host 完整匹配（name 必填），快捷打开按填写值原样使用。均支持 WebSocket。返回 url 与可用时的 lanUrl（仅 path）。同名未激活项会按本次参数重设目标和入口。',
         'update: name 必填，options.patch 可改 targetHost/targetPort/entry/fullDomain/enabled/name；只传 enabled:true 可保留原目标和入口并重新启用。改目标或入口会重挂路由并断开现有 WebSocket。',
         IDLE_HELP + '如返回 persistenceWarning，需告知用户重启风险。',
         'probe: 对目标做一次 TCP 探活, port 必填, options.host 指定主机(省略即本机), 返回 listening 与 health。',
@@ -1474,7 +1531,7 @@ export function apply(ctx, config) {
       ].join('\n'),
       parameters: {
         action: { type: 'string', required: true, enum: TOOL_ACTIONS, description: '操作: open/list/ports/probe/update/close/logs' },
-        name: { type: 'string', description: '隧道名: 小写字母/数字/连字符, ≤32 位, 至少含一个字母; 子域名完整域名模式填完整域名; open 可省略(自动命名, 完整域名模式必填), close 必填' },
+        name: { type: 'string', description: '隧道名: 小写字母/数字/连字符, ≤32 位, 至少含一个字母; 子域名完整域名模式 open 可填完整域名或 http(s):// 完整地址, update/close 用已存储的 Host 名; open 可省略(自动命名, 完整域名模式必填), close 必填' },
         port: { type: 'number', description: 'open/probe 必填: 目标端口 1..65535(默认连本机, 配 options.host 则连该主机)' },
         limit: { type: 'number', description: `ports/logs: 返回条数上限(ports 默认 ${TOOL_PORTS_LIMIT_DEFAULT}, logs 默认取全部容量)` },
         query: { type: 'string', description: 'logs: URL 查询串过滤, 支持 status/minMs/sinceMinutes/detail, 如 status=errors&minMs=200&detail=1' },
@@ -1490,7 +1547,7 @@ export function apply(ctx, config) {
               description: 'update: 只填要更改的 targetHost、targetPort、entry、fullDomain、enabled 或 name',
             },
             entry: { type: 'string', description: 'open: path(默认)或 subdomain' },
-            fullDomain: { type: 'boolean', description: 'open: 子域名模式启用完整域名, name 填完整域名并只完整匹配该 Host' },
+            fullDomain: { type: 'boolean', description: 'open: 子域名模式启用完整域名, name 可填完整域名或 http(s):// 完整地址, 只完整匹配其中的 Host' },
             refresh: { type: 'boolean', description: 'list/ports: 实时刷新(list 探活, ports 全量重扫)' },
           },
         },
