@@ -6,7 +6,7 @@
 // "/",市场行写入对其拒绝,窗口内始终存活。运行时接管后官方行默认启用,主行
 // 包级损伤形态下官方自服务,guard 空闲;死窗仅剩「接管中主行被禁」。
 
-import { MAIN_ROW_ID, OFFICIAL_ROW_IDS, detectDeadState, rowState, rowScan } from './guard-state.mjs'
+import { MAIN_ROW_ID, OFFICIAL_ROW_IDS, detectDeadState, mainRowStalled, rowState, rowScan } from './guard-state.mjs'
 import { officialRowConfig, readSettingsDocument, resolveFromHostTree } from './guard-config.mjs'
 import { officialRowState } from './takeover.mjs'
 import { recordTakeover, shellSelectApplyState, shellSelectExecutorFiber, shellSelectTakeoverTrace } from './apply-state.mjs'
@@ -320,6 +320,10 @@ export async function installGuard(ctx, {
         ctx.logger.warn(`shell-select/guard: 官方行 ${id} 重禁失败(写事务进行中),保持执行器不卸;本次配置保存可能被宿主判失败,终端能力不丢`)
         return next()
       }
+      // 官方行仍禁用:写事务也会给未复活的官方行发 patch-context,不能让它们
+      // 落入下方主行复活让位分支,否则代挂被撤而官方行并未接管(0.4.1 真机:
+      // 模型设置写事务后 tool-pwsh 失去 shell 提供者,新会话报 waiting for shell)
+      return next()
     }
     if (entry.fiber?.uid != null) return next()
     if (mounted.size === 0 && mounting === null) return next()
@@ -352,6 +356,17 @@ export async function installGuard(ctx, {
   let executorGoneSince
   const mainApplyInFlight = () => shellSelectApplyState() !== 'inactive'
   const executorLost = () => mainApplyInFlight() && shellSelectExecutorFiber.current === undefined
+  const officialRowsDisabled = () => OFFICIAL_ROW_IDS.every((id) => {
+    const state = rowState(ctx.loader, id)
+    return !state.present || state.disabled
+  })
+  const shellServicePresent = () => {
+    try {
+      return ctx.get?.('shell') !== undefined
+    } catch {
+      return false
+    }
+  }
   const sweep = async () => {
     if (sweeping) return
     sweeping = true
@@ -369,9 +384,24 @@ export async function installGuard(ctx, {
         return
       }
       executorGoneSince = undefined
-      const dead = detectDeadState(ctx.loader, { applyState: shellSelectApplyState })
-      if (dead === true && mounted.size === 0 && mounting === null) await mountOfficial()
-      else if (dead === false && (mounted.size > 0 || mounting !== null)) await unmountOfficial()
+      const applyState = shellSelectApplyState
+      const dead = detectDeadState(ctx.loader, { applyState })
+      if (mainRowStalled(ctx.loader, { applyState })) {
+        // 主行停摆即 guard 兜底态:官方行可能被写事务短暂复活并再次禁用,
+        // 此时撤代挂会让官方行未接管、代挂也没了的 shell 真空。只在无代挂时
+        // 补挂:死态成立直接挂;官方行全禁用但残留 running 使死态判据不成立、
+        // 且 shell 服务实际缺失时也重建(0.4.1 真机形态)。
+        if (mounted.size === 0 && mounting === null) {
+          if (dead === true) await mountOfficial()
+          else if (officialRowsDisabled() && !shellServicePresent()) {
+            recordTakeover({ event: 'guard 兜底缺服务, 重建代挂' })
+            ctx.logger.warn('shell-select/guard: 主行停摆、官方行禁用但 shell 服务缺失,重建代挂官方链')
+            await mountOfficial()
+          }
+        }
+        return
+      }
+      if (mounted.size > 0 || mounting !== null) await unmountOfficial()
     } catch {
       // 停机竞态:fiber 已停而末次 tick 先于 effect 清理触发,loader 访问必抛;
       // rejection 逃逸会被宿主 fail-loud 判 fatal load failure 杀进程,静默放行

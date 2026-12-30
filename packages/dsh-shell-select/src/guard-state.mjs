@@ -46,15 +46,23 @@ export function rowState(loader, id) {
 }
 
 /**
+ * 主行功能性停摆:行禁用停稳或 apply 旗标 inactive(崩溃 pending 保守不判)。
+ * @param {object} loader 宿主 loader 服务
+ * @param {{applyState: () => string}} faces apply 旗标读数
+ */
+export function mainRowStalled(loader, { applyState }) {
+  const main = rowState(loader, MAIN_ROW_ID)
+  return (main.present && main.disabled && !main.running) || applyState() === 'inactive'
+}
+
+/**
  * 死态判定:主行功能性停摆且官方两行全部禁用停稳。
  * @param {object} loader 宿主 loader 服务
  * @param {{applyState: () => string}} faces apply 旗标读数
  * @returns {boolean} PENDING 形态(行不可解析)按 false 处理,下轮再扫
  */
 export function detectDeadState(loader, { applyState }) {
-  const main = rowState(loader, MAIN_ROW_ID)
-  const mainStalled = (main.present && main.disabled && !main.running) || applyState() === 'inactive'
-  if (!mainStalled) return false
+  if (!mainRowStalled(loader, { applyState })) return false
   return OFFICIAL_ROW_IDS.every((id) => {
     const state = rowState(loader, id)
     return !state.present || (state.disabled && !state.running)
