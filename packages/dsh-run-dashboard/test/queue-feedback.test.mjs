@@ -16,6 +16,7 @@ async function fixture(t, options = {}) {
   const children = []
   const service = createService({
     dataDir: workspace,
+    containerLogHostDir: join(workspace, 'container-logs'),
     loadWorkspace: async () => ({ ok: true, configs }),
     spawnProcess() {
       const exit = Promise.withResolvers()
