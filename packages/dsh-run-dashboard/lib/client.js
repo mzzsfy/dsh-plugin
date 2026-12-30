@@ -18047,12 +18047,6 @@ ${state.loaded.path ?? ""}`;
             { name: "settings.section", id: PANEL_ID, order: 60, label: () => PANEL_LABEL },
             () => h(SettingsSection)
           )), "run-dashboard settings section");
-          ctx.effect(() => ctx.slots.inject("plugins.bundle.config", function* () {
-            yield ctx.slots.register(
-              { name: "plugins.bundle.config", key: PACKAGE_NAME2 },
-              () => h(SettingsSection)
-            );
-          }), "run-dashboard bundle config");
           ctx.effect(() => {
             ensureEditorStyle(globalThis.document);
             return () => removeEditorStyle(globalThis.document);

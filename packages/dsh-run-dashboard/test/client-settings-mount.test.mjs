@@ -165,6 +165,7 @@ async function mountSettings(state) {
   })
   const sectionEntry = slots.entries.find((item) => item.spec.name === 'settings.section')
   assert.ok(sectionEntry !== undefined, '插槽里必须有设置分区')
+  assert.equal(slots.entries.some((item) => item.spec.name === 'plugins.bundle.config'), false, '插件详情页不重复注册设置卡')
 
   const host = dom.document.createElement('div')
   dom.document.body.appendChild(host)

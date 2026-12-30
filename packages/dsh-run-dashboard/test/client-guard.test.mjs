@@ -45,7 +45,7 @@ test('入口形态:不注册主页导航入口,只有悬浮球与设置分区', 
   assert.ok(source.includes('document.body.appendChild') || source.includes('body.appendChild'), '悬浮球挂在 body 上')
   // 管理入口是设置分区:宿主声明的是 settings.section
   assert.ok(source.includes("ctx.slots.inject('settings.section'"), '必须注册设置分区')
-  assert.ok(source.includes("ctx.slots.inject('plugins.bundle.config'"), '新版宿主要注册插件配置卡')
+  assert.equal(source.includes("ctx.slots.inject('plugins.bundle.config'"), false, '不能在插件侧重复注册设置卡')
 })
 
 test('注册协议:effect 工厂交付清理函数', async () => {
