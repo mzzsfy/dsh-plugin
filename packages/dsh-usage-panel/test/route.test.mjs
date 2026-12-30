@@ -35,6 +35,7 @@ function makeCtx({ timerAvailable = true, settingsValue = {}, dshIm = undefined 
   // 真实 tick 驱动:timer 桩捕获 interval 回调与周期,供用例手动触发;
   // 旧桩只 void 回调,导致 tick 零覆盖(A1 假绿)
   const intervals = []
+  const injectedDeps = []
   const settingsService = {
     register() {},
     get: () => value,
@@ -55,6 +56,7 @@ function makeCtx({ timerAvailable = true, settingsValue = {}, dshIm = undefined 
       if (typeof dispose === 'function') disposers.push(dispose)
     },
     inject(deps, fn) {
+      injectedDeps.push([...deps])
       // timer 服务桩:模拟宿主 timer 激活后的 interval(返回 disposer 同官方契约)
       fn({
         settings: settingsService,
@@ -77,7 +79,7 @@ function makeCtx({ timerAvailable = true, settingsValue = {}, dshIm = undefined 
     for (const fn of disposers.splice(0).reverse()) fn()
   }
   created.push(dispose)
-  return { ctx, routes, intervals, dispose }
+  return { ctx, routes, intervals, injectedDeps, dispose }
 }
 
 async function waitFor(check, timeoutMs = 3000) {
@@ -141,6 +143,22 @@ const call = (routes, path, req) => callHandler(routes.get(path), req)
 test('settings:timer 服务激活时 pollArmed 为 true', async () => {
   const { ctx, routes } = makeCtx({ timerAvailable: true })
   apply(ctx)
+  const res = await call(routes, '/api/usage-panel/settings', makeReq('GET'))
+  assert.equal(res.status, 200)
+  assert.equal(res.payload.pollArmed, true)
+})
+
+test('settings:timer 服务名双代际兼容:同时等待 std:timer 与 timer', async () => {
+  const { ctx, routes, injectedDeps } = makeCtx({ timerAvailable: true })
+  apply(ctx)
+  assert.ok(
+    injectedDeps.some((deps) => deps.length === 1 && deps[0] === 'std:timer'),
+    '0.4.0+ 宿主 timer 服务名为 std:timer',
+  )
+  assert.ok(
+    injectedDeps.some((deps) => deps.length === 1 && deps[0] === 'timer'),
+    '旧宿主 timer 服务名仍须等待',
+  )
   const res = await call(routes, '/api/usage-panel/settings', makeReq('GET'))
   assert.equal(res.status, 200)
   assert.equal(res.payload.pollArmed, true)

@@ -1547,12 +1547,15 @@ export function apply(ctx, configRef) {
   // 使间隔设置失效。
   // timer 软依赖经嵌套 inject 等待:服务激活才武装轮询,缺失则自动轮询停用,
   // 面板手动查询不受影响,也不因等待服务而阻塞插件装载。
+  // 0.4.0 起宿主 timer 服务名由 timer 改为 std:timer,两个注入并行等待,谁先到谁武装。
   // pollArmed(武装,外露)与 pollInFlight(单轮在途互斥)分离:在途是瞬态,
   // 误作可用性暴露会让健康环境常驻误报降级。dispose 显式挂回插件 fiber,
   // timer 服务重启导致嵌套 fiber 重跑时不产生双 interval
   let pollInFlight = false
   let pollArmed = false
-  ctx.inject(['timer'], (timerCtx) => {
+  let pollRelease = null
+  const armPoll = (timerCtx) => {
+    if (pollArmed) return
     if (typeof timerCtx.interval !== 'function') return
     // 配置预载:启动即读盘,消除懒加载空窗——否则宿主重启后直到首个面板请求前,
     // tick 回调因 config 为 null 空转,自动查询静默停摆,通知全部缺席
@@ -1583,9 +1586,19 @@ export function apply(ctx, configRef) {
           pollInFlight = false
         })
     }, TICK_SEC * 1000)
-    ctx.effect(() => dispose, 'usage-panel poll interval')
     pollArmed = true
-  })
+    const release = () => {
+      dispose()
+      if (pollRelease !== release) return
+      pollRelease = null
+      pollArmed = false
+    }
+    pollRelease = release
+    const register = typeof timerCtx.effect === 'function' ? timerCtx : ctx
+    register.effect(() => release, 'usage-panel poll interval')
+  }
+  ctx.inject(['std:timer'], armPoll)
+  ctx.inject(['timer'], armPoll)
 
   ctx.inject(['settings'], (settingsCtx) => {
     // 方法面守卫:settings 服务缺 register 面(0.1.7 已移除)即走新形态分支;
