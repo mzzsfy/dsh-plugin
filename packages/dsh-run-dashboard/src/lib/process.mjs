@@ -44,7 +44,8 @@ export const timingsFor = (targetType) => STOP_TIMINGS[targetType] ?? STOP_TIMIN
 // 强停时按 PID 树补一次系统级终止:宿主的 terminate 在 Windows 上可能只覆盖它管理的范围,
 // 从 shell 里脱离出去的后代不会随范围关闭。
 async function hardKillTree(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false
+  // 只杀启动时记录的子进程树;宿主自己或系统保留 PID 一律拒绝。
+  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return false
   if (process.platform === 'win32') {
     return new Promise((resolve) => {
       execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, error => resolve(error === null))
@@ -381,7 +382,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     if (handle.pidFile === null) return null
     try {
       const pid = Number((await readFile(handle.pidFile, 'utf8')).trim())
-      return Number.isInteger(pid) && pid > 0 ? pid : null
+      return Number.isInteger(pid) && pid > 1 && pid !== process.pid ? pid : null
     } catch {
       return null
     }

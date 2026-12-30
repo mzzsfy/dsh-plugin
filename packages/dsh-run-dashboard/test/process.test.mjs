@@ -84,6 +84,44 @@ test('强制停止:按启动时记录的 PID 树补杀,宿主 terminate 不生�
   })
 })
 
+test('默认强停:只终止记录的进程树,不波及宿主进程', async () => {
+  await withDir(async (dir, fake) => {
+    let real = null
+    const pm = createProcessManager({
+      spawnProcess: (spec) => {
+        real = fake.spawn(spec)
+        return { ...real, terminate() {} }
+      },
+      timings: () => FAST.local,
+    })
+    try {
+      const started = await pm.start({
+        runId: 'default-kill',
+        logFile: join(dir, 'default-kill.log'),
+        invocation: process.platform === 'win32'
+          ? { kind: 'windows-script', composed: `"${process.execPath}" -e "setInterval(()=>{},1000)"`, env: process.env, cwd: dir }
+          : { kind: 'direct', argv: [process.execPath, '-e', 'setInterval(()=>{},1000)'], env: process.env, cwd: dir },
+        targetType: 'local',
+      })
+      assert.equal(started.ok, true)
+      let recorded = null
+      for (let i = 0; i < 50 && recorded === null; i += 1) {
+        recorded = await pm.pidOf('default-kill')
+        if (recorded === null) await delay(20)
+      }
+      assert.equal(recorded, real.pid, '记录的是宿主拉起的顶层子进程')
+      assert.notEqual(recorded, process.pid, '记录值不能是当前宿主进程')
+      const result = await pm.forceStop('default-kill')
+      assert.equal(result.ok, true, JSON.stringify(result))
+      assert.equal(pm.isRunning('default-kill'), false)
+      // 此处仍在运行即证明强停只杀了子进程树,没有杀死测试进程(宿主替身)
+      assert.equal(await pm.pidOf('default-kill'), null)
+    } finally {
+      real?.terminate()
+    }
+  })
+})
+
 test('停止阶梯:每种目标类型都有固定值', () => {
   for (const type of ['local', 'wsl-bare', 'wslc', 'docker-local', 'docker-remote']) {
     const timing = timingsFor(type)
