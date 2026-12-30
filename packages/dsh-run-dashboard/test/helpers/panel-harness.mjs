@@ -126,7 +126,7 @@ function onceAfter(cleanup) {
   return dispose
 }
 
-export async function loadPlugin({ sessions, workspaces, routes, initialStorage = null, viewport = null }) {
+export async function loadPlugin({ sessions, workspaces, routes, initialStorage = null, viewport = null, uiWorkspace = null }) {
   if (!run) {
     const source = await readFile(join(PACKAGE_ROOT, 'lib', 'client.js'), 'utf8')
     run = new Function('window', 'document', 'require', 'exports', 'module', 'fetch', 'EventSource', source)
@@ -200,6 +200,7 @@ export async function loadPlugin({ sessions, workspaces, routes, initialStorage 
   const services = {
     sessions: { list: snapshots.sessions },
     workspaces: { list: snapshots.workspaces },
+    ...(uiWorkspace === null ? {} : { uiWorkspace }),
   }
   // 插槽桩:接受 inject 与 register,记下每个注册项的渲染函数,测试可以真的把它挂起来
   const slots = { entries: [] }
@@ -226,6 +227,17 @@ export async function loadPlugin({ sessions, workspaces, routes, initialStorage 
           if (index >= 0) slots.entries.splice(index, 1)
         }
       },
+    },
+    inject: (names, provide) => {
+      if (names.every((name) => services[name] !== undefined)) {
+        provide({
+          get: (name) => services[name],
+          effect: (fn) => {
+            const dispose = fn()
+            cleanups.push(() => dispose?.())
+          },
+        })
+      }
     },
   }
   const exports = entry.factory(hostRequire)

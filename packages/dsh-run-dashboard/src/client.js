@@ -597,6 +597,49 @@ ${SCAN_KIND_TONE_RULES}
   .rd-toolbar-new span { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
 }
 .rd-float-title .rd-workspace__title { flex: 0 1 auto; font-size: 13px; }
+.rd-workspace__picker {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+  min-height: 28px;
+  padding-inline: 4px;
+  border-radius: var(--dsw-radius-sm);
+}
+.rd-workspace__picker:hover { background: var(--rd-bg-hover); }
+.rd-workspace__picker:has(.rd-workspace__picker__select:focus-visible) { outline: 2px solid var(--rd-accent); outline-offset: -2px; }
+.rd-workspace__picker__arrow {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 12px;
+  height: 16px;
+  color: var(--rd-text-3);
+}
+.rd-workspace__picker__arrow::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: translateY(-1px) rotate(45deg);
+}
+.rd-workspace__picker__select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  cursor: pointer;
+  font: inherit;
+}
+.rd-workspace__picker__select:disabled { cursor: not-allowed; }
+.rd-workspace__picker:has(.rd-workspace__picker__select:disabled):hover { background: transparent; }
 .rd-float-title:has(.rd-log-source) .rd-workspace__title { max-width: 34%; }
 .rd-log-source {
   display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%;
@@ -3839,6 +3882,9 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         // 宿主服务:会话(当前会话是谁)与工作区(当前会话归属哪个工作区)
         sessions: null,
         workspaces: null,
+        // 宿主工作区导航服务;旧宿主不提供时保留静态工作区名称
+        uiWorkspace: null,
+        uiWorkspaceActivation: null,
         // 分隔条比例(百分比),页面会话内保留,刷新回默认
         split: DEFAULT_SPLIT,
         columnSplit: WIDE_SPLIT,
@@ -3945,6 +3991,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const [logActions, setLogActions] = useState(null)
       const logActionsRef = useRef(null)
       const [busy, setBusy] = useState(false)
+      const [workspaceSwitching, setWorkspaceSwitching] = useState(false)
       // 优雅停止可能等待进程退出，不锁整个看板；同一实例仅允许升级一次强停。
       const pendingStops = useMemo(() => new Map(), [])
       const forceStopOf = record => record?.state === 'stopping' || record?.state === 'stop-unconfirmed-live'
@@ -6615,8 +6662,76 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
       const sourceAction = archived ? '返回当前运行' : onlyIssues ? '关闭只看异常' : '清除筛选'
       const sourceName = openLogLabel || logId
       const sourceTitle = `${sourceName} · ${sourceMode}，${sourceAction}`
+      const workspaceItems = pageSession.workspaces?.list?.getSnapshot?.()?.items ?? []
+      const workspacePickerVisible = typeof pageSession.uiWorkspace?.openWorkspace === 'function' && workspaceItems.length > 0
+      const currentWorkspaceId = state.loaded?.id ?? ''
+      const currentWorkspaceMissing = currentWorkspaceId !== '' && workspaceItems.some(item => item.workspaceId === currentWorkspaceId) === false
+      const workspaceEntries = workspacePickerVisible
+        ? currentWorkspaceMissing
+          ? [{ workspaceId: currentWorkspaceId, title: state.loaded?.title, path: state.loaded?.path, disabled: true }, ...workspaceItems]
+          : workspaceItems
+        : []
+      const workspaceTitleCounts = new Map()
+      for (const item of workspaceEntries) {
+        const title = item.title ?? item.path ?? item.workspaceId
+        workspaceTitleCounts.set(title, (workspaceTitleCounts.get(title) ?? 0) + 1)
+      }
+      const workspaceOptionLabel = item => {
+        const title = item.title ?? item.path ?? item.workspaceId
+        return (workspaceTitleCounts.get(title) ?? 0) > 1 ? `${title} · ${item.path ?? item.workspaceId}` : title
+      }
+      const workspaceSwitchBlocked = () => (pageSession.editorState !== null && pageSession.editorState !== undefined)
+        || pageSession.editorBusy === true
+        || pageSession.deepOpen === true
+        || (pageSession.confirm !== null && pageSession.confirm !== undefined)
+      const workspaceSwitchDisabled = workspaceSwitchBlocked() || workspaceSwitching
+      async function chooseWorkspace(nextWorkspaceId) {
+        if (workspaceSwitchDisabled || nextWorkspaceId === currentWorkspaceId) return
+        if (workspaceItems.some(item => item.workspaceId === nextWorkspaceId) === false) return
+        const uiWorkspace = pageSession.uiWorkspace
+        if (typeof uiWorkspace?.openWorkspace !== 'function') return
+        setWorkspaceSwitching(true)
+        try {
+          // 宿主当前会话已在目标工作区时只重载看板,不额外切会话。
+          if (pageSession.hostWorkspace?.id !== nextWorkspaceId) {
+            try {
+              await uiWorkspace.openWorkspace(nextWorkspaceId)
+            } catch {
+              // 宿主切换失败时自己会提示;此处保持看板原状。
+              return
+            }
+          }
+          if (workspaceSwitchBlocked()) return
+          await reload(null, { probe: true })
+        } finally {
+          setWorkspaceSwitching(false)
+        }
+      }
+      const workspaceTitle = h('span', {
+        className: 'rd-workspace__title',
+        title: state.loaded?.path ?? '',
+        'aria-hidden': workspacePickerVisible ? 'true' : undefined,
+      }, state.loaded?.title ?? '没有工作区')
+      const workspaceTitleContent = workspacePickerVisible ? h('span', { className: 'rd-workspace__picker' },
+        workspaceTitle,
+        h('span', { className: 'rd-workspace__picker__arrow', 'aria-hidden': 'true' }),
+        h('select', {
+          className: 'rd-workspace__picker__select',
+          'data-role': 'workspace-picker',
+          title: '切换工作区',
+          'aria-label': '切换工作区',
+          value: currentWorkspaceId,
+          disabled: workspaceSwitchDisabled,
+          onChange: event => void chooseWorkspace(event.target.value),
+        },
+          currentWorkspaceId === '' ? h('option', { value: '', disabled: true }, '选择工作区') : null,
+          ...workspaceEntries.map(item => h('option', {
+            key: item.workspaceId,
+            value: item.workspaceId,
+            disabled: item.disabled === true,
+          }, workspaceOptionLabel(item))))) : workspaceTitle
       const header = h('div', { ...barProps, onPointerDown: event => {
-        if (event.target.closest('button, details, input, a')) return
+        if (event.target.closest('button, details, input, select, a')) return
         dragTitle(event)
       } },
         h('button', {
@@ -6628,7 +6743,7 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
           },
         }, toolIcon('reload', 'rd-refresh-glyph'), h('span', { className: 'rd-accessible-label' }, '重新加载工作区')),
         h('span', { className: 'rd-float-title' },
-          h('span', { className: 'rd-workspace__title', title: state.loaded?.path ?? '' }, state.loaded?.title ?? '没有工作区'),
+          workspaceTitleContent,
           archived || filteredOut ? h('button', {
             type: 'button', className: 'rd-log-source', 'data-role': 'log-source', title: sourceTitle, 'aria-label': sourceTitle,
             onClick: () => {
@@ -7518,6 +7633,19 @@ label.rd-field:has(> input[type="checkbox"]) input[type="checkbox"] { width: 14p
         const workspaces = ctx.get('workspaces') ?? null
         pageSession.sessions = sessions
         pageSession.workspaces = workspaces
+        const activation = Symbol('run-dashboard uiWorkspace')
+        if (typeof ctx.inject === 'function') {
+          ctx.inject(['uiWorkspace'], navigationCtx => {
+            const uiWorkspace = navigationCtx.get('uiWorkspace') ?? null
+            pageSession.uiWorkspace = uiWorkspace
+            pageSession.uiWorkspaceActivation = activation
+            navigationCtx.effect(() => () => {
+              if (pageSession.uiWorkspaceActivation !== activation) return
+              pageSession.uiWorkspace = null
+              pageSession.uiWorkspaceActivation = null
+            }, 'run-dashboard ui workspace')
+          })
+        }
         const sessionList = sessions?.list
         const stopSessionWatch = typeof sessionList?.subscribe === 'function' ? sessionList.subscribe(() => {
           currentSessionId = mainSessionIdOf(sessionList.getSnapshot())
