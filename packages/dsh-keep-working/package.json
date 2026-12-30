@@ -7,6 +7,7 @@
   "exports": {
     "./client": "./src/client.js",
     ".": "./src/index.js",
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "dsh": {
@@ -45,6 +46,7 @@
     "@deepseek-ai/schemastery": ">=3.18.0"
   },
   "files": [
+    "locale",
     "src",
     "test",
     "cordis.patch.yml",

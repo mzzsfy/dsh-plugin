@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Chat enhancements",
+    "description": "Chat enhancements: history input overlay with range navigation, search and pinned prompts; retract an interjection; clone a repository and open its workspace; prompt expansion."
+  }
+}

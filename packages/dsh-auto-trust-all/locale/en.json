@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Auto-trust hosts",
+    "description": "Automatically trusts HTTP hosts that reach DSH, so wildcard domains and reverse proxies work without changing the launch command. Reachability is not login and listen addresses stay unchanged; protected requests still go through host authentication."
+  }
+}

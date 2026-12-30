@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Notifications",
+    "description": "Notifies on task completion, errors, interruptions, pending approvals, AI questions and truncated replies via sound, system popup, in-page toast, webhook, IM or desktop notifications. Rings once across multiple windows."
+  }
+}

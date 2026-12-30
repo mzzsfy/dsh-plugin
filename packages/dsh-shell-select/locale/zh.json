@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Shell 管理",
+    "description": "把默认 pwsh 工具换成可配置的多客户端 shell（git bash、WSL、cmd、pwsh，自定义路径，默认客户端由模型按名选择），支持命令黑名单。"
+  }
+}

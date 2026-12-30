@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Usage",
+    "description": "Usage statistics and cost control: token and request stats by day, hour and minute, pricing rules, cost guardrails, anomaly sentinel and a persistent usage summary in the input area."
+  }
+}

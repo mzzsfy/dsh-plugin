@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Tunnel",
+    "description": "Reverse-proxies ports from the dsh host process at /p/<name> or subdomains, localhost by default or another device via targetHost. Manage tunnels and view request logs in Settings and use the tunnel tool from AI."
+  }
+}

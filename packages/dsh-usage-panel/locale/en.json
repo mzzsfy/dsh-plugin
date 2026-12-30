@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Account balances",
+    "description": "Multi-platform LLM account balance and quota panel: configures accounts and queries them periodically, showing balances, quotas and trend charts. Thresholds, change rates and quota window resets can notify through multiple channels."
+  }
+}

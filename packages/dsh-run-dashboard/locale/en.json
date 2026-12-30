@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Run dashboard",
+    "description": "Manages workspace run configurations, execution targets and SDKs, with pre-launch builds, service start/stop and readiness checks, one-off commands, live logs and previous-run search."
+  }
+}

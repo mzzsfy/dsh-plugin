@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Stocks",
+    "description": "A standalone stock workspace: watchlists, search, multi-market quotes and candlestick charts that keep their state when the session changes."
+  }
+}

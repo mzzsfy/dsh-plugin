@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Scheduled tasks",
+    "description": "Scheduled task board: central environment variable management and cron scheduling for local scripts or dsh session tasks (fresh or pinned). One task can have multiple cron expressions with inline timezone suffixes."
+  }
+}

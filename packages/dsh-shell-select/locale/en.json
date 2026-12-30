@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Shell manager",
+    "description": "Replaces the default pwsh tool with a configurable multi-client shell (git bash, WSL, cmd, pwsh, custom paths; the model picks the client by name) and supports a command deny list."
+  }
+}

@@ -10,6 +10,7 @@
     "./guard": "./src/guard.js",
     "./web": "./src/web-routes.mjs",
     "./client": "./src/client.js",
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "dsh": {
@@ -68,6 +69,7 @@
     "js-yaml": "4.3.2"
   },
   "files": [
+    "locale",
     "src",
     "test",
     "cordis.patch.yml",

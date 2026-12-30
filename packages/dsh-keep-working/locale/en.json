@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Keep working",
+    "description": "Keeps work going: injects wrap-up reminders while a turn is running and resumes unfinished or interrupted turns when the queue is empty. Supports restart scanning and resuming paused goals."
+  }
+}

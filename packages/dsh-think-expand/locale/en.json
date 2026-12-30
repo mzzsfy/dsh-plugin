@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Auto-expand thinking",
+    "description": "Automatically expands the latest thinking row while a reply streams, with an optional auto-expand for the latest tool row. Manual actions take priority and the host scroll is left alone."
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Model fingerprints",
+    "description": "Adds session markers to the official PiAiAdapter and provides model fingerprint checks grouped by provider, cross-site comparison, background checks, changelog and notifications."
+  }
+}

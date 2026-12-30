@@ -7,6 +7,7 @@
   "exports": {
     ".": "./src/index.js",
     "./client": "./src/client.js",
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "dsh": {
@@ -41,6 +42,7 @@
     "node": ">=20"
   },
   "files": [
+    "locale",
     "src",
     "test",
     "cordis.patch.yml",

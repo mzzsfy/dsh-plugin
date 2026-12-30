@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Version and maintenance",
+    "description": "Version management for DSH itself: tracks new releases, shows changelog details, runs pre-upgrade checks, managed A/B upgrades and safe restarts."
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Performance patches",
+    "description": "Host fallback and performance patches: session rebuild coalescing, terminal output watchdog, session stream keep-alive, load stall fallback, task status stream cap and list slimming. Each feature has its own switch and fails independently across versions."
+  }
+}
