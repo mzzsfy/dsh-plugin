@@ -1944,7 +1944,8 @@ function buildAccountFromDraft(draft, savedType) {
   const conversionRateText = typeof draft.conversionRate === 'string' ? draft.conversionRate.trim() : ''
   let conversionRate = 1
   if (conversionRateText.length > 0) {
-    conversionRate = Number(conversionRateText)
+    // 文本输入避免 number 输入框在输入中间态(如 `0.`)把值清空;兼容逗号小数
+    conversionRate = Number(conversionRateText.replace(',', '.'))
     if (!Number.isFinite(conversionRate) || conversionRate <= 0) throw new Error('换算汇率须为正数')
   }
   const conversionSymbol = typeof draft.conversionSymbol === 'string' ? draft.conversionSymbol.trim() : ''
@@ -2094,10 +2095,10 @@ function AccountForm(props) {
           title: '余额金额乘以该汇率后展示与通知;留空为 1,仅换算余额金额,不改额度窗口',
         }, '换算汇率'),
         h('input', {
-          type: 'number', min: 0, step: 'any',
+          type: 'text', inputMode: 'decimal', autoComplete: 'off',
           value: draft.conversionRate,
           onChange: (e) => patch({ conversionRate: e.target.value }),
-          placeholder: '留空为 1',
+          placeholder: '留空为 1,支持小数',
         }),
       ),
       h('div', { className: 'up-field' },
