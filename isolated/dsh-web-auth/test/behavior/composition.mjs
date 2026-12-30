@@ -17,7 +17,7 @@ function unique(rows, id) {
   return matches[0]
 }
 
-for (const [slot, version] of [['040', '0.4.0-rc.1'], ['042', '0.4.0-rc.2']]) {
+for (const [slot, version] of [['030', '0.3.0-rc.5'], ['040', '0.4.0-rc.1'], ['042', '0.4.0-rc.2']]) {
   test(`AUTH-16 ${version} 组合固定浏览器目录选择并仅停用原生远程连接，去掉候选层恢复原生组合`, async t => {
     const station = join(compat, `web-auth-${slot}`)
     assert.equal(realpathSync.native(compat), compat)

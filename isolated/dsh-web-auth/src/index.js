@@ -1,4 +1,5 @@
 import { openAccounts } from './accounts.mjs'
+import { selectAuthenticationService, watchFiberUnload } from './compat.mjs'
 import { createGate } from './gate.mjs'
 import { installRoutes } from './http.mjs'
 import { isolationDirectory } from './isolation.mjs'
@@ -6,7 +7,7 @@ import { acquireLock } from './reset.mjs'
 import { createTrust } from './trust.mjs'
 
 export const name = 'dsh-web-auth'
-export const inject = ['webServer', 'connection', 'connection:authentication']
+export const inject = ['webServer', 'connection']
 
 export function apply(ctx) {
   let directory
@@ -14,6 +15,16 @@ export function apply(ctx) {
     ctx.logger.warn('Web 认证未启用：只允许专用隔离工位')
     return
   }
+  // 宿主的连接服务要等认证关联服务就绪后才提供，按实际服务形状选择主用键。
+  const authentication = selectAuthenticationService(ctx)
+  if (authentication === undefined) {
+    ctx.logger.warn('Web 认证未启用：宿主接口不满足实验契约')
+    return
+  }
+  ctx.inject([authentication], authCtx => start(authCtx, directory))
+}
+
+function start(ctx, directory) {
   if (typeof ctx.connection?.authentication?.register !== 'function' ||
       typeof ctx.connection.createPeer !== 'function' || typeof ctx.webServer.register !== 'function') {
     ctx.logger.warn('Web 认证未启用：宿主接口不满足实验契约')
@@ -45,7 +56,7 @@ export function apply(ctx) {
   }
   ctx.effect(() => stop, 'web-auth: session lifetime')
   try {
-    ctx.fiber.signal.addEventListener('abort', stop, { once: true })
+    watchFiberUnload(ctx, () => ctx.get('webAuthReady') !== undefined, stop)
     release = acquireLock(directory)
     accounts = openAccounts({ directory, onRevoke: id => gate?.revoke(id), onFault: stop })
     gate = createGate(ctx, accounts)

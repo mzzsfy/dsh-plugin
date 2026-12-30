@@ -95,7 +95,7 @@ function hostFiles(mode, dir, hostDir) {
   const bin = realpathSync(join(host, 'lib/bin.js'))
   check(inside(modules, bin), 'host-bin')
   const { name, version } = manifest(host)
-  const versions = mode === 'A' ? ['0.3.0-rc.5'] : hostDir ? ['0.4.0-rc.1', '0.4.0-rc.2'] : ['0.4.0-rc.1']
+  const versions = mode === 'A' ? ['0.3.0-rc.5'] : ['0.3.0-rc.5', '0.4.0-rc.1', '0.4.0-rc.2']
   check(name === '@deepseek-ai/dsh' && versions.includes(version), 'host-version')
   const group = join(modules, '@deepseek-ai/cordis-plugin-group')
   check(lstatSync(group, { throwIfNoEntry: false }) && inside(modules, realpathSync(group)), 'missing-group')

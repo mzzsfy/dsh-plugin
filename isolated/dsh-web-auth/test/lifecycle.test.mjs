@@ -52,8 +52,12 @@ function station(t) {
 }
 
 function context({ admission = { kind: 'allow' }, routes = new Map(), failRoute, failReady,
-  failWithdraw, failRemoval, abortOnWithdraw } = {}) {
+  failWithdraw, failRemoval, abortOnWithdraw, authenticationKey = 'connection:authentication',
+  fiberSignal = true } = {}) {
   const life = new AbortController()
+  const fiber = fiberSignal ? { signal: life.signal } : {}
+  let current = true
+  let readyValue
   const hooks = new Map()
   const removals = []
   const effects = []
@@ -63,7 +67,7 @@ function context({ admission = { kind: 'allow' }, routes = new Map(), failRoute,
   let withdrawals = 0
   let provider
   const ctx = {
-    fiber: { signal: life.signal },
+    fiber,
     logger: { warn(message) { warnings.push(message) } },
     registry: new Map(),
     connection: {
@@ -86,7 +90,14 @@ function context({ admission = { kind: 'allow' }, routes = new Map(), failRoute,
         }
       },
     },
-    get(key) { return ctx[key] },
+    get(key) {
+      if (key === authenticationKey) return ctx.connection.authentication
+      if (key === 'webAuthReady') return current ? readyValue : undefined
+      return ctx[key]
+    },
+    inject(keys, callback) {
+      if (keys.includes(authenticationKey)) callback(ctx)
+    },
     on(event, fn) {
       hooks.set(event, fn)
       return () => {
@@ -104,8 +115,11 @@ function context({ admission = { kind: 'allow' }, routes = new Map(), failRoute,
       if (key === 'webAuthReady') {
         if (failReady === 'missing') return
         if (failReady) throw new Error('发布失败')
+        const value = {}
+        readyValue = value
         ready.push({ routes: [...routes.keys()], provider, admission: hooks.get('webserver/authorize')?.({ headers: {} }, 'required') })
         return () => {
+          if (readyValue === value) readyValue = undefined
           withdrawals++
           if (abortOnWithdraw) life.abort()
           if (failWithdraw) throw new Error('internal exception')
@@ -116,6 +130,10 @@ function context({ admission = { kind: 'allow' }, routes = new Map(), failRoute,
   return {
     ctx, hooks, routes, ready, decisions, warnings, removals, withdrawals: () => withdrawals,
     abort() { life.abort() },
+    unload() {
+      current = false
+      hooks.get('internal/status')?.(ctx.fiber, 2)
+    },
     async dispose() {
       life.abort()
       for (const cleanup of [...effects].reverse()) await cleanup?.()
@@ -312,3 +330,32 @@ for (const allowed of [true, false]) {
     assert.equal(res.headers?.location, allowed ? '/login' : undefined)
   })
 }
+
+test('AUTH-17 DSH 0.3 只提供点号认证关联服务时仍启用账号认证', t => {
+  const instance = station(t).start({ authenticationKey: 'connection.authentication' })
+  assert.equal(instance.ready.length, 1)
+  assert.equal(typeof instance.ready[0].provider?.authenticate, 'function')
+  assert.ok(instance.routes.has('/login'))
+})
+
+test('AUTH-17 两代认证关联服务都不可用时不注册入口也不发布就绪', t => {
+  const lab = station(t)
+  const instance = lab.start({ authenticationKey: null })
+  assert.equal(instance.ready.length, 0)
+  assert.equal(instance.routes.size, 0)
+  assert.equal(instance.hooks.size, 0)
+  assert.equal(instance.warnings.length, 1)
+  assert.match(instance.warnings[0], /宿主接口不满足实验契约/)
+  acquireLock(lab.directory)()
+})
+
+test('AUTH-17 DSH 0.3 无 Fiber 信号时在状态离场同步停接并解锁', async t => {
+  const lab = station(t)
+  const instance = lab.start({ authenticationKey: 'connection.authentication', fiberSignal: false })
+  const admit = instance.hooks.get('webserver/authorize')
+  assert.equal(admit({ headers: {} }, 'required').status, 401)
+  instance.unload()
+  assert.deepEqual(admit({ headers: {} }, 'required'), { kind: 'deny', status: 503 })
+  acquireLock(lab.directory)()
+  await instance.dispose()
+})

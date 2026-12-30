@@ -99,6 +99,7 @@ window.__ModuleLoader__.load({
         name: 'directory.browser', scope: 'root',
         inject: () => ({ surface: 'directory.browser.web' }),
       }, DirectoryFlow)
+      // 宿主未声明的槽位由 slots.inject 等待，不影响已声明槽位。
       for (const hole of DIRECTORY_FLOW_HOLES) {
         ctx.slots.inject(hole, () => ctx.slots.register({ name: hole }, DirectoryFlowOutlet))
       }
