@@ -56,6 +56,18 @@ export function matchMarker(text) {
   return null
 }
 
+/** 正常完成且已有可见回答,只是末行缺结案标记:该提醒结案,不是异常续跑。 */
+export function isMissingClosure(snapshot, reason) {
+  const text = snapshot?.tailText
+  return reason?.kind === 'completed' && typeof text === 'string' && text.trim() !== '' &&
+    matchMarker(text) === null
+}
+
+/** 未结案恢复文案:正常完成缺结案标记发结案提醒,其余发继续消息。 */
+export function recoveryText(config, snapshot, reason) {
+  return isMissingClosure(snapshot, reason) ? config.closureText : config.continueText
+}
+
 /** 本回合最后一条带可见文本的 assistant 消息文本;纯工具调用步骤跳过。 */
 export function lastAssistantText(events, turn) {
   const slice = turnSlice(events, turn)

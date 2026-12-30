@@ -155,8 +155,8 @@ test('原生停轮：未结案普通真人可见文本只 steer 一次且附 not
   assert.equal(h.steered[0].source.kind, 'keep-working:reminder')
   assert.equal(h.steered[0].source.form, 'notice')
   assert.equal(h.steered[0].source.stopTurn, TURN)
-  assert.ok(h.steered[0].source.summary.trim().length > 0)
-  assert.equal(textOf(h.steered[0]), h.config.continueText)
+  assert.equal(h.steered[0].source.summary, '补充结案标记')
+  assert.equal(textOf(h.steered[0]), h.config.closureText)
   await h.stopping(TURN)
   assert.equal(h.steered.length, 1)
 })
@@ -167,6 +167,7 @@ test('原生停轮：正常空回答只 steer 一次且不重复', async () => {
   await h.stopping(TURN)
   assert.equal(h.steered.length, 1)
   assert.equal(textOf(h.steered[0]), h.config.continueText)
+  assert.equal(h.steered[0].source.summary, '继续未回答的步骤')
   await h.stopping(TURN)
   assert.equal(h.steered.length, 1)
 })
@@ -189,12 +190,12 @@ test('原生停轮：active 目标的正常完成由宿主处理', async () => {
   assert.equal(h.steered.length, 0)
 })
 
-test('原生停轮：非真人发起同样按未结案续步', async () => {
+test('原生停轮：非真人发起同样补结案提醒', async () => {
   const h = createHarness()
   openTurn(h, TURN, { source: { kind: 'keep-working:resume' } })
   await h.stopping(TURN)
   assert.equal(h.steered.length, 1)
-  assert.equal(textOf(h.steered[0]), h.config.continueText)
+  assert.equal(textOf(h.steered[0]), h.config.closureText)
 })
 
 test('原生停轮：任一队列有内容不发', async () => {
@@ -263,6 +264,7 @@ for (const [finish, expected] of [['stop', 0], ['max-tokens', 1]]) {
     await h.stopping()
     assert.equal(h.steered.length, 1)
     assert.equal(textOf(h.steered[0]), '分段输出')
+    assert.equal(h.steered[0].source.summary, '继续未回答的步骤')
     claim(h)
     answer(h, TURN, 2, '后续部分', finish)
     await h.stopping()
@@ -408,7 +410,7 @@ test('原生停轮：未入队就抛错不打断宿主，空队列的最终判�
   await h.stopping()
   await h.end()
   assert.equal(h.sent.length, 1)
-  assert.equal(textOf(h.sent[0]), h.config.continueText)
+  assert.equal(textOf(h.sent[0]), h.config.closureText)
 })
 
 test('原生停轮：自投递后被撤回，即使提交时曾抛错也不再追发', async () => {

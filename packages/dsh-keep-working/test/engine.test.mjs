@@ -623,6 +623,20 @@ for (const phase of ['blocked', 'complete', 'paused', 'active']) {
   }
 }
 
+test('journal 冷恢复：缺结案标记的完成回合使用结案提醒', async () => {
+  const history = [turnStart(0, TURN), userMessage(1), assistant(2, TURN, '没结案'), turnEnd(3, TURN, { kind: 'completed' })]
+  const h = createHarness({
+    observe: () => ({ header: {}, events: [...history], [Symbol.dispose]() {} }),
+    sessionSeq: history.length,
+    journal: {
+      list: () => [{ id: 's1', seq: 3, turn: TURN, dueAt: START_TIME, cold: true }],
+      put() {}, remove() {},
+    },
+  })
+  await drainRecovery(h)
+  assert.equal(textOf(h.sent[0]), DEFAULTS.closureText)
+})
+
 // Given 目标为 active+disarmed,恢复消息已在释放窗口里入队但没开回合,
 // When journal 恢复复核到这条消息仍躺着而新 agent 空闲,
 // Then active 目标零写入，不补发。
@@ -1283,7 +1297,7 @@ test('S1 有文件写入且末行无标记:登记一次并发送结案提醒', a
   assert.equal(h.timers.count(), 1)
   h.timers.flush()
   assert.equal(h.sent.length, 1)
-  assert.equal(textOf(h.sent[0]), DEFAULTS.continueText)
+  assert.equal(textOf(h.sent[0]), DEFAULTS.closureText)
 })
 
 test('S2 末行 TASK_DONE:不发送', async () => {
@@ -1309,7 +1323,7 @@ test('S2c 写入后末行 TASK_DONE:结案,不提醒', async () => {
   assert.equal(h.sent.length, 0)
 })
 
-test('S2d 未结案的正常结束一律补继续消息', async () => {
+test('S2d 未结案的正常结束补结案提醒', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
@@ -1317,10 +1331,10 @@ test('S2d 未结案的正常结束一律补继续消息', async () => {
   await h.emit(turnEnd(3, TURN, { kind: 'completed' }))
   h.timers.flush()
   assert.equal(h.sent.length, 1)
-  assert.equal(textOf(h.sent[0]), DEFAULTS.continueText)
+  assert.equal(textOf(h.sent[0]), DEFAULTS.closureText)
 })
 
-test('S2e 写文件后没标记照常补继续消息', async () => {
+test('S2e 写文件后没标记照常补结案提醒', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(userMessage(1))
@@ -1329,6 +1343,7 @@ test('S2e 写文件后没标记照常补继续消息', async () => {
   await h.emit(turnEnd(4, TURN, { kind: 'completed' }))
   h.timers.flush()
   assert.equal(h.sent.length, 1)
+  assert.equal(textOf(h.sent[0]), DEFAULTS.closureText)
 })
 
 test('S2e 末条只剩思考按未结案恢复', async () => {
@@ -1470,7 +1485,7 @@ test('S5 用户中途插话:回合仍未结案,照常补提醒', async () => {
   await h.emit(turnEnd(5, TURN, { kind: 'completed' }))
   h.timers.flush()
   assert.equal(h.sent.length, 1, '人的插话不改变回合未结案这一事实')
-  assert.equal(textOf(h.sent[0]), DEFAULTS.continueText)
+  assert.equal(textOf(h.sent[0]), DEFAULTS.closureText)
 })
 
 test('S5a 插话后末条只剩思考:写入过也按空回合恢复', async () => {
@@ -2415,14 +2430,14 @@ test('只读查询识别只剩待补消息的会话', async () => {
   assert.equal(h.engine.ownsRecovery('s1'), false)
 })
 
-test('S12 无结案标记的完成回合:等待后统一恢复', async () => {
+test('S12 无结案标记的完成回合:等待后补结案提醒', async () => {
   const h = createHarness()
   h.emit(turnStart(0, TURN))
   h.emit(assistant(1, TURN, '压缩完成'))
   await h.emit(turnEnd(2, TURN, { kind: 'completed' }))
   h.timers.flush()
   assert.equal(h.sent.length, 1)
-  assert.equal(textOf(h.sent[0]), DEFAULTS.continueText)
+  assert.equal(textOf(h.sent[0]), DEFAULTS.closureText)
 })
 
 test('S13 宽限期内开启新回合:取消待发送', async () => {
@@ -2444,7 +2459,7 @@ test('S14 非真人发起的未结案回合同样恢复', async () => {
   await h.emit(turnEnd(3, TURN, { kind: 'completed' }))
   h.timers.flush()
   assert.equal(h.sent.length, 1)
-  assert.equal(textOf(h.sent[0]), DEFAULTS.continueText)
+  assert.equal(textOf(h.sent[0]), DEFAULTS.closureText)
 })
 
 test('S15 无可见输出的回合:发送统一继续文案', async () => {

@@ -1,7 +1,7 @@
 /** 所有继续恢复文案共用来源前缀,避免模型误认为真人指令。 */
 export const RECOVERY_PREFIX = '[keepWork] '
 
-/** 恢复判定只分两类:未结案的回合按次数递增等待后补一条继续消息,其余一律不补。 */
+/** 恢复判定只分两类:未结案按次数递增等待后补文案,已结案一律不补。 */
 export const RECOVERY_FIRST_DELAY_MS = 1_000
 export const RECOVERY_BACKOFF_FACTOR = 4
 export const RECOVERY_MAX_DELAY_MS = 3 * 60_000

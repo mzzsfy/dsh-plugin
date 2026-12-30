@@ -5,7 +5,7 @@
  * 判定尾部状态、再按需 resume。
  */
 
-import { closureVerdict, handledAtStop, matchMarker, tailAssistantText, turnSnapshot } from './closure.mjs'
+import { closureVerdict, handledAtStop, matchMarker, recoveryText, tailAssistantText, turnSnapshot } from './closure.mjs'
 import { blocksRecovery } from './cancel.mjs'
 import { goalOwnsRecovery } from './goal.mjs'
 import { bootBacklog, hasPendingInput, hasUnadmittedInput, RESUME_SOURCE, submitRecovery, wakeBacklog } from './inbox.mjs'
@@ -313,9 +313,15 @@ export async function scanStoredSessions({
     result.incompleteReason = '已取消'
     return finish()
   }
-  function resumeMessage() {
+  function resumeText(events) {
+    const boundary = events.findLast((event) => event?.type === 'turn/start' || event?.type === 'turn/end')
+    if (boundary?.type !== 'turn/end') return config.continueText
+    const snapshot = turnSnapshot(events, boundary.data?.turn)
+    return recoveryText(config, snapshot, boundary.data?.reason)
+  }
+  function resumeMessage(events) {
     return createUserMessage({
-      content: [{ type: 'text', text: config.continueText }],
+      content: [{ type: 'text', text: resumeText(events) }],
       source: { kind: RESUME_SOURCE },
     })
   }
@@ -421,7 +427,7 @@ export async function scanStoredSessions({
     }
     let messageId
     try {
-      const message = resumeMessage()
+      const message = resumeMessage(observedEvents)
       messageId = message.id
       const outcome = submitText(sessionId, agent, observedCursor, observedEvents, message)
       if (outcome === 'retry') {
@@ -700,7 +706,7 @@ export async function scanStoredSessions({
         adjudicated = true
         continue
       }
-      const message = resumeMessage()
+      const message = resumeMessage(recoverableEvents)
       if (!active()) return stop()
       messageId = message.id
       // 已有输入保持原位;提交前记录消息 ID,异常时用同一条记录复核。

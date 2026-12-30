@@ -9,8 +9,10 @@ import {
   declaredClosure,
   hasUnconsumedToolResult,
   humanInitiatedTurn,
+  isMissingClosure,
   lastAssistantText,
   matchMarker,
+  recoveryText,
   tailAssistantText,
   turnInitiator,
   turnSlice,
@@ -81,6 +83,24 @@ test('marker 只认裸标记独占末行,括号与装饰不算', () => {
   assert.equal(matchMarker('提到 TASK_DONE 但不在末行\n结论如上'), null)
   assert.equal(matchMarker(''), null)
   assert.equal(matchMarker(undefined), null)
+})
+
+test('isMissingClosure 只认正常完成、有可见回答且缺标记', () => {
+  const snapshot = (tailText) => ({ tailText })
+  assert.equal(isMissingClosure(snapshot('结论'), { kind: 'completed' }), true)
+  assert.equal(isMissingClosure(snapshot(''), { kind: 'completed' }), false)
+  assert.equal(isMissingClosure(snapshot('   '), { kind: 'completed' }), false)
+  assert.equal(isMissingClosure(snapshot('结论\nTASK_DONE'), { kind: 'completed' }), false)
+  assert.equal(isMissingClosure(snapshot('结论'), { kind: 'error' }), false)
+  assert.equal(isMissingClosure(snapshot('结论')), false)
+  assert.equal(isMissingClosure(undefined, { kind: 'completed' }), false)
+})
+
+test('recoveryText 缺结案标记用结案提醒,其余用继续消息', () => {
+  const config = { closureText: '结案', continueText: '继续' }
+  assert.equal(recoveryText(config, { tailText: '结论' }, { kind: 'completed' }), '结案')
+  assert.equal(recoveryText(config, { tailText: '' }, { kind: 'completed' }), '继续')
+  assert.equal(recoveryText(config, { tailText: '结论' }, { kind: 'max-tokens' }), '继续')
 })
 
 test('assistantText 拼接文本块,忽略工具块', () => {

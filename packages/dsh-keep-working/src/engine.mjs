@@ -5,7 +5,7 @@
  * 恢复次数驻留内存；待发项跨代移交时带上已用次数和原期限。
  */
 
-import { handledAtStop, matchMarker, turnSnapshot } from './closure.mjs'
+import { handledAtStop, isMissingClosure, matchMarker, recoveryText, turnSnapshot } from './closure.mjs'
 import { blocksRecovery } from './cancel.mjs'
 import { recoveryDelay } from './config.mjs'
 import { attachGoalRecovery, goalOwnsRecovery } from './goal.mjs'
@@ -340,13 +340,16 @@ export function createEngine({
    * 只分可恢复与不可恢复。
    *
    * 用户停止、末行已写结案标记是不可恢复;目标 active 的正常收尾由宿主目标驱动接管。
-   * 其余原因(报错、截断、空回合、中断、宿主取消等)一律按同一个动作补继续文案。
+   * 其余原因一律按同一个动作补文案;正常完成却缺标记时发结案提醒,其余续跑用继续消息。
    */
   function decide(snapshot, reason, active) {
     if (blocksRecovery(reason)) return undefined
     if (matchMarker(snapshot.tailText) !== null) return { closed: true }
     if (active && reason.kind === 'completed') return undefined
-    return { reason: 'continue', text: config.continueText }
+    return {
+      reason: 'continue',
+      text: recoveryText(config, snapshot, reason),
+    }
   }
 
   function boundaryOf(events) {
@@ -382,7 +385,8 @@ export function createEngine({
       if (goalGateBlock(state.goalGate, config)) return
       if (config.pauseWhenOffline && probe && !await probe()) return
       if (!current()) return
-      const notice = createNotice(createUserMessage, decision.text, { summary: '继续未回答的步骤', stopTurn: turn })
+      const summary = isMissingClosure(snapshot, { kind }) ? '补充结案标记' : '继续未回答的步骤'
+      const notice = createNotice(createUserMessage, decision.text, { summary, stopTurn: turn })
       if (active() !== wasActive || !current()) return
       submitCounted(state, notice.id, () => agent.steer(notice))
     } catch (error) {
@@ -446,9 +450,11 @@ export function createEngine({
     // 冷扫裁决 undefined 即不归本插件恢复,不回退原判
     const resumed = coldResumeReason(events, verdict, goalView)
     if (resumed === undefined) return undefined
+    const boundary = events.findLast((event) => event?.type === 'turn/start' || event?.type === 'turn/end')
+    const snapshot = boundary?.type === 'turn/end' ? turnSnapshot(events, boundary.data?.turn) : undefined
     return {
       reason: 'continue',
-      text: config.continueText,
+      text: recoveryText(config, snapshot, boundary?.type === 'turn/end' ? boundary.data?.reason : undefined),
       wasActive: goalOwnsRecovery(goalView),
     }
   }

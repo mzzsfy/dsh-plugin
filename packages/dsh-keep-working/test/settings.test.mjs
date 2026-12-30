@@ -88,7 +88,7 @@ test('面板默认值来自 DEFAULTS', () => {
   assert.equal(panelDefaults().continueText, DEFAULTS.continueText)
 })
 
-test('所有恢复共用同一文案,已删的分类型文案不再生效', () => {
+test('所有恢复共用两项文案,已删的按原因分类文案不再生效', () => {
   const resolved = resolveConfig({}, { continueText: '[keepWork] 继续,自定义' })
   assert.equal(resolved.continueText, '[keepWork] 继续,自定义')
   for (const key of ['restartText', 'continueTextInterrupted', 'continueTextSilent', 'continueTextMaxTokens']) {
@@ -96,7 +96,9 @@ test('所有恢复共用同一文案,已删的分类型文案不再生效', () =
   }
 })
 
-test('继续文案留空时回落默认而不是发空消息', () => {
-  const resolved = resolveConfig({}, { continueText: '   ' })
-  assert.equal(resolved.continueText, DEFAULTS.continueText)
+test('恢复文案留空时回落默认而不是发空消息', () => {
+  for (const key of ['continueText', 'closureText']) {
+    const resolved = resolveConfig({}, { [key]: '   ' })
+    assert.equal(resolved[key], DEFAULTS[key])
+  }
 })

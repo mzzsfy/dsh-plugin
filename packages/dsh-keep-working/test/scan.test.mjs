@@ -871,6 +871,7 @@ test('有可见回答但无结案标记的正常结束会话仍恢复', async ()
   })
   assert.equal(result.resumed, 1)
   assert.equal(h.sent.length, 1)
+  assert.equal(textOf(h.sent[0]), DEFAULTS.closureText)
 })
 
 // 对齐宿主 runMaintenance：维护中只记唤醒，退出后才按原位领取整批步骤输入和一条回合输入。
@@ -1655,12 +1656,13 @@ test('blocked 目标末行已声明阻塞:与无目标同口径按结案跳过',
 const queuedCompletion = [...closedTail, inboxSpliced(5, 'next-turn', [queuedMessage(5)])]
 const markedError = [...closedDanglingTail, turnEnd(4, TURN, { kind: 'error' })]
 
-for (const [label, events, phase, via] of [
+for (const [label, events, phase, via, expectedText] of [
   ['已结案且排队时不发', queuedCompletion, 'paused', undefined],
   ['空回合仅余子回灌时不发', [...silentCompletion, stepInput(4, 'agent-message')], 'paused', undefined],
   ['active 正常收尾真人排队不发', queuedCompletion, 'active', undefined],
   ['active 正常收尾仅恢复输入不唤醒', [...closedTail, stepInput(5, 'keep-working:resume')], 'active', undefined],
-  ['空队列暂停目标只补发消息', danglingTail, 'paused', 'followup'],
+  ['空队列暂停目标只补发消息', danglingTail, 'paused', 'followup', DEFAULTS.continueText],
+  ['空队列正常完成缺标记补结案提醒', openTail, 'paused', 'followup', DEFAULTS.closureText],
   ['active 异常边界末行标记同样结案', markedError, 'active', undefined],
 ]) {
   test(`跨代接管重读尾态与目标:${label}`, async () => {
@@ -1683,7 +1685,7 @@ for (const [label, events, phase, via] of [
     assert.equal(result.resumed, via === undefined ? 0 : 1)
     assert.deepEqual(h.sent.map((item) => item.via), via === undefined ? [] : [via])
     if (via !== undefined) {
-      assert.equal(textOf(h.sent[0]), DEFAULTS.continueText)
+      assert.equal(textOf(h.sent[0]), expectedText)
       assert.equal(h.sent[0].message.source.kind, 'keep-working:resume')
     }
     assert.deepEqual(resumedGoals, [])

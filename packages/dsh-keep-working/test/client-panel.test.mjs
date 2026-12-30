@@ -315,10 +315,10 @@ test('常用开关置顶，另三组默认折叠且原生标题下所有字段�
   assert.deepEqual(labels, [
     ['重试节奏', ['最大自动恢复次数']],
     ['启动扫描', ['重启后接着跑', '扫描成功上限', '发现时间窗']],
-    ['补发文案', ['继续消息', '未结案提醒']],
+    ['补发文案', ['继续消息', '结案提醒']],
   ])
   assert.ok(walk(groups[1]).texts.includes('分钟'))
-  assert.ok(walk(groups[2]).texts.includes('有消息排队时不补发。两条队列都为空时，才补发以下继续消息。'))
+  assert.ok(walk(groups[2]).texts.includes('有消息排队时不补发。两条队列都为空时，按场景补发结案提醒或继续消息。'))
 })
 
 test('布尔项为开关形态', () => {
@@ -344,13 +344,13 @@ test('运行中注入提示词开关默认关闭', () => {
   assert.equal(on.inputs.find((props) => props['aria-label'] === '运行中注入提示词')?.checked, true, '开启后必须显示为开')
 })
 
-test('重试节奏只留最大恢复次数，说明文案统一', async (t) => {
+test('重试节奏只留最大恢复次数，说明文案按场景区分', async (t) => {
   const panel = await openPanel(t, {
     value: { ...CONFIG, maxGoalFailures: 3 }, defaults: { ...PANEL_DEFAULTS, maxGoalFailures: 6 },
   })
   const text = walk(walk(panel.render()).groups[0]).texts.join(' ')
-  assert.match(text, /未结案的回合统一补一条继续消息/)
-  assert.match(text, /等待逐次加长/)
+  assert.match(text, /缺.*结案标记.*补结案提醒/)
+  assert.match(text, /逐次拉长等待/)
   assert.match(text, /默认.*6 次/)
   assert.doesNotMatch(text, /冷却|快速补发/)
   assert.match(text, /首次请求不计/)
