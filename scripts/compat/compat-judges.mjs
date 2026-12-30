@@ -56,8 +56,13 @@ export function judgeLlm(llm) {
 // 行级加载失败提取:任何命中失败字样的行即失败。包名前置过滤会漏检官方包崩因
 // (0.1.5 实爆行含 @deepseek-ai/dsh-agent-preset,不在 @mzzsfy 名单);已知良性串
 // 经 allowlist 显式豁免
+// 0.4.1 起宿主对可选行未激活在启动审计后输出汇总警告(仅无 required 失败时),
+// 不是导入失败;明细行与 required 失败仍按 IMPORT_FAIL_RE 检查。
+const OPTIONAL_INACTIVE_SUMMARY_RE = /^\S+: warning: \d+ entr(?:y|ies) did not activate$/
 export function judgeImportFailures(lines, allowlist = []) {
-  return lines.filter((line) => IMPORT_FAIL_RE.test(line) && !allowlist.some((pattern) => line.includes(pattern)))
+  return lines.filter((line) => IMPORT_FAIL_RE.test(line)
+    && !OPTIONAL_INACTIVE_SUMMARY_RE.test(line.trim())
+    && !allowlist.some((pattern) => line.includes(pattern)))
 }
 
 // 终局判定:crash-only 三项;full 追加 activation 与双协议 LLM 链路

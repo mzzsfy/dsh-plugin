@@ -22,11 +22,18 @@ export const verifyTypedEval = `(() => {
   return JSON.stringify({ composerText: ce?.textContent ?? 'missing' });
 })()`
 // 新建会话:aria-label 与可见文本并集匹配(先拼串后 includes;禁止「串+布尔」恒真形态)
-export const newSessionEval = `(() => {
+// 0.4.1 起新会话导航可能晚于点击落定,须等旧会话流从 DOM 清空再视为已切换,避免
+// 后续发话仍落回旧会话而把默认模型切换误判成生效。
+export const newSessionEval = `(async () => {
   const hit = [...document.querySelectorAll('button')].find((b) => ((b.getAttribute('aria-label') ?? '') + ' ' + b.textContent).includes('新建会话'))
   if (!hit) return 'new-session-not-found'
   hit.click()
-  return 'clicked'
+  const deadline = Date.now() + 15 * 1000
+  while (Date.now() < deadline) {
+    if (document.querySelectorAll('[data-chat-flow-kind]').length === 0) return 'clicked'
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  return 'new-session-not-switched'
 })()`
 // 弹窗已清判定值表:dismiss 结果落在表内才允许发话判定继续(FIND-020-1 门);
 // scan-inconclusive(双缺)故意不在表内——判定端必须红
