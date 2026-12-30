@@ -11,6 +11,7 @@ import { checkExecutable, DEFAULT_STEP_TIMEOUT_MS } from './prepare.mjs'
 import { decodeBytes } from './log-reader.mjs'
 import { windowsScriptOf } from './targets.mjs'
 import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -48,7 +49,8 @@ async function hardKillTree(pid) {
   if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return false
   if (process.platform === 'win32') {
     return new Promise((resolve) => {
-      execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, error => resolve(error === null))
+      // 树杀不能把宿主终止一起卡住；超时后仍由宿主处理。
+      execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: PROVIDER_GRACE_MS }, error => resolve(error === null))
     })
   }
   try {
@@ -62,6 +64,22 @@ async function hardKillTree(pid) {
       return false
     }
   }
+}
+
+// 停止尝试的结果决定退出归属，退出收尾要等这些尝试都结算。
+function beginStopDecision(binding) {
+  if (!binding) return null
+  const deferred = Promise.withResolvers()
+  const pending = (binding.stopDecisions ??= new Set())
+  pending.add(deferred.promise)
+  return () => {
+    pending.delete(deferred.promise)
+    deferred.resolve()
+  }
+}
+
+export async function settleStopDecisions(binding) {
+  while (binding?.stopDecisions?.size > 0) await Promise.all([...binding.stopDecisions])
 }
 
 /**
@@ -325,6 +343,7 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
           // 先让调用方把终态落好,再唤醒等退出的人:
           // 他们醒来时会去读记录,读到的必须是落好的结果
           try {
+            await settleStopDecisions(binding)
             // 退出码拿不到时原样传 null,由记录层统一归一为 UNKNOWN_EXIT_CODE
             await onExit?.(runId, { code: code ?? null, signal: signal ?? null, handle })
           } finally {
@@ -397,27 +416,46 @@ export function createProcessManager({ spawnProcess, resolveExecutable, carrierP
     // SSH 需要接收远端退出回执；终止容器客户端也不是容器本身收到了停止命令。
     if (handle.targetType === 'ssh') return
     const localStop = userStop && !handle.commandExit && !handle.stopCarrier
+    const endStopDecision = localStop ? beginStopDecision(handle.binding) : null
     let failed = null
+    // Windows 本地宿主 terminate 会直接结束 Job 内的顶层进程。逃出 Job 的后代只有
+    // 在顶层还活着时才能按 PID 树找到,所以杀树必须先于 terminate。
+    let treeAttempted = false
+    let killed = false
     try {
-      terminateChild(handle.child)
-    } catch (error) {
-      failed = error
-    }
-    // 先登记已接受停止，退出回调可能在异步强杀返回前就到达。
-    if (failed === null && localStop && handle.binding) handle.binding.stopAccepted = true
-    if (force === true && handle.targetType === 'local' && handle.commandExit === null) {
-      const pid = await pidOfHandle(handle)
-      let killed = false
-      if (pid !== null && handle.commandExit === null) {
-        try {
-          killed = await hardKill(pid)
-        } catch {
-          killed = false
+      if (handle.targetType === 'local' && process.platform === 'win32' && handle.commandExit === null
+        && handle.pidFile !== null && existsSync(handle.pidFile)) {
+        const pid = await pidOfHandle(handle)
+        if (pid !== null && handle.commandExit === null) {
+          treeAttempted = true
+          try {
+            killed = await hardKill(pid)
+          } catch {
+            killed = false
+          }
+          if (killed && localStop && handle.binding) handle.binding.stopAccepted = true
+        }
+      }
+      try {
+        terminateChild(handle.child)
+      } catch (error) {
+        failed = error
+      }
+      if (failed === null && localStop && handle.binding) handle.binding.stopAccepted = true
+      if (!treeAttempted && force === true && handle.targetType === 'local' && handle.commandExit === null) {
+        const pid = await pidOfHandle(handle)
+        if (pid !== null && handle.commandExit === null) {
+          try {
+            killed = await hardKill(pid)
+          } catch {
+            killed = false
+          }
+          if (killed && localStop && handle.binding) handle.binding.stopAccepted = true
         }
       }
       if (failed !== null && !killed) throw failed
-    } else if (failed !== null) {
-      throw failed
+    } finally {
+      endStopDecision?.()
     }
   }
 

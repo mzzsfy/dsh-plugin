@@ -94,3 +94,19 @@ test('ACC-LIFE-80 Windows 本地目标：日志里没有 cmd 自己的提示行�
   assert.ok(!text.includes('@echo off'), '没有批处理回显')
   await rm(dir, { recursive: true, force: true, maxRetries: 5 }).catch(() => {})
 })
+
+test('Windows 本地目标：服务启动后能读到顶层 PID 并可强制停止', { skip: process.platform !== 'win32' }, async (t) => {
+  const fx = await withWorkspace(t, { args: ['-e', 'setInterval(()=>{},1000)'] })
+  const started = await fx.service.start({ configId: CONFIG_ID, workspace: fx.workspace })
+  assert.equal(started.ok, true, JSON.stringify(started))
+  let pid = null
+  for (let i = 0; i < 100 && pid === null; i += 1) {
+    const result = await fx.service.pidOf(started.runId)
+    if (result.ok) pid = result.pid
+    else await delay(50)
+  }
+  assert.ok(Number.isInteger(pid) && pid > 0, '服务能读到本轮顶层 PID')
+  const stopped = await fx.service.stop({ runId: started.runId, force: true })
+  assert.equal(stopped.ok, true, JSON.stringify(stopped))
+  assert.equal((await fx.service.pidOf(started.runId)).ok, false, '退出后不再返回旧 PID')
+})

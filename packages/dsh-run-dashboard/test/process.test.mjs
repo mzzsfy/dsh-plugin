@@ -3,12 +3,13 @@ import assert from 'node:assert/strict'
 import { createFakeSubprocess } from './helpers/subprocess.mjs'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { writeFileSync } from 'node:fs'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
-import { STOP_TIMINGS, createProcessManager, timingsFor } from '../src/lib/process.mjs'
+import { PID_FILE_ENV, STOP_TIMINGS, createProcessManager, timingsFor } from '../src/lib/process.mjs'
 
 // 测试用极短档位,避免用例真的等 5 秒
 const FAST = { local: { gracefulMs: 150, forceMs: 800 } }
@@ -81,6 +82,262 @@ test('强制停止:按启动时记录的 PID 树补杀,宿主 terminate 不生�
     assert.equal(killed, recorded, '强停按启动时记录的 PID 补杀')
     assert.equal(pm.isRunning('force-pid'), false)
     assert.equal(await pm.pidOf('force-pid'), null, '退出后不再提供旧 PID')
+  })
+})
+
+// Windows 本地宿主 terminate 会直接杀掉 Job 内的顶层进程;逃出 Job 的后代只有在
+// 顶层还活着时才能按 PID 树找到,所以强杀必须先于 terminate,优雅停止也一样。
+const withEscapedTree = async (dir, fake, events) => {
+  let real = null
+  let topAlive = false
+  const escaped = { alive: true }
+  const pm = createProcessManager({
+    spawnProcess: (spec) => {
+      real = fake.spawn(spec)
+      topAlive = true
+      return {
+        ...real,
+        terminate() {
+          events.push('terminate')
+          topAlive = false
+          real.terminate()
+        },
+      }
+    },
+    timings: () => FAST.local,
+    hardKill: async (pid) => {
+      events.push(`hardKill:${pid}`)
+      if (!topAlive) return false
+      escaped.alive = false
+      return true
+    },
+  })
+  return { pm, escaped, cleanup: () => real?.terminate() }
+}
+
+function controlledChild() {
+  const done = Promise.withResolvers()
+  const range = Promise.withResolvers()
+  return {
+    handle: {
+      stdin: undefined,
+      stdout: undefined,
+      stderr: undefined,
+      done: done.promise,
+      terminate: () => false,
+      waitForExit: async () => {
+        await range.promise
+        return true
+      },
+    },
+    finish(code = 0) {
+      done.resolve({ exitCode: code, signal: null })
+    },
+    clear() {
+      range.resolve(true)
+    },
+  }
+}
+
+test('Windows 本地强停:先按 PID 杀树,不让逃逸后代失去锚点', { skip: process.platform !== 'win32' }, async () => {
+  await withDir(async (dir, fake) => {
+    const events = []
+    const { pm, escaped, cleanup } = await withEscapedTree(dir, fake, events)
+    try {
+      const started = await pm.start({
+        runId: 'escape-force',
+        logFile: join(dir, 'escape-force.log'),
+        invocation: { kind: 'windows-script', composed: `"${process.execPath}" -e "setInterval(()=>{},1000)"`, env: process.env, cwd: dir },
+        targetType: 'local',
+      })
+      assert.equal(started.ok, true)
+      let recorded = null
+      for (let i = 0; i < 50 && recorded === null; i += 1) {
+        recorded = await pm.pidOf('escape-force')
+        if (recorded === null) await delay(20)
+      }
+      const result = await pm.forceStop('escape-force')
+      assert.equal(result.ok, true, JSON.stringify(result))
+      assert.equal(escaped.alive, false, '逃出 Job 的后代也必须被强杀')
+      assert.deepEqual(events, [`hardKill:${recorded}`, 'terminate'])
+    } finally {
+      cleanup()
+    }
+  })
+})
+
+test('Windows 本地优雅停止:先按 PID 杀树,不让逃逸后代失去锚点', { skip: process.platform !== 'win32' }, async () => {
+  await withDir(async (dir, fake) => {
+    const events = []
+    const { pm, escaped, cleanup } = await withEscapedTree(dir, fake, events)
+    try {
+      const started = await pm.start({
+        runId: 'escape-grace',
+        logFile: join(dir, 'escape-grace.log'),
+        invocation: { kind: 'windows-script', composed: `"${process.execPath}" -e "setInterval(()=>{},1000)"`, env: process.env, cwd: dir },
+        targetType: 'local',
+      })
+      assert.equal(started.ok, true)
+      let recorded = null
+      for (let i = 0; i < 50 && recorded === null; i += 1) {
+        recorded = await pm.pidOf('escape-grace')
+        if (recorded === null) await delay(20)
+      }
+      const result = await pm.stopGracefully('escape-grace')
+      assert.equal(result.ok, true, JSON.stringify(result))
+      for (let i = 0; i < 100 && pm.isRunning('escape-grace'); i += 1) await delay(20)
+      assert.equal(escaped.alive, false, '优雅停止也要先清掉逃出 Job 的后代')
+      assert.deepEqual(events.slice(0, 2), [`hardKill:${recorded}`, 'terminate'])
+    } finally {
+      cleanup()
+    }
+  })
+})
+
+test('Windows 本地停止:自然退出时，退出收尾等待在途硬杀结算', { skip: process.platform !== 'win32' }, async () => {
+  await withDir(async (dir) => {
+    const binding = {}
+    const child = controlledChild()
+    const killStarted = Promise.withResolvers()
+    const releaseKill = Promise.withResolvers()
+    const exited = Promise.withResolvers()
+    let accepted
+    const pm = createProcessManager({
+      spawnProcess: (spec) => {
+        writeFileSync(spec.env[PID_FILE_ENV], '999999')
+        return child.handle
+      },
+      timings: () => FAST.local,
+      hardKill: async () => {
+        killStarted.resolve()
+        await releaseKill.promise
+        return false
+      },
+      onExit: (runId, info) => {
+        accepted = info.handle.binding.stopAccepted
+        exited.resolve()
+      },
+    })
+    const started = await pm.start({
+      runId: 'natural-during-stop',
+      logFile: join(dir, 'natural-during-stop.log'),
+      invocation: { kind: 'windows-script', composed: `"${process.execPath}" -e "setInterval(()=>{},1000)"`, env: process.env, cwd: dir },
+      targetType: 'local',
+      binding,
+    })
+    assert.equal(started.ok, true)
+    const stopping = pm.forceStop('natural-during-stop', { userStop: true })
+    await killStarted.promise
+    child.finish(9)
+    child.clear()
+    const early = await Promise.race([
+      exited.promise.then(() => 'exit-called'),
+      delay(100).then(() => 'still-pending'),
+    ])
+    assert.equal(early, 'still-pending', '停止尚未结算时，退出不能先收尾')
+    releaseKill.resolve()
+    assert.equal((await stopping).ok, false)
+    await exited.promise
+    assert.notEqual(accepted, true, '硬杀与宿主终止都失败后自然退出，不能记作用户停止')
+  })
+})
+
+test('Windows 本地并发停止:成功一侧结算前，退出收尾不能提前定归属', { skip: process.platform !== 'win32' }, async () => {
+  await withDir(async (dir) => {
+    const binding = {}
+    const child = controlledChild()
+    const firstKill = Promise.withResolvers()
+    const secondKill = Promise.withResolvers()
+    const releaseFirst = Promise.withResolvers()
+    const releaseSecond = Promise.withResolvers()
+    const exited = Promise.withResolvers()
+    let accepted
+    let kills = 0
+    const pm = createProcessManager({
+      spawnProcess: (spec) => {
+        writeFileSync(spec.env[PID_FILE_ENV], '999999')
+        return child.handle
+      },
+      timings: () => FAST.local,
+      hardKill: async () => {
+        kills += 1
+        if (kills === 1) {
+          firstKill.resolve()
+          await releaseFirst.promise
+          return false
+        }
+        secondKill.resolve()
+        child.finish(0)
+        await releaseSecond.promise
+        return true
+      },
+      onExit: (runId, info) => {
+        accepted = info.handle.binding.stopAccepted
+        exited.resolve()
+      },
+    })
+    const started = await pm.start({
+      runId: 'escape-race',
+      logFile: join(dir, 'escape-race.log'),
+      invocation: { kind: 'windows-script', composed: `"${process.execPath}" -e "setInterval(()=>{},1000)"`, env: process.env, cwd: dir },
+      targetType: 'local',
+      binding,
+    })
+    assert.equal(started.ok, true)
+    const graceful = pm.stopGracefully('escape-race')
+    await firstKill.promise
+    const forced = pm.forceStop('escape-race', { userStop: true })
+    await secondKill.promise
+    child.clear()
+    releaseFirst.resolve()
+    assert.equal((await graceful).ok, true)
+    const early = await Promise.race([
+      exited.promise.then(() => 'exit-called'),
+      delay(100).then(() => 'still-pending'),
+    ])
+    assert.equal(early, 'still-pending', '成功一侧尚未结算时，退出收尾不能先定归属')
+    releaseSecond.resolve()
+    assert.equal((await forced).ok, true)
+    await exited.promise
+    assert.equal(accepted, true, '硬杀成功侧结算后，退出归属是用户停止')
+  })
+})
+
+test('Windows 本地强停:先杀树成功而宿主拒绝终止,仍认用户停止', { skip: process.platform !== 'win32' }, async () => {
+  await withDir(async (dir, fake) => {
+    const binding = {}
+    let real = null
+    const pm = createProcessManager({
+      spawnProcess: (spec) => {
+        real = fake.spawn(spec)
+        return { ...real, terminate: () => false }
+      },
+      timings: () => FAST.local,
+      hardKill: async () => {
+        real.terminate()
+        return true
+      },
+    })
+    try {
+      const started = await pm.start({
+        runId: 'kill-still-stopped',
+        logFile: join(dir, 'kill-still-stopped.log'),
+        invocation: { kind: 'windows-script', composed: `"${process.execPath}" -e "setInterval(()=>{},1000)"`, env: process.env, cwd: dir },
+        targetType: 'local',
+        binding,
+      })
+      assert.equal(started.ok, true)
+      let recorded = null
+      for (let i = 0; i < 100 && recorded === null; i += 1) {
+        recorded = await pm.pidOf('kill-still-stopped')
+        if (recorded === null) await delay(20)
+      }
+      assert.ok(Number.isInteger(recorded))
+      assert.equal((await pm.forceStop('kill-still-stopped', { userStop: true })).ok, true)
+      assert.equal(binding.stopAccepted, true, '按 PID 杀树已成功，宿主拒绝 terminate 不改写用户停止')
+    } finally {
+      real?.terminate()
+    }
   })
 })
 

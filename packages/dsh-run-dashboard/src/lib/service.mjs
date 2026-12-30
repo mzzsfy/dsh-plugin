@@ -11,7 +11,7 @@
 //   4. 记录消失只发一帧终结帧;状态变化才发状态帧。回灌流程内部不发帧。
 
 import { createQueue } from './queue.mjs'
-import { createProcessManager, timingsFor } from './process.mjs'
+import { createProcessManager, settleStopDecisions, timingsFor } from './process.mjs'
 import { createOnceRunner } from './once.mjs'
 import { createOnceFiles } from './once-files.mjs'
 import { rangeCleared } from './process-output.mjs'
@@ -1263,7 +1263,8 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
             cwd: resolve(record.workspace, cwd),
             env: mergeEnv({ base: hostEnv, sdk: step ? step.sdk : check.sdk, overrides: env, platform }),
           })
-          return processes.materializeInvocation(runId, invocation, slot)
+          // 本地主命令由进程管理器物化：PID 前导脚本只在那里注入，服务层提前落盘会绕过它
+          return slot === 'main' && target.type === 'local' ? invocation : processes.materializeInvocation(runId, invocation, slot)
         }
         composed = [command, ...args].map(posixQuote).join(' ')
       }
@@ -1324,7 +1325,8 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
         prepareChildren.delete(runId)
         await (step ?? check).checkMount?.()
       }
-      return processes.materializeInvocation(runId, invocation, slot)
+      // 本地主命令由进程管理器物化：PID 前导脚本只在那里注入，服务层提前落盘会绕过它
+      return slot === 'main' && target.type === 'local' ? invocation : processes.materializeInvocation(runId, invocation, slot)
     }
     const compose = (command, args, step) => composeCommand({ command, args, platform: (step?.target ?? check.target).type === 'local' ? platform : 'posix' })
 
@@ -1970,10 +1972,10 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       const key = `${runId}:${runSeq}:${generation}`
       if (probing.has(key)) return probing.get(key)
       const probe = beginProbe(record)
-      const pending = raceStop(deadline, probeOne(record, deadline - wallNow())).then(result => {
+      const pending = raceStop(deadline, probeOne(record, deadline - wallNow())).then(async result => {
         if (!probe.current()) return
         const observed = result === WALL ? { result: 'probe-failed', reason: 'probe-timeout' } : result
-        applyProbe(runId, observed)
+        await applyProbe(runId, observed)
         if (observed.result === 'exited-carrier-dirty') return probe
       }).finally(() => probing.delete(key))
       probing.set(key, pending)
@@ -2012,7 +2014,8 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
   }
 
   // 探测结果落到记录上。只允许单向推进:live→cleanup、任一未确认→已确认终态
-  function applyProbe(runId, { result, reason, code }) {
+  async function applyProbe(runId, { result, reason, code }) {
+    await settleStopDecisions(instances.get(runId))
     const record = store.byRunId(runId)
     if (record === null) return
     if (abandoning.has(runId)) return
@@ -2071,7 +2074,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       for (const item of results) {
         if (!item.probe.current()) continue
         const record = store.byRunId(item.runId)
-        if (isUnconfirmed(record.state)) applyProbe(item.runId, item)
+        if (isUnconfirmed(record.state)) await applyProbe(item.runId, item)
         else await applyWakeProbe(item.runId, item)
       }
       await store.persist()
@@ -2093,9 +2096,18 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       return
     }
     if (isUnconfirmed(record.state)) {
-      applyProbe(runId, item)
+      await applyProbe(runId, item)
       return
     }
+    await settleStopDecisions(instances.get(runId))
+    const current = store.byRunId(runId)
+    if (current === null || isConfirmedTerminal(current.state)) return
+    if (isUnconfirmed(current.state)) {
+      await applyProbe(runId, item)
+      return
+    }
+    if (current.state !== 'running' && current.state !== 'stopping') return
+    if (current.restartTransaction === 'stopping') return
     const next = store.toTerminal(runId, exitFacts(runId, item.code))
     bumpGeneration(runId)
     releaseInstance(runId)
@@ -2409,6 +2421,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
     if (record.state !== 'running' && record.state !== 'stopping') return reusedVerdict(record)
     const binding = instances.get(runId)
     if (binding?.stopReceipt) await binding.stopReceipt.promise
+    await settleStopDecisions(binding)
     if (generationOf(runId) !== generation || instances.get(runId) !== binding) return reusedVerdict(store.byRunId(runId))
     const { probe, carrier } = await latestExitProbe(record, binding)
     const current = store.byRunId(runId)
@@ -4183,7 +4196,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       return
     }
     if (!probe.current()) return
-    applyProbe(runId, result)
+    await applyProbe(runId, result)
     await store.persist()
   }
 
@@ -4215,7 +4228,7 @@ export function createService({ dataDir, spawnProcess, canSpawn = () => typeof s
       return
     }
     if (!probe.current()) return
-    applyProbe(runId, { result: 'exited-carrier-clean', code: binding.exitCode })
+    await applyProbe(runId, { result: 'exited-carrier-clean', code: binding.exitCode })
     await store.persist()
   }
 

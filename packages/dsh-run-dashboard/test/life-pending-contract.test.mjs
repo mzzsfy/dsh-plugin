@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 
 import { createService } from '../src/lib/service.mjs'
 import { createSettingsStore } from '../src/lib/settings.mjs'
@@ -181,6 +182,33 @@ test('ACC-LIFE-39 强停超时落 live，重试重发信号，托管范围清空
   const [stored] = await disk()
   assert.deepEqual([stored.state, stored.failureMark, stored.exitCode], ['stopped', null, 9])
   assert.equal(signals, 2)
+})
+
+test('ACC-LIFE-39 停止判定等待在途停止尝试结算', async t => {
+  const child = controlledChild(t, () => {})
+  const { service, start } = await fixture(t, () => child.handle)
+  const { runId } = await start()
+  const binding = service.processes.handleOf(runId).binding
+  const pending = Promise.withResolvers()
+  binding.stopDecisions ??= new Set()
+  binding.stopDecisions.add(pending.promise)
+  binding.stopAccepted = true
+  t.mock.method(service.processes, 'stopGracefully', async () => ({ ok: true }))
+  t.mock.method(service.processes, 'probeExit', async () => ({ state: 'exited', code: 0 }))
+  let settled = false
+  const stopping = service.stop({ runId }).then(result => {
+    settled = true
+    return result
+  })
+  await delay(100)
+  try {
+    assert.equal(settled, false, '在途停止尝试结算前不能落终态')
+    assert.equal(service.recordOf(runId)?.state, 'stopping')
+  } finally {
+    binding.stopDecisions.delete(pending.promise)
+    pending.resolve()
+  }
+  assert.equal((await stopping).outcome, 'stopped')
 })
 
 // 从实际交给外壳的命令辨认步骤，不能仅按调用序号注入失败。
