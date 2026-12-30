@@ -20,7 +20,7 @@ import { compatEnv } from './env.mjs'
 import { acquireBridgeLock, BRIDGE_PACKAGES, bridgeArtifactShape, bridgeBackupPath, healBridgeBackups } from './bridge-mutex.mjs'
 import { buildProfile, installPackageExternals } from './profile.mjs'
 import { isSemver } from './window.mjs'
-import { dismissOnboardingEval, verifyTypedEval, newSessionEval, ONBOARDING_CLEARED_VALUES } from './probe-evals.mjs'
+import { dismissOnboardingEval, verifyTypedEval, newSessionEval, ONBOARDING_CLEARED_VALUES, selectSessionModelEval } from './probe-evals.mjs'
 import { judgeUpstreamSeen, judgeRoundtrip, judgeImportFailures, judgeFinal } from './compat-judges.mjs'
 import { probeHostGate } from './gate-probe.mjs'
 import { expectedBundles, COMPAT_CHAT_MESSAGE, COMPAT_ANTHROPIC_MESSAGE } from './compat-criteria.mjs'
@@ -259,26 +259,15 @@ function startSimulator(workDir) {
   })
 }
 
-// LLM 链路验证:经页面 RPC 注册 echo provider(baseURL 指模拟器)→ 新建会话选
-// echo 模型发真实消息 → 读留档。上游请求唯一触发面是会话补全(模型目录只走
-// 宿主本地快照),留档出现 /chat/completions 或 /messages = 宿主 → gateway →
+// LLM 链路验证:工作区绑定后新建会话选 echo-openai 发真实消息,再按会话切
+// echo-anthropic 发第二轮 → 读留档。上游请求唯一触发面是会话补全(模型目录只走
+// 宿主本地快照),留档出现 /chat/completions 与 /messages = 宿主 → gateway →
 // 模拟器全链真实打通。
 const LLM_PROBE_TIMEOUT_MS = 120 * 1000
 async function runLlmVerification(base, token, simulatorPort, workDir) {
-  // #3/#5 第二段:默认模型切 echo-anthropic/echo-a-model 后新会话发话,上游即
-  // anthropic /messages 通道;留档 headers/body 断言亲和头与派生标记
-  const anthropicDefaultPatch = {
-    type: 'client-request',
-    rpcId: `compat-llm-anthropic-${Date.now()}`,
-    method: 'settings/update',
-    path: '/api/settings/update',
-    payload: {
-      args: {
-        ns: 'agent-default-model',
-        patch: { provider: 'echo-anthropic', model: 'echo-a-model' },
-      },
-    },
-  }
+  // #3/#5 第二段:按会话切 echo-anthropic/echo-a-model 后在同一会话再发一轮,
+  // 上游应走 anthropic /messages;留档 headers/body 断言亲和头与派生标记。
+  // 不写全局默认模型:协议验证不依赖设置写事务,也避免触发无关的行生命周期。
   // 宿主 0.2.0 起无可用 provider 时 DeepSeekOnboardingDialog 自动弹出,输入框
   // autoFocus 抢占焦点且 appRoot 置 inert:探针的 type 会整段落进 API Key 输入框,
   // 中文消息触发「密钥格式错误」字段校验,发话被吞(FIND-020-1 伪影根因)。
@@ -405,15 +394,14 @@ async function runLlmVerification(base, token, simulatorPort, workDir) {
         return JSON.stringify({ editable, inputs, buttons, panels, text })
       })()`,
     },
-    // ---- #3/#5 anthropic 段:默认模型切 echo-anthropic 后再发一轮,上游走
-    // /v1/messages;亲和头与 metadata.user_id 从该轮留档断言
-    { name: 'switch-default-anthropic', http: { path: '/api/settings/update', method: 'POST', body: anthropicDefaultPatch } },
-    { name: 'wait-anthropic-switch', wait: 3 * 1000 },
+    // ---- #3/#5 anthropic 段:按会话切 echo-anthropic 后在同一会话再发一轮,
+    // 上游走 /v1/messages;亲和头与 metadata.user_id 从该轮留档断言
     {
-      name: 'new-session-anthropic',
-      eval: newSessionEval,
+      name: 'select-session-model-anthropic',
+      eval: selectSessionModelEval('echo-anthropic', 'echo-a-model'),
+      expect: { fields: { ok: true, 'selected.provider': 'echo-anthropic', 'selected.model': 'echo-a-model' } },
     },
-    { name: 'wait-composer-anthropic', wait: 2500 },
+    { name: 'wait-after-model-select', wait: 2500 },
     { name: 'dismiss-onboarding-anthropic', eval: dismissOnboardingEval },
     { name: 'wait-after-dismiss-anthropic', wait: 800 },
     ...messageSteps(anthropicMessage, '-anthropic'),
@@ -494,10 +482,9 @@ async function runLlmVerification(base, token, simulatorPort, workDir) {
     && onboardingCleared('dismiss-onboarding')
     && composerTextOf('verify-typed') === chatMessage
   const chatRoundtrip = roundtripComplete('post-send-state', chatMessage)
-  // #3/#5 anthropic 段:切默认模型后新会话发话到位即 anthropicDriven
+  // #3/#5 anthropic 段:按会话切模型后同一会话发话到位即 anthropicDriven
   const anthropicDriven = workspaceCreated
-    && stepByName['switch-default-anthropic']?.ok === true
-    && stepByName['new-session-anthropic']?.value === 'clicked'
+    && stepByName['select-session-model-anthropic']?.ok === true
     && stepByName['type-message-anthropic']?.ok === true
     && stepByName['send-anthropic']?.ok === true
     && onboardingCleared('dismiss-onboarding-anthropic')

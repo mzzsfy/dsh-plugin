@@ -100,7 +100,7 @@ function writeSummary(results) {
 const LLM_DIAGNOSTIC_STEPS = [
   'baseline-render', 'dismiss-intro', 'new-session', 'dismiss-onboarding', 'diag-catalog',
   'verify-typed', 'post-send-state', 'dom-scan',
-  'new-session-anthropic', 'dismiss-onboarding-anthropic', 'post-send-state-anthropic', 'dom-scan-anthropic',
+  'select-session-model-anthropic', 'dismiss-onboarding-anthropic', 'post-send-state-anthropic', 'dom-scan-anthropic',
 ]
 
 function emitLlmStepNotes(failed, llm) {
