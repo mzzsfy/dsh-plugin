@@ -47,7 +47,7 @@ dsh plugin --profile web add @mzzsfy/dsh-usage-panel
 | `newapi` | 需填写站点地址 | `GET {站点}/api/usage/token` | quota/500000 换算 USD |
 | `custom` | 需填写完整 URL | 任意 HTTP 端点 | 按 extract 规则提取 |
 
-除火山方舟外,预设类型均可用「API 基础地址」覆盖默认(如中转站);普通 API Key 平台按平台要求以 `Authorization: Bearer <key>`(智谱为裸 key)发送。火山方舟使用 AccessKey ID/Secret 签名控制面请求,控制面固定为 `https://open.volcengineapi.com/`,不支持中转站;账号的「API 基础地址」仅用于识别套餐与区域:路径 `/api/coding` 查 Coding Plan(默认),`/api/plan` 查 Agent Plan,不含这两个路径时查询报错,区域按该地址的域名读取。Command Code 使用控制面根地址,填成推理用的 `/provider` 或 `/provider/v1` 时会自动去掉该后缀。
+除火山方舟外,预设类型均可用「API 基础地址」覆盖默认(如中转站);普通 API Key 平台按平台要求以 `Authorization: Bearer <key>`(智谱为裸 key)发送。任意账号均可填写「额外请求头」(JSON 对象),随查询请求一并发送,同名(不区分大小写)覆盖平台默认头,适合反代/中转站要求的特殊头;请求头值仅存本机,接口回显脱敏。火山方舟使用 AccessKey ID/Secret 签名控制面请求,控制面固定为 `https://open.volcengineapi.com/`,不支持中转站;账号的「API 基础地址」仅用于识别套餐与区域:路径 `/api/coding` 查 Coding Plan(默认),`/api/plan` 查 Agent Plan,不含这两个路径时查询报错,区域按该地址的域名读取。Command Code 使用控制面根地址,填成推理用的 `/provider` 或 `/provider/v1` 时会自动去掉该后缀。
 
 套餐 Key 口径:OpenCode 只有 Go 订阅提供用量查询接口,按量版不支持;ZenMux 要填管理 API Key(Management Key),不是推理 Key;小米 MiMo 要填 Token Plan Key(`tp-…`),按量付费 Key 不适用;Ollama Cloud 只展示套餐内额度,不包含另购余额;OpenKodo 需有有效套餐,只有钱包余额的账号接口不返回余额;Command Code 填控制面 API Key;火山方舟要填账号的 AccessKey ID + AccessKey Secret(具备 Ark 用量查询 OpenAPI 权限),不是推理 API Key,表单会显示两个独立字段。
 
@@ -141,7 +141,7 @@ usage-panel:
 
 数值提取为严格模式:空串/null/布尔/千分位字符串均视为提取失败,不会伪造成 0。
 
-custom 端点支持自定义请求方法(GET/POST/PUT/DELETE/PATCH)、请求头(JSON)与请求体(非 GET 可选),并提供 NewApi 示例一键填入。
+custom 端点支持自定义请求方法(GET/POST/PUT/DELETE/PATCH)、请求头(JSON)与请求体(非 GET 可选),并提供 NewApi 示例一键填入;自定义头之外还可叠加账号级「额外请求头」,同名覆盖。
 
 ## 架构与依赖
 

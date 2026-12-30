@@ -264,6 +264,24 @@ function stripUnsafeHeaderChars(value) {
   return String(value).replace(/[\r\n]+/g, ' ')
 }
 
+// 账号级额外请求头:同名(不区分大小写)覆盖基础头,供反代等追加特殊头。
+function mergeHeaders(base, extra) {
+  const headers = { ...base }
+  if (extra === null || typeof extra !== 'object') return headers
+  for (const name of Object.keys(extra)) {
+    if (typeof extra[name] !== 'string') continue
+    const safeName = stripUnsafeHeaderChars(name)
+    let target = safeName
+    for (const existing of Object.keys(headers)) {
+      if (existing.toLowerCase() !== safeName.toLowerCase()) continue
+      target = existing
+      delete headers[existing]
+    }
+    headers[target] = stripUnsafeHeaderChars(extra[name])
+  }
+  return headers
+}
+
 function buildRequest(account) {
   const meta = TYPE_META[account.type]
   if (account.type === TYPE_CUSTOM) {
@@ -281,7 +299,7 @@ function buildRequest(account) {
     return {
       url: custom.url,
       method,
-      headers,
+      headers: mergeHeaders(headers, account.extraHeaders),
       body: method !== 'GET' && method !== 'HEAD' && typeof custom.body === 'string' && custom.body.length > 0 ? custom.body : undefined,
     }
   }
@@ -292,7 +310,7 @@ function buildRequest(account) {
   if (key.length === 0) throw new Error('未配置 API Key')
   const headers = { Authorization: (meta.rawAuth ? '' : 'Bearer ') + key, Accept: 'application/json' }
   if (meta.userAgent) headers['User-Agent'] = meta.userAgent
-  return { url: base.replace(/\/+$/, '') + meta.path, method: 'GET', headers, body: undefined }
+  return { url: base.replace(/\/+$/, '') + meta.path, method: 'GET', headers: mergeHeaders(headers, account.extraHeaders), body: undefined }
 }
 
 async function performRequest(request, lifecycleSignal) {
@@ -354,6 +372,12 @@ function normalizeAccounts(input) {
         if (typeof customSource.headers[name] === 'string') headers[name] = customSource.headers[name]
       }
     }
+    const extraHeaders = {}
+    if (raw.extraHeaders && typeof raw.extraHeaders === 'object' && !Array.isArray(raw.extraHeaders)) {
+      for (const name of Object.keys(raw.extraHeaders)) {
+        if (typeof raw.extraHeaders[name] === 'string') extraHeaders[name] = raw.extraHeaders[name]
+      }
+    }
     const lastSource = raw.last && typeof raw.last === 'object' ? raw.last : null
     const last = lastSource && typeof lastSource.ok === 'boolean'
       ? {
@@ -377,6 +401,7 @@ function normalizeAccounts(input) {
       baseUrl,
       apiKey,
       apiSecret,
+      extraHeaders,
       custom: {
         url: customUrl,
         method: typeof customSource.method === 'string' ? customSource.method.toUpperCase() : 'GET',
@@ -525,6 +550,10 @@ function customCredentialSecrets(custom) {
   return secrets
 }
 
+function extraHeaderSecrets(extraHeaders) {
+  return Object.values(extraHeaders || {}).filter((value) => typeof value === 'string' && value.length > 0)
+}
+
 function accountSecretValues(account) {
   const custom = account.custom || {}
   return [
@@ -533,6 +562,7 @@ function accountSecretValues(account) {
     ...urlUserInfoSecrets(account.baseUrl),
     ...urlUserInfoSecrets(custom.url),
     ...customCredentialSecrets(custom),
+    ...extraHeaderSecrets(account.extraHeaders),
   ]
 }
 
@@ -549,6 +579,9 @@ function redactAccount(account) {
     hasSecret: (account.apiSecret || '').length > 0,
     baseUrl: redactUrl(account.baseUrl),
     last,
+    extraHeaders: Object.fromEntries(
+      Object.entries(account.extraHeaders || {}).map(([name, value]) => [name, value === '' ? '' : REDACTED]),
+    ),
     custom: {
       ...custom,
       url: redactUrl(custom.url),
@@ -674,6 +707,11 @@ function assertRestored(custom) {
   }
 }
 
+function assertRestoredExtraHeaders(extraHeaders) {
+  const hit = findRedacted(extraHeaders, 'extraHeaders')
+  if (hit !== undefined) throw new Error('额外请求头的隐藏项无法还原(' + hit + '),请重新填写该字段')
+}
+
 // 脱敏回存的纯函数面:路由层只负责拒绝落盘,判定逻辑在此单测
 export const __test = {
   redactAccount,
@@ -684,7 +722,9 @@ export const __test = {
   restoreUrl,
   findRedacted,
   assertRestored,
+  assertRestoredExtraHeaders,
   assertRestoredUrl,
+  mergeHeaders,
   volcenginePlan,
   volcengineRegion,
   volcengineCanonicalQuery,
@@ -730,7 +770,7 @@ async function commandCodeJson(account, path, params, lifecycleSignal) {
   const text = await performRequest({
     url: url.toString(),
     method: 'GET',
-    headers: { Authorization: 'Bearer ' + apiKey, Accept: 'application/json' },
+    headers: mergeHeaders({ Authorization: 'Bearer ' + apiKey, Accept: 'application/json' }, account.extraHeaders),
   }, lifecycleSignal)
   const body = parseJsonBody(text)
   assertTopLevelError(body)
@@ -772,7 +812,7 @@ async function queryVolcengine(account, lifecycleSignal) {
   const signal = lifecycleSignal === undefined ? timeoutSignal : AbortSignal.any([lifecycleSignal, timeoutSignal])
   const response = await fetch(request.url, {
     method: request.method,
-    headers: request.headers,
+    headers: mergeHeaders(request.headers, account.extraHeaders),
     signal,
   })
   const text = await response.text()
@@ -1108,9 +1148,11 @@ export function apply(ctx, configRef) {
                 headers: restoreHeaders(account.custom.headers, oldCustom.headers),
                 body: restoreBody(account.custom.body, oldCustom.body),
               }
+              const extraHeaders = restoreHeaders(account.extraHeaders, old === undefined ? {} : old.extraHeaders || {})
               assertRestored(custom)
+              assertRestoredExtraHeaders(extraHeaders)
               assertRestoredUrl(custom.url)
-              if (old === undefined) return { ...account, baseUrl, custom }
+              if (old === undefined) return { ...account, baseUrl, extraHeaders, custom }
               // 客户端拿不到旧 Key,空 Key 视为「保持不变」;last 与 notifyState 不经表单,
               // 同 id 旧值回填,防编辑账号丢失读数与沿触发防抖基线。自定义头/体/URL 的
               // 脱敏占位同样按旧账号还原,否则编辑名称就会把凭据写成占位。
@@ -1129,7 +1171,7 @@ export function apply(ctx, configRef) {
               const last = old.last && typeof old.last === 'object'
                 ? { ...old.last, error: redactTextSecrets(old.last.error, accountSecretValues(old)) }
                 : old.last
-              return { ...merged, baseUrl, custom, last, notifyState: old.notifyState }
+              return { ...merged, baseUrl, extraHeaders, custom, last, notifyState: old.notifyState }
             })
             // P1-2:删除前先快照 history/pollState,persistConfig 成功才算删除生效;
             // 失败时逐项恢复(只恢复被删项,保留并发查询新增的数据)

@@ -1870,6 +1870,7 @@ function draftFromAccount(account) {
   const empty = {
     id: null, isNew: true, name: '', type: 'deepseek',
     baseUrl: '', apiKey: '', apiSecret: '', hasSecret: false,
+    extraHeadersText: '',
     url: '', method: 'GET', headersText: '', bodyText: '', extractText: '',
     notifyQuota: '', notifyBalance: '', notifyReset: '',
     notifyQuotaSlope10m: '', notifyQuotaSlope1h: '',
@@ -1888,6 +1889,9 @@ function draftFromAccount(account) {
     apiKey: account.apiKey || '',
     apiSecret: account.apiSecret || '',
     hasSecret: account.hasSecret === true,
+    extraHeadersText: account.extraHeaders && Object.keys(account.extraHeaders).length > 0
+      ? JSON.stringify(account.extraHeaders, null, 2)
+      : '',
     url: custom.url || '',
     method: custom.method || 'GET',
     headersText: custom.headers && Object.keys(custom.headers).length > 0 ? JSON.stringify(custom.headers, null, 2) : '',
@@ -1931,6 +1935,7 @@ function buildAccountFromDraft(draft, savedType) {
     apiKey: draft.apiKey.trim(),
     custom: { url: '', method: 'GET', headers: {}, body: '', extract: {} },
   }
+  if (draft.type !== 'custom') account.extraHeaders = parseJsonField(draft.extraHeadersText, '额外请求头')
   if (draft.type === 'volcengine') account.apiSecret = draft.apiSecret.trim()
   if (draft.type === 'custom') {
     account.custom.url = draft.url.trim()
@@ -2051,6 +2056,17 @@ function AccountForm(props) {
         value: draft.apiSecret,
         onChange: (e) => patch({ apiSecret: e.target.value }),
         placeholder: keepsSavedSecret ? '已保存,留空保持不变' : 'SK…',
+      }),
+    ) : null,
+    !isCustom ? h('div', { className: 'up-field' },
+      h('label', {
+        className: 'up-field__label',
+        title: 'JSON 对象;随平台请求一并发送,同名覆盖平台默认请求头,用于中转站或反代要求的特殊头',
+      }, '额外请求头'),
+      h('textarea', {
+        value: draft.extraHeadersText,
+        onChange: (e) => patch({ extraHeadersText: e.target.value }),
+        placeholder: '{"X-Custom-Header": "value"}',
       }),
     ) : null,
     isCustom ? h('div', { className: 'up-field' },
