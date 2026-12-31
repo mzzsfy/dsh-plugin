@@ -1764,21 +1764,21 @@ window.__ModuleLoader__.load({
       '.tn-divider { width:100%; border:none; border-top:.5px solid var(--tn-border); margin:4px 0; }',
       'input[type="range"].tn-range { accent-color:var(--tn-accent); flex:1; min-width:120px; height:30px; }',
       '@media (max-width:640px) { .tn-field { grid-template-columns:1fr; gap:2px; min-height:0; padding:4px 0; } .tn-fill { min-width:0; width:100%; } .tn-card { padding:12px 14px; } .tn-subgroup { padding-left:12px; } }',
-      // 会话行高亮:背景在透明与“背景色与分类色各半混合”间脉冲;分类色直接引用宿主语义变量
+      // 会话行高亮:静态着色,仅新挂时有限次明暗提示;分类色直接引用宿主语义变量
       // (行元素挂在宿主侧栏,不在 .tn-panel 作用域内,禁止引用 --tn-* 局部 token)
+      // 无限动画会让每一帧重绘整行背景,闲置也持续占用浏览器渲染进程与 GPU
       '.tn-sess-hl--completed { --tn-sess-color:var(--dsw-alias-state-success-primary); }',
       '.tn-sess-hl--error { --tn-sess-color:var(--dsw-alias-state-error-primary); }',
       '.tn-sess-hl--interrupted { --tn-sess-color:var(--dsw-alias-state-warn-primary); }',
       '.tn-sess-hl--approval { --tn-sess-color:var(--dsw-alias-state-warn-primary); }',
       '.tn-sess-hl--ask { --tn-sess-color:var(--dsw-alias-brand-primary); }',
       '.tn-sess-hl--max-tokens { --tn-sess-color:var(--dsw-alias-state-warn-primary); }',
-      '.tn-sess-hl { animation:tn-sess-pulse 1.6s ease-in-out infinite; border-radius:var(--dsw-radius-sm); }',
+      '.tn-sess-hl { background-color:color-mix(in srgb, var(--tn-sess-color) 50%, var(--dsw-alias-bg-base) 50%); border-radius:var(--dsw-radius-sm); animation:tn-sess-pulse 1.6s ease-in-out 2; }',
       '@keyframes tn-sess-pulse {',
-      '  0%,100% { background-color:transparent; }',
-      '  50% { background-color:color-mix(in srgb, var(--tn-sess-color) 50%, var(--dsw-alias-bg-base) 50%); }',
+      '  50% { background-color:transparent; }',
       '}',
       '@media (prefers-reduced-motion: reduce) {',
-      '  .tn-sess-hl { animation:none; background-color:color-mix(in srgb, var(--tn-sess-color) 50%, var(--dsw-alias-bg-base) 50%); }',
+      '  .tn-sess-hl { animation:none; }',
       '}',
       // 工作区文件夹运行标记:官方组容器自带 position:relative,运行点绝对定位于
       // 组容器左缘、垂直对齐组头行中线(行高 34px 之半即 top 17px,落于组头行左内边距
@@ -1786,11 +1786,12 @@ window.__ModuleLoader__.load({
       // ongoing 运行点的实际色值(--dsh-state-ongoing 在官方仅定义于其状态点组件局部,
       // 组容器上下文读不到,直接引用其回退源)
       'div[class$="_groupSection"][data-tn-folder-running] { --tn-fold-running-color: var(--dsw-static-deepseek-450); }',
+      // 运行点:静态显示,仅标记新挂时有限次明暗提示,避免运行期间无限动画持续占用浏览器渲染
       'div[class$="_groupSection"][data-tn-folder-running]::before { content:""; position:absolute; left:0; top:17px; width:5px; height:5px;',
       '  margin-top:-2.5px; border-radius:999px; background:var(--tn-fold-running-color);',
-      '  animation:tn-fold-running-pulse 1.2s ease-in-out infinite; }',
+      '  animation:tn-fold-running-pulse 1.2s ease-in-out 2; }',
       'div[class$="_groupSection"][data-tn-folder-running] span[class$="_folder"]:not([class$="_folderActive"]) { color:var(--tn-fold-running-color); }',
-      '@keyframes tn-fold-running-pulse { 0%, 100% { opacity:1; } 50% { opacity:.35; } }',
+      '@keyframes tn-fold-running-pulse { 50% { opacity:.35; } }',
       '@media (prefers-reduced-motion: reduce) { div[class$="_groupSection"][data-tn-folder-running]::before { animation:none; } }',
       // 会话行运行点:与组头同色同动画(tn-fold-running-pulse),行身份 data-row-key 唯一确定;
       // 行默认非定位上下文,标记期补 position:relative 承载绝对定位点,零布局位移。
@@ -1804,7 +1805,7 @@ window.__ModuleLoader__.load({
       '[data-row-key^="session:"][data-tn-row-running] { position:relative; --tn-row-running-color:var(--dsw-static-deepseek-450); }',
       '[data-row-key^="session:"][data-tn-row-running]:not([class*="_dropBefore"]):not([class*="_dropAfter"])::before {',
       '  content:""; position:absolute; inset-inline-start:calc(var(--dsh-sidebar-row-padding) - var(--dsh-sidebar-paint-inset) + 11px + var(--dsh-workspace-indent, 0px)); top:50%; width:5px; height:5px; margin-top:-2.5px;',
-      '  border-radius:999px; background:var(--tn-row-running-color); animation:tn-fold-running-pulse 1.2s ease-in-out infinite; }',
+      '  border-radius:999px; background:var(--tn-row-running-color); animation:tn-fold-running-pulse 1.2s ease-in-out 2; }',
       '@media (prefers-reduced-motion: reduce) { [data-row-key^="session:"][data-tn-row-running]::before { animation:none; } }',
     ].join('\n')
 
