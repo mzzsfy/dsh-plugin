@@ -68,7 +68,7 @@
     "react": "^18.2.0"
   },
   "devDependencies": {
-    "js-yaml": "4.3.2"
+    "js-yaml": "4.3.3"
   },
   "files": [
     "icon.svg",
