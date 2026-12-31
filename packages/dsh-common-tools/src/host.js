@@ -2,6 +2,8 @@ import { createRequire } from 'node:module'
 import { STATUS_CODES } from 'node:http'
 import { PROTOCOL, SUPPORTED_PROTOCOLS } from './protocol.mjs'
 import { canPublishFrom, hostRejection, rejectionStatus } from './route-gate.mjs'
+// 命名导出是消费方的链接契约:长驻宿主若缓存了缺此导出的旧模块,消费方重载会链接失败、fiber 不创建,
+// 须重启宿主;导出形状变化要与全部消费方同批发布。
 export { injectTimer } from './timer.js'
 
 // ws 解析失败只停总线,不拖垮宿主启动:消费方在 apply 里硬 import 本模块,
