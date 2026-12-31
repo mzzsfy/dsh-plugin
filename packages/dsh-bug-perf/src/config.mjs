@@ -29,6 +29,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   sessionWindow: Object.freeze({ enabled: true, maxMessages: 30, minMessages: 30, minTurns: 2 }),
   listSlim: Object.freeze({ enabled: true }),
   listProjectionQuiet: Object.freeze({ enabled: true, windowMs: 1000 }),
+  stillMotion: Object.freeze({ enabled: true }),
   diag: Object.freeze({ enabled: false, reportEvery: DIAG_DEFAULT_REPORT_EVERY }),
 })
 
@@ -98,6 +99,7 @@ export function normalizeConfig(raw) {
   const sessionWindow = sectionOf(input.sessionWindow)
   const listSlim = sectionOf(input.listSlim)
   const listProjectionQuiet = sectionOf(input.listProjectionQuiet)
+  const stillMotion = sectionOf(input.stillMotion)
   const diag = sectionOf(input.diag)
   return {
     configVersion: CONFIG_VERSION,
@@ -158,6 +160,9 @@ export function normalizeConfig(raw) {
     listProjectionQuiet: {
       enabled: booleanOr(listProjectionQuiet.enabled, DEFAULT_CONFIG.listProjectionQuiet.enabled),
       windowMs: numberWithin(listProjectionQuiet.windowMs, LIMITS.listProjectionQuiet.windowMs, DEFAULT_CONFIG.listProjectionQuiet.windowMs),
+    },
+    stillMotion: {
+      enabled: booleanOr(stillMotion.enabled, DEFAULT_CONFIG.stillMotion.enabled),
     },
     diag: {
       enabled: booleanOr(diag.enabled, DEFAULT_CONFIG.diag.enabled),

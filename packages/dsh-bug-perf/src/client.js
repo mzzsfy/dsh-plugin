@@ -37,6 +37,7 @@ window.__ModuleLoader__.load({
       sessionWindow: { enabled: true, maxMessages: 30, minMessages: 30, minTurns: 2 },
       listSlim: { enabled: true },
       listProjectionQuiet: { enabled: true, windowMs: 1000 },
+      stillMotion: { enabled: true },
       diag: { enabled: false, reportEvery: DIAG_DEFAULT_REPORT_EVERY },
     }
     const LIMITS = {
@@ -93,6 +94,7 @@ window.__ModuleLoader__.load({
       const sessionWindow = sectionOf(input.sessionWindow)
       const listSlim = sectionOf(input.listSlim)
       const listProjectionQuiet = sectionOf(input.listProjectionQuiet)
+      const stillMotion = sectionOf(input.stillMotion)
       const diag = sectionOf(input.diag)
       return {
         configVersion: Number.isInteger(input.configVersion) && input.configVersion > 0 ? input.configVersion : DEFAULT_CONFIG.configVersion,
@@ -153,6 +155,9 @@ window.__ModuleLoader__.load({
         listProjectionQuiet: {
           enabled: booleanOr(listProjectionQuiet.enabled, DEFAULT_CONFIG.listProjectionQuiet.enabled),
           windowMs: numberWithin(listProjectionQuiet.windowMs, LIMITS.listProjectionQuiet.windowMs, DEFAULT_CONFIG.listProjectionQuiet.windowMs),
+        },
+        stillMotion: {
+          enabled: booleanOr(stillMotion.enabled, DEFAULT_CONFIG.stillMotion.enabled),
         },
         diag: {
           enabled: booleanOr(diag.enabled, DEFAULT_CONFIG.diag.enabled),
@@ -1931,6 +1936,35 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // 常驻动画停帧: 无限循环的 CSS 动画每帧驱动样式重算、绘制与合成, 低性能设备上持续占用
+    // 渲染线程与 GPU。统一把迭代次数压成一轮, 无限动画停在终态; 有限次提示、一次性过渡
+    // 与滚动驱动动画保持原样。
+    const STILL_MOTION_STYLE_ID = 'dsh-bug-perf-still-motion-style'
+    const STILL_MOTION_STYLE_MARKER = 'still-motion'
+    const STILL_MOTION_CSS = '*,*::before,*::after{animation-iteration-count:1 !important}'
+    const installStillMotion = ({ doc, options }) => {
+      if (options?.enabled === false) return { installed: false, reason: 'disabled' }
+      if (doc === undefined || doc === null || typeof doc.createElement !== 'function' || doc.head === undefined || doc.head === null) {
+        return { installed: false, reason: 'document unavailable' }
+      }
+      let style = doc.getElementById?.(STILL_MOTION_STYLE_ID)
+      if (style === null || style === undefined) {
+        style = doc.createElement('style')
+        style.setAttribute('id', STILL_MOTION_STYLE_ID)
+        doc.head.appendChild(style)
+      }
+      style.setAttribute('data-plugin', PLUGIN_ID)
+      style.setAttribute('data-style', STILL_MOTION_STYLE_MARKER)
+      style.textContent = STILL_MOTION_CSS
+      return {
+        installed: true,
+        dispose: () => {
+          if (typeof style.remove === 'function') style.remove()
+          else if (typeof style.parentNode?.removeChild === 'function') style.parentNode.removeChild(style)
+        },
+      }
+    }
+
     // 设置卡片:注册进官方「插件」设置页与插件管理页配置槽,不占独立导航项
     const UI_SECTIONS = [
       {
@@ -2021,6 +2055,12 @@ window.__ModuleLoader__.load({
         title: '会话列表投影通知节流',
         description: '高频投影帧仍即时写入当前会话的 useProjection,但列表重建通知按窗口合并;标题、会话增删、运行状态等结构变化立即通知,同一次 baseline、重连清空或批量列表投影只刷新一次。',
         fields: [{ name: 'windowMs', label: '合并窗口', unit: '毫秒' }],
+      },
+      {
+        key: 'stillMotion',
+        title: '常驻动画停帧',
+        description: '无限循环的 CSS 动画(运行状态点旋转、文本流光、时间线流动)每帧都要重算样式并重绘,低性能设备上持续占用渲染线程与 GPU。开启后无限动画只播一轮即停在终态,有限次提示、一次性过渡与滚动驱动动画保持原样;配置保存后刷新页面生效。',
+        fields: [],
       },
       {
         key: 'diag',
@@ -2359,6 +2399,9 @@ window.__ModuleLoader__.load({
         report.features.terminalWidthMeasure = config.terminalWidthMeasure.enabled
           ? summarize(lifecycle.track(safely(() => installTerminalWidthMeasure({ win: window, options: config.terminalWidthMeasure }))))
           : { installed: false, reason: 'disabled' }
+        report.features.stillMotion = config.stillMotion.enabled
+          ? summarize(lifecycle.track(safely(() => installStillMotion({ doc: window.document, options: config.stillMotion }))))
+          : { installed: false, reason: 'disabled' }
         const stuckOptions = config.stuckSession
         const startStuckSession = (connection) => {
           // 服务就绪可能晚于本代卸载: 已卸载就不装, 避免装完立刻还原
@@ -2438,6 +2481,7 @@ window.__ModuleLoader__.load({
         installTerminalWatchdog,
         installTerminalWidthMeasure,
         installSocketKeepAlive,
+        installStillMotion,
         installJobStreamLimit,
         installListProjectionQuiet,
         LIST_PROJECTION_STRUCTURAL_KEYS,

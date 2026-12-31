@@ -80,7 +80,7 @@ test('设置UI_节字段与配置同源', () => {
 test('设置UI_样式注入契约', () => {
   const creates = (source.match(/createElement\('style'\)/g) ?? []).length
   const markers = (source.match(/style\.setAttribute\('data-plugin'/g) ?? []).length
-  assert.equal(creates, 2)
+  assert.equal(creates, 3)
   assert.equal(markers, creates)
   assert.match(source, /input\[type="checkbox"\]:checked \+ \.bp-switch__track/)
   assert.match(source, /input\[type="checkbox"\]:focus-visible \+ \.bp-switch__track/)
