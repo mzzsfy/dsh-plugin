@@ -28,7 +28,7 @@
 | 常驻动画降频 | `lowMotion` | 运行状态点旋转、文本流光、时间线流动等无限动画是 `animation-iteration-count: infinite`,`transform`/`mask` 每帧都要重新算样式、绘制与合成,运行中会话越多动画越多;`prefers-reduced-motion` 只覆盖官方已适配的部分,仓库插件与第三方插件的无限动画不受控 | 浏览器半区向 `document.head` 注入一条带归属标记的样式:全局 `*,*::before,*::after { animation-iteration-count: 1 !important }` 让无限动画只播一轮即停在终态;运行状态点(`[class*="_spinnerRotor"]`)按 `keepSpinner` 恢复无限循环,但用 `animation-timing-function: steps(spinnerSteps, end)` 降频,视觉上仍连续转动而帧数大幅减少。有限次提示、一次性过渡与滚动驱动动画(`animation-timeline`)保持原样;只压迭代次数与时间函数,不改动画时长、过渡、布局或 `will-change`;卸载时移除样式 |
 | 历史窗口收敛 | `sessionWindow` | 宿主首屏与重连窗口固定为 500 条消息 / 至少 2 轮(`HISTORY_PAGE_OPTIONS`),工具密集的会话一轮就有上千事件:实测首屏可达 17MB(含 context-manager 的 fork 预取,当时 2000 条/页、现 100 条/页)、上万事件,客户端一次渲染 55 个条目、4176 个节点,打开与重连出现 1.3–2.1s 长任务 | 宿主半区包装 `sessionController.follow` / `page` / `events`,把带 `maxMessages` 的请求预算与轮边界下限按配置收敛(只降不升),并保证下发请求的 `minMessages ≤ maxMessages`;带预算请求的 `maxMessages` 是硬上限,超长单轮也不能越过;不带预算的请求不注入上限,只收敛轮边界字段;默认配置的 `maxMessages` 与 `minMessages` 同为 30 条;请求身份字段不动,关闭、形状不符或读取配置抛错时透传原请求 |
 
-这些补丁的根因仍在宿主内部(`cancellableStream` 丢弃同 tick 的 `next()` 值、terminal-controller 队列交错、终端输出逐帧 ack 与逐帧渲染、终端快照不区分历史样式与可视区渲染、assistant rebaseline 状态机、会话流心跳判死与重建成本叠加、列表投影无按需裁剪),本插件只消除用户可观察到的后果,不改变根因。
+这些补丁的根因仍在宿主内部(terminal-controller 队列交错、终端输出逐帧 ack 与逐帧渲染、终端快照不区分历史样式与可视区渲染、assistant rebaseline 状态机、会话流心跳判死与重建成本叠加、列表投影无按需裁剪),本插件只消除用户可观察到的后果,不改变根因。`cancellableStream` 已每轮新建取消 Promise,其同 tick 丢值不再作为本插件的兜底根因。
 
 终端会话切换卡顿的复现、测量与宿主侧根因见 [终端会话切换卡顿排查](docs/终端会话切换卡顿排查.md)。
 
