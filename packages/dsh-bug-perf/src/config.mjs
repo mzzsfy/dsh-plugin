@@ -29,7 +29,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   sessionWindow: Object.freeze({ enabled: true, maxMessages: 30, minMessages: 30, minTurns: 2 }),
   listSlim: Object.freeze({ enabled: true }),
   listProjectionQuiet: Object.freeze({ enabled: true, windowMs: 1000 }),
-  stillMotion: Object.freeze({ enabled: true }),
+  // 常驻动画降频:压掉无限 CSS 动画,只保留运行状态点旋转并按步进降频
+  lowMotion: Object.freeze({ enabled: true, keepSpinner: true, spinnerSteps: 8 }),
   diag: Object.freeze({ enabled: false, reportEvery: DIAG_DEFAULT_REPORT_EVERY }),
 })
 
@@ -58,6 +59,7 @@ export const LIMITS = Object.freeze({
     minTurns: Object.freeze({ min: 1, max: 50 }),
   }),
   listProjectionQuiet: Object.freeze({ windowMs: Object.freeze({ min: 1, max: 5000 }) }),
+  lowMotion: Object.freeze({ spinnerSteps: Object.freeze({ min: 2, max: 60 }) }),
   diag: Object.freeze({ reportEvery: Object.freeze({ min: 1, max: DIAG_MAX_SAMPLES }) }),
 })
 
@@ -99,7 +101,7 @@ export function normalizeConfig(raw) {
   const sessionWindow = sectionOf(input.sessionWindow)
   const listSlim = sectionOf(input.listSlim)
   const listProjectionQuiet = sectionOf(input.listProjectionQuiet)
-  const stillMotion = sectionOf(input.stillMotion)
+  const lowMotion = sectionOf(input.lowMotion)
   const diag = sectionOf(input.diag)
   return {
     configVersion: CONFIG_VERSION,
@@ -161,8 +163,10 @@ export function normalizeConfig(raw) {
       enabled: booleanOr(listProjectionQuiet.enabled, DEFAULT_CONFIG.listProjectionQuiet.enabled),
       windowMs: numberWithin(listProjectionQuiet.windowMs, LIMITS.listProjectionQuiet.windowMs, DEFAULT_CONFIG.listProjectionQuiet.windowMs),
     },
-    stillMotion: {
-      enabled: booleanOr(stillMotion.enabled, DEFAULT_CONFIG.stillMotion.enabled),
+    lowMotion: {
+      enabled: booleanOr(lowMotion.enabled, DEFAULT_CONFIG.lowMotion.enabled),
+      keepSpinner: booleanOr(lowMotion.keepSpinner, DEFAULT_CONFIG.lowMotion.keepSpinner),
+      spinnerSteps: integerWithin(lowMotion.spinnerSteps, LIMITS.lowMotion.spinnerSteps, DEFAULT_CONFIG.lowMotion.spinnerSteps),
     },
     diag: {
       enabled: booleanOr(diag.enabled, DEFAULT_CONFIG.diag.enabled),

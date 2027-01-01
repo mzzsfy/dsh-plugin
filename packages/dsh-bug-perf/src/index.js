@@ -84,9 +84,11 @@ const SETTINGS_SCHEMA = z.object({
     enabled: z.boolean().default(DEFAULT_CONFIG.listProjectionQuiet.enabled).description('会话列表投影通知节流:高频信息投影帧照常写入投影 store,当前会话 useProjection 保持实时;列表重建通知合并为每窗口最多一次,结构帧立即通知'),
     windowMs: z.number().default(DEFAULT_CONFIG.listProjectionQuiet.windowMs).description('高频投影帧的列表通知合并窗口(毫秒);窗口结束补发一次通知'),
   }).description('会话列表投影通知节流'),
-  stillMotion: z.object({
-    enabled: z.boolean().default(DEFAULT_CONFIG.stillMotion.enabled).description('常驻动画停帧:无限循环的 CSS 动画只播一轮后停在终态,停止逐帧重绘;一次性过渡、有限次提示与滚动驱动动画保持原样'),
-  }).description('常驻动画停帧'),
+  lowMotion: z.object({
+    enabled: z.boolean().default(DEFAULT_CONFIG.lowMotion.enabled).description('常驻动画降频:无限循环的 CSS 动画只播一轮后停在终态,停止逐帧重绘;一次性过渡、有限次提示与滚动驱动动画保持原样'),
+    keepSpinner: z.boolean().default(DEFAULT_CONFIG.lowMotion.keepSpinner).description('保留运行状态点旋转:只恢复状态点旋转动画并改为低频步进,其余无限动画仍停帧;关闭后全部停帧'),
+    spinnerSteps: z.number().default(DEFAULT_CONFIG.lowMotion.spinnerSteps).description('状态点旋转一个周期内的步数;越小越省,越大越平滑'),
+  }).description('常驻动画降频'),
   diag: z.object({
     enabled: z.boolean().default(DEFAULT_CONFIG.diag.enabled).description('性能采样上报:开启后按采样次数把页面性能摘要写入宿主数据目录(DSH_HOME),供事后排查;关闭时内存采样仍运行'),
     reportEvery: z.number().default(DEFAULT_CONFIG.diag.reportEvery).description('每多少次采样上报一次;采样周期固定,修改后刷新页面生效'),
@@ -135,7 +137,7 @@ const readConfig = (ctx, config) => {
   const settings = ctx.get('settings')
   const stored = settings !== undefined && typeof settings.get === 'function' ? settings.get(NAMESPACE) : undefined
   const known = stored !== null && typeof stored === 'object'
-    && ['restartCoalesce', 'terminalWatchdog', 'terminalCoalesce', 'terminalSnapshot', 'terminalWidthMeasure', 'terminalAutoHandBack', 'socketKeepAlive', 'stuckSession', 'jobStreamLimit', 'sessionWindow', 'listSlim', 'listProjectionQuiet', 'stillMotion', 'diag']
+    && ['restartCoalesce', 'terminalWatchdog', 'terminalCoalesce', 'terminalSnapshot', 'terminalWidthMeasure', 'terminalAutoHandBack', 'socketKeepAlive', 'stuckSession', 'jobStreamLimit', 'sessionWindow', 'listSlim', 'listProjectionQuiet', 'lowMotion', 'diag']
       .some((key) => stored[key] !== null && typeof stored[key] === 'object')
   return migrateConfig(known ? stored : unwrapVolatile(config))
 }

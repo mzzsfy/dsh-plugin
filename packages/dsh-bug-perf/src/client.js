@@ -37,7 +37,7 @@ window.__ModuleLoader__.load({
       sessionWindow: { enabled: true, maxMessages: 30, minMessages: 30, minTurns: 2 },
       listSlim: { enabled: true },
       listProjectionQuiet: { enabled: true, windowMs: 1000 },
-      stillMotion: { enabled: true },
+      lowMotion: { enabled: true, keepSpinner: true, spinnerSteps: 8 },
       diag: { enabled: false, reportEvery: DIAG_DEFAULT_REPORT_EVERY },
     }
     const LIMITS = {
@@ -60,6 +60,7 @@ window.__ModuleLoader__.load({
       jobStreamLimit: { base: { min: 4, max: 256 }, max: { min: 4, max: 512 } },
       sessionWindow: { maxMessages: { min: 20, max: 500 }, minMessages: { min: 5, max: 200 }, minTurns: { min: 1, max: 50 } },
       listProjectionQuiet: { windowMs: { min: 1, max: 5000 } },
+      lowMotion: { spinnerSteps: { min: 2, max: 60 } },
       diag: { reportEvery: { min: 1, max: DIAG_MAX_SAMPLES } },
     }
 
@@ -94,7 +95,7 @@ window.__ModuleLoader__.load({
       const sessionWindow = sectionOf(input.sessionWindow)
       const listSlim = sectionOf(input.listSlim)
       const listProjectionQuiet = sectionOf(input.listProjectionQuiet)
-      const stillMotion = sectionOf(input.stillMotion)
+      const lowMotion = sectionOf(input.lowMotion)
       const diag = sectionOf(input.diag)
       return {
         configVersion: Number.isInteger(input.configVersion) && input.configVersion > 0 ? input.configVersion : DEFAULT_CONFIG.configVersion,
@@ -156,8 +157,10 @@ window.__ModuleLoader__.load({
           enabled: booleanOr(listProjectionQuiet.enabled, DEFAULT_CONFIG.listProjectionQuiet.enabled),
           windowMs: numberWithin(listProjectionQuiet.windowMs, LIMITS.listProjectionQuiet.windowMs, DEFAULT_CONFIG.listProjectionQuiet.windowMs),
         },
-        stillMotion: {
-          enabled: booleanOr(stillMotion.enabled, DEFAULT_CONFIG.stillMotion.enabled),
+        lowMotion: {
+          enabled: booleanOr(lowMotion.enabled, DEFAULT_CONFIG.lowMotion.enabled),
+          keepSpinner: booleanOr(lowMotion.keepSpinner, DEFAULT_CONFIG.lowMotion.keepSpinner),
+          spinnerSteps: integerWithin(lowMotion.spinnerSteps, LIMITS.lowMotion.spinnerSteps, DEFAULT_CONFIG.lowMotion.spinnerSteps),
         },
         diag: {
           enabled: booleanOr(diag.enabled, DEFAULT_CONFIG.diag.enabled),
@@ -1936,26 +1939,28 @@ window.__ModuleLoader__.load({
       }
     }
 
-    // 常驻动画停帧: 无限循环的 CSS 动画每帧驱动样式重算、绘制与合成, 低性能设备上持续占用
+    // 常驻动画降频: 无限循环的 CSS 动画每帧驱动样式重算、绘制与合成, 低性能设备上持续占用
     // 渲染线程与 GPU。统一把迭代次数压成一轮, 无限动画停在终态; 有限次提示、一次性过渡
-    // 与滚动驱动动画保持原样。
-    const STILL_MOTION_STYLE_ID = 'dsh-bug-perf-still-motion-style'
-    const STILL_MOTION_STYLE_MARKER = 'still-motion'
-    const STILL_MOTION_CSS = '*,*::before,*::after{animation-iteration-count:1 !important}'
-    const installStillMotion = ({ doc, options }) => {
+    // 与滚动驱动动画保持原样。运行状态点是唯一承载信息量的常驻动画, 保留旋转但按步进降频。
+    const LOW_MOTION_STYLE_ID = 'dsh-bug-perf-low-motion-style'
+    const LOW_MOTION_STYLE_MARKER = 'low-motion'
+    const LOW_MOTION_FREEZE_CSS = '*,*::before,*::after{animation-iteration-count:1 !important}'
+    const lowMotionSpinnerCss = (steps) => `[class*="_spinnerRotor"]{animation-iteration-count:infinite !important;animation-timing-function:steps(${steps},end) !important}`
+    const installLowMotion = ({ doc, options }) => {
       if (options?.enabled === false) return { installed: false, reason: 'disabled' }
       if (doc === undefined || doc === null || typeof doc.createElement !== 'function' || doc.head === undefined || doc.head === null) {
         return { installed: false, reason: 'document unavailable' }
       }
-      let style = doc.getElementById?.(STILL_MOTION_STYLE_ID)
+      const steps = integerWithin(options?.spinnerSteps, LIMITS.lowMotion.spinnerSteps, DEFAULT_CONFIG.lowMotion.spinnerSteps)
+      let style = doc.getElementById?.(LOW_MOTION_STYLE_ID)
       if (style === null || style === undefined) {
         style = doc.createElement('style')
-        style.setAttribute('id', STILL_MOTION_STYLE_ID)
+        style.setAttribute('id', LOW_MOTION_STYLE_ID)
         doc.head.appendChild(style)
       }
       style.setAttribute('data-plugin', PLUGIN_ID)
-      style.setAttribute('data-style', STILL_MOTION_STYLE_MARKER)
-      style.textContent = STILL_MOTION_CSS
+      style.setAttribute('data-style', LOW_MOTION_STYLE_MARKER)
+      style.textContent = options?.keepSpinner === false ? LOW_MOTION_FREEZE_CSS : LOW_MOTION_FREEZE_CSS + lowMotionSpinnerCss(steps)
       return {
         installed: true,
         dispose: () => {
@@ -2057,10 +2062,13 @@ window.__ModuleLoader__.load({
         fields: [{ name: 'windowMs', label: '合并窗口', unit: '毫秒' }],
       },
       {
-        key: 'stillMotion',
-        title: '常驻动画停帧',
-        description: '无限循环的 CSS 动画(运行状态点旋转、文本流光、时间线流动)每帧都要重算样式并重绘,低性能设备上持续占用渲染线程与 GPU。开启后无限动画只播一轮即停在终态,有限次提示、一次性过渡与滚动驱动动画保持原样;配置保存后刷新页面生效。',
-        fields: [],
+        key: 'lowMotion',
+        title: '常驻动画降频',
+        description: '无限循环的 CSS 动画(运行状态点旋转、文本流光、时间线流动)每帧都要重算样式并重绘,低性能设备上持续占用渲染线程与 GPU。开启后装饰性无限动画只播一轮即停在终态;运行状态点保留旋转但按步进低帧刷新,有限次提示、一次性过渡与滚动驱动动画保持原样;配置保存后刷新页面生效。',
+        fields: [{ name: 'spinnerSteps', label: '状态点每圈步数', unit: '步' }],
+        toggles: [
+          { name: 'keepSpinner', label: '保留运行状态点旋转' },
+        ],
       },
       {
         key: 'diag',
@@ -2399,8 +2407,8 @@ window.__ModuleLoader__.load({
         report.features.terminalWidthMeasure = config.terminalWidthMeasure.enabled
           ? summarize(lifecycle.track(safely(() => installTerminalWidthMeasure({ win: window, options: config.terminalWidthMeasure }))))
           : { installed: false, reason: 'disabled' }
-        report.features.stillMotion = config.stillMotion.enabled
-          ? summarize(lifecycle.track(safely(() => installStillMotion({ doc: window.document, options: config.stillMotion }))))
+        report.features.lowMotion = config.lowMotion.enabled
+          ? summarize(lifecycle.track(safely(() => installLowMotion({ doc: window.document, options: config.lowMotion }))))
           : { installed: false, reason: 'disabled' }
         const stuckOptions = config.stuckSession
         const startStuckSession = (connection) => {
@@ -2481,7 +2489,7 @@ window.__ModuleLoader__.load({
         installTerminalWatchdog,
         installTerminalWidthMeasure,
         installSocketKeepAlive,
-        installStillMotion,
+        installLowMotion,
         installJobStreamLimit,
         installListProjectionQuiet,
         LIST_PROJECTION_STRUCTURAL_KEYS,

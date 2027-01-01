@@ -1,6 +1,6 @@
 # dsh-bug-perf
 
-宿主缺陷兜底与性能补丁集合。补丁大多在浏览器半区执行;宿主半区含会话列表瘦身、历史窗口收敛、终端输出合并、终端快照瘦身与终端空闲自动交还(`listSlim` / `sessionWindow` / `terminalCoalesce` / `terminalSnapshot` / `terminalAutoHandBack`;分别包装 `sessionController.list`、`sessionController.follow/page/events`、`BrowserTerminal#output`、终端序列化器与终端输入流),浏览器半区含会话列表投影通知节流(`listProjectionQuiet`;包装官方 `SessionManager.handleControlFrame`、`manager.notifier.markDirty` 及其批量列表投影/重连入口)与常驻动画停帧(`stillMotion`;注入全局样式把无限 CSS 动画压成一轮),同时负责配置分发,并接收/落盘浏览器上报的采样。每个功能独立开关、独立失败,结构不匹配时记录原因或静默失效/静默等待,不影响页面与其它补丁。
+宿主缺陷兜底与性能补丁集合。补丁大多在浏览器半区执行;宿主半区含会话列表瘦身、历史窗口收敛、终端输出合并、终端快照瘦身与终端空闲自动交还(`listSlim` / `sessionWindow` / `terminalCoalesce` / `terminalSnapshot` / `terminalAutoHandBack`;分别包装 `sessionController.list`、`sessionController.follow/page/events`、`BrowserTerminal#output`、终端序列化器与终端输入流),浏览器半区含会话列表投影通知节流(`listProjectionQuiet`;包装官方 `SessionManager.handleControlFrame`、`manager.notifier.markDirty` 及其批量列表投影/重连入口)与常驻动画降频(`lowMotion`;停掉装饰性无限 CSS 动画,运行状态点保留旋转并按步进降频),同时负责配置分发,并接收/落盘浏览器上报的采样。每个功能独立开关、独立失败,结构不匹配时记录原因或静默失效/静默等待,不影响页面与其它补丁。
 
 定位:官方修复落地前的运行期兜底,不是宿主行为的替代实现。升级 dsh 后应复核宿主版本是否已修复,再决定是否保留。
 
@@ -25,7 +25,7 @@
 | 会话停滞自愈 | `stuckSession` | 连接重建期间会话停在 loading 且长时间无任何进展 | 会话流无有效消息行且直接子节点是加载提示时进入停滞计时;计时期间节点数、有效行数或最后一行文本长度任一变化都视为进展并重新计时,页面不可见或定时器被挂起时作废本轮计时;持续无进展超过阈值才调用宿主 `connection.reconnect()` 主动重建连接(中止当前 generation 并立即重试,不刷新页面、不丢草稿),重建后重新计时;连续多次无效才显示提示条与刷新入口 |
 | 会话列表瘦身 | `listSlim` | 会话多时 `session/list` 枚举和投影开销大;恢复同一会话也会发布多次 `api-session/added` | 宿主半区包装 `sessionController.list`:无请求不预热,首次真实请求按需构建,并发共享;仅保留 `KEEP_PROJECTIONS` 中的列表投影。已有会话按宿主摘要更新,队列变化时撤回该行的过期提示。非 owner、关闭时直接调用宿主原方法。 |
 | 会话列表投影通知节流 | `listProjectionQuiet` | 官方 `SessionManager.handleControlFrame` 对每个非 baseline 投影帧都经 `store.apply` 触发 `subscribeAny` 并调用 `manager.notifier.markDirty()`;`buildListSnapshot()` 把整个 `projectionStore.values()` 放进每个列表项,任意投影键变化都会换新列表项与列表快照并触发 React 重算,高频统计投影也会每帧重建整张列表。baseline 播种所有会话、重连清空投影和 `refreshList` 批量应用列表投影时,每个会话的 `subscribeAny` 回调也会各触发一次整表重建 | 浏览器半区包装 `manager.handleControlFrame` 与 `manager.notifier.markDirty`:高频信息投影帧(含未知键)照常写入投影 store,当前会话 `useProjection` 保持实时,帧内及微任务传播期的 `markDirty` 被抑制并改为 trailing `windowMs` 合并,窗口结束补发一次;标题、`sessionListMetadata`、`subagentCatalog`、`forkLineage`、`inbox`、`agentPreset`、`agentPresetSelectable`、`agentTeam`、`modelSelection`、`workingDirectory`、`subagent` 等列表结构/元数据键和 baseline 帧整帧立即通知并取消待触发定时器。baseline、`handleConnected` 清空 store 与 `applyListBlock` 批量应用时,把同一操作内的逐会话通知合并为一次立即刷新;`applyListBlock`/`handleConnected` 不存在时只保留控制帧节流。关闭、形状不符或卸载时恢复宿主原方法 |
-| 常驻动画停帧 | `stillMotion` | 运行状态点旋转、文本流光、时间线流动等看不出内容的装饰动画是 `animation-iteration-count: infinite`,`transform`/`mask` 每帧都要重新算样式、绘制与合成;运行中会话越多动画越多,`prefers-reduced-motion` 只覆盖官方已适配的部分,仓库插件与第三方插件的无限动画不受控 | 浏览器半区向 `document.head` 注入一条带归属标记的样式:`*,*::before,*::after { animation-iteration-count: 1 !important }`,无限动画只播一轮即停在终态,不再逐帧出帧;有限次提示、一次性过渡与滚动驱动动画(`animation-timeline`)保持原样。只压迭代次数,不改动画时长、过渡、布局或 `will-change`;卸载时移除样式 |
+| 常驻动画降频 | `lowMotion` | 运行状态点旋转、文本流光、时间线流动等无限动画是 `animation-iteration-count: infinite`,`transform`/`mask` 每帧都要重新算样式、绘制与合成,运行中会话越多动画越多;`prefers-reduced-motion` 只覆盖官方已适配的部分,仓库插件与第三方插件的无限动画不受控 | 浏览器半区向 `document.head` 注入一条带归属标记的样式:全局 `*,*::before,*::after { animation-iteration-count: 1 !important }` 让无限动画只播一轮即停在终态;运行状态点(`[class*="_spinnerRotor"]`)按 `keepSpinner` 恢复无限循环,但用 `animation-timing-function: steps(spinnerSteps, end)` 降频,视觉上仍连续转动而帧数大幅减少。有限次提示、一次性过渡与滚动驱动动画(`animation-timeline`)保持原样;只压迭代次数与时间函数,不改动画时长、过渡、布局或 `will-change`;卸载时移除样式 |
 | 历史窗口收敛 | `sessionWindow` | 宿主首屏与重连窗口固定为 500 条消息 / 至少 2 轮(`HISTORY_PAGE_OPTIONS`),工具密集的会话一轮就有上千事件:实测首屏可达 17MB(含 context-manager 的 fork 预取,当时 2000 条/页、现 100 条/页)、上万事件,客户端一次渲染 55 个条目、4176 个节点,打开与重连出现 1.3–2.1s 长任务 | 宿主半区包装 `sessionController.follow` / `page` / `events`,把带 `maxMessages` 的请求预算与轮边界下限按配置收敛(只降不升),并保证下发请求的 `minMessages ≤ maxMessages`;带预算请求的 `maxMessages` 是硬上限,超长单轮也不能越过;不带预算的请求不注入上限,只收敛轮边界字段;默认配置的 `maxMessages` 与 `minMessages` 同为 30 条;请求身份字段不动,关闭、形状不符或读取配置抛错时透传原请求 |
 
 这些补丁的根因仍在宿主内部(`cancellableStream` 丢弃同 tick 的 `next()` 值、terminal-controller 队列交错、终端输出逐帧 ack 与逐帧渲染、终端快照不区分历史样式与可视区渲染、assistant rebaseline 状态机、会话流心跳判死与重建成本叠加、列表投影无按需裁剪),本插件只消除用户可观察到的后果,不改变根因。
@@ -119,7 +119,9 @@
 | `listSlim.enabled` | `true` | 关闭后包装保留,每次列表调用透传原方法(不裁剪、不缓存) |
 | `listProjectionQuiet.enabled` | `true` | 关闭后不安装浏览器半区通知节流;页面加载时读取配置,修改后刷新页面生效 |
 | `listProjectionQuiet.windowMs` | `1000` | 高频信息投影帧的列表通知合并窗口(毫秒);窗口内至多一次通知,窗口结束补发一次;下限 1,上限 5000 |
-| `stillMotion.enabled` | `true` | 关闭后不注入停帧样式,无限动画照宿主原样运行;页面加载时读取配置,修改后刷新页面生效 |
+| `lowMotion.enabled` | `true` | 关闭后不注入降频样式,无限动画照宿主原样运行;页面加载时读取配置,修改后刷新页面生效 |
+| `lowMotion.keepSpinner` | `true` | 保留运行状态点旋转(按 `spinnerSteps` 步进);关闭后与装饰动画一起停帧,收益最大但运行状态点不再转动 |
+| `lowMotion.spinnerSteps` | `8` | 状态点旋转一个周期内的步数;越小越省,越大越平滑,非法或低于下限回退默认,高于上限收敛;下限 2,上限 60 |
 | `sessionWindow.enabled` | `true` | 关闭后包装保留,每次历史调用透传原请求 |
 | `sessionWindow.maxMessages` | `30` | 单次历史页的消息硬上限,仅对请求自带 `maxMessages` 的调用方生效;消息数达到即截断,单个超长轮也不能越过;请求预算更小时保持调用方值,不再放大;无预算请求不注入该上限,只收敛轮边界;带预算请求的首屏由本值与轮边界条件中先触发者决定;下限 20,上限 500 |
 | `sessionWindow.minMessages` | `30` | 轮边界下限:消息数达到它且跨过 `minTurns` 个轮起点才在轮边界收口,本身不是上限;默认与 `maxMessages` 相等,因此带预算的默认请求首屏最多 30 条消息;插件只降不升,请求值更小时保持调用方值,配置调大只对请求下限更高的调用方生效;调大时须同时保证 `maxMessages` 不小于它;下限 5,上限 200 |
@@ -127,7 +129,7 @@
 | `diag.enabled` | `false` | 开启后按采样次数把性能摘要写入宿主数据文件;关闭并刷新后内存采样仍运行,但无 diag 上报请求与落盘 |
 | `diag.reportEvery` | `12` | 每多少次采样上报一次(每次采样间隔固定);下限 1,上限 720 |
 
-客户端补丁的配置在页面加载时读取一次,修改保存后刷新页面生效;宿主半区提供 `GET/POST /api/dsh-bug-perf/config`:GET 返回归一化(含版本迁移)后的配置视图但不写回 profile,POST 才先按节深合并(只改一个字段不会重置同节其它字段)再归一化写回当前 profile 的行配置(经 `configEditor`)。`listProjectionQuiet` 与 `stillMotion` 在浏览器半区执行,安装时读取页面加载到的该节配置,修改后刷新页面生效;`listSlim`、`sessionWindow`、`terminalCoalesce`、`terminalSnapshot` 与 `terminalAutoHandBack` 在宿主半区执行,开关与阈值由对应服务方法、快照调用或终端输入/周期检查每次读取行配置,设置保存即热更(其中 `sessionWindow` 的新窗口只在后续历史请求生效:当前页面已经载入过的会话不会自动缩减,需刷新页面重新取首屏;未在当前页面载入的会话在下一次历史请求即使用新值);`terminalCoalesce` 对已有终端会预先装好包装,无终端时由低频探测在首个终端出现时补装;`terminalSnapshot` 在终端首次 attach 时为其序列化器加包装,同样由低频探测等待首个终端;`terminalAutoHandBack` 在首个终端出现时包装输入入口并为安装时已由用户接管的 Agent 终端排定计时,周期检查按当前开关与阈值刷新空闲窗口。配置路由不设自有认证,路由首行经共享 route-gate 回问宿主 `webserver/authorize` 事件复用宿主闸门(无 cookie 401;`ctx.bail` 缺失的精简上下文放行)。
+客户端补丁的配置在页面加载时读取一次,修改保存后刷新页面生效;宿主半区提供 `GET/POST /api/dsh-bug-perf/config`:GET 返回归一化(含版本迁移)后的配置视图但不写回 profile,POST 才先按节深合并(只改一个字段不会重置同节其它字段)再归一化写回当前 profile 的行配置(经 `configEditor`)。`listProjectionQuiet` 与 `lowMotion` 在浏览器半区执行,安装时读取页面加载到的该节配置,修改后刷新页面生效;`listSlim`、`sessionWindow`、`terminalCoalesce`、`terminalSnapshot` 与 `terminalAutoHandBack` 在宿主半区执行,开关与阈值由对应服务方法、快照调用或终端输入/周期检查每次读取行配置,设置保存即热更(其中 `sessionWindow` 的新窗口只在后续历史请求生效:当前页面已经载入过的会话不会自动缩减,需刷新页面重新取首屏;未在当前页面载入的会话在下一次历史请求即使用新值);`terminalCoalesce` 对已有终端会预先装好包装,无终端时由低频探测在首个终端出现时补装;`terminalSnapshot` 在终端首次 attach 时为其序列化器加包装,同样由低频探测等待首个终端;`terminalAutoHandBack` 在首个终端出现时包装输入入口并为安装时已由用户接管的 Agent 终端排定计时,周期检查按当前开关与阈值刷新空闲窗口。配置路由不设自有认证,路由首行经共享 route-gate 回问宿主 `webserver/authorize` 事件复用宿主闸门(无 cookie 401;`ctx.bail` 缺失的精简上下文放行)。
 
 迁移说明:旧版 `dsh-session-manager` 的 `listSlimEnabled` 不再读取;开关现在是本插件配置表单中的 `listSlim.enabled`,默认 `true`(之前关闭过该功能的用户升级后会重新开启)。`dsh-session-manager` 0.10.0 及更早版本仍带丢失调用方上下文的列表包装,必须与本次发布同批升级到 0.11.0;只升级本插件不能消除旧包装的鉴权绕过。
 
@@ -338,7 +340,7 @@ tail -n 3 "${DSH_HOME:-$HOME/.dsh}"/dsh-bug-perf/diag-*.jsonl
 - 包装是宿主进程级的,对宿主内所有调用方生效:`dsh-boss-simulator` 的 session-adapter 用 `maxMessages: 100` 翻页,配置低于 100 时它的往返次数会上升(它不带预算的 `follow` 不受影响);`dsh-context-manager` 为 fork 锚点发 `maxMessages: 100` 的 follow,配置低于 100 时其翻页往返次数会上升(近轮不受影响)。默认上限 30 低于这两处调用,因此默认配置会减少它们单页带出的消息数、增加往返;如果更在意 fork 预取速度,可把 `maxMessages` 调高。
 - 依赖官方内部结构(`RemoteStream`、`webTerminals.view/views/connect`、会话流协议帧格式与 `/api/remote.mux` 路径、`[data-chat-flow]` 容器与加载提示文本、`sessionController.list` 与列表投影形状、`sessionController.follow/page/events` 的请求字段与原型方法位置、`BrowserTerminal#attach` 与序列化器/屏幕缓冲、`ctx.invocation.peer.principal` 主体判定),宿主升级后需按 `兼容性测试.md` 的 L3 重新验证。
 - `listProjectionQuiet` 依赖官方 client 的 `sessions.manager.handleControlFrame`、`manager.notifier.markDirty`、`projectionStore.subscribeAny -> markDirty` 传播路径,以及可选的 `manager.applyListBlock`、`manager.handleConnected`;宿主升级后需按 `兼容性测试.md` 的 L3 重新验证,形状不符时保持原行为并记录原因。
-- `stillMotion` 靠一条全局 `!important` 规则压 `animation-iteration-count`,对 CSS 动画生效;JS/WAAPI 动画、`transition` 与 `animation-timeline` 滚动驱动动画不受影响。自带 `!important` 或内联样式的无限动画仍会运行;无限动画停在终态后运行状态点不再旋转,状态以静态图形与文案表达。样式带 `data-plugin`/`data-style` 归属标记,插件卸载时移除;开启该功能后,其它插件里依赖"无限循环持续可见"的装饰性动画都只在首轮可见。
+- `lowMotion` 靠全局 `!important` 规则压 `animation-iteration-count`,对 CSS 动画生效;JS/WAAPI 动画、`transition` 与 `animation-timeline` 滚动驱动动画不受影响。自带 `!important` 或内联样式的无限动画仍会运行;装饰性无限动画停在终态(文本流光、时间线流动只播一轮),运行状态点按 `keepSpinner` 保留旋转并以 `spinnerSteps` 步进,其余插件里依赖"无限循环持续可见"的装饰动画都只在首轮可见。样式带 `data-plugin`/`data-style` 归属标记,插件卸载时移除。实测保留状态点旋转会增加部分 GPU 开销(见 `兼容性测试.md`),追求最低负载可关闭 `keepSpinner` 或调低 `spinnerSteps`。
 - `diag` 默认关闭;开启后每 `reportEvery` 次采样发一次 JSON POST,payload 全部放在请求体;不重试、不补发,页面关闭时未发送的样本会丢失。内存采样始终运行,关闭上报不等于关闭采样。2 MB 轮转由 L1 用例覆盖;宿主重启后继续追加按实现语义描述,尚未单独实测。
 
 ## dsh 版本兼容
