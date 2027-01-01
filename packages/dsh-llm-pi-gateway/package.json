@@ -1,7 +1,7 @@
 {
   "name": "@mzzsfy/dsh-llm-pi-gateway",
   "description": "官方 PiAiAdapter 会话标记与模型指纹检测：保留官方 provider，支持跨供应商对比、后台巡检、变更日志与通知",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "type": "module",
   "main": "src/index.js",
   "icon": "./icon.svg",
